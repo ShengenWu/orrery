@@ -1,0 +1,267 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AnnotationSeverity": {
+      "enum": [
+        "info",
+        "positive",
+        "warning",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "ChartAnnotation": {
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "$ref": "#/definitions/AnnotationSeverity"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "time": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "author",
+        "body",
+        "created_at",
+        "id",
+        "severity",
+        "symbol",
+        "time",
+        "title"
+      ],
+      "type": "object"
+    },
+    "DateValuePoint": {
+      "properties": {
+        "date": {
+          "type": "string"
+        },
+        "value": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "date",
+        "value"
+      ],
+      "type": "object"
+    },
+    "OhlcvBar": {
+      "properties": {
+        "close": {
+          "format": "double",
+          "type": "number"
+        },
+        "dividend": {
+          "format": "double",
+          "type": "number"
+        },
+        "high": {
+          "format": "double",
+          "type": "number"
+        },
+        "low": {
+          "format": "double",
+          "type": "number"
+        },
+        "open": {
+          "format": "double",
+          "type": "number"
+        },
+        "time": {
+          "type": "string"
+        },
+        "volume": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "close",
+        "dividend",
+        "high",
+        "low",
+        "open",
+        "time",
+        "volume"
+      ],
+      "type": "object"
+    },
+    "SubSeries": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "points": {
+          "items": {
+            "$ref": "#/definitions/DateValuePoint"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "points"
+      ],
+      "type": "object"
+    },
+    "TradeRecord": {
+      "properties": {
+        "date": {
+          "type": "string"
+        },
+        "holding_days": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "price": {
+          "format": "double",
+          "type": "number"
+        },
+        "realized_pnl_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "side": {
+          "$ref": "#/definitions/TradeSide"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "weight_after": {
+          "format": "double",
+          "type": "number"
+        },
+        "weight_before": {
+          "format": "double",
+          "type": "number"
+        },
+        "weight_delta": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "date",
+        "id",
+        "price",
+        "reason",
+        "run_id",
+        "side",
+        "symbol",
+        "weight_after",
+        "weight_before",
+        "weight_delta"
+      ],
+      "type": "object"
+    },
+    "TradeSide": {
+      "enum": [
+        "buy",
+        "sell"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Complete chart payload for TradingView Lightweight Charts.",
+  "properties": {
+    "annotations": {
+      "items": {
+        "$ref": "#/definitions/ChartAnnotation"
+      },
+      "type": "array"
+    },
+    "candles": {
+      "items": {
+        "$ref": "#/definitions/OhlcvBar"
+      },
+      "type": "array"
+    },
+    "dataset_id": {
+      "type": "string"
+    },
+    "overlays": {
+      "items": {
+        "$ref": "#/definitions/SubSeries"
+      },
+      "type": "array"
+    },
+    "run_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sub_series": {
+      "items": {
+        "$ref": "#/definitions/SubSeries"
+      },
+      "type": "array"
+    },
+    "symbol": {
+      "type": "string"
+    },
+    "trades": {
+      "items": {
+        "$ref": "#/definitions/TradeRecord"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "annotations",
+    "candles",
+    "dataset_id",
+    "overlays",
+    "sub_series",
+    "symbol",
+    "trades"
+  ],
+  "title": "ChartBundle",
+  "type": "object"
+}

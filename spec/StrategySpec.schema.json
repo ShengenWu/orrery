@@ -1,0 +1,282 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Direction": {
+      "enum": [
+        "long_only",
+        "long_short"
+      ],
+      "type": "string"
+    },
+    "EvaluationConfig": {
+      "properties": {
+        "benchmark": {
+          "type": "string"
+        },
+        "cost_sensitivity_bps": {
+          "default": [
+            0.0,
+            5.0,
+            10.0,
+            20.0
+          ],
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "in_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "out_of_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "benchmark",
+        "in_sample",
+        "out_of_sample"
+      ],
+      "type": "object"
+    },
+    "ExecutionConfig": {
+      "properties": {
+        "commission_bps": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "fill_price": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            }
+          ],
+          "default": "next_open"
+        },
+        "signal_lag_bars": {
+          "default": 1,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "slippage_bps": {
+          "default": 5.0,
+          "format": "double",
+          "type": "number"
+        },
+        "spread_bps": {
+          "default": 2.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "FillPrice": {
+      "enum": [
+        "next_open",
+        "next_close"
+      ],
+      "type": "string"
+    },
+    "PortfolioConfig": {
+      "properties": {
+        "allow_leverage": {
+          "default": false,
+          "type": "boolean"
+        },
+        "direction": {
+          "$ref": "#/definitions/Direction"
+        },
+        "max_position_weight": {
+          "default": 1.0,
+          "format": "double",
+          "type": "number"
+        },
+        "rebalance": {
+          "$ref": "#/definitions/RebalanceSchedule"
+        },
+        "selection": {
+          "$ref": "#/definitions/SelectionRule"
+        },
+        "weighting": {
+          "$ref": "#/definitions/WeightingScheme"
+        }
+      },
+      "required": [
+        "direction",
+        "rebalance",
+        "selection",
+        "weighting"
+      ],
+      "type": "object"
+    },
+    "RebalanceSchedule": {
+      "enum": [
+        "daily",
+        "weekly_mon",
+        "monthly_first"
+      ],
+      "type": "string"
+    },
+    "SelectionRule": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "pct": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "top_pct"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pct",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "min_score": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "threshold"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "min_score",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SignalWeight": {
+      "description": "Weighted factor input inside a strategy.",
+      "properties": {
+        "factor_id": {
+          "type": "string"
+        },
+        "weight": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "factor_id",
+        "weight"
+      ],
+      "type": "object"
+    },
+    "WeightingScheme": {
+      "enum": [
+        "equal",
+        "inv_vol20d",
+        "signal_proportional"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Complete declarative specification of a factor-combination strategy.",
+  "properties": {
+    "change_note": {
+      "default": "",
+      "type": "string"
+    },
+    "created_by": {
+      "default": "user",
+      "type": "string"
+    },
+    "dataset_id": {
+      "type": "string"
+    },
+    "evaluation": {
+      "$ref": "#/definitions/EvaluationConfig"
+    },
+    "execution": {
+      "$ref": "#/definitions/ExecutionConfig"
+    },
+    "id": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "parent_run_id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "portfolio": {
+      "$ref": "#/definitions/PortfolioConfig"
+    },
+    "signals": {
+      "items": {
+        "$ref": "#/definitions/SignalWeight"
+      },
+      "type": "array"
+    },
+    "symbols": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "dataset_id",
+    "evaluation",
+    "execution",
+    "id",
+    "name",
+    "portfolio",
+    "signals"
+  ],
+  "title": "StrategySpec",
+  "type": "object"
+}

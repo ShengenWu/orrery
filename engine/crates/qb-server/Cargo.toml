@@ -1,0 +1,23 @@
+[package]
+name = "qb-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+qb-schema.workspace = true
+qb-data.workspace = true
+qb-dsl.workspace = true
+qb-factor.workspace = true
+qb-backtest.workspace = true
+qb-store.workspace = true

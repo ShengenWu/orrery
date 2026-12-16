@@ -1,0 +1,77 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "TradeSide": {
+      "enum": [
+        "buy",
+        "sell"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "date": {
+      "type": "string"
+    },
+    "holding_days": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "id": {
+      "type": "string"
+    },
+    "price": {
+      "format": "double",
+      "type": "number"
+    },
+    "realized_pnl_pct": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "side": {
+      "$ref": "#/definitions/TradeSide"
+    },
+    "symbol": {
+      "type": "string"
+    },
+    "weight_after": {
+      "format": "double",
+      "type": "number"
+    },
+    "weight_before": {
+      "format": "double",
+      "type": "number"
+    },
+    "weight_delta": {
+      "format": "double",
+      "type": "number"
+    }
+  },
+  "required": [
+    "date",
+    "id",
+    "price",
+    "reason",
+    "run_id",
+    "side",
+    "symbol",
+    "weight_after",
+    "weight_before",
+    "weight_delta"
+  ],
+  "title": "TradeRecord",
+  "type": "object"
+}

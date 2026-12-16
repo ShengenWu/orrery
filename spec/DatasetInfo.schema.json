@@ -1,0 +1,52 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Summary of an available market dataset.",
+  "properties": {
+    "date_range": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": "array"
+    },
+    "frequency": {
+      "type": "string"
+    },
+    "has_dividends": {
+      "type": "boolean"
+    },
+    "id": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "price_adjusted": {
+      "type": "boolean"
+    },
+    "symbol_count": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "symbols": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "date_range",
+    "frequency",
+    "has_dividends",
+    "id",
+    "name",
+    "price_adjusted",
+    "symbol_count",
+    "symbols"
+  ],
+  "title": "DatasetInfo",
+  "type": "object"
+}

@@ -1,0 +1,136 @@
+import Foundation
+
+final class EngineClient {
+    let baseURL: URL
+    private let session: URLSession
+    private var wsTask: URLSessionWebSocketTask?
+
+    init(baseURLString: String = "http://127.0.0.1:17321") {
+        self.baseURL = URL(string: baseURLString)!
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        self.session = URLSession(configuration: config)
+    }
+
+    func fetchWorkspace() async throws -> WorkspaceInfo {
+        try await get("/api/v1/workspace")
+    }
+
+    func fetchFactors() async throws -> [FactorSpec] {
+        try await get("/api/v1/factors")
+    }
+
+    func registerFactor(_ spec: FactorSpec) async throws -> FactorSpec {
+        try await post("/api/v1/factors", body: spec)
+    }
+
+    func evaluateFactor(id: String, datasetId: String, forwardDays: Int = 5, quantiles: Int = 5) async throws -> FactorEvaluation {
+        struct Req: Encodable {
+            let dataset_id: String
+            let forward_days: Int
+            let quantiles: Int
+        }
+        return try await post("/api/v1/factors/\(id)/evaluate", body: Req(dataset_id: datasetId, forward_days: forwardDays, quantiles: quantiles))
+    }
+
+    func fetchRuns() async throws -> [BacktestRunSummary] {
+        try await get("/api/v1/runs")
+    }
+
+    func runBacktest(payload: [String: Any]) async throws -> BacktestRunSummary {
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try await postRaw("/api/v1/runs", data: data)
+    }
+
+    func fetchEquityCurve(runId: String) async throws -> [EquityPoint] {
+        try await get("/api/v1/runs/\(runId)/equity")
+    }
+
+    func fetchTrades(runId: String, symbol: String? = nil, limit: Int = 500) async throws -> [TradeRecord] {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("/api/v1/runs/\(runId)/trades"), resolvingAgainstBaseURL: false)!
+        var items = [URLQueryItem(name: "limit", value: String(limit))]
+        if let symbol { items.append(URLQueryItem(name: "symbol", value: symbol)) }
+        comps.queryItems = items
+        let (data, _) = try await session.data(from: comps.url!)
+        return try JSONDecoder().decode([TradeRecord].self, from: data)
+    }
+
+    func fetchChartBundle(datasetId: String, symbol: String, runId: String?, factorId: String?) async throws -> ChartBundle {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("/api/v1/chart/\(datasetId)/\(symbol)"), resolvingAgainstBaseURL: false)!
+        var items: [URLQueryItem] = []
+        if let runId { items.append(URLQueryItem(name: "run_id", value: runId)) }
+        if let factorId { items.append(URLQueryItem(name: "factor_id", value: factorId)) }
+        if !items.isEmpty { comps.queryItems = items }
+        let (data, _) = try await session.data(from: comps.url!)
+        return try JSONDecoder().decode(ChartBundle.self, from: data)
+    }
+
+    func pushUiContext(_ ctx: UiContext) async {
+        let _: UiContext? = try? await post("/api/v1/ui/context", body: ctx)
+    }
+
+    func connectEvents(onEvent: @escaping @Sendable (Data) -> Void, onStatus: @escaping @Sendable (Bool) -> Void) {
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+        comps.scheme = baseURL.scheme == "https" ? "wss" : "ws"
+        comps.path = "/ws/events"
+        guard let wsURL = comps.url else { return }
+        let task = session.webSocketTask(with: wsURL)
+        self.wsTask = task
+        task.resume()
+        onStatus(true)
+        receiveLoop(task: task, onEvent: onEvent, onStatus: onStatus)
+    }
+
+    private func receiveLoop(
+        task: URLSessionWebSocketTask,
+        onEvent: @escaping @Sendable (Data) -> Void,
+        onStatus: @escaping @Sendable (Bool) -> Void
+    ) {
+        task.receive { [weak self] result in
+            switch result {
+            case .success(let message):
+                switch message {
+                case .string(let txt):
+                    if let d = txt.data(using: .utf8) { onEvent(d) }
+                case .data(let d):
+                    onEvent(d)
+                @unknown default:
+                    break
+                }
+                self?.receiveLoop(task: task, onEvent: onEvent, onStatus: onStatus)
+            case .failure:
+                onStatus(false)
+            }
+        }
+    }
+
+    private func get<T: Decodable>(_ path: String) async throws -> T {
+        let url = baseURL.appendingPathComponent(path)
+        let (data, resp) = try await session.data(from: url)
+        try validate(resp: resp, data: data)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func post<Req: Encodable, Res: Decodable>(_ path: String, body: Req) async throws -> Res {
+        let data = try JSONEncoder().encode(body)
+        return try await postRaw(path, data: data)
+    }
+
+    private func postRaw<Res: Decodable>(_ path: String, data: Data) async throws -> Res {
+        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = data
+        let (respData, resp) = try await session.data(for: req)
+        try validate(resp: resp, data: respData)
+        return try JSONDecoder().decode(Res.self, from: respData)
+    }
+
+    private func validate(resp: URLResponse, data: Data) throws {
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw NSError(domain: "QuantBenchEngine", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode): \(body)"])
+        }
+    }
+}

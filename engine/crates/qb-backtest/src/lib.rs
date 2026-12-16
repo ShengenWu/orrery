@@ -1,0 +1,779 @@
+use anyhow::{Result, anyhow};
+use chrono::{Datelike, NaiveDate};
+use qb_data::MarketPanel;
+use qb_schema::{
+    BacktestRunSummary, CostSensitivityPoint, Direction, EquityPoint, FillPrice,
+    PerformanceMetrics, RebalanceSchedule, RunMetricsBundle, SelectionRule, SnoopingGuard,
+    StrategySpec, TradeRecord, TradeSide, Verdict, WeightingScheme, YearlyReturnRow,
+};
+use std::collections::{BTreeMap, HashMap};
+
+pub struct BacktestOutput {
+    pub summary: BacktestRunSummary,
+    pub equity_curve: Vec<EquityPoint>,
+    pub trades: Vec<TradeRecord>,
+    /// Daily composite signal matrix [T x N] for chart sub-series inspection.
+    pub composite_signal: Vec<f64>,
+    /// Daily realized portfolio weight matrix [T x N].
+    pub realized_weights: Vec<f64>,
+}
+
+pub fn run_backtest(
+    panel: &MarketPanel,
+    factor_matrices: &HashMap<String, Vec<f64>>,
+    spec: &StrategySpec,
+    run_id: &str,
+    oos_access_count: u64,
+) -> Result<BacktestOutput> {
+    if spec.signals.is_empty() {
+        return Err(anyhow!("strategy '{}' must specify at least one signal", spec.id));
+    }
+
+    let t_len = panel.n_dates();
+    let n_len = panel.n_symbols();
+    let total = t_len * n_len;
+
+    // 1. Validate compliance guardrails
+    let mut warnings = Vec::new();
+    let lag = spec.execution.signal_lag_bars;
+    if lag < 1 {
+        warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
+    }
+    let total_bps = spec.execution.commission_bps + spec.execution.slippage_bps + spec.execution.spread_bps;
+    if total_bps <= 0.0 {
+        warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
+    }
+
+    // 2. Universe mask
+    let allowed: Vec<bool> = if spec.symbols.is_empty() {
+        vec![true; n_len]
+    } else {
+        panel
+            .symbols
+            .iter()
+            .map(|s| spec.symbols.iter().any(|u| u.eq_ignore_ascii_case(s)))
+            .collect()
+    };
+
+    // 3. Composite signal matrix [T x N]
+    let mut composite = vec![f64::NAN; total];
+    let weight_sum: f64 = spec.signals.iter().map(|s| s.weight.abs()).sum::<f64>().max(1e-12);
+    for i in 0..total {
+        let mut acc = 0.0;
+        let mut used = 0.0;
+        for sw in &spec.signals {
+            let mat = factor_matrices
+                .get(&sw.factor_id)
+                .ok_or_else(|| anyhow!("missing computed factor '{}'", sw.factor_id))?;
+            let v = mat[i];
+            if v.is_finite() {
+                acc += v * sw.weight;
+                used += sw.weight.abs();
+            }
+        }
+        if used > 0.0 {
+            composite[i] = acc / weight_sum;
+        }
+    }
+
+    // 4. Rolling 20-day volatility for InvVol20d weighting
+    let mut vol20 = vec![f64::NAN; total];
+    for s in 0..n_len {
+        for t in 19..t_len {
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for k in (t - 19)..=t {
+                let r = panel.ret[k * n_len + s];
+                if r.is_finite() {
+                    sum += r;
+                    cnt += 1;
+                }
+            }
+            if cnt >= 10 {
+                let m = sum / cnt as f64;
+                let mut var = 0.0;
+                for k in (t - 19)..=t {
+                    let r = panel.ret[k * n_len + s];
+                    if r.is_finite() {
+                        let d = r - m;
+                        var += d * d;
+                    }
+                }
+                let sd = (var / (cnt as f64 - 1.0)).sqrt();
+                if sd > 1e-8 {
+                    vol20[t * n_len + s] = sd;
+                }
+            }
+        }
+    }
+
+    // 5. Rebalance dates
+    let parsed_dates: Vec<Option<NaiveDate>> = panel
+        .dates
+        .iter()
+        .map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        .collect();
+    let is_rebalance_day = |t: usize| -> bool {
+        match spec.portfolio.rebalance {
+            RebalanceSchedule::Daily => true,
+            RebalanceSchedule::WeeklyMon => {
+                if t == 0 {
+                    true
+                } else if let (Some(cur), Some(prev)) = (parsed_dates[t], parsed_dates[t - 1]) {
+                    cur.iso_week() != prev.iso_week()
+                } else {
+                    t % 5 == 0
+                }
+            }
+            RebalanceSchedule::MonthlyFirst => {
+                if t == 0 {
+                    true
+                } else if let (Some(cur), Some(prev)) = (parsed_dates[t], parsed_dates[t - 1]) {
+                    cur.month() != prev.month() || cur.year() != prev.year()
+                } else {
+                    t % 21 == 0
+                }
+            }
+        }
+    };
+
+    // 6. Compute target weights generated at close of day t
+    let mut signal_weights = vec![0.0_f64; total];
+    let mut last_target = vec![0.0_f64; n_len];
+    let mut trigger_reasons: Vec<Vec<String>> = vec![vec![String::new(); n_len]; t_len];
+
+    for t in 0..t_len {
+        if is_rebalance_day(t) {
+            let mut candidates: Vec<(usize, f64)> = Vec::new();
+            for s in 0..n_len {
+                if !allowed[s] {
+                    continue;
+                }
+                let v = composite[t * n_len + s];
+                if v.is_finite() && panel.close[t * n_len + s].is_finite() {
+                    candidates.push((s, v));
+                }
+            }
+            candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let mut target = vec![0.0_f64; n_len];
+            let m = candidates.len();
+            if m > 0 {
+                let selected_long: Vec<(usize, f64, usize)> = match &spec.portfolio.selection {
+                    SelectionRule::TopN { n } => candidates
+                        .iter()
+                        .take((*n).min(m))
+                        .enumerate()
+                        .map(|(r, &(s, v))| (s, v, r + 1))
+                        .collect(),
+                    SelectionRule::TopPct { pct } => {
+                        let k = ((m as f64 * pct.clamp(0.01, 1.0)).ceil() as usize).max(1).min(m);
+                        candidates
+                            .iter()
+                            .take(k)
+                            .enumerate()
+                            .map(|(r, &(s, v))| (s, v, r + 1))
+                            .collect()
+                    }
+                    SelectionRule::Threshold { min_score } => candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, v))| *v >= *min_score)
+                        .map(|(r, &(s, v))| (s, v, r + 1))
+                        .collect(),
+                };
+
+                assign_weights(
+                    &selected_long,
+                    1.0,
+                    &spec.portfolio.weighting,
+                    spec.portfolio.max_position_weight,
+                    &vol20,
+                    t,
+                    n_len,
+                    &mut target,
+                );
+
+                if matches!(spec.portfolio.direction, Direction::LongShort) && m >= 2 {
+                    let k = selected_long.len().min(m / 2).max(1);
+                    let selected_short: Vec<(usize, f64, usize)> = candidates
+                        .iter()
+                        .rev()
+                        .take(k)
+                        .enumerate()
+                        .map(|(r, &(s, v))| (s, v, m - r))
+                        .collect();
+                    assign_weights(
+                        &selected_short,
+                        -1.0,
+                        &spec.portfolio.weighting,
+                        spec.portfolio.max_position_weight,
+                        &vol20,
+                        t,
+                        n_len,
+                        &mut target,
+                    );
+                }
+
+                for (rank_idx, &(s, score)) in candidates.iter().enumerate() {
+                    let mut parts = vec![format!("rank={}/{}, score={:.3}", rank_idx + 1, m, score)];
+                    for sw in &spec.signals {
+                        if let Some(mat) = factor_matrices.get(&sw.factor_id) {
+                            let fv = mat[t * n_len + s];
+                            if fv.is_finite() {
+                                parts.push(format!("{}={:.2}", sw.factor_id, fv));
+                            }
+                        }
+                    }
+                    trigger_reasons[t][s] = parts.join(", ");
+                }
+            }
+            last_target = target;
+        }
+        for s in 0..n_len {
+            signal_weights[t * n_len + s] = last_target[s];
+        }
+    }
+
+    // 7. Shift weights by execution lag so signal at t executes at t + lag
+    let mut exec_weights = vec![0.0_f64; total];
+    let mut exec_reasons: Vec<Vec<String>> = vec![vec![String::new(); n_len]; t_len];
+    for t in lag..t_len {
+        let src_t = t - lag;
+        for s in 0..n_len {
+            exec_weights[t * n_len + s] = signal_weights[src_t * n_len + s];
+            exec_reasons[t][s] = trigger_reasons[src_t][s].clone();
+        }
+    }
+
+    // 8. Simulate portfolio & benchmark
+    let bench_idx = panel
+        .symbol_to_idx
+        .get(&spec.evaluation.benchmark.to_uppercase())
+        .copied();
+    let sim = simulate_with_cost(
+        panel,
+        &exec_weights,
+        &exec_reasons,
+        &spec.execution.fill_price,
+        total_bps,
+        bench_idx,
+        run_id,
+        true,
+    );
+
+    // 9. Cost sensitivity grid
+    let mut cost_sensitivity = Vec::new();
+    for &bps in &spec.evaluation.cost_sensitivity_bps {
+        let s_run = simulate_with_cost(
+            panel,
+            &exec_weights,
+            &exec_reasons,
+            &spec.execution.fill_price,
+            bps,
+            bench_idx,
+            run_id,
+            false,
+        );
+        let full_m = compute_metrics(&s_run.equity_curve, None, None, &s_run.trades, false);
+        let oos_m = compute_metrics(
+            &s_run.equity_curve,
+            Some(&spec.evaluation.out_of_sample[0]),
+            Some(&spec.evaluation.out_of_sample[1]),
+            &s_run.trades,
+            false,
+        );
+        cost_sensitivity.push(CostSensitivityPoint {
+            total_bps: bps,
+            full_cagr: full_m.cagr,
+            full_sharpe: full_m.sharpe,
+            oos_cagr: oos_m.cagr,
+            oos_sharpe: oos_m.sharpe,
+        });
+    }
+
+    // 10. Compute Full / IS / OOS / Benchmark metrics & yearly returns
+    let metrics = RunMetricsBundle {
+        full: compute_metrics(&sim.equity_curve, None, None, &sim.trades, false),
+        in_sample: compute_metrics(
+            &sim.equity_curve,
+            Some(&spec.evaluation.in_sample[0]),
+            Some(&spec.evaluation.in_sample[1]),
+            &sim.trades,
+            false,
+        ),
+        out_of_sample: compute_metrics(
+            &sim.equity_curve,
+            Some(&spec.evaluation.out_of_sample[0]),
+            Some(&spec.evaluation.out_of_sample[1]),
+            &sim.trades,
+            false,
+        ),
+        benchmark_full: compute_metrics(&sim.equity_curve, None, None, &[], true),
+        benchmark_oos: compute_metrics(
+            &sim.equity_curve,
+            Some(&spec.evaluation.out_of_sample[0]),
+            Some(&spec.evaluation.out_of_sample[1]),
+            &[],
+            true,
+        ),
+    };
+
+    let yearly_returns = compute_yearly_returns(&sim.equity_curve);
+
+    let summary = BacktestRunSummary {
+        run_id: run_id.to_string(),
+        strategy_id: spec.id.clone(),
+        strategy_name: spec.name.clone(),
+        dataset_id: spec.dataset_id.clone(),
+        parent_run_id: spec.parent_run_id.clone(),
+        change_note: spec.change_note.clone(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        created_by: spec.created_by.clone(),
+        verdict: Verdict::Unreviewed,
+        verdict_reason: String::new(),
+        snooping_guard: SnoopingGuard {
+            oos_window: spec.evaluation.out_of_sample.clone(),
+            oos_access_count,
+            is_truly_unseen: oos_access_count <= 1,
+            compliance_warnings: warnings,
+        },
+        metrics,
+        cost_sensitivity,
+        yearly_returns,
+        spec: spec.clone(),
+    };
+
+    Ok(BacktestOutput {
+        summary,
+        equity_curve: sim.equity_curve,
+        trades: sim.trades,
+        composite_signal: composite,
+        realized_weights: exec_weights,
+    })
+}
+
+fn assign_weights(
+    selected: &[(usize, f64, usize)],
+    sign: f64,
+    scheme: &WeightingScheme,
+    max_w: f64,
+    vol20: &[f64],
+    t: usize,
+    n_len: usize,
+    target: &mut [f64],
+) {
+    if selected.is_empty() {
+        return;
+    }
+    let raw: Vec<f64> = selected
+        .iter()
+        .map(|&(s, score, _)| match scheme {
+            WeightingScheme::Equal => 1.0,
+            WeightingScheme::InvVol20d => {
+                let v = vol20[t * n_len + s];
+                if v.is_finite() && v > 1e-8 { 1.0 / v } else { 1.0 }
+            }
+            WeightingScheme::SignalProportional => score.abs().max(1e-4),
+        })
+        .collect();
+    let sum: f64 = raw.iter().sum::<f64>().max(1e-12);
+    for (&(s, _, _), r) in selected.iter().zip(raw.iter()) {
+        let w = (r / sum).min(max_w);
+        target[s] = sign * w;
+    }
+}
+
+struct SimResult {
+    equity_curve: Vec<EquityPoint>,
+    trades: Vec<TradeRecord>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_with_cost(
+    panel: &MarketPanel,
+    exec_weights: &[f64],
+    exec_reasons: &[Vec<String>],
+    fill_price: &FillPrice,
+    total_bps: f64,
+    bench_idx: Option<usize>,
+    run_id: &str,
+    record_trades: bool,
+) -> SimResult {
+    let t_len = panel.n_dates();
+    let n_len = panel.n_symbols();
+    let cost_rate = total_bps / 10_000.0;
+
+    let mut equity = 1.0_f64;
+    let mut peak = 1.0_f64;
+    let mut bench_eq = 1.0_f64;
+    let mut bench_peak = 1.0_f64;
+    let mut prev_w = vec![0.0_f64; n_len];
+    let mut entry_price: Vec<Option<(usize, f64)>> = vec![None; n_len];
+
+    let mut equity_curve = Vec::with_capacity(t_len);
+    let mut trades = Vec::new();
+    let mut trade_seq = 0usize;
+
+    for t in 0..t_len {
+        let mut turnover = 0.0;
+        let mut gross = 0.0;
+
+        for s in 0..n_len {
+            let w_new = exec_weights[t * n_len + s];
+            let w_old = prev_w[s];
+            let dw = w_new - w_old;
+            turnover += dw.abs();
+            gross += w_new.abs();
+
+            if record_trades && dw.abs() > 1e-4 {
+                let px = match fill_price {
+                    FillPrice::NextOpen => {
+                        let o = panel.open[t * n_len + s];
+                        if o.is_finite() { o } else { panel.close[t * n_len + s] }
+                    }
+                    FillPrice::NextClose => panel.close[t * n_len + s],
+                };
+                if px.is_finite() && px > 0.0 {
+                    trade_seq += 1;
+                    let side = if dw > 0.0 { TradeSide::Buy } else { TradeSide::Sell };
+                    let (realized_pnl_pct, holding_days) = if w_old.abs() > 1e-4 && w_new.abs() <= 1e-4 {
+                        if let Some((ent_t, ent_px)) = entry_price[s].take() {
+                            let dir = if w_old > 0.0 { 1.0 } else { -1.0 };
+                            (Some(dir * (px / ent_px - 1.0)), Some(t.saturating_sub(ent_t)))
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        if w_old.abs() <= 1e-4 && w_new.abs() > 1e-4 {
+                            entry_price[s] = Some((t, px));
+                        }
+                        (None, None)
+                    };
+                    trades.push(TradeRecord {
+                        id: format!("tr_{:05}", trade_seq),
+                        run_id: run_id.to_string(),
+                        date: panel.dates[t].clone(),
+                        symbol: panel.symbols[s].clone(),
+                        side,
+                        price: px,
+                        weight_before: w_old,
+                        weight_after: w_new,
+                        weight_delta: dw,
+                        realized_pnl_pct,
+                        holding_days,
+                        reason: exec_reasons[t][s].clone(),
+                    });
+                }
+            }
+            prev_w[s] = w_new;
+        }
+
+        // Daily portfolio return from holding exec_weights[t] across day t -> t+1
+        let mut port_ret = 0.0;
+        for s in 0..n_len {
+            let w = exec_weights[t * n_len + s];
+            if w.abs() > 1e-12 {
+                let r = match fill_price {
+                    FillPrice::NextOpen => panel.open_to_next_open_ret[t * n_len + s],
+                    FillPrice::NextClose => panel.close_to_next_close_ret[t * n_len + s],
+                };
+                if r.is_finite() {
+                    port_ret += w * r;
+                }
+            }
+        }
+        let net_ret = port_ret - turnover * cost_rate;
+        equity *= 1.0 + net_ret;
+        peak = peak.max(equity);
+        let dd = equity / peak - 1.0;
+
+        let b_ret = if let Some(bi) = bench_idx {
+            let r = match fill_price {
+                FillPrice::NextOpen => panel.open_to_next_open_ret[t * n_len + bi],
+                FillPrice::NextClose => panel.close_to_next_close_ret[t * n_len + bi],
+            };
+            if r.is_finite() { r } else { 0.0 }
+        } else {
+            // Equal-weight universe benchmark fallback
+            let mut s_ret = 0.0;
+            let mut cnt = 0usize;
+            for s in 0..n_len {
+                let r = panel.open_to_next_open_ret[t * n_len + s];
+                if r.is_finite() {
+                    s_ret += r;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 { s_ret / cnt as f64 } else { 0.0 }
+        };
+        bench_eq *= 1.0 + b_ret;
+        bench_peak = bench_peak.max(bench_eq);
+        let bench_dd = bench_eq / bench_peak - 1.0;
+
+        equity_curve.push(EquityPoint {
+            date: panel.dates[t].clone(),
+            equity,
+            drawdown: dd,
+            benchmark_equity: bench_eq,
+            benchmark_drawdown: bench_dd,
+            daily_return: net_ret,
+            gross_exposure: gross,
+        });
+    }
+
+    SimResult {
+        equity_curve,
+        trades,
+    }
+}
+
+fn compute_metrics(
+    curve: &[EquityPoint],
+    start: Option<&str>,
+    end: Option<&str>,
+    trades: &[TradeRecord],
+    use_benchmark: bool,
+) -> PerformanceMetrics {
+    let slice: Vec<&EquityPoint> = curve
+        .iter()
+        .filter(|p| {
+            let ok_s = start.map(|s| p.date.as_str() >= s).unwrap_or(true);
+            let ok_e = end.map(|e| p.date.as_str() <= e).unwrap_or(true);
+            ok_s && ok_e
+        })
+        .collect();
+
+    if slice.len() < 2 {
+        return PerformanceMetrics {
+            total_return: 0.0,
+            cagr: 0.0,
+            annual_vol: 0.0,
+            sharpe: 0.0,
+            sortino: 0.0,
+            max_dd: 0.0,
+            calmar: 0.0,
+            turnover_annual: 0.0,
+            win_rate: 0.0,
+            trade_count: 0,
+        };
+    }
+
+    let eqs: Vec<f64> = slice
+        .iter()
+        .map(|p| if use_benchmark { p.benchmark_equity } else { p.equity })
+        .collect();
+    let rets: Vec<f64> = eqs
+        .windows(2)
+        .map(|w| if w[0] > 0.0 { w[1] / w[0] - 1.0 } else { 0.0 })
+        .collect();
+
+    let total_return = eqs.last().unwrap() / eqs.first().unwrap() - 1.0;
+    let years = (rets.len() as f64 / 252.0).max(1.0 / 252.0);
+    let cagr = (1.0 + total_return).max(1e-9).powf(1.0 / years) - 1.0;
+
+    let mean_r = rets.iter().sum::<f64>() / rets.len() as f64;
+    let var = rets.iter().map(|&r| (r - mean_r).powi(2)).sum::<f64>() / (rets.len() as f64 - 1.0).max(1.0);
+    let annual_vol = var.sqrt() * 252.0_f64.sqrt();
+    let sharpe = if annual_vol > 1e-12 { (mean_r * 252.0) / annual_vol } else { 0.0 };
+
+    let down_var = rets
+        .iter()
+        .filter(|&&r| r < 0.0)
+        .map(|&r| r * r)
+        .sum::<f64>()
+        / rets.len() as f64;
+    let down_vol = down_var.sqrt() * 252.0_f64.sqrt();
+    let sortino = if down_vol > 1e-12 { (mean_r * 252.0) / down_vol } else { 0.0 };
+
+    let mut peak = eqs[0];
+    let mut max_dd = 0.0_f64;
+    for &e in &eqs {
+        peak = peak.max(e);
+        max_dd = max_dd.min(e / peak - 1.0);
+    }
+    let calmar = if max_dd.abs() > 1e-9 { cagr / max_dd.abs() } else { 0.0 };
+
+    let sub_trades: Vec<&TradeRecord> = trades
+        .iter()
+        .filter(|tr| {
+            let ok_s = start.map(|s| tr.date.as_str() >= s).unwrap_or(true);
+            let ok_e = end.map(|e| tr.date.as_str() <= e).unwrap_or(true);
+            ok_s && ok_e
+        })
+        .collect();
+    let turnover_sum: f64 = sub_trades.iter().map(|t| t.weight_delta.abs()).sum();
+    let turnover_annual = turnover_sum / years;
+    let closed: Vec<f64> = sub_trades.iter().filter_map(|t| t.realized_pnl_pct).collect();
+    let win_rate = if closed.is_empty() {
+        0.0
+    } else {
+        closed.iter().filter(|&&p| p > 0.0).count() as f64 / closed.len() as f64
+    };
+
+    PerformanceMetrics {
+        total_return,
+        cagr,
+        annual_vol,
+        sharpe,
+        sortino,
+        max_dd,
+        calmar,
+        turnover_annual,
+        win_rate,
+        trade_count: sub_trades.len(),
+    }
+}
+
+fn compute_yearly_returns(curve: &[EquityPoint]) -> Vec<YearlyReturnRow> {
+    let mut by_year: BTreeMap<i32, Vec<&EquityPoint>> = BTreeMap::new();
+    for p in curve {
+        if let Ok(year) = p.date[0..4].parse::<i32>() {
+            by_year.entry(year).or_default().push(p);
+        }
+    }
+    let mut out = Vec::new();
+    for (year, pts) in by_year {
+        if pts.len() < 2 {
+            continue;
+        }
+        let s_ret = pts.last().unwrap().equity / pts.first().unwrap().equity - 1.0;
+        let b_ret = pts.last().unwrap().benchmark_equity / pts.first().unwrap().benchmark_equity - 1.0;
+        let mut peak = pts[0].equity;
+        let mut mdd = 0.0_f64;
+        for p in &pts {
+            peak = peak.max(p.equity);
+            mdd = mdd.min(p.equity / peak - 1.0);
+        }
+        out.push(YearlyReturnRow {
+            year,
+            strategy_return: s_ret,
+            benchmark_return: b_ret,
+            excess_return: s_ret - b_ret,
+            max_dd: mdd,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qb_schema::{EvaluationConfig, ExecutionConfig, PortfolioConfig, SignalWeight};
+    use std::collections::HashMap;
+
+    fn synthetic_panel(spike_after: bool) -> MarketPanel {
+        let n_dates = 40;
+        let symbols = vec!["AAA".to_string(), "BBB".to_string()];
+        let dates: Vec<String> = (0..n_dates)
+            .map(|i| format!("2024-01-{:02}", (i % 28) + 1))
+            .collect();
+        let n = 2;
+        let total = n_dates * n;
+        let mut open = vec![100.0; total];
+        let mut close = vec![100.0; total];
+        for t in 0..n_dates {
+            let base_a = 100.0 + t as f64;
+            let base_b = 100.0 + (t as f64) * 0.5;
+            let extra = if spike_after && t >= 25 { 500.0 } else { 0.0 };
+            open[t * n] = base_a + extra;
+            close[t * n] = base_a + extra;
+            open[t * n + 1] = base_b;
+            close[t * n + 1] = base_b;
+        }
+        let mut ret = vec![f64::NAN; total];
+        let mut o2o = vec![f64::NAN; total];
+        let mut c2c = vec![f64::NAN; total];
+        for s in 0..n {
+            for t in 0..n_dates {
+                if t > 0 {
+                    ret[t * n + s] = close[t * n + s] / close[(t - 1) * n + s] - 1.0;
+                }
+                if t + 1 < n_dates {
+                    o2o[t * n + s] = open[(t + 1) * n + s] / open[t * n + s] - 1.0;
+                    c2c[t * n + s] = close[(t + 1) * n + s] / close[t * n + s] - 1.0;
+                }
+            }
+        }
+        MarketPanel {
+            id: "syn".into(),
+            name: "syn".into(),
+            frequency: "1d".into(),
+            price_adjusted: true,
+            has_dividends: false,
+            date_to_idx: dates.iter().enumerate().map(|(i, d)| (d.clone(), i)).collect(),
+            symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
+            dates,
+            symbols,
+            high: close.clone(),
+            low: close.clone(),
+            open,
+            close: close.clone(),
+            volume: vec![1000.0; total],
+            vwap: close,
+            dividend: vec![0.0; total],
+            ret,
+            open_to_next_open_ret: o2o,
+            close_to_next_close_ret: c2c,
+            adv20: vec![100000.0; total],
+        }
+    }
+
+    #[test]
+    fn no_lookahead_audit() {
+        let p1 = synthetic_panel(false);
+        let p2 = synthetic_panel(true);
+        let f1 = p1.ret.clone();
+        let f2 = p2.ret.clone();
+        let mut fm1 = HashMap::new();
+        fm1.insert("f".into(), f1);
+        let mut fm2 = HashMap::new();
+        fm2.insert("f".into(), f2);
+
+        let spec = StrategySpec {
+            id: "audit".into(),
+            name: "audit".into(),
+            parent_run_id: None,
+            change_note: String::new(),
+            dataset_id: "syn".into(),
+            symbols: vec![],
+            signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
+            portfolio: PortfolioConfig {
+                direction: Direction::LongOnly,
+                selection: SelectionRule::TopN { n: 1 },
+                weighting: WeightingScheme::Equal,
+                rebalance: RebalanceSchedule::Daily,
+                max_position_weight: 1.0,
+                allow_leverage: false,
+            },
+            execution: ExecutionConfig {
+                signal_lag_bars: 1,
+                fill_price: FillPrice::NextOpen,
+                commission_bps: 0.0,
+                slippage_bps: 5.0,
+                spread_bps: 2.0,
+            },
+            evaluation: EvaluationConfig {
+                in_sample: ["2024-01-01".into(), "2024-01-15".into()],
+                out_of_sample: ["2024-01-16".into(), "2024-01-28".into()],
+                benchmark: "AAA".into(),
+                cost_sensitivity_bps: vec![5.0],
+            },
+            created_by: "test".into(),
+        };
+
+        let r1 = run_backtest(&p1, &fm1, &spec, "r1", 1).unwrap();
+        let r2 = run_backtest(&p2, &fm2, &spec, "r2", 1).unwrap();
+
+        // Everything strictly before t=24 (since t=24's o2o return uses t=25 open) must be bit-identical
+        for t in 0..24 {
+            assert!(
+                (r1.equity_curve[t].equity - r2.equity_curve[t].equity).abs() < 1e-12,
+                "lookahead detected at t={}: {} vs {}",
+                t,
+                r1.equity_curve[t].equity,
+                r2.equity_curve[t].equity
+            );
+        }
+    }
+}

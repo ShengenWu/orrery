@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AnnotationSeverity": {
+      "enum": [
+        "info",
+        "positive",
+        "warning",
+        "critical"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "author": {
+      "type": "string"
+    },
+    "body": {
+      "type": "string"
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "severity": {
+      "$ref": "#/definitions/AnnotationSeverity"
+    },
+    "symbol": {
+      "type": "string"
+    },
+    "time": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "author",
+    "body",
+    "created_at",
+    "id",
+    "severity",
+    "symbol",
+    "time",
+    "title"
+  ],
+  "title": "ChartAnnotation",
+  "type": "object"
+}

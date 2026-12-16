@@ -1,0 +1,949 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AnnotationSeverity": {
+      "enum": [
+        "info",
+        "positive",
+        "warning",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "BacktestRunSummary": {
+      "description": "Immutable record of one backtest execution.",
+      "properties": {
+        "change_note": {
+          "type": "string"
+        },
+        "cost_sensitivity": {
+          "items": {
+            "$ref": "#/definitions/CostSensitivityPoint"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "dataset_id": {
+          "type": "string"
+        },
+        "metrics": {
+          "$ref": "#/definitions/RunMetricsBundle"
+        },
+        "parent_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "snooping_guard": {
+          "$ref": "#/definitions/SnoopingGuard"
+        },
+        "spec": {
+          "$ref": "#/definitions/StrategySpec"
+        },
+        "strategy_id": {
+          "type": "string"
+        },
+        "strategy_name": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/definitions/Verdict"
+        },
+        "verdict_reason": {
+          "type": "string"
+        },
+        "yearly_returns": {
+          "items": {
+            "$ref": "#/definitions/YearlyReturnRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "change_note",
+        "cost_sensitivity",
+        "created_at",
+        "created_by",
+        "dataset_id",
+        "metrics",
+        "run_id",
+        "snooping_guard",
+        "spec",
+        "strategy_id",
+        "strategy_name",
+        "verdict",
+        "verdict_reason",
+        "yearly_returns"
+      ],
+      "type": "object"
+    },
+    "ChartAnnotation": {
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "$ref": "#/definitions/AnnotationSeverity"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "time": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "author",
+        "body",
+        "created_at",
+        "id",
+        "severity",
+        "symbol",
+        "time",
+        "title"
+      ],
+      "type": "object"
+    },
+    "CostSensitivityPoint": {
+      "properties": {
+        "full_cagr": {
+          "format": "double",
+          "type": "number"
+        },
+        "full_sharpe": {
+          "format": "double",
+          "type": "number"
+        },
+        "oos_cagr": {
+          "format": "double",
+          "type": "number"
+        },
+        "oos_sharpe": {
+          "format": "double",
+          "type": "number"
+        },
+        "total_bps": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "full_cagr",
+        "full_sharpe",
+        "oos_cagr",
+        "oos_sharpe",
+        "total_bps"
+      ],
+      "type": "object"
+    },
+    "Direction": {
+      "enum": [
+        "long_only",
+        "long_short"
+      ],
+      "type": "string"
+    },
+    "EvaluationConfig": {
+      "properties": {
+        "benchmark": {
+          "type": "string"
+        },
+        "cost_sensitivity_bps": {
+          "default": [
+            0.0,
+            5.0,
+            10.0,
+            20.0
+          ],
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "in_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "out_of_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "benchmark",
+        "in_sample",
+        "out_of_sample"
+      ],
+      "type": "object"
+    },
+    "ExecutionConfig": {
+      "properties": {
+        "commission_bps": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "fill_price": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            }
+          ],
+          "default": "next_open"
+        },
+        "signal_lag_bars": {
+          "default": 1,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "slippage_bps": {
+          "default": 5.0,
+          "format": "double",
+          "type": "number"
+        },
+        "spread_bps": {
+          "default": 2.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "FactorSource": {
+      "description": "Source definition for a factor: either an engine-native DSL expression or an external artifact.",
+      "oneOf": [
+        {
+          "properties": {
+            "expression": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "dsl"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "expression",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "date_col": {
+              "default": "date",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "symbol_col": {
+              "default": "symbol",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "artifact"
+              ],
+              "type": "string"
+            },
+            "value_col": {
+              "default": "value",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FactorSpec": {
+      "description": "Declarative factor definition shared across UI, Engine, and Agents.",
+      "properties": {
+        "category": {
+          "default": "custom",
+          "type": "string"
+        },
+        "created_by": {
+          "default": "user",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/FactorSource"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "version": {
+          "default": "1.0.0",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "source"
+      ],
+      "type": "object"
+    },
+    "FillPrice": {
+      "enum": [
+        "next_open",
+        "next_close"
+      ],
+      "type": "string"
+    },
+    "PerformanceMetrics": {
+      "properties": {
+        "annual_vol": {
+          "format": "double",
+          "type": "number"
+        },
+        "cagr": {
+          "format": "double",
+          "type": "number"
+        },
+        "calmar": {
+          "format": "double",
+          "type": "number"
+        },
+        "max_dd": {
+          "format": "double",
+          "type": "number"
+        },
+        "sharpe": {
+          "format": "double",
+          "type": "number"
+        },
+        "sortino": {
+          "format": "double",
+          "type": "number"
+        },
+        "total_return": {
+          "format": "double",
+          "type": "number"
+        },
+        "trade_count": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "turnover_annual": {
+          "format": "double",
+          "type": "number"
+        },
+        "win_rate": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "annual_vol",
+        "cagr",
+        "calmar",
+        "max_dd",
+        "sharpe",
+        "sortino",
+        "total_return",
+        "trade_count",
+        "turnover_annual",
+        "win_rate"
+      ],
+      "type": "object"
+    },
+    "PortfolioConfig": {
+      "properties": {
+        "allow_leverage": {
+          "default": false,
+          "type": "boolean"
+        },
+        "direction": {
+          "$ref": "#/definitions/Direction"
+        },
+        "max_position_weight": {
+          "default": 1.0,
+          "format": "double",
+          "type": "number"
+        },
+        "rebalance": {
+          "$ref": "#/definitions/RebalanceSchedule"
+        },
+        "selection": {
+          "$ref": "#/definitions/SelectionRule"
+        },
+        "weighting": {
+          "$ref": "#/definitions/WeightingScheme"
+        }
+      },
+      "required": [
+        "direction",
+        "rebalance",
+        "selection",
+        "weighting"
+      ],
+      "type": "object"
+    },
+    "RebalanceSchedule": {
+      "enum": [
+        "daily",
+        "weekly_mon",
+        "monthly_first"
+      ],
+      "type": "string"
+    },
+    "RunMetricsBundle": {
+      "properties": {
+        "benchmark_full": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        },
+        "benchmark_oos": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        },
+        "full": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        },
+        "in_sample": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        },
+        "out_of_sample": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        }
+      },
+      "required": [
+        "benchmark_full",
+        "benchmark_oos",
+        "full",
+        "in_sample",
+        "out_of_sample"
+      ],
+      "type": "object"
+    },
+    "SelectionRule": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "pct": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "top_pct"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pct",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "min_score": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "threshold"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "min_score",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SignalWeight": {
+      "description": "Weighted factor input inside a strategy.",
+      "properties": {
+        "factor_id": {
+          "type": "string"
+        },
+        "weight": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "factor_id",
+        "weight"
+      ],
+      "type": "object"
+    },
+    "SnoopingGuard": {
+      "description": "Tracks out-of-sample data snooping exposure.",
+      "properties": {
+        "compliance_warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "is_truly_unseen": {
+          "type": "boolean"
+        },
+        "oos_access_count": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "oos_window": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "compliance_warnings",
+        "is_truly_unseen",
+        "oos_access_count",
+        "oos_window"
+      ],
+      "type": "object"
+    },
+    "StrategySpec": {
+      "description": "Complete declarative specification of a factor-combination strategy.",
+      "properties": {
+        "change_note": {
+          "default": "",
+          "type": "string"
+        },
+        "created_by": {
+          "default": "user",
+          "type": "string"
+        },
+        "dataset_id": {
+          "type": "string"
+        },
+        "evaluation": {
+          "$ref": "#/definitions/EvaluationConfig"
+        },
+        "execution": {
+          "$ref": "#/definitions/ExecutionConfig"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent_run_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "portfolio": {
+          "$ref": "#/definitions/PortfolioConfig"
+        },
+        "signals": {
+          "items": {
+            "$ref": "#/definitions/SignalWeight"
+          },
+          "type": "array"
+        },
+        "symbols": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dataset_id",
+        "evaluation",
+        "execution",
+        "id",
+        "name",
+        "portfolio",
+        "signals"
+      ],
+      "type": "object"
+    },
+    "UiContext": {
+      "description": "Shared Viewport Context reported by the macOS UI so Agents know what the human sees.",
+      "properties": {
+        "active_dataset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "active_factor_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "active_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "active_tab": {
+          "type": "string"
+        },
+        "brushed_range": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "selected_trade_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "visible_range": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "active_tab",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "UiFocusCommand": {
+      "description": "Command sent by an Agent (via Engine WS) to control the macOS UI viewport.",
+      "properties": {
+        "dataset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "factor_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "highlight_trade_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tab": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "visible_range": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Verdict": {
+      "description": "Research evidence verdict matching strict scientific discipline.",
+      "enum": [
+        "supported",
+        "unsupported",
+        "insufficient_evidence",
+        "unreviewed"
+      ],
+      "type": "string"
+    },
+    "WeightingScheme": {
+      "enum": [
+        "equal",
+        "inv_vol20d",
+        "signal_proportional"
+      ],
+      "type": "string"
+    },
+    "YearlyReturnRow": {
+      "properties": {
+        "benchmark_return": {
+          "format": "double",
+          "type": "number"
+        },
+        "excess_return": {
+          "format": "double",
+          "type": "number"
+        },
+        "max_dd": {
+          "format": "double",
+          "type": "number"
+        },
+        "strategy_return": {
+          "format": "double",
+          "type": "number"
+        },
+        "year": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "benchmark_return",
+        "excess_return",
+        "max_dd",
+        "strategy_return",
+        "year"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Real-time WebSocket event broadcast from Engine to all connected UIs.",
+  "oneOf": [
+    {
+      "properties": {
+        "factor": {
+          "$ref": "#/definitions/FactorSpec"
+        },
+        "type": {
+          "enum": [
+            "factor_registered"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "factor",
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "run": {
+          "$ref": "#/definitions/BacktestRunSummary"
+        },
+        "type": {
+          "enum": [
+            "run_completed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "run",
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "verdict_updated"
+          ],
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/definitions/Verdict"
+        }
+      },
+      "required": [
+        "reason",
+        "run_id",
+        "type",
+        "verdict"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "annotation": {
+          "$ref": "#/definitions/ChartAnnotation"
+        },
+        "type": {
+          "enum": [
+            "annotation_added"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "annotation",
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "command": {
+          "$ref": "#/definitions/UiFocusCommand"
+        },
+        "type": {
+          "enum": [
+            "ui_focus"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "context": {
+          "$ref": "#/definitions/UiContext"
+        },
+        "type": {
+          "enum": [
+            "ui_context_updated"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "context",
+        "type"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "EngineEvent"
+}

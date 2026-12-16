@@ -1,0 +1,85 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "DatasetInfo": {
+      "description": "Summary of an available market dataset.",
+      "properties": {
+        "date_range": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "frequency": {
+          "type": "string"
+        },
+        "has_dividends": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "price_adjusted": {
+          "type": "boolean"
+        },
+        "symbol_count": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "symbols": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "date_range",
+        "frequency",
+        "has_dividends",
+        "id",
+        "name",
+        "price_adjusted",
+        "symbol_count",
+        "symbols"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Workspace-level metadata returned to clients and agents.",
+  "properties": {
+    "base_currency": {
+      "type": "string"
+    },
+    "datasets": {
+      "items": {
+        "$ref": "#/definitions/DatasetInfo"
+      },
+      "type": "array"
+    },
+    "default_benchmark": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "root_dir": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "base_currency",
+    "datasets",
+    "default_benchmark",
+    "name",
+    "root_dir"
+  ],
+  "title": "WorkspaceInfo",
+  "type": "object"
+}

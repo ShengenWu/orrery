@@ -1,0 +1,17 @@
+# Rust
+/engine/target/
+**/*.rs.bk
+
+# Swift / Xcode
+/app/.build/
+/app/.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# Local runtime & workspace state
+.quant-bench/
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

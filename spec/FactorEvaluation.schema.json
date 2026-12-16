@@ -1,0 +1,128 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "DateValuePoint": {
+      "properties": {
+        "date": {
+          "type": "string"
+        },
+        "value": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "date",
+        "value"
+      ],
+      "type": "object"
+    },
+    "QuantileCurve": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "points": {
+          "items": {
+            "$ref": "#/definitions/DateValuePoint"
+          },
+          "type": "array"
+        },
+        "quantile": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "label",
+        "points",
+        "quantile"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Evaluation summary for a single factor on a dataset.",
+  "properties": {
+    "avg_daily_turnover": {
+      "format": "double",
+      "type": "number"
+    },
+    "dataset_id": {
+      "type": "string"
+    },
+    "factor_id": {
+      "type": "string"
+    },
+    "forward_days": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "ic_positive_ratio": {
+      "format": "double",
+      "type": "number"
+    },
+    "ic_series": {
+      "items": {
+        "$ref": "#/definitions/DateValuePoint"
+      },
+      "type": "array"
+    },
+    "icir": {
+      "format": "double",
+      "type": "number"
+    },
+    "long_short_cagr": {
+      "format": "double",
+      "type": "number"
+    },
+    "mean_ic": {
+      "format": "double",
+      "type": "number"
+    },
+    "mean_rank_ic": {
+      "format": "double",
+      "type": "number"
+    },
+    "quantile_cagr": {
+      "items": {
+        "format": "double",
+        "type": "number"
+      },
+      "type": "array"
+    },
+    "quantile_curves": {
+      "items": {
+        "$ref": "#/definitions/QuantileCurve"
+      },
+      "type": "array"
+    },
+    "rank_icir": {
+      "format": "double",
+      "type": "number"
+    },
+    "std_ic": {
+      "format": "double",
+      "type": "number"
+    }
+  },
+  "required": [
+    "avg_daily_turnover",
+    "dataset_id",
+    "factor_id",
+    "forward_days",
+    "ic_positive_ratio",
+    "ic_series",
+    "icir",
+    "long_short_cagr",
+    "mean_ic",
+    "mean_rank_ic",
+    "quantile_cagr",
+    "quantile_curves",
+    "rank_icir",
+    "std_ic"
+  ],
+  "title": "FactorEvaluation",
+  "type": "object"
+}

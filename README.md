@@ -55,3 +55,21 @@
 - **Engine**：Rust 1.94+（单二进制 daemon，零运行时依赖）
 - **macOS App**：macOS 26+ / Xcode 27+（SwiftUI + Liquid Glass + Swift Charts + 离线 WKWebView Lightweight Charts）
 - **Agent 集成**：标准 MCP（stdio / Streamable HTTP）与 `qb` CLI
+
+---
+
+## 快速启动（Quick Start）
+
+1. **启动 Rust Core Engine**（挂载任意包含 `quant-bench.toml` 的研究工作区，例如 `alpha-usmart`）：
+   ```bash
+   cargo run --release --manifest-path engine/Cargo.toml --bin qb -- serve --workspace /Users/shengen/code/alpha-usmart --port 17321
+   ```
+2. **启动 macOS 原生 Liquid Glass 看板**：
+   ```bash
+   swift run --package-path app
+   ```
+3. **接入 AI Agent（MCP stdio Server）**：
+   ```bash
+   ./engine/target/release/qb mcp --engine-url http://127.0.0.1:17321
+   ```
+

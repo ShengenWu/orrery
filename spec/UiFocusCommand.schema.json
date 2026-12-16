@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Command sent by an Agent (via Engine WS) to control the macOS UI viewport.",
+  "properties": {
+    "dataset_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "factor_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "highlight_trade_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "message": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "symbol": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tab": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "visible_range": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
+  "title": "UiFocusCommand",
+  "type": "object"
+}

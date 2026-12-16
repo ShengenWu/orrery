@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>quant-bench Chart</title>
+<script src="lightweight-charts.standalone.production.js"></script>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  }
+  #root {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+  }
+  #main-chart {
+    flex: 3;
+    min-height: 240px;
+    position: relative;
+  }
+  #sub-chart {
+    flex: 1;
+    min-height: 90px;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    display: none;
+  }
+  #legend {
+    position: absolute;
+    top: 10px;
+    left: 14px;
+    z-index: 10;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: rgba(235, 240, 248, 0.9);
+    background: rgba(18, 22, 30, 0.55);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    padding: 4px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.1);
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="root">
+  <div id="main-chart"><div id="legend">Loading chart...</div></div>
+  <div id="sub-chart"></div>
+</div>
+<script>
+(function() {
+  const mainEl = document.getElementById('main-chart');
+  const subEl = document.getElementById('sub-chart');
+  const legendEl = document.getElementById('legend');
+
+  let mainChart, candleSeries, volumeSeries;
+  let overlaySeries = [];
+  let subChart, subLineSeries;
+  let allTrades = [];
+  let lastRangeTimer = null;
+
+  function postSwift(name, payload) {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[name]) {
+      window.webkit.messageHandlers[name].postMessage(payload);
+    }
+  }
+
+  function init() {
+    mainChart = LightweightCharts.createChart(mainEl, {
+      layout: {
+        background: { type: 'solid', color: 'transparent' },
+        textColor: 'rgba(220, 226, 236, 0.85)',
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: 'rgba(255, 255, 255, 0.05)' },
+        horzLines: { color: 'rgba(255, 255, 255, 0.05)' },
+      },
+      crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+      rightPriceScale: { borderColor: 'rgba(255, 255, 255, 0.1)' },
+      timeScale: { borderColor: 'rgba(255, 255, 255, 0.1)', timeVisible: false },
+    });
+
+    candleSeries = mainChart.addCandlestickSeries({
+      upColor: '#26a69a',
+      downColor: '#ef5350',
+      borderVisible: false,
+      wickUpColor: '#26a69a',
+      wickDownColor: '#ef5350',
+    });
+
+    volumeSeries = mainChart.addHistogramSeries({
+      priceFormat: { type: 'volume' },
+      priceScaleId: '',
+    });
+    volumeSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.82, bottom: 0 },
+    });
+
+    mainChart.subscribeCrosshairMove(param => {
+      if (!param || !param.time) return;
+      const bar = param.seriesData.get(candleSeries);
+      if (bar) {
+        legendEl.textContent = `${param.time}  O ${bar.open.toFixed(2)}  H ${bar.high.toFixed(2)}  L ${bar.low.toFixed(2)}  C ${bar.close.toFixed(2)}`;
+      }
+    });
+
+    mainChart.subscribeClick(param => {
+      if (!param || !param.time) return;
+      const t = String(param.time);
+      const hit = allTrades.find(tr => tr.date === t);
+      if (hit) {
+        postSwift('onMarkerSelected', { tradeId: hit.id, time: hit.date });
+      }
+    });
+
+    mainChart.timeScale().subscribeVisibleTimeRangeChange(range => {
+      if (!range || !range.from || !range.to) return;
+      clearTimeout(lastRangeTimer);
+      lastRangeTimer = setTimeout(() => {
+        postSwift('onVisibleRangeChanged', { from: String(range.from), to: String(range.to) });
+      }, 300);
+      if (subChart) {
+        try { subChart.timeScale().setVisibleRange(range); } catch (e) {}
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      mainChart.resize(mainEl.clientWidth, mainEl.clientHeight);
+      if (subChart && subEl.style.display !== 'none') {
+        subChart.resize(subEl.clientWidth, subEl.clientHeight);
+      }
+    });
+  }
+
+  window.qbChart = {
+    setBundle(bundle) {
+      if (!mainChart) init();
+      const candles = (bundle.candles || []).map(c => ({
+        time: c.time, open: c.open, high: c.high, low: c.low, close: c.close
+      }));
+      candleSeries.setData(candles);
+      const vols = (bundle.candles || []).map(c => ({
+        time: c.time,
+        value: c.volume,
+        color: c.close >= c.open ? 'rgba(38,166,154,0.28)' : 'rgba(239,83,80,0.28)',
+      }));
+      volumeSeries.setData(vols);
+
+      // Overlays (SMA 20 / SMA 60)
+      overlaySeries.forEach(s => mainChart.removeSeries(s));
+      overlaySeries = [];
+      const palette = ['#4fc3f7', '#ffb74d', '#ba68c8'];
+      (bundle.overlays || []).forEach((ov, idx) => {
+        const line = mainChart.addLineSeries({
+          color: palette[idx % palette.length],
+          lineWidth: 1.5,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
+        line.setData((ov.points || []).map(p => ({ time: p.date, value: p.value })));
+        overlaySeries.push(line);
+      });
+
+      // Trade markers + Agent annotations
+      allTrades = bundle.trades || [];
+      const markers = allTrades.map(tr => ({
+        time: tr.date,
+        position: tr.side === 'buy' ? 'belowBar' : 'aboveBar',
+        color: tr.side === 'buy' ? '#26a69a' : '#ef5350',
+        shape: tr.side === 'buy' ? 'arrowUp' : 'arrowDown',
+        text: tr.side === 'buy'
+          ? `BUY ${(tr.weight_after * 100).toFixed(0)}%`
+          : (tr.realized_pnl_pct != null ? `SELL ${(tr.realized_pnl_pct * 100).toFixed(1)}%` : 'SELL'),
+      }));
+
+      (bundle.annotations || []).forEach(ann => {
+        markers.push({
+          time: ann.time,
+          position: 'aboveBar',
+          color: ann.severity === 'critical' || ann.severity === 'warning' ? '#ffb74d' : '#64b5f6',
+          shape: 'circle',
+          text: `★ ${ann.title}`,
+        });
+      });
+
+      markers.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+      candleSeries.setMarkers(markers);
+
+      // Sub-series (factor value)
+      if (bundle.sub_series && bundle.sub_series.length > 0) {
+        subEl.style.display = 'block';
+        if (!subChart) {
+          subChart = LightweightCharts.createChart(subEl, {
+            layout: { background: { type: 'solid', color: 'transparent' }, textColor: 'rgba(200,210,225,0.8)', fontSize: 10 },
+            grid: { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
+            rightPriceScale: { borderColor: 'rgba(255,255,255,0.1)' },
+            timeScale: { borderColor: 'rgba(255,255,255,0.1)' },
+          });
+          subLineSeries = subChart.addAreaSeries({
+            lineColor: '#7c4dff',
+            topColor: 'rgba(124,77,255,0.32)',
+            bottomColor: 'rgba(124,77,255,0.02)',
+            lineWidth: 1.5,
+          });
+        }
+        subLineSeries.setData(bundle.sub_series[0].points.map(p => ({ time: p.date, value: p.value })));
+        subChart.resize(subEl.clientWidth, subEl.clientHeight);
+      } else {
+        subEl.style.display = 'none';
+      }
+
+      legendEl.textContent = `${bundle.symbol} · ${candles.length} bars · ${allTrades.length} trades`;
+      mainChart.resize(mainEl.clientWidth, mainEl.clientHeight);
+      mainChart.timeScale().fitContent();
+    },
+
+    focusRange(fromDate, toDate) {
+      if (!mainChart || !fromDate || !toDate) return;
+      try {
+        mainChart.timeScale().setVisibleRange({ from: fromDate, to: toDate });
+      } catch (e) {}
+    }
+  };
+
+  window.addEventListener('DOMContentLoaded', () => {
+    init();
+    postSwift('onChartReady', {});
+  });
+})();
+</script>
+</body>
+</html>
