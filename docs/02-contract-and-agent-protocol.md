@@ -1,0 +1,218 @@
+# 02. 核心契约与 Agent-Native 协议
+
+本文定义 `quant-bench` 的**单一事实源契约**（Core Schemas）以及 **Agent-Native 交互协议**（MCP / CLI / UI 双向联动）。
+
+核心原则：**所有 Schema 由 Rust 结构体定义并通过 `schemars` 自动导出 JSON Schema，Swift 客户端与 MCP Tool 定义严格与之对齐。**
+
+---
+
+## 1. 核心领域对象（Core Schemas）
+
+### 1.1 `Dataset`（数据集）
+描述可回测的标的池与行情来源。
+
+```json
+{
+  "id": "etf_daily",
+  "name": "US ETF 25 Daily (Alpaca SIP)",
+  "frequency": "1d",
+  "symbols": ["SPY", "QQQ", "IWM", "TLT", "GLD"],
+  "date_range": ["2016-01-04", "2026-12-11"],
+  "price_adjusted": true,
+  "has_corporate_actions": true
+}
+```
+
+### 1.2 `FactorSpec`（因子定义）
+统一抽象“引擎内 DSL 因子”和“外部物化因子”。
+
+```json
+{
+  "id": "mom_20_vol_adj",
+  "name": "20D Vol-Adjusted Momentum",
+  "version": "1.0.0",
+  "category": "momentum",
+  "source": {
+    "type": "dsl",
+    "expression": "cs_zscore(ts_ret(close, 20) / (ts_std(ts_ret(close, 1), 20) + 1e-6))"
+  },
+  "tags": ["price_volume", "daily"],
+  "description": "20日收益率除以20日波动率后做截面标准化",
+  "created_by": "agent:antigravity"
+}
+```
+
+当因子来自 Python / LightGBM / GP 等外部流程时，`source` 切换为 `artifact`：
+
+```json
+{
+  "source": {
+    "type": "artifact",
+    "parquet_path": ".quant-bench/factors/lgbm_v10_pred.parquet",
+    "columns": { "date": "date", "symbol": "symbol", "value": "score" }
+  }
+}
+```
+
+### 1.3 `StrategySpec`（策略组合规格）
+描述如何把一个或多个因子组合成可执行的组合策略，并显式声明**交易纪律与成本口径**。
+
+```json
+{
+  "id": "etf_mom_quality_v1",
+  "name": "ETF 动量+趋势组合 v1",
+  "parent_run_id": null,
+  "dataset_id": "etf_daily",
+  "universe": { "mode": "all" },
+  "signals": [
+    { "factor_id": "mom_20_vol_adj", "weight": 0.6 },
+    { "factor_id": "donchian_80_pos", "weight": 0.4 }
+  ],
+  "portfolio": {
+    "direction": "long_only",
+    "selection": { "type": "top_n", "n": 5 },
+    "weighting": "inv_vol_20d",
+    "rebalance": "weekly_mon",
+    "max_position_weight": 0.30,
+    "allow_leverage": false
+  },
+  "execution": {
+    "signal_lag_bars": 1,
+    "fill_price": "next_open",
+    "commission_bps": 0.0,
+    "slippage_bps": 5.0,
+    "spread_bps": 2.0
+  },
+  "evaluation": {
+    "in_sample": ["2016-01-04", "2022-12-31"],
+    "out_of_sample": ["2023-01-01", "2026-12-11"],
+    "benchmark": "SPY",
+    "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
+  }
+}
+```
+
+### 1.4 `BacktestRun`（回测结果）
+一次不可变的回测运行记录（Immutable Run Artifact）。
+
+```json
+{
+  "run_id": "run_20261216_083012_a1b2",
+  "strategy_id": "etf_mom_quality_v1",
+  "parent_run_id": null,
+  "status": "completed",
+  "created_at": "2026-12-16T08:30:12Z",
+  "created_by": "agent:antigravity",
+  "verdict": "insufficient_evidence",
+  "snooping_guard": {
+    "oos_window": ["2023-01-01", "2026-12-11"],
+    "oos_access_count": 3,
+    "is_truly_unseen": false
+  },
+  "metrics": {
+    "full": { "cagr": 0.112, "sharpe": 0.94, "sortino": 1.32, "max_dd": -0.148, "calmar": 0.76, "turnover_annual": 4.2, "win_rate": 0.54 },
+    "in_sample": { "cagr": 0.125, "sharpe": 1.02, "max_dd": -0.148 },
+    "out_of_sample": { "cagr": 0.091, "sharpe": 0.81, "max_dd": -0.112 },
+    "benchmark_oos": { "cagr": 0.142, "sharpe": 1.05, "max_dd": -0.105 }
+  },
+  "cost_sensitivity": [
+    { "total_bps": 2.0, "oos_cagr": 0.096, "oos_sharpe": 0.85 },
+    { "total_bps": 7.0, "oos_cagr": 0.091, "oos_sharpe": 0.81 },
+    { "total_bps": 15.0, "oos_cagr": 0.083, "oos_sharpe": 0.74 }
+  ],
+  "artifacts": {
+    "equity_curve": "runs/run_.../equity.parquet",
+    "positions": "runs/run_.../positions.parquet",
+    "trades": "runs/run_.../trades.parquet",
+    "factor_ic": "runs/run_.../factor_ic.parquet"
+  }
+}
+```
+
+### 1.5 `TradeMarker` & `ChartAnnotation`（K 线买卖点与批注）
+用于把回测成交记录和 Agent 分析直接映射到 TradingView K 线图上。
+
+```json
+{
+  "markers": [
+    {
+      "id": "tr_0042_in",
+      "time": "2022-03-15",
+      "symbol": "QQQ",
+      "side": "buy",
+      "price": 326.40,
+      "weight_after": 0.20,
+      "reason": "rank=2/25, mom_20=1.84, donchian_80=1.0"
+    },
+    {
+      "id": "tr_0042_out",
+      "time": "2022-04-22",
+      "symbol": "QQQ",
+      "side": "sell",
+      "price": 318.10,
+      "pnl_pct": -0.0254,
+      "reason": "rebalance drop to rank=14/25"
+    }
+  ],
+  "annotations": [
+    {
+      "id": "ann_01",
+      "author": "agent:antigravity",
+      "time": "2022-04-22",
+      "symbol": "QQQ",
+      "severity": "warning",
+      "title": "加息预期引发假突破回撤",
+      "body": "该笔在 80 日通道边缘入场后遭遇连续跳空低开，占 2022 年总回撤的 18%。"
+    }
+  ]
+}
+```
+
+---
+
+## 2. Agent-Native 协议设计
+
+### 2.1 MCP Tools 清单（同时镜像为 `qb` CLI 子命令与 HTTP REST）
+
+| 分类 | MCP Tool 名 | 作用 |
+|---|---|---|
+| **数据与因子** | `list_datasets` | 列出工作区数据集、标的数与日期范围 |
+| | `register_factor` | 注册 DSL 因子或外部 Parquet 因子 |
+| | `evaluate_factor` | 计算单因子 IC / RankIC / ICIR / 分层收益 / 换手率 |
+| | `list_factors` | 按类别、ICIR、标签筛选因子库 |
+| **策略与回测** | `run_backtest` | 提交 `StrategySpec` 执行回测并返回 `BacktestRun` |
+| | `get_run` | 查询指定回测的完整指标、成本敏感性与谱系 |
+| | `compare_runs` | 横向对比多个 `run_id`（收益、回撤、相关性、分年表现） |
+| | `query_trades` | 按标的、日期、盈亏排序筛选某次运行的逐笔交易 |
+| | `set_verdict` | 为某次运行标记结论（`supported` / `unsupported` / `insufficient_evidence`）及理由 |
+| **K 线与诊断** | `get_chart_bundle` | 获取某标的的 OHLCV + 指定运行的买卖点 + 因子副图序列 |
+| | `add_annotation` | 在指定标的与日期上添加文字批注，实时渲染在 K 线上 |
+| **UI 双向控制** | `ui_get_context` | 读取人类当前在 macOS 窗口中正在看什么（视图、run、标的、时间窗、选中交易） |
+| | `ui_focus` | 控制 macOS 窗口切换到指定视图 / 标的 / 日期区间 / 叠加指标并高亮指定交易 |
+
+### 2.2 双向联动典型场景
+
+1. **Agent 主动引导人类复盘（Agent → UI）**
+   - 人类问：*“帮我找出 `etf_mom_quality_v1` 在 2022 年回撤最大的两笔交易，在图上指给我看。”*
+   - Agent 调用 `query_trades(run_id=..., year=2022, sort_by="pnl_pct_asc", limit=2)` → 调用 `add_annotation(...)` 写下归因 → 调用 `ui_focus(tab="chart", symbol="QQQ", range=["2022-02-01", "2022-06-01"], run_id=..., highlight_trade_id="tr_0042_out")`。
+   - macOS 窗口通过 WebSocket 收到 `ui.command`，立刻平滑跳转到 `QQQ` 2022 年春季的 K 线，高亮该笔买卖点并展开右侧批注卡。
+
+2. **人类在图上点选，Agent 接手深挖（UI → Agent）**
+   - 人类在 K 线上拖动选区或点击某一笔亏损卖出，转头对 Agent 说：*“看看我选中的这笔为什么触发了，如果加上 200 日均线过滤会怎样？”*
+   - Agent 调用 `ui_get_context()`，拿到：
+     ```json
+     {
+       "active_tab": "chart",
+       "active_run_id": "run_20261216_083012_a1b2",
+       "symbol": "QQQ",
+       "visible_range": ["2022-02-01", "2022-06-01"],
+       "selected_trade_id": "tr_0042_out",
+       "brushed_range": ["2022-03-10", "2022-04-28"]
+     }
+     ```
+   - Agent 基于该 `parent_run_id` 衍生出带 `ma200` 过滤的新 `StrategySpec` → 调 `run_backtest` → 调 `compare_runs` → 再把对比结果推回 UI。
+
+### 2.3 防过拟合与研究谱系护栏（Guardrails）
+- **谱系树（Lineage）**：每次 `run_backtest` 推荐带上 `parent_run_id` 和变更说明，SQLite 自动维护演化树，防止“跑了一百次却忘了怎么改出来的”。
+- **样本外访问计数（Snooping Counter）**：Engine 按 `(dataset_id, oos_window)` 统计该样本外窗口被查询/回测了多少次。一旦超过 1 次，`snooping_guard.is_truly_unseen` 自动标为 `false`，UI 顶部以醒目徽章提示“该样本外窗口已被查看 N 次（对研究者不再是纯样本外）”。
+- **强制审计字段**：`signal_lag_bars < 1` 或 `slippage_bps + spread_bps == 0` 时，Engine 拒绝标记为“合规回测”，并在 UI 中打上红色告警标签。

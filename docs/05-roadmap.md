@@ -1,0 +1,50 @@
+# 05. 实施路线图（Roadmap）
+
+采用**纵向切片、先跑通闭环再扩能力**的节奏，每个里程碑都产出可验证、可日常使用的成果。
+
+---
+
+## M0：契约冻结与仓库骨架（当前阶段）
+- [x] 建立独立仓库 `quant-bench` 并完成架构、契约、引擎、UI 设计文档。
+- [ ] 评审并敲定 `qb-schema` 第一版结构体（`Dataset`、`FactorSpec`、`StrategySpec`、`BacktestRun`、`TradeMarker`、`UIContext`、`UICommand`）。
+- [ ] 初始化 `engine/`（Rust workspace）与 `app/`（SwiftUI Xcode / SwiftPM 工程）骨架，配置自动导出 JSON Schema。
+
+## M1：Rust Core Engine 最小闭环 + `alpha-usmart` 接入
+- [ ] `qb-data`：读取 `alpha-usmart/quant-bench.toml`，加载 25 只美股 ETF 日线（CSV/Parquet）与基准 `SPY`。
+- [ ] `qb-dsl` + `qb-factor`：跑通核心时序/截面算子（`ts_ret`, `ts_std`, `ts_max`, `cs_rank`, `cs_zscore` 等）与单因子 IC / 分层评估。
+- [ ] `qb-backtest`：实现严格 T+1、含点差/滑点、4 档成本敏感性、逐笔交易导出的回测器，并通过未来函数审计测试。
+- [ ] `qb-server` + `qb-mcp` + `qb-cli`：暴露 REST / WebSocket 与首批 MCP Tools，做到纯命令行/Agent 可完成“注册因子 → 跑回测 → 查交易”。
+- [ ] `qb import-run`：支持把 `alpha-usmart/research/` 已有回测结果导入展示。
+
+## M2：macOS Liquid Glass 壳子 + K 线买卖点复盘
+- [ ] SwiftUI 三栏 Liquid Glass 框架（Sidebar + Main Canvas + Inspector + Agent Status Pill）。
+- [ ] 实现 **Overview**、**Factors**、**Strategies & Runs** 视图（原生 `Table` + `Swift Charts` 净值/回撤/IC/分层图）。
+- [ ] 实现 **Chart & Replay** 视图：离线打包 TradingView Lightweight Charts，打通 Swift ↔ JS Bridge，在 K 线上渲染买卖点箭头、持仓区间与因子副图，支持点击交易记录自动跳转。
+
+## M3：Agent 双向控制与交互式因子实验室
+- [ ] 打通 `ui_focus` 与 `ui_get_context`：Agent 可直接控制 macOS 窗口切标的、缩放到亏损区间、打 K 线批注；人类在 K 线框选区间或点选交易后，Agent 可直接读取上下文并衍生新回测。
+- [ ] UI 端「交互式因子组合」：勾选多个因子、调权重与交易成本参数，实时调用 Rust 引擎出新结果并刷新 K 线买卖点。
+- [ ] **Lineage** 谱系树视图与 **Snooping Guard**（样本外查看计数告警）。
+- [ ] 扩展至大数据集（全市场日线 Parquet，验证 `< 400 ms` 回测延迟）并提供极薄 Python SDK（`quant-bench-py`）用于一键注册 LightGBM / GP 外部因子。
+
+## M4：开源打磨与生态扩展
+- [ ] 提供开箱即用的示例 Workspace（含公开样本数据与演示策略），让外部用户 `clone` 后 1 分钟跑起来。
+- [ ] 补全英文 README、Schema 文档与自定义引擎适配器示例。
+- [ ] 按需要开放仓库为 Public。
+
+---
+
+## 仓库目录规划（演进目标）
+
+```text
+quant-bench/
+├── README.md
+├── docs/                       # 设计与协议文档
+├── spec/                       # 由 qb-schema 自动生成的 JSON Schema 与 MCP 定义
+├── engine/                     # Rust Core Engine workspace
+├── app/                        # macOS 26 SwiftUI 原生应用（Liquid Glass + TV K线）
+├── sdk/
+│   └── python/                 # 极薄 Python 契约客户端（注册外部 ML 因子与结果）
+└── examples/
+    └── demo-workspace/         # 开源演示用工作区配置
+```
