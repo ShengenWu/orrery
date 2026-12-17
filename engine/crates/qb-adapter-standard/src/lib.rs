@@ -3,21 +3,33 @@
 //!
 //! Registry adapter args: `layout`, `market`, `frequency`, `timezone`, `currency`, `adjustment`.
 
+mod prune;
+
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Date32Type, Float64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType};
+use arrow_array::types::{
+    Date32Type, Float64Type, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType,
+};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
 use chrono::NaiveDate;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use qb_adapter_sdk::{
-    Adapter, AdapterArgs, Bar, BarSink, InstrumentEntry, NaturalOrder, OPTIONAL_FIELDS, REQUIRED_FIELDS, ReadRequest,
-    SourceDescription, Ts, date_from_days,
+    Adapter, AdapterArgs, Bar, BarSink, InstrumentEntry, NaturalOrder, OPTIONAL_FIELDS,
+    REQUIRED_FIELDS, ReadRequest, SourceDescription, Ts, date_from_days,
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -25,18 +37,34 @@ enum Layout {
     PerSymbol,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct FileStamp {
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+}
+
+struct DirectoryIndex {
+    files: Vec<FileStamp>,
+    instruments: Vec<InstrumentEntry>,
+}
+
 pub struct StandardAdapter {
     root: PathBuf,
     layout: Layout,
     desc: SourceDescription,
+    index: Mutex<Option<Arc<DirectoryIndex>>>,
 }
 
 impl StandardAdapter {
     pub fn new(args: &AdapterArgs) -> Result<Self> {
         let need = |k: &str| -> Result<String> {
-            args.get(k)
-                .map(str::to_string)
-                .ok_or_else(|| anyhow!("standard adapter needs --{} (set it in the registry entry)", k))
+            args.get(k).map(str::to_string).ok_or_else(|| {
+                anyhow!(
+                    "standard adapter needs --{} (set it in the registry entry)",
+                    k
+                )
+            })
         };
         let layout = match need("layout")?.as_str() {
             "long" => Layout::Long,
@@ -49,6 +77,7 @@ impl StandardAdapter {
         let mut adapter = StandardAdapter {
             root: args.path.clone(),
             layout,
+            index: Mutex::new(None),
             desc: SourceDescription {
                 market: need("market")?,
                 frequency: need("frequency")?,
@@ -56,7 +85,11 @@ impl StandardAdapter {
                 currency: need("currency")?,
                 adjustment: need("adjustment")?,
                 fields: Vec::new(),
-                natural_order: if layout == Layout::PerSymbol { NaturalOrder::BySymbol } else { NaturalOrder::ByTime },
+                natural_order: if layout == Layout::PerSymbol {
+                    NaturalOrder::BySymbol
+                } else {
+                    NaturalOrder::ByTime
+                },
                 memberships: Vec::new(),
             },
         };
@@ -64,28 +97,113 @@ impl StandardAdapter {
         Ok(adapter)
     }
 
-    fn data_files(&self) -> Result<Vec<PathBuf>> {
-        let mut out = Vec::new();
-        for e in fs::read_dir(&self.root).with_context(|| format!("cannot read {}", self.root.display()))? {
-            let p = e?.path();
-            if p.is_file() && matches!(ext(&p).as_deref(), Some("parquet") | Some("csv")) {
-                out.push(p);
+    fn file_stamps(&self) -> Result<Vec<FileStamp>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.root)
+            .with_context(|| format!("cannot read {}", self.root.display()))?
+        {
+            let path = entry?.path();
+            if !matches!(ext(&path).as_deref(), Some("parquet" | "csv")) {
+                continue;
+            }
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot stat {}", path.display()));
+                }
+            };
+            if metadata.is_file() {
+                files.push(FileStamp {
+                    path,
+                    modified: metadata.modified()?,
+                    len: metadata.len(),
+                });
             }
         }
-        out.sort();
-        if out.is_empty() {
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    fn data_files(&self) -> Result<Vec<FileStamp>> {
+        let files = self.file_stamps()?;
+        if files.is_empty() {
             bail!("no .parquet or .csv files in {}", self.root.display());
         }
-        Ok(out)
+        Ok(files)
+    }
+
+    /// An opaque fingerprint of the current sorted list of files, sizes and mtimes.
+    pub fn data_version(&self) -> Result<String> {
+        let mut hash = DefaultHasher::new();
+        self.file_stamps()?.hash(&mut hash);
+        Ok(format!("{:016x}", hash.finish()))
+    }
+
+    fn directory_index(&self) -> Result<Arc<DirectoryIndex>> {
+        let mut cache = self.index.lock().unwrap();
+        let files = self.data_files()?;
+        if let Some(index) = cache.as_ref().filter(|index| index.files == files) {
+            return Ok(index.clone());
+        }
+
+        let mut ranges: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for file in &files {
+            let fixed =
+                (self.layout == Layout::PerSymbol).then(|| self.symbol_for_file(&file.path));
+            // Scan ts rather than treating inexact numeric footer bounds as actual extrema.
+            self.scan_file(
+                &file.path,
+                fixed.as_deref(),
+                &[],
+                None,
+                &mut |symbol, ts, _| {
+                    let date = ts_date_string(ts);
+                    let (start, end) = ranges
+                        .entry(symbol.to_string())
+                        .or_insert_with(|| (date.clone(), date.clone()));
+                    if date < *start {
+                        *start = date.clone();
+                    }
+                    if date > *end {
+                        *end = date;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if self.file_stamps()? != files {
+            bail!("data files changed while indexing {}", self.root.display());
+        }
+        let index = Arc::new(DirectoryIndex {
+            files,
+            instruments: ranges
+                .into_iter()
+                .map(|(symbol, (start, end))| InstrumentEntry {
+                    symbol,
+                    start,
+                    end,
+                    name: None,
+                    kind: None,
+                })
+                .collect(),
+        });
+        *cache = Some(index.clone());
+        Ok(index)
     }
 
     fn detect_fields(&self) -> Result<Vec<String>> {
-        let first = self.data_files()?.into_iter().next().unwrap();
+        let first = self.data_files()?.into_iter().next().unwrap().path;
         let cols = column_names(&first)?;
         let mut fields = Vec::new();
         for f in REQUIRED_FIELDS {
             if !cols.iter().any(|c| c == f) {
-                bail!("{}: missing required column '{}' (columns: {})", first.display(), f, cols.join(", "));
+                bail!(
+                    "{}: missing required column '{}' (columns: {})",
+                    first.display(),
+                    f,
+                    cols.join(", ")
+                );
             }
             fields.push(f.to_string());
         }
@@ -98,7 +216,10 @@ impl StandardAdapter {
             bail!("{}: missing required column 'ts'", first.display());
         }
         if self.layout == Layout::Long && !cols.iter().any(|c| c == "symbol") {
-            bail!("{}: layout 'long' requires a 'symbol' column", first.display());
+            bail!(
+                "{}: layout 'long' requires a 'symbol' column",
+                first.display()
+            );
         }
         Ok(fields)
     }
@@ -109,28 +230,32 @@ impl StandardAdapter {
     }
 
     /// Read rows of one file, calling `f(symbol, ts, bar)` for each.
-    fn scan_file(&self, p: &Path, fixed_symbol: Option<&str>, fields: &[String], f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>) -> Result<()> {
+    fn scan_file(
+        &self,
+        p: &Path,
+        fixed_symbol: Option<&str>,
+        fields: &[String],
+        prune: Option<&ReadRequest>,
+        f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+    ) -> Result<()> {
         match ext(p).as_deref() {
-            Some("parquet") => self.scan_parquet(p, fixed_symbol, fields, f),
+            Some("parquet") => self.scan_parquet(p, fixed_symbol, fields, prune, f),
             Some("csv") => self.scan_csv(p, fixed_symbol, f),
             _ => Ok(()),
         }
     }
 
-    fn scan_parquet(&self, p: &Path, fixed_symbol: Option<&str>, fields: &[String], f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>) -> Result<()> {
+    fn scan_parquet(
+        &self,
+        p: &Path,
+        fixed_symbol: Option<&str>,
+        fields: &[String],
+        prune: Option<&ReadRequest>,
+        f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+    ) -> Result<()> {
         let file = fs::File::open(p)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-        let schema = builder.schema().clone();
-        let mut wanted: Vec<&str> = vec!["ts"];
-        if fixed_symbol.is_none() {
-            wanted.push("symbol");
-        }
-        for fl in fields {
-            wanted.push(fl);
-        }
-        let idx: Vec<usize> = wanted.iter().filter_map(|n| schema.index_of(n).ok()).collect();
-        let mask = ProjectionMask::roots(builder.parquet_schema(), idx);
-        let reader = builder.with_projection(mask).build()?;
+        let reader = parquet_reader(builder, fixed_symbol, fields, prune)?;
         for batch in reader {
             let batch = batch?;
             emit_batch(&batch, fixed_symbol, p, f)?;
@@ -138,21 +263,78 @@ impl StandardAdapter {
         Ok(())
     }
 
-    fn scan_csv(&self, p: &Path, fixed_symbol: Option<&str>, f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>) -> Result<()> {
+    fn read_rows(
+        &self,
+        req: &ReadRequest,
+        fields: &[String],
+        prune: bool,
+        emit: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+    ) -> Result<()> {
+        for file in self.data_files()? {
+            let fixed =
+                (self.layout == Layout::PerSymbol).then(|| self.symbol_for_file(&file.path));
+            if fixed
+                .as_deref()
+                .is_some_and(|symbol| !req.wants_symbol(symbol))
+            {
+                continue;
+            }
+            self.scan_file(
+                &file.path,
+                fixed.as_deref(),
+                fields,
+                prune.then_some(req),
+                &mut |symbol, ts, bar| {
+                    if req.wants_symbol(symbol) && req.wants_date_str(&ts_date_string(ts)) {
+                        emit(symbol, ts, bar)?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn scan_csv(
+        &self,
+        p: &Path,
+        fixed_symbol: Option<&str>,
+        f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+    ) -> Result<()> {
         let mut rdr = csv::Reader::from_path(p)?;
         let headers = rdr.headers()?.clone();
         let pos = |n: &str| headers.iter().position(|h| h == n);
         let i_ts = pos("ts").ok_or_else(|| anyhow!("{}: missing 'ts' column", p.display()))?;
         let i_sym = pos("symbol");
-        let idx: Vec<(&str, Option<usize>)> = REQUIRED_FIELDS.iter().chain(OPTIONAL_FIELDS.iter()).map(|n| (*n, pos(n))).collect();
+        let idx: Vec<(&str, Option<usize>)> = REQUIRED_FIELDS
+            .iter()
+            .chain(OPTIONAL_FIELDS.iter())
+            .map(|n| (*n, pos(n)))
+            .collect();
         let daily = self.desc.frequency == "1d";
         for (line, rec) in rdr.records().enumerate() {
             let rec = rec?;
             let ts_raw = rec.get(i_ts).unwrap_or("").trim();
             let ts = if daily {
-                Ts::Date(NaiveDate::parse_from_str(ts_raw, "%Y-%m-%d").with_context(|| format!("{} line {}: ts '{}' is not YYYY-MM-DD", p.display(), line + 2, ts_raw))?)
+                Ts::Date(
+                    NaiveDate::parse_from_str(ts_raw, "%Y-%m-%d").with_context(|| {
+                        format!(
+                            "{} line {}: ts '{}' is not YYYY-MM-DD",
+                            p.display(),
+                            line + 2,
+                            ts_raw
+                        )
+                    })?,
+                )
             } else {
-                let dt = chrono::DateTime::parse_from_rfc3339(ts_raw).with_context(|| format!("{} line {}: ts '{}' is not RFC 3339", p.display(), line + 2, ts_raw))?;
+                let dt = chrono::DateTime::parse_from_rfc3339(ts_raw).with_context(|| {
+                    format!(
+                        "{} line {}: ts '{}' is not RFC 3339",
+                        p.display(),
+                        line + 2,
+                        ts_raw
+                    )
+                })?;
                 Ts::Millis(dt.timestamp_millis())
             };
             let num = |name: &str| -> f64 {
@@ -189,15 +371,48 @@ impl StandardAdapter {
     }
 }
 
+fn parquet_reader(
+    builder: ParquetRecordBatchReaderBuilder<fs::File>,
+    fixed_symbol: Option<&str>,
+    fields: &[String],
+    prune: Option<&ReadRequest>,
+) -> Result<ParquetRecordBatchReader> {
+    let schema = builder.schema().clone();
+    let mut wanted: Vec<&str> = vec!["ts"];
+    if fixed_symbol.is_none() {
+        wanted.push("symbol");
+    }
+    for fl in fields {
+        wanted.push(fl);
+    }
+    let idx: Vec<usize> = wanted
+        .iter()
+        .filter_map(|n| schema.index_of(n).ok())
+        .collect();
+    let mask = ProjectionMask::roots(builder.parquet_schema(), idx);
+    let mut builder = builder.with_projection(mask);
+    if let Some(req) = prune {
+        let kept = prune::kept_groups(builder.metadata(), &schema, req, fixed_symbol.is_none());
+        builder = builder.with_row_groups(kept);
+    }
+    Ok(builder.build()?)
+}
+
 fn ext(p: &Path) -> Option<String> {
-    p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
 }
 
 fn column_names(p: &Path) -> Result<Vec<String>> {
     match ext(p).as_deref() {
         Some("parquet") => {
             let b = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(p)?)?;
-            Ok(b.schema().fields().iter().map(|f| f.name().clone()).collect())
+            Ok(b.schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect())
         }
         _ => {
             let mut rdr = csv::Reader::from_path(p)?;
@@ -208,29 +423,69 @@ fn column_names(p: &Path) -> Result<Vec<String>> {
 
 fn ts_values(col: &dyn Array, p: &Path) -> Result<Vec<Ts>> {
     Ok(match col.data_type() {
-        DataType::Date32 => col.as_primitive::<Date32Type>().values().iter().map(|&d| Ts::Date(date_from_days(d))).collect(),
+        DataType::Date32 => col
+            .as_primitive::<Date32Type>()
+            .values()
+            .iter()
+            .map(|&d| Ts::Date(date_from_days(d)))
+            .collect(),
         DataType::Timestamp(unit, _) => {
             let ms: Vec<i64> = match unit {
-                TimeUnit::Second => col.as_primitive::<TimestampSecondType>().values().iter().map(|v| v * 1000).collect(),
-                TimeUnit::Millisecond => col.as_primitive::<TimestampMillisecondType>().values().to_vec(),
-                TimeUnit::Microsecond => col.as_primitive::<TimestampMicrosecondType>().values().iter().map(|v| v / 1000).collect(),
-                TimeUnit::Nanosecond => col.as_primitive::<TimestampNanosecondType>().values().iter().map(|v| v / 1_000_000).collect(),
+                TimeUnit::Second => col
+                    .as_primitive::<TimestampSecondType>()
+                    .values()
+                    .iter()
+                    .map(|v| v * 1000)
+                    .collect(),
+                TimeUnit::Millisecond => col
+                    .as_primitive::<TimestampMillisecondType>()
+                    .values()
+                    .to_vec(),
+                TimeUnit::Microsecond => col
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .values()
+                    .iter()
+                    .map(|v| v / 1000)
+                    .collect(),
+                TimeUnit::Nanosecond => col
+                    .as_primitive::<TimestampNanosecondType>()
+                    .values()
+                    .iter()
+                    .map(|v| v / 1_000_000)
+                    .collect(),
             };
             ms.into_iter().map(Ts::Millis).collect()
         }
-        other => bail!("{}: column 'ts' must be date32 (daily) or timestamp (intraday), got {:?}", p.display(), other),
+        other => bail!(
+            "{}: column 'ts' must be date32 (daily) or timestamp (intraday), got {:?}",
+            p.display(),
+            other
+        ),
     })
 }
 
-fn emit_batch(batch: &RecordBatch, fixed_symbol: Option<&str>, p: &Path, f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>) -> Result<()> {
-    let ts_col = batch.column_by_name("ts").ok_or_else(|| anyhow!("{}: missing 'ts'", p.display()))?;
+fn emit_batch(
+    batch: &RecordBatch,
+    fixed_symbol: Option<&str>,
+    p: &Path,
+    f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+) -> Result<()> {
+    let ts_col = batch
+        .column_by_name("ts")
+        .ok_or_else(|| anyhow!("{}: missing 'ts'", p.display()))?;
     let ts = ts_values(ts_col.as_ref(), p)?;
     let syms = match fixed_symbol {
         Some(_) => None,
         None => {
-            let c = batch.column_by_name("symbol").ok_or_else(|| anyhow!("{}: missing 'symbol'", p.display()))?;
+            let c = batch
+                .column_by_name("symbol")
+                .ok_or_else(|| anyhow!("{}: missing 'symbol'", p.display()))?;
             if c.data_type() != &DataType::Utf8 {
-                bail!("{}: column 'symbol' must be utf8, got {:?}", p.display(), c.data_type());
+                bail!(
+                    "{}: column 'symbol' must be utf8, got {:?}",
+                    p.display(),
+                    c.data_type()
+                );
             }
             Some(c.as_string::<i32>().clone())
         }
@@ -239,13 +494,21 @@ fn emit_batch(batch: &RecordBatch, fixed_symbol: Option<&str>, p: &Path, f: &mut
     for name in REQUIRED_FIELDS.iter().chain(OPTIONAL_FIELDS.iter()) {
         if let Some(c) = batch.column_by_name(name) {
             if c.data_type() != &DataType::Float64 {
-                bail!("{}: column '{}' must be float64, got {:?}", p.display(), name, c.data_type());
+                bail!(
+                    "{}: column '{}' must be float64, got {:?}",
+                    p.display(),
+                    name,
+                    c.data_type()
+                );
             }
             cols.insert(name, c.as_primitive::<Float64Type>().clone());
         }
     }
     for i in 0..batch.num_rows() {
-        let get = |n: &str| cols.get(n).and_then(|a| if a.is_null(i) { None } else { Some(a.value(i)) });
+        let get = |n: &str| {
+            cols.get(n)
+                .and_then(|a| if a.is_null(i) { None } else { Some(a.value(i)) })
+        };
         let bar = Bar {
             open: get("open").unwrap_or(f64::NAN),
             high: get("high").unwrap_or(f64::NAN),
@@ -270,7 +533,9 @@ fn emit_batch(batch: &RecordBatch, fixed_symbol: Option<&str>, p: &Path, f: &mut
 fn ts_date_string(ts: Ts) -> String {
     match ts {
         Ts::Date(d) => d.format("%Y-%m-%d").to_string(),
-        Ts::Millis(ms) => chrono::DateTime::from_timestamp_millis(ms).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+        Ts::Millis(ms) => chrono::DateTime::from_timestamp_millis(ms)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -280,53 +545,13 @@ impl Adapter for StandardAdapter {
     }
 
     fn instruments(&self) -> Result<Vec<InstrumentEntry>> {
-        let mut ranges: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let no_fields: Vec<String> = Vec::new();
-        for p in self.data_files()? {
-            let fixed = match self.layout {
-                Layout::PerSymbol => Some(self.symbol_for_file(&p)),
-                Layout::Long => None,
-            };
-            self.scan_file(&p, fixed.as_deref(), &no_fields, &mut |sym, ts, _| {
-                let d = ts_date_string(ts);
-                let e = ranges.entry(sym.to_string()).or_insert_with(|| (d.clone(), d.clone()));
-                if d < e.0 {
-                    e.0 = d.clone();
-                }
-                if d > e.1 {
-                    e.1 = d;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(ranges
-            .into_iter()
-            .map(|(symbol, (start, end))| InstrumentEntry { symbol, start, end, name: None, kind: None })
-            .collect())
+        Ok(self.directory_index()?.instruments.clone())
     }
 
     fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> Result<()> {
         let fields = sink.fields().to_vec();
-        let files: Vec<(PathBuf, Option<String>)> = match self.layout {
-            Layout::PerSymbol => self
-                .data_files()?
-                .into_iter()
-                .map(|p| {
-                    let s = self.symbol_for_file(&p);
-                    (p, Some(s))
-                })
-                .filter(|(_, s)| req.wants_symbol(s.as_deref().unwrap()))
-                .collect(),
-            Layout::Long => self.data_files()?.into_iter().map(|p| (p, None)).collect(),
-        };
-        for (p, fixed) in files {
-            self.scan_file(&p, fixed.as_deref(), &fields, &mut |sym, ts, bar| {
-                if !req.wants_symbol(sym) || !req.wants_date_str(&ts_date_string(ts)) {
-                    return Ok(());
-                }
-                sink.push(sym, ts, bar)
-            })?;
-        }
-        Ok(())
+        self.read_rows(req, &fields, true, &mut |symbol, ts, bar| {
+            sink.push(symbol, ts, bar)
+        })
     }
 }
