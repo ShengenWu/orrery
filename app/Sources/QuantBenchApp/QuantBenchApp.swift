@@ -41,7 +41,7 @@ struct QuantBenchApp: App {
                 }
         }
         .windowStyle(.titleBar)
-        .windowToolbarStyle(.unified(showsTitle: false))
+        .windowToolbarStyle(.unified)
 
         Settings {
             SettingsView()

@@ -2,175 +2,190 @@ import SwiftUI
 
 struct StrategiesView: View {
     @EnvironmentObject var appState: AppState
+    @State private var showComposer = false
+
+    private var selection: Binding<String?> {
+        Binding(
+            get: { appState.selectedRunId },
+            set: { id in
+                guard let id, id != appState.selectedRunId else { return }
+                appState.selectedRunId = id
+                Task {
+                    await appState.loadEquity(runId: id)
+                    await appState.loadChart()
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        VSplitView {
+            VStack(alignment: .leading, spacing: 0) {
+                sectionHeader("全部回测", detail: "\(appState.runs.count) 次")
+                Table(appState.runs, selection: selection) {
+                    TableColumn("策略") { run in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(run.strategyName)
+                            Text(run.createdBy).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .width(min: 220, ideal: 300)
+                    TableColumn("结论") { run in VerdictLabel(verdict: run.verdict) }
+                        .width(min: 80, ideal: 100)
+                    TableColumn("全区间年化") { run in pctCell(run.metrics.full.cagr) }
+                        .width(min: 80, ideal: 90)
+                    TableColumn("样本外年化") { run in pctCell(run.metrics.outOfSample.cagr) }
+                        .width(min: 80, ideal: 90)
+                    TableColumn("样本外夏普") { run in
+                        Text(QB.num(run.metrics.outOfSample.sharpe)).monospacedDigit()
+                    }
+                    .width(min: 70, ideal: 80)
+                    TableColumn("最大回撤") { run in
+                        Text(QB.pct(run.metrics.full.maxDd)).monospacedDigit().foregroundStyle(QB.loss)
+                    }
+                    .width(min: 70, ideal: 80)
+                    TableColumn("交易次数") { run in
+                        Text("\(run.metrics.full.tradeCount)").monospacedDigit()
+                    }
+                    .width(min: 60, ideal: 70)
+                }
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if let id = ids.first {
+                        Button("在 K 线中查看") { openChart(id) }
+                    }
+                } primaryAction: { ids in
+                    if let id = ids.first { openChart(id) }
+                }
+            }
+            .frame(minHeight: 160, idealHeight: 240)
+
+            VStack(alignment: .leading, spacing: 0) {
+                sectionHeader("逐年表现", detail: appState.selectedRun?.strategyName)
+                Table(appState.selectedRun?.yearlyReturns ?? []) {
+                    TableColumn("年份") { row in Text(String(row.year)).monospacedDigit() }
+                        .width(min: 50, ideal: 60)
+                    TableColumn("策略收益") { row in pctCell(row.strategyReturn) }
+                    TableColumn("基准收益") { row in
+                        Text(QB.signedPct(row.benchmarkReturn)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    TableColumn("超额收益") { row in pctCell(row.excessReturn) }
+                    TableColumn("年内最大回撤") { row in
+                        Text(QB.pct(row.maxDd)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(minHeight: 200)
+        }
+        .toolbar {
+            ToolbarItem {
+                Button {
+                    showComposer = true
+                } label: {
+                    Label("新建回测", systemImage: "plus")
+                }
+                .help("组合因子运行一次新回测")
+            }
+        }
+        .sheet(isPresented: $showComposer) {
+            BacktestComposer(isPresented: $showComposer)
+        }
+    }
+
+    private func sectionHeader(_ title: String, detail: String?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.headline)
+            if let detail {
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func pctCell(_ v: Double) -> some View {
+        Text(QB.signedPct(v)).monospacedDigit().foregroundStyle(QB.signColor(v))
+    }
+
+    private func openChart(_ runId: String) {
+        appState.selectedRunId = runId
+        appState.selectedTab = .chart
+        Task {
+            await appState.loadEquity(runId: runId)
+            await appState.loadChart()
+        }
+    }
+}
+
+private struct BacktestComposer: View {
+    @EnvironmentObject var appState: AppState
+    @Binding var isPresented: Bool
+
     @State private var selectedFactorIds: Set<String> = ["mom_20_vol_adj", "donchian_80_pos"]
     @State private var strategyName = "Interactive Combo"
     @State private var topN: Int = 5
     @State private var slippageBps: Double = 5.0
     @State private var rebalance = "weekly_mon"
     @State private var isRunning = false
-    @State private var lastRunMs: Double?
-    @State private var expandComposer = false
-    @Namespace private var composerNS
+    @State private var errorMsg: String?
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    WeatherBentoCard(
-                        title: "Backtest Runs",
-                        systemImage: "chart.line.uptrend.xyaxis",
-                        trailing: lastRunMs.map { String(format: "Rust %.1f ms", $0) }
-                    ) {
-                        VStack(spacing: 8) {
-                            ForEach(appState.runs) { run in
-                                let isSel = run.runId == appState.selectedRunId
-                                HStack(spacing: 14) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(run.strategyName).font(.subheadline.weight(.semibold))
-                                        Text("\(run.runId) · \(run.createdBy)")
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    colMetric("Full CAGR", pct(run.metrics.full.cagr))
-                                    colMetric("OOS CAGR", pct(run.metrics.outOfSample.cagr))
-                                    colMetric("OOS SR", String(format: "%.2f", run.metrics.outOfSample.sharpe))
-                                    colMetric("MaxDD", pct(run.metrics.full.maxDd))
-                                    colMetric("Trades", "\(run.metrics.full.tradeCount)")
-                                    Button("K 线") {
-                                        appState.selectedRunId = run.runId
-                                        appState.selectedTab = .chart
-                                        Task {
-                                            await appState.loadEquity(runId: run.runId)
-                                            await appState.loadChart()
-                                        }
-                                    }
-                                    .buttonStyle(.glass)
-                                    .controlSize(.small)
-                                }
-                                .padding(12)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .fill(isSel ? Color.cyan.opacity(0.15) : Color.primary.opacity(0.03))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(isSel ? Color.cyan.opacity(0.4) : .clear, lineWidth: 1)
-                                )
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    appState.selectedRunId = run.runId
-                                    Task {
-                                        await appState.loadEquity(runId: run.runId)
-                                        await appState.loadChart()
-                                    }
-                                }
-                            }
-                        }
-                    }
+        VStack(alignment: .leading, spacing: 16) {
+            Text("新建回测").font(.title3.weight(.semibold))
 
-                    if let run = appState.selectedRun, !run.yearlyReturns.isEmpty {
-                        WeatherBentoCard(title: "Yearly Breakdown", systemImage: "calendar", trailing: run.strategyName) {
-                            VStack(spacing: 8) {
-                                ForEach(run.yearlyReturns) { row in
-                                    HStack {
-                                        Text("\(row.year)").font(.caption.monospacedDigit().bold()).frame(width: 50, alignment: .leading)
-                                        Text("策略 \(pct(row.strategyReturn))").font(.caption.monospacedDigit()).frame(width: 110, alignment: .leading)
-                                        Text("基准 \(pct(row.benchmarkReturn))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
-                                        Text("超额 \(pct(row.excessReturn))")
-                                            .font(.caption.monospacedDigit().weight(.medium))
-                                            .foregroundStyle(row.excessReturn >= 0 ? .mint : Color(red: 0.98, green: 0.44, blue: 0.42))
-                                            .frame(width: 110, alignment: .leading)
-                                        Text("回撤 \(pct(row.maxDd))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                        Spacer()
-                                    }
+            Form {
+                TextField("策略名称", text: $strategyName)
+
+                LabeledContent("因子（等权合成）") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(appState.factors) { f in
+                            Toggle(isOn: Binding(
+                                get: { selectedFactorIds.contains(f.id) },
+                                set: { on in
+                                    if on { selectedFactorIds.insert(f.id) } else { selectedFactorIds.remove(f.id) }
                                 }
+                            )) {
+                                Text(f.name)
                             }
                         }
                     }
                 }
-                .padding(22)
-                .padding(.bottom, 120)
-            }
 
-            // Floating Liquid Glass Interactive Backtest Bar
-            GlassEffectContainer(spacing: 12) {
-                VStack(spacing: 10) {
-                    if expandComposer {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 12) {
-                                TextField("策略名", text: $strategyName)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 180)
-                                Stepper("Top \(topN)", value: $topN, in: 1...20)
-                                    .frame(width: 110)
-                                Picker("调仓", selection: $rebalance) {
-                                    Text("Daily").tag("daily")
-                                    Text("Weekly").tag("weekly_mon")
-                                    Text("Monthly").tag("monthly_first")
-                                }
-                                .frame(width: 130)
-                                Stepper("滑点 \(Int(slippageBps))bp", value: $slippageBps, in: 0...30, step: 1)
-                                    .frame(width: 130)
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(appState.factors) { f in
-                                        let on = selectedFactorIds.contains(f.id)
-                                        Button {
-                                            if on { selectedFactorIds.remove(f.id) } else { selectedFactorIds.insert(f.id) }
-                                        } label: {
-                                            Label(f.id, systemImage: on ? "checkmark.circle.fill" : "circle")
-                                                .font(.caption.monospaced())
-                                        }
-                                        .buttonStyle(.glass)
-                                        .tint(on ? .cyan : .secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 20))
-                        .glassEffectID("composerExpanded", in: composerNS)
-                    }
+                Stepper("持仓数量：\(topN)", value: $topN, in: 1...20)
 
-                    HStack(spacing: 12) {
-                        Button {
-                            withAnimation(.bouncy) {
-                                expandComposer.toggle()
-                            }
-                        } label: {
-                            Label(
-                                expandComposer ? "收起参数" : "因子组合 (\(selectedFactorIds.count) 因子 · Top \(topN))",
-                                systemImage: expandComposer ? "chevron.down" : "slider.horizontal.3"
-                            )
-                            .font(.callout.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.glass)
-                        .glassEffectID("composerToggle", in: composerNS)
-
-                        Button {
-                            Task { await runInteractiveBacktest() }
-                        } label: {
-                            Label(isRunning ? "计算中…" : "一键回测", systemImage: "play.fill")
-                                .font(.callout.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .disabled(isRunning || selectedFactorIds.isEmpty)
-                        .glassEffectID("composerRun", in: composerNS)
-                    }
+                Picker("调仓频率", selection: $rebalance) {
+                    Text("每日").tag("daily")
+                    Text("每周一").tag("weekly_mon")
+                    Text("每月首日").tag("monthly_first")
                 }
+
+                Stepper("滑点：\(Int(slippageBps)) bp", value: $slippageBps, in: 0...30, step: 1)
             }
-            .padding(.bottom, 18)
-            .padding(.horizontal, 20)
+            .formStyle(.columns)
+
+            Text("执行规则固定：信号滞后 1 根 K 线、次日开盘成交、点差 2 bp；样本内 2016–2022，样本外 2023 起。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let errorMsg {
+                Text(errorMsg).font(.callout).foregroundStyle(QB.loss)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
+                Button(isRunning ? "回测中…" : "运行回测") { Task { await run() } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isRunning || selectedFactorIds.isEmpty || strategyName.isEmpty)
+            }
         }
+        .padding(20)
+        .frame(width: 480)
     }
 
-    private func runInteractiveBacktest() async {
+    private func run() async {
         guard !appState.selectedDatasetId.isEmpty else { return }
         isRunning = true
         defer { isRunning = false }
@@ -207,26 +222,19 @@ struct StrategiesView: View {
             ],
             "created_by": "human:ui"
         ]
-        if let summary = try? await appState.client.runBacktest(payload: payload) {
-            lastRunMs = Date().timeIntervalSince(t0) * 1000.0
+        do {
+            let summary = try await appState.client.runBacktest(payload: payload)
+            let ms = Date().timeIntervalSince(t0) * 1000.0
             appState.selectedRunId = summary.runId
             if let runs = try? await appState.client.fetchRuns() {
                 appState.runs = runs
             }
             await appState.loadEquity(runId: summary.runId)
             await appState.loadChart()
+            appState.statusBanner = String(format: "回测完成，用时 %.0f ms", ms)
+            isPresented = false
+        } catch {
+            errorMsg = error.localizedDescription
         }
-    }
-
-    private func colMetric(_ title: String, _ val: String) -> some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(val).font(.caption.monospacedDigit().weight(.medium))
-        }
-        .frame(width: 72, alignment: .trailing)
-    }
-
-    private func pct(_ v: Double) -> String {
-        String(format: "%.2f%%", v * 100)
     }
 }

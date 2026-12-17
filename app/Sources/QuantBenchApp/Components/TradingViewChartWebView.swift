@@ -20,6 +20,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
         contentController.add(context.coordinator, name: "onChartReady")
         contentController.add(context.coordinator, name: "onVisibleRangeChanged")
         contentController.add(context.coordinator, name: "onMarkerSelected")
+        contentController.add(context.coordinator, name: "onLog")
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
@@ -27,6 +28,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.setValue(false, forKey: "drawsBackground")
+        webView.isInspectable = true
         context.coordinator.webView = webView
 
         if let htmlURL = Bundle.module.url(forResource: "chart", withExtension: "html", subdirectory: "Resources/ChartWeb") {
@@ -80,6 +82,8 @@ struct TradingViewChartWebView: NSViewRepresentable {
                    let tradeId = dict["tradeId"], let time = dict["time"] {
                     onMarkerSelected(tradeId, time)
                 }
+            case "onLog":
+                print("[chart] \(message.body)")
             default:
                 break
             }

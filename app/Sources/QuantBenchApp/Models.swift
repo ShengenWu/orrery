@@ -379,21 +379,22 @@ enum SidebarTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .overview: return "Overview"
-        case .factors: return "Factors"
-        case .strategies: return "Strategies"
-        case .chart: return "Chart & Replay"
-        case .lineage: return "Lineage"
+        case .overview: return "概览"
+        case .factors: return "因子"
+        case .strategies: return "回测"
+        case .chart: return "K 线复盘"
+        case .lineage: return "实验记录"
         }
     }
 
+    /// Plain, literal symbols: each one depicts what the page shows.
     var systemImage: String {
         switch self {
-        case .overview: return "gauge.with.dots.needle.33percent"
+        case .overview: return "square.grid.2x2"
         case .factors: return "function"
-        case .strategies: return "chart.line.uptrend.xyaxis"
+        case .strategies: return "play.rectangle"
         case .chart: return "chart.bar.xaxis"
-        case .lineage: return "point.3.connected.trianglepath.dotted"
+        case .lineage: return "clock.arrow.circlepath"
         }
     }
 }

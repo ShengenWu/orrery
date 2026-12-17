@@ -1,65 +1,85 @@
 import SwiftUI
 
+/// Every run in order, with what changed, who ran it, what it derived from,
+/// and how many times its out-of-sample window has been looked at.
 struct LineageView: View {
     @EnvironmentObject var appState: AppState
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Experiment Lineage")
-                    .font(.title2.weight(.semibold))
-                Text("记录每一次策略演化、父子节点关系与样本外窗口查看次数")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.bottom, 4)
-
-                ForEach(appState.runs) { run in
-                    WeatherBentoCard(
-                        title: run.strategyName,
-                        systemImage: "point.3.connected.trianglepath.dotted",
-                        trailing: "OOS ×\(run.snoopingGuard.oosAccessCount)"
-                    ) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Text(run.verdict.replacingOccurrences(of: "_", with: " ").uppercased())
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                                    .background(verdictColor(run.verdict).opacity(0.20), in: Capsule())
-                                    .foregroundStyle(verdictColor(run.verdict))
-                                Text("Run: \(run.runId)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text("Parent: \(run.parentRunId ?? "root")")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.tertiary)
-                            }
-                            if !run.changeNote.isEmpty {
-                                Text(run.changeNote)
-                                    .font(.callout)
-                            }
-                            if !run.snoopingGuard.complianceWarnings.isEmpty {
-                                ForEach(run.snoopingGuard.complianceWarnings, id: \.self) { warn in
-                                    Label(warn, systemImage: "exclamationmark.triangle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.orange)
-                                }
-                            }
-                        }
+        if appState.runs.isEmpty {
+            ContentUnavailableView("还没有实验记录", systemImage: "clock.arrow.circlepath",
+                                   description: Text("每次回测都会记录在这里，包括改动说明、父实验和样本外查看次数。"))
+        } else {
+            List(selection: Binding(
+                get: { appState.selectedRunId },
+                set: { id in
+                    guard let id else { return }
+                    appState.selectedRunId = id
+                    Task {
+                        await appState.loadEquity(runId: id)
+                        await appState.loadChart()
                     }
                 }
+            )) {
+                ForEach(appState.runs) { run in
+                    LineageRow(run: run, parentName: parentName(of: run))
+                        .tag(run.runId)
+                }
             }
-            .padding(24)
+            .listStyle(.inset)
         }
     }
 
-    private func verdictColor(_ verdict: String) -> Color {
-        switch verdict {
-        case "supported": return .mint
-        case "unsupported": return Color(red: 0.98, green: 0.44, blue: 0.42)
-        case "insufficient_evidence": return .orange
-        default: return .cyan
+    private func parentName(of run: BacktestRunSummary) -> String? {
+        guard let pid = run.parentRunId else { return nil }
+        return appState.runs.first(where: { $0.runId == pid })?.strategyName ?? pid
+    }
+}
+
+private struct LineageRow: View {
+    let run: BacktestRunSummary
+    let parentName: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(run.strategyName).font(.headline)
+                VerdictLabel(verdict: run.verdict)
+                Spacer()
+                Text(QB.signedPct(run.metrics.outOfSample.cagr))
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(QB.signColor(run.metrics.outOfSample.cagr))
+                    .help("样本外年化")
+            }
+
+            if !run.changeNote.isEmpty {
+                Text(run.changeNote)
+                    .font(.callout)
+            }
+
+            HStack(spacing: 14) {
+                Label(parentName.map { "基于 \($0)" } ?? "初始版本", systemImage: "arrow.turn.down.right")
+                Label(run.createdBy, systemImage: "person")
+                Label("样本外已查看 \(run.snoopingGuard.oosAccessCount) 次", systemImage: "eye")
+                    .foregroundStyle(run.snoopingGuard.isTrulyUnseen ? Color.secondary : QB.caution)
+                Text(formattedDate(run.createdAt))
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .labelStyle(.titleAndIcon)
+
+            ForEach(run.snoopingGuard.complianceWarnings, id: \.self) { warn in
+                Label(warn, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(QB.caution)
+            }
         }
+        .padding(.vertical, 6)
+    }
+
+    private func formattedDate(_ s: String) -> String {
+        // created_at is ISO-8601; show "yyyy-MM-dd HH:mm".
+        let trimmed = s.replacingOccurrences(of: "T", with: " ")
+        return String(trimmed.prefix(16))
     }
 }
