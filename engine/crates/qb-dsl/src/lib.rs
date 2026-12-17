@@ -922,17 +922,33 @@ fn rolling(name: &str, x: &Value<'_>, dates: usize, symbols: usize, window: usiz
     out
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct RollingSum {
     count: usize,
     sum: f64,
     correction: f64,
+    scale: f64,
+}
+
+impl Default for RollingSum {
+    fn default() -> Self {
+        Self { count: 0, sum: 0.0, correction: 0.0, scale: 1.0 }
+    }
 }
 
 impl RollingSum {
     #[inline]
     fn add(&mut self, value: f64) {
-        let next = self.sum + value;
+        let mut value = value * self.scale;
+        let mut next = self.sum + value;
+        if next.is_infinite() {
+            // Keep a finite accumulator so later windows recover after an overflowing sum.
+            self.scale *= 0.5;
+            self.sum *= 0.5;
+            self.correction *= 0.5;
+            value *= 0.5;
+            next = self.sum + value;
+        }
         // Neumaier compensation also retains small values when a large value leaves the window.
         self.correction += if self.sum.abs() >= value.abs() {
             (self.sum - next) + value
@@ -979,7 +995,7 @@ fn rolling_sum(
             let offset = (t - first) * symbols;
             for (dest, m) in out[offset..offset + symbols].iter_mut().zip(&state) {
                 if m.count >= min_samples {
-                    let sum = m.sum + m.correction;
+                    let sum = (m.sum + m.correction) / m.scale;
                     *dest = if mean { sum / m.count as f64 } else { sum };
                 }
             }
@@ -1004,6 +1020,10 @@ impl Variance {
         self.count += 1;
         let shifted = value - self.anchor;
         let delta = shifted - self.mean;
+        if delta.is_infinite() {
+            self.m2 = f64::INFINITY;
+            return;
+        }
         self.mean += delta / self.count as f64;
         self.m2 += delta * (shifted - self.mean);
     }
@@ -1015,6 +1035,9 @@ impl Variance {
             return f64::NAN;
         }
         let mut m2 = self.m2 + other.m2;
+        if m2.is_infinite() {
+            return m2;
+        }
         if self.count != 0 && other.count != 0 {
             let delta = (self.anchor - other.anchor) + (self.mean - other.mean);
             m2 += delta * delta * (self.count as f64 * other.count as f64 / count as f64);
@@ -1363,6 +1386,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sliding_sum_recovers_when_finite_overflow_leaves_the_window() {
+        let p = reference_panel(1, vec![f64::MAX, f64::MAX, 1.0, 2.0, 3.0], vec![true; 5]);
+        assert_cells(&eval(&p, "ts_sum(close, 2)").unwrap(),
+            &[f64::NAN, f64::INFINITY, f64::MAX, 3.0, 5.0], "overflowing sum");
+        assert_cells(&eval(&p, "ts_mean(close, 2)").unwrap(),
+            &[f64::NAN, f64::INFINITY, f64::MAX / 2.0, 1.5, 2.5], "overflowing mean");
     }
 
     #[test]
