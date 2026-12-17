@@ -78,6 +78,13 @@ struct OverviewView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
 
+            if let origin = run.origin {
+                Text(run.originLabel)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .help(origin.explanation + "\n来源：" + (origin.report ?? origin.path))
+            }
+
             Spacer()
 
             Button {
@@ -100,6 +107,7 @@ struct OverviewView: View {
         let excess = oos.cagr - benchOos.cagr
         let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 } ?? "基准"
         let guardInfo = run.snoopingGuard
+        let equityOnly = run.origin?.kind == "equity"
 
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
@@ -123,16 +131,22 @@ struct OverviewView: View {
                 Stat(label: "全区间年化", value: QB.signedPct(run.metrics.full.cagr))
                 Stat(label: "样本外夏普", value: QB.num(oos.sharpe))
                 Stat(label: "最大回撤", value: QB.pct(run.metrics.full.maxDd), color: QB.loss)
-                Stat(label: "胜率", value: QB.pct(run.metrics.full.winRate, digits: 1))
-                Stat(label: "交易次数", value: "\(run.metrics.full.tradeCount)")
-                Stat(
-                    label: "样本外已查看",
-                    value: "\(guardInfo.oosAccessCount) 次",
-                    color: guardInfo.isTrulyUnseen ? .primary : QB.caution,
-                    help: guardInfo.isTrulyUnseen
-                        ? "样本外窗口尚未被反复查看，结果可信度较高"
-                        : "样本外窗口已被查看 \(guardInfo.oosAccessCount) 次，多次查看后再调参有过拟合风险"
-                )
+                Stat(label: "胜率", value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
+                Stat(label: "交易次数", value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)",
+                     help: equityOnly ? "只导入了净值，没有交易记录" : nil)
+                if run.origin != nil {
+                    Stat(label: "样本外已查看", value: "未知", color: QB.caution,
+                         help: "这是外部导入的结果，导入前样本外窗口被看过多少次无从得知，结论需要更保守")
+                } else {
+                    Stat(
+                        label: "样本外已查看",
+                        value: "\(guardInfo.oosAccessCount) 次",
+                        color: guardInfo.isTrulyUnseen ? .primary : QB.caution,
+                        help: guardInfo.isTrulyUnseen
+                            ? "样本外窗口尚未被反复查看，结果可信度较高"
+                            : "样本外窗口已被查看 \(guardInfo.oosAccessCount) 次，多次查看后再调参有过拟合风险"
+                    )
+                }
             }
         }
     }
@@ -258,7 +272,13 @@ struct OverviewView: View {
 
             GridRow {
                 Panel(title: "交易成本敏感性", detail: "每单边成本对应的样本外年化") {
-                    costTable(run)
+                    if run.costSensitivity.isEmpty {
+                        Text("只导入了净值，没有持仓，无法按不同成本重算。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        costTable(run)
+                    }
                 }
                 .frame(maxHeight: .infinity, alignment: .top)
 

@@ -517,6 +517,105 @@ pub struct BacktestRunSummary {
     pub cost_sensitivity: Vec<CostSensitivityPoint>,
     pub yearly_returns: Vec<YearlyReturnRow>,
     pub spec: StrategySpec,
+    /// Set for runs brought in from outside the engine (`qb import-run`); absent for engine backtests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RunOrigin>,
+}
+
+/// Where an imported run came from and how much of it the engine recomputed.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RunOrigin {
+    pub kind: RunOriginKind,
+    /// File the run was imported from (absolute path).
+    pub path: String,
+    /// Research folder or report the file belongs to, when known.
+    #[serde(default)]
+    pub report: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOriginKind {
+    /// Daily target weights replayed by the engine on a registered source: curve, trades and costs are the engine's.
+    Weights,
+    /// Only an equity (or return) series: the engine recomputes metrics; there are no trades.
+    Equity,
+}
+
+/// `POST /api/v1/runs/import`: bring an existing result into the run list.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportRunRequest {
+    pub name: String,
+    /// Defaults to a slug of `name`.
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub change_note: String,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default = "default_import_creator")]
+    pub created_by: String,
+    /// Research folder or report this result comes from (shown with the run).
+    #[serde(default)]
+    pub report: Option<String>,
+    /// Market data to replay weights on / take the benchmark from. Defaults like a backtest.
+    #[serde(default)]
+    pub universe_id: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    pub window: RunWindow,
+    #[serde(default)]
+    pub benchmark: Option<String>,
+    /// Exactly one of `weights` / `equity`.
+    #[serde(default)]
+    pub weights: Option<ImportWeights>,
+    #[serde(default)]
+    pub equity: Option<ImportEquity>,
+    #[serde(default)]
+    pub execution_overrides: ExecutionOverrides,
+    #[serde(default = "default_cost_grid")]
+    pub cost_sensitivity_bps: Vec<f64>,
+}
+
+fn default_import_creator() -> String {
+    "import".into()
+}
+
+/// A CSV with a `date` column and one column per instrument: the target weight decided at that day's close.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportWeights {
+    pub path: String,
+    /// Multiply every weight by this. `equal` (= 1 / number of instrument columns) turns per-instrument
+    /// 0/1 positions into an equal-weight portfolio.
+    #[serde(default)]
+    pub scale: Option<WeightScale>,
+    /// Instrument columns to leave out.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum WeightScale {
+    Factor(f64),
+    Named(String),
+}
+
+/// A CSV with a `date` column and a column holding equity (any starting level) or daily returns.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportEquity {
+    pub path: String,
+    pub column: String,
+    #[serde(default)]
+    pub values: EquityValues,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EquityValues {
+    #[default]
+    Equity,
+    Returns,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -663,6 +762,7 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("InstrumentInfo".into(), serde_json::to_value(schema_for!(InstrumentInfo)).unwrap());
     map.insert("FactorEvalRequest".into(), serde_json::to_value(schema_for!(FactorEvalRequest)).unwrap());
     map.insert("BacktestRequest".into(), serde_json::to_value(schema_for!(BacktestRequest)).unwrap());
+    map.insert("ImportRunRequest".into(), serde_json::to_value(schema_for!(ImportRunRequest)).unwrap());
     map.insert("FactorSpec".into(), serde_json::to_value(schema_for!(FactorSpec)).unwrap());
     map.insert("FactorEvaluation".into(), serde_json::to_value(schema_for!(FactorEvaluation)).unwrap());
     map.insert("StrategySpec".into(), serde_json::to_value(schema_for!(StrategySpec)).unwrap());

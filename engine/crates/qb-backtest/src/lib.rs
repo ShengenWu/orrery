@@ -3,7 +3,7 @@ use chrono::{Datelike, NaiveDate};
 use qb_data::MarketPanel;
 use qb_schema::{
     BacktestRunSummary, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice,
-    PerformanceMetrics, RebalanceSchedule, RunMetricsBundle, RunWindow, SelectionRule, SnoopingGuard,
+    PerformanceMetrics, RebalanceSchedule, RunMetricsBundle, RunOrigin, RunWindow, SelectionRule, SnoopingGuard,
     StrategySpec, TradeRecord, TradeSide, Verdict, WeightingScheme, YearlyReturnRow,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -44,27 +44,12 @@ pub fn run_backtest(
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
     let total = t_len * n_len;
-    let exec = &ctx.execution;
 
     // The panel may start before the window (warm-up history for rolling factors): trade only inside it.
-    let t_start = panel.dates.iter().position(|d| d.as_str() >= ctx.window.start()).ok_or_else(|| {
-        anyhow!("no data on or after {} (data ends {})", ctx.window.start(), panel.dates.last().cloned().unwrap_or_default())
-    })?;
-    let t_end = panel.dates.iter().rposition(|d| d.as_str() <= ctx.window.end()).unwrap_or(0);
-    if t_end <= t_start {
-        return Err(anyhow!("window {}..{} contains no trading days", ctx.window.start(), ctx.window.end()));
-    }
+    let (t_start, t_end) = window_range(panel, &ctx.window)?;
 
-    // 1. Validate compliance guardrails
-    let mut warnings = Vec::new();
-    let lag = exec.signal_lag_bars;
-    if lag < 1 {
-        warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
-    }
-    let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
-    if total_bps <= 0.0 {
-        warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
-    }
+    // 1. Compliance guardrails are checked in run_from_weights (shared with imports).
+    let warnings = Vec::new();
 
     // 2. Universe: candidates on day t are the panel's members on day t (point-in-time).
 
@@ -253,13 +238,48 @@ pub fn run_backtest(
         }
     }
 
+    let mut out = run_from_weights(panel, &signal_weights, &trigger_reasons, spec, ctx, run_id, oos_access_count, warnings, None)?;
+    out.composite_signal = composite;
+    Ok(out)
+}
+
+/// Shared second half of every engine-simulated run: target weights decided at each close
+/// (T x N, zero outside the window) -> lagged execution, costs, trades, metrics.
+/// Factor backtests and imported weight tables both go through here.
+#[allow(clippy::too_many_arguments)]
+pub fn run_from_weights(
+    panel: &MarketPanel,
+    signal_weights: &[f64],
+    trigger_reasons: &[Vec<String>],
+    spec: &StrategySpec,
+    ctx: &RunContext,
+    run_id: &str,
+    oos_access_count: u64,
+    mut warnings: Vec<String>,
+    origin: Option<RunOrigin>,
+) -> Result<BacktestOutput> {
+    let t_len = panel.n_dates();
+    let n_len = panel.n_symbols();
+    let total = t_len * n_len;
+    let exec = &ctx.execution;
+    let lag = exec.signal_lag_bars;
+    let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
+    let (t_start, t_end) = window_range(panel, &ctx.window)?;
+    if lag < 1 {
+        warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
+    }
+    if total_bps <= 0.0 {
+        warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
+    }
     // 7. Shift weights by execution lag so signal at t executes at t + lag
     let mut exec_weights = vec![0.0_f64; total];
     let mut exec_reasons: Vec<Vec<String>> = vec![vec![String::new(); n_len]; t_len];
     for t in lag..t_len {
         let src_t = t - lag;
         for s in 0..n_len {
-            exec_weights[t * n_len + s] = signal_weights[src_t * n_len + s];
+            if src_t >= t_start && src_t <= t_end {
+                exec_weights[t * n_len + s] = signal_weights[src_t * n_len + s];
+            }
             exec_reasons[t][s] = trigger_reasons[src_t][s].clone();
         }
     }
@@ -367,13 +387,14 @@ pub fn run_backtest(
         cost_sensitivity,
         yearly_returns,
         spec: spec.clone(),
+        origin,
     };
 
     Ok(BacktestOutput {
         summary,
         equity_curve: sim.equity_curve,
         trades: sim.trades,
-        composite_signal: composite,
+        composite_signal: Vec::new(),
         realized_weights: exec_weights,
     })
 }
@@ -407,6 +428,95 @@ fn assign_weights(
         let w = (r / sum).min(max_w);
         target[s] = sign * w;
     }
+}
+
+/// First and last panel index inside the run window.
+pub fn window_range(panel: &MarketPanel, window: &RunWindow) -> Result<(usize, usize)> {
+    let t_start = panel.dates.iter().position(|d| d.as_str() >= window.start()).ok_or_else(|| {
+        anyhow!("no data on or after {} (data ends {})", window.start(), panel.dates.last().cloned().unwrap_or_default())
+    })?;
+    let t_end = panel.dates.iter().rposition(|d| d.as_str() <= window.end()).unwrap_or(0);
+    if t_end <= t_start {
+        return Err(anyhow!("window {}..{} contains no trading days", window.start(), window.end()));
+    }
+    Ok((t_start, t_end))
+}
+
+/// Metrics for a result that exists only as an equity series (no positions, so no trades or cost grid).
+/// `bench_returns` are the benchmark's daily returns aligned to `dates` (0 where missing).
+pub fn run_from_equity(
+    dates: &[String],
+    equity: &[f64],
+    bench_returns: &[f64],
+    spec: &StrategySpec,
+    ctx: &RunContext,
+    universe_id: &str,
+    source_id: &str,
+    run_id: &str,
+    warnings: Vec<String>,
+    origin: RunOrigin,
+) -> Result<BacktestOutput> {
+    if dates.len() != equity.len() || dates.len() != bench_returns.len() || dates.len() < 2 {
+        return Err(anyhow!("equity series needs at least 2 aligned points"));
+    }
+    let base = equity[0];
+    let (mut peak, mut b_eq, mut b_peak) = (1.0_f64, 1.0_f64, 1.0_f64);
+    let mut curve = Vec::with_capacity(dates.len());
+    for i in 0..dates.len() {
+        let e = equity[i] / base;
+        peak = peak.max(e);
+        if i > 0 {
+            b_eq *= 1.0 + bench_returns[i];
+        }
+        b_peak = b_peak.max(b_eq);
+        curve.push(EquityPoint {
+            date: dates[i].clone(),
+            equity: e,
+            drawdown: e / peak - 1.0,
+            benchmark_equity: b_eq,
+            benchmark_drawdown: b_eq / b_peak - 1.0,
+            daily_return: if i > 0 { equity[i] / equity[i - 1] - 1.0 } else { 0.0 },
+            gross_exposure: 0.0,
+        });
+    }
+    let w = &ctx.window;
+    let oos = |bench: bool| compute_metrics(&curve, Some(&w.out_of_sample[0]), Some(&w.out_of_sample[1]), &[], bench);
+    let metrics = RunMetricsBundle {
+        full: compute_metrics(&curve, None, None, &[], false),
+        in_sample: compute_metrics(&curve, Some(&w.in_sample[0]), Some(&w.in_sample[1]), &[], false),
+        out_of_sample: oos(false),
+        benchmark_full: compute_metrics(&curve, None, None, &[], true),
+        benchmark_oos: oos(true),
+    };
+    let yearly_returns = compute_yearly_returns(&curve);
+    let summary = BacktestRunSummary {
+        run_id: run_id.to_string(),
+        strategy_id: spec.id.clone(),
+        strategy_name: spec.name.clone(),
+        universe_id: universe_id.to_string(),
+        source_id: source_id.to_string(),
+        window: w.clone(),
+        benchmark: ctx.benchmark.clone(),
+        execution: ctx.execution.clone(),
+        parent_run_id: spec.parent_run_id.clone(),
+        change_note: spec.change_note.clone(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        created_by: spec.created_by.clone(),
+        verdict: Verdict::Unreviewed,
+        verdict_reason: String::new(),
+        snooping_guard: SnoopingGuard {
+            oos_window: w.out_of_sample.clone(),
+            oos_access_count: 0,
+            is_truly_unseen: false,
+            compliance_warnings: warnings,
+        },
+        metrics,
+        cost_sensitivity: Vec::new(),
+        yearly_returns,
+        spec: spec.clone(),
+        origin: Some(origin),
+    };
+    Ok(BacktestOutput { summary, equity_curve: curve, trades: Vec::new(), composite_signal: Vec::new(), realized_weights: Vec::new() })
 }
 
 struct SimResult {

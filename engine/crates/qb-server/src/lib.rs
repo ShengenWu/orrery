@@ -1,3 +1,5 @@
+mod import;
+
 use anyhow::{Result, anyhow, bail};
 use axum::{
     Json, Router,
@@ -13,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig};
 use qb_schema::{
     AnnotationSeverity, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
-    EngineEvent, ExecutionConfig, FactorEvalRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
+    EngineEvent, ExecutionConfig, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo,
 };
 use qb_store::Store;
@@ -324,6 +326,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/factors", get(list_factors).post(register_factor))
         .route("/api/v1/factors/{id}/evaluate", post(evaluate_factor_handler))
         .route("/api/v1/runs", get(list_runs).post(run_backtest_handler))
+        .route("/api/v1/runs/import", post(import_run_handler))
         .route("/api/v1/runs/{run_id}", get(get_run_handler))
         .route("/api/v1/runs/{run_id}/equity", get(get_equity_handler))
         .route("/api/v1/runs/{run_id}/trades", get(get_trades_handler))
@@ -520,6 +523,11 @@ async fn evaluate_factor_handler(
 async fn list_runs(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
     let runs = st.store.list_runs().map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(runs))
+}
+
+async fn import_run_handler(State(st): State<Arc<EngineState>>, Json(req): Json<ImportRunRequest>) -> Result<impl IntoResponse, ApiError> {
+    let summary = blocking(&st, move |st| st.import_run(req)).await?;
+    Ok(Json(summary))
 }
 
 async fn run_backtest_handler(State(st): State<Arc<EngineState>>, Json(req): Json<BacktestRequest>) -> Result<impl IntoResponse, ApiError> {

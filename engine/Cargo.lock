@@ -1422,6 +1422,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "csv",
  "futures-util",
  "qb-backtest",
  "qb-data",

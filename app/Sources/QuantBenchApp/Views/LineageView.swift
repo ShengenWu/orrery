@@ -59,11 +59,11 @@ private struct LineageRow: View {
 
             HStack(spacing: 14) {
                 Label(parentName.map { "基于 \($0)" } ?? "初始版本", systemImage: "arrow.turn.down.right")
-                Label(run.createdBy, systemImage: "person")
+                Label(run.originLabel, systemImage: run.origin == nil ? "person" : "square.and.arrow.down")
                 if let u = run.universeId, !u.isEmpty {
                     Label("\(u) · \(run.sourceId ?? "")", systemImage: "cylinder.split.1x2")
                 }
-                Label("样本外已查看 \(run.snoopingGuard.oosAccessCount) 次", systemImage: "eye")
+                Label(run.origin == nil ? "样本外已查看 \(run.snoopingGuard.oosAccessCount) 次" : "样本外查看次数未知", systemImage: "eye")
                     .foregroundStyle(run.snoopingGuard.isTrulyUnseen ? Color.secondary : QB.caution)
                 Text(formattedDate(run.createdAt))
             }

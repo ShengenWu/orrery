@@ -42,6 +42,9 @@ enum Commands {
         #[arg(long)]
         spec: PathBuf,
     },
+    /// Import a result computed elsewhere: daily target weights (replayed by the engine)
+    /// or an equity / return series (metrics only).
+    ImportRun(ImportRunArgs),
     /// Manage registered data sources (global registry).
     #[command(subcommand)]
     Source(SourceCmd),
@@ -193,6 +196,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::ImportRun(args) => import_run(args),
         Commands::Source(cmd) => source_cmd(cmd),
         Commands::Universe(cmd) => universe_cmd(cmd),
     }
@@ -443,5 +447,128 @@ fn scaffold(dir: &Path, name: Option<String>) -> Result<()> {
     fs::write(dir.join(".gitignore"), "/target\n")?;
     println!("created adapter project '{}' in {}", pkg, dir.display());
     println!("next: edit src/main.rs, then `cargo run --release -- test --path <raw data>` (see ADAPTER_GUIDE.md)");
+    Ok(())
+}
+
+#[derive(clap::Args, Debug)]
+struct ImportRunArgs {
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    /// Full ImportRunRequest as JSON (the flags below are ignored when given).
+    #[arg(long)]
+    spec: Option<PathBuf>,
+    /// Run name shown in the app.
+    #[arg(long)]
+    name: Option<String>,
+    /// CSV: `date` + one column per instrument, the target weight decided at that day's close.
+    #[arg(long, conflicts_with = "equity")]
+    weights: Option<PathBuf>,
+    /// Multiply weights by this; `equal` = 1 / number of instrument columns (per-instrument 0/1 positions).
+    #[arg(long)]
+    scale: Option<String>,
+    /// Weight columns to leave out, comma separated.
+    #[arg(long, value_delimiter = ',')]
+    exclude: Vec<String>,
+    /// CSV: `date` + an equity column (or daily returns with --returns).
+    #[arg(long)]
+    equity: Option<PathBuf>,
+    #[arg(long)]
+    column: Option<String>,
+    #[arg(long)]
+    returns: bool,
+    /// In-sample window START,END
+    #[arg(long = "is", value_delimiter = ',')]
+    in_sample: Vec<String>,
+    /// Out-of-sample window START,END
+    #[arg(long = "oos", value_delimiter = ',')]
+    out_of_sample: Vec<String>,
+    #[arg(long)]
+    universe: Option<String>,
+    #[arg(long)]
+    source: Option<String>,
+    #[arg(long)]
+    benchmark: Option<String>,
+    #[arg(long, default_value = "")]
+    note: String,
+    /// Research folder or report the result belongs to.
+    #[arg(long)]
+    report: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+fn import_run(a: ImportRunArgs) -> Result<()> {
+    let ws_abs = fs::canonicalize(&a.workspace)?;
+    let state = EngineState::load(&ws_abs)?;
+    let req: qb_schema::ImportRunRequest = if let Some(spec) = &a.spec {
+        let raw = fs::read_to_string(spec)?;
+        serde_json::from_str(&raw).with_context(|| format!("{} is not an ImportRunRequest", spec.display()))?
+    } else {
+        let name = a.name.clone().ok_or_else(|| anyhow::anyhow!("--name is required (or use --spec)"))?;
+        if a.in_sample.len() != 2 || a.out_of_sample.len() != 2 {
+            anyhow::bail!("--is START,END and --oos START,END are required");
+        }
+        let abs = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
+        let weights = a.weights.as_ref().map(|p| qb_schema::ImportWeights {
+            path: abs(p),
+            scale: a.scale.as_ref().map(|s| match s.parse::<f64>() {
+                Ok(f) => qb_schema::WeightScale::Factor(f),
+                Err(_) => qb_schema::WeightScale::Named(s.clone()),
+            }),
+            exclude: a.exclude.clone(),
+        });
+        let equity = match &a.equity {
+            Some(p) => Some(qb_schema::ImportEquity {
+                path: abs(p),
+                column: a.column.clone().ok_or_else(|| anyhow::anyhow!("--equity needs --column"))?,
+                values: if a.returns { qb_schema::EquityValues::Returns } else { qb_schema::EquityValues::Equity },
+            }),
+            None => None,
+        };
+        qb_schema::ImportRunRequest {
+            name,
+            strategy_id: None,
+            change_note: a.note.clone(),
+            parent_run_id: None,
+            created_by: "import:cli".into(),
+            report: a.report.as_ref().map(abs),
+            universe_id: a.universe.clone(),
+            source_id: a.source.clone(),
+            window: qb_schema::RunWindow {
+                in_sample: [a.in_sample[0].clone(), a.in_sample[1].clone()],
+                out_of_sample: [a.out_of_sample[0].clone(), a.out_of_sample[1].clone()],
+            },
+            benchmark: a.benchmark.clone(),
+            weights,
+            equity,
+            execution_overrides: Default::default(),
+            cost_sensitivity_bps: vec![0.0, 5.0, 10.0, 20.0],
+        }
+    };
+    let s = state.import_run(req)?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&s)?);
+        return Ok(());
+    }
+    println!(
+        "Imported {} as {} ({}, {}/{}) | Full CAGR {:.2}% Sharpe {:.2} MaxDD {:.2}% | OOS CAGR {:.2}% (bench {:.2}%) | {} trades",
+        s.strategy_name,
+        s.run_id,
+        match s.origin.as_ref().map(|o| o.kind) {
+            Some(qb_schema::RunOriginKind::Weights) => "weights replayed",
+            _ => "equity only",
+        },
+        if s.universe_id.is_empty() { "-" } else { &s.universe_id },
+        s.source_id,
+        s.metrics.full.cagr * 100.0,
+        s.metrics.full.sharpe,
+        s.metrics.full.max_dd * 100.0,
+        s.metrics.out_of_sample.cagr * 100.0,
+        s.metrics.benchmark_oos.cagr * 100.0,
+        s.metrics.full.trade_count,
+    );
+    for w in &s.snooping_guard.compliance_warnings {
+        println!("  note: {}", w);
+    }
     Ok(())
 }

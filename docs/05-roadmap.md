@@ -34,7 +34,9 @@
 - [x] macOS：新增「数据」页（数据源、校验、标的池、注册表单）；工具栏改为 ⌘K 标的搜索；因子评估与新建回测加标的池 / 数据源 / 时间窗选择；K 线可切换数据源。
 - [ ] 迁移 `alpha-usmart`（全部原地读取）：
   - [x] alpaca ETF 日线（`alpaca_csv` 适配器）、massive 全市场日线（`massive_daily` 适配器：读取时做拆股复权、挂分红，提供 `sp500` 时点成分）；标的池 `us_etf_38`、`sp500_pit`。
-  - [ ] massive 1/5 分钟线（引擎面板目前只支持日线）、SP500 时点基本面字段（`fields` 接口）、`qb import-run`。
+  - [x] `qb import-run`（REST `POST /api/v1/runs/import`、MCP `import_run` 工具 + `import_research` 提示词）：逐日目标仓位表由引擎在已注册数据源上回放（与因子回测共用同一段模拟），只有净值或日收益的导入后重算指标；导入的运行标明来源，样本外查看次数记为未知。用 `daily_momentum_v2_on_etf` 核对：逐日收益与研究的相关系数 0.9994。只有汇总表的研究目录不导入。
+  - [ ] massive 1/5 分钟线（引擎面板目前只支持日线）、SP500 时点基本面字段（`fields` 接口）。
+  - [ ] 现金计息：alpha-usmart 的研究对空仓现金按 DTB3 计息，引擎目前不计，导入回放的年化因此偏低（DMV2 约 0.3 个百分点/年）。
 
 ## M3：Agent 双向控制与交互式因子实验室
 - [ ] 打通 `ui_focus` 与 `ui_get_context`：Agent 可直接控制 macOS 窗口切标的、缩放到亏损区间、打 K 线批注；人类在 K 线框选区间或点选交易后，Agent 可直接读取上下文并衍生新回测。

@@ -252,6 +252,49 @@
       ],
       "type": "object"
     },
+    "RunOrigin": {
+      "description": "Where an imported run came from and how much of it the engine recomputed.",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/RunOriginKind"
+        },
+        "path": {
+          "description": "File the run was imported from (absolute path).",
+          "type": "string"
+        },
+        "report": {
+          "default": null,
+          "description": "Research folder or report the file belongs to, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "path"
+      ],
+      "type": "object"
+    },
+    "RunOriginKind": {
+      "oneOf": [
+        {
+          "description": "Daily target weights replayed by the engine on a registered source: curve, trades and costs are the engine's.",
+          "enum": [
+            "weights"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Only an equity (or return) series: the engine recomputes metrics; there are no trades.",
+          "enum": [
+            "equity"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "RunWindow": {
       "description": "In-sample and out-of-sample date ranges, inclusive.",
       "properties": {
@@ -531,6 +574,17 @@
     },
     "metrics": {
       "$ref": "#/definitions/RunMetricsBundle"
+    },
+    "origin": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Set for runs brought in from outside the engine (`qb import-run`); absent for engine backtests."
     },
     "parent_run_id": {
       "type": [

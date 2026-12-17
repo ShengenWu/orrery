@@ -113,6 +113,14 @@ fn prompt_definitions() -> Value {
                 { "name": "path", "description": "原始数据所在目录", "required": true },
                 { "name": "adapter_dir", "description": "适配器工程放在哪里", "required": false }
             ]
+        },
+        {
+            "name": "import_research",
+            "description": "把一个研究目录里已有的回测结果导入 quant-bench（目标权重交给引擎回放，只有净值的导入净值），不编造没有的数据。",
+            "arguments": [
+                { "name": "path", "description": "研究目录", "required": true },
+                { "name": "notes", "description": "补充说明（样本内外划分、标的池、口径等）", "required": false }
+            ]
         }
     ])
 }
@@ -139,6 +147,19 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
             dir = if arg("adapter_dir").is_empty() { String::new() } else { format!("，工程放在 `{}`", arg("adapter_dir")) },
             guide = GUIDE_WRITE_ADAPTER,
             fmt = GUIDE_DATA_FORMAT
+        ),
+        "import_research" => format!(
+            "请把研究目录 `{path}` 里的回测结果导入 quant-bench。{notes}\n\n\
+             1. 先读目录里的 report.md / protocol.md / run_manifest.json，弄清：标的范围、样本内与样本外（留出段）的日期、成本口径、组合方式（例如每只标的各自 0/1 仓位再等权）。\n\
+             2. 找时间序列文件，按优先级选导入方式：\n\
+                - 有逐日目标仓位表（date + 每个标的一列）→ `import_run` 的 weights 方式，引擎在已注册数据源上回放，得到净值、交易、成本敏感性和 K 线买卖点。每只 0/1 仓位再等权时用 scale = \"equal\"；不在数据源里的列用 exclude 排除并告诉用户。\n\
+                - 只有净值或日收益序列 → equity 方式（日收益设 values = \"returns\"），只重算指标，没有交易。\n\
+                - 只有汇总表和图片 → 不导入，告诉用户这个目录没有可导入的时间序列。不要从汇总数字反推或编造净值。\n\
+             3. window 用研究自己的划分（训练 + 验证算样本内，留出段算样本外）。研究没有划分时问用户，不要自己定。\n\
+             4. name 写清楚策略、变体和种子；report 填研究目录；change_note 写来源和口径。\n\
+             5. 导入后对比引擎指标和研究报告里的数字，列出差异并解释原因（成本口径、现金利息、股息税、标的范围等）。引擎目前不计现金利息。",
+            path = arg("path"),
+            notes = arg("notes"),
         ),
         other => bail!("unknown prompt '{}'", other),
     };
@@ -281,6 +302,26 @@ fn tool_definitions() -> Value {
                     "window": { "type": "array", "items": { "type": "string" }, "description": "[start, end] YYYY-MM-DD" },
                     "forward_days": { "type": "integer", "default": 5 },
                     "quantiles": { "type": "integer", "default": 5 }
+                }
+            }
+        },
+        {
+            "name": "import_run",
+            "description": "Import a result computed outside the engine. weights: CSV with `date` + one column per instrument (target weight decided at that close) -> replayed by the engine on a registered source (curve, trades, costs, K-line markers). equity: CSV with `date` + an equity or daily-return column -> metrics recomputed, no trades. Imported runs are marked as imported and their OOS count starts unknown. Read prompt import_research for the workflow.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name", "window"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "change_note": { "type": "string" },
+                    "report": { "type": "string", "description": "Research folder or report this result comes from" },
+                    "universe_id": { "type": "string", "description": "Label (and market) of the run" },
+                    "source_id": { "type": "string", "description": "Source to replay weights on / take the benchmark from; default the market's primary source" },
+                    "window": { "type": "object", "description": "{in_sample: [s,e], out_of_sample: [s,e]} from the research's own split" },
+                    "benchmark": { "type": "string" },
+                    "weights": { "type": "object", "description": "{path, scale?: number | \"equal\", exclude?: [codes]}" },
+                    "equity": { "type": "object", "description": "{path, column, values?: \"equity\" | \"returns\"}" },
+                    "execution_overrides": { "type": "object" }
                 }
             }
         },
@@ -493,6 +534,13 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
                 .await?
         }
         "run_backtest" => client.post(url("/api/v1/runs")).json(&args).send().await?,
+        "import_run" => {
+            let mut body = args.clone();
+            if body.get("created_by").is_none() {
+                body["created_by"] = json!("import:agent");
+            }
+            client.post(url("/api/v1/runs/import")).json(&body).send().await?
+        }
         "list_runs" => client.get(url("/api/v1/runs")).send().await?,
         "query_trades" => {
             let mut req = client.get(url(&format!("/api/v1/runs/{}/trades", s("run_id"))));

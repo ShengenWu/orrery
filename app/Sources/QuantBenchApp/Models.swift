@@ -355,6 +355,17 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
     let metrics: RunMetricsBundle
     let costSensitivity: [CostSensitivityPoint]
     let yearlyReturns: [YearlyReturnRow]
+    /// Set for runs imported from outside the engine.
+    let origin: RunOrigin?
+
+    /// Second line under a run's name: where it came from.
+    var originLabel: String {
+        switch origin?.kind {
+        case "weights": return "导入 · 引擎回放权重"
+        case "equity": return "导入 · 仅净值"
+        default: return createdBy
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case runId = "run_id"
@@ -373,6 +384,19 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
         case metrics
         case costSensitivity = "cost_sensitivity"
         case yearlyReturns = "yearly_returns"
+        case origin
+    }
+}
+
+struct RunOrigin: Codable, Hashable {
+    let kind: String
+    let path: String
+    let report: String?
+
+    var explanation: String {
+        kind == "weights"
+            ? "外部研究的逐日目标仓位，由引擎在已注册数据源上按当前执行规则回放：净值、交易、成本敏感性都是引擎算的。"
+            : "外部研究只有净值序列，引擎只重算了指标；没有持仓，所以没有交易记录和成本敏感性。"
     }
 }
 

@@ -26,7 +26,7 @@ struct StrategiesView: View {
                     TableColumn("策略") { run in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(run.strategyName)
-                            Text(run.createdBy).font(.caption).foregroundStyle(.secondary)
+                            Text(run.originLabel).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     .width(min: 200, ideal: 260)
@@ -52,7 +52,7 @@ struct StrategiesView: View {
                     }
                     .width(min: 70, ideal: 80)
                     TableColumn("交易次数") { run in
-                        Text("\(run.metrics.full.tradeCount)").monospacedDigit()
+                        Text(run.origin?.kind == "equity" ? "—" : "\(run.metrics.full.tradeCount)").monospacedDigit()
                     }
                     .width(min: 60, ideal: 70)
                 }
