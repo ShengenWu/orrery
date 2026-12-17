@@ -12,7 +12,7 @@ use axum::{
     routing::{get, patch, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig};
+use qb_data::{DataManager, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig, sources::FactorPanel};
 use qb_schema::{
     AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
@@ -156,8 +156,8 @@ impl EngineState {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
-        let panel = self.data.panel_with(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[], &factor.requires)?;
-        let mat = qb_factor::compute_factor(&panel, &factor, &self.workspace_root)?;
+        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[], &factor.requires)?;
+        let mat = self.compute_factor(&panel, &factor)?;
         let window = match &req.window {
             Some(w) => w.clone(),
             None => [panel.dates.first().cloned().unwrap_or_default(), panel.dates.last().cloned().unwrap_or_default()],
@@ -173,26 +173,31 @@ impl EngineState {
         };
         let factors: Vec<FactorSpec> = req.factor_ids.iter().map(|id| self.factor(id)).collect::<Result<_>>()?;
         let fields: Vec<String> = factors.iter().flat_map(|f| f.requires.iter().cloned()).collect();
-        let panel = self.data.panel_with(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[], &fields)?;
+        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[], &fields)?;
         let mut mats = Vec::new();
         for f in &factors {
-            mats.push((f.id.clone(), qb_factor::compute_factor(&panel, f, &self.workspace_root)?));
+            mats.push((f.id.clone(), self.compute_factor(&panel, f)?));
         }
         let window = match &req.window {
             Some(w) => w.clone(),
             None => [panel.dates.first().cloned().unwrap_or_default(), panel.dates.last().cloned().unwrap_or_default()],
         };
+        let mats: Vec<_> = mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         qb_factor::factor_correlation(&panel, &mats, req.forward_days, [&window[0], &window[1]], &b.universe_id)
     }
 
-    fn factor_matrices(&self, panel: &MarketPanel, ids: impl Iterator<Item = String>) -> Result<HashMap<String, Vec<f64>>> {
+    fn compute_factor(&self, panel: &FactorPanel, factor: &FactorSpec) -> Result<Arc<Vec<f64>>> {
+        qb_factor::compute_factor_cached(self.data.factor_cache(), panel, factor, &self.workspace_root)
+    }
+
+    fn factor_matrices(&self, panel: &FactorPanel, ids: impl Iterator<Item = String>) -> Result<HashMap<String, Arc<Vec<f64>>>> {
         let mut out = HashMap::new();
         for id in ids {
             if out.contains_key(&id) {
                 continue;
             }
             let f = self.factor(&id)?;
-            out.insert(id, qb_factor::compute_factor(panel, &f, &self.workspace_root)?);
+            out.insert(id, self.compute_factor(panel, &f)?);
         }
         Ok(out)
     }
@@ -216,7 +221,7 @@ impl EngineState {
         for sig in &req.strategy.signals {
             fields.extend(self.factor(&sig.factor_id)?.requires);
         }
-        let panel = self.data.panel_with(
+        let panel = self.data.factor_panel(
             &b.source_id,
             &UniverseSel::Registered(b.universe_id.clone()),
             Some(&start),
@@ -236,6 +241,7 @@ impl EngineState {
         } else {
             0
         };
+        let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         qb_backtest::run_backtest(&panel, &factor_mats, &req.strategy, &ctx, run_id, oos_count)
     }
 
@@ -289,7 +295,7 @@ impl EngineState {
         let (panel, candles) = if intraday {
             (None, self.data.intraday_candles(&source_id, &sym)?)
         } else {
-            let p = self.data.panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[])?;
+            let p = self.data.factor_panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &[])?;
             let c = p.symbol_candles(&sym)?;
             (Some(p), c)
         };
@@ -318,11 +324,11 @@ impl EngineState {
         let mut sub_series = Vec::new();
         if let (Some(fid), Some(panel)) = (factor_id, panel.as_ref()) {
             let f = self.factor(fid)?;
-            let fpanel: Arc<MarketPanel> = if f.scope == Some(FactorScope::TimeSeries) {
+            let fpanel = if f.scope == Some(FactorScope::TimeSeries) {
                 if f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
                     panel.clone()
                 } else {
-                    self.data.panel_with(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &f.requires)?
+                    self.data.factor_panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &f.requires)?
                 }
             } else {
                 let uid = universe_id
@@ -330,9 +336,9 @@ impl EngineState {
                     .or_else(|| run.as_ref().map(|r| r.universe_id.clone()).filter(|u| !u.is_empty()))
                     .or_else(|| self.config.workspace.default_universe.clone())
                     .ok_or_else(|| anyhow!("factor '{}' is cross-sectional: pass a universe", fid))?;
-                self.data.panel_with(&source_id, &UniverseSel::Registered(uid), None, None, std::slice::from_ref(&sym), &f.requires)?
+                self.data.factor_panel(&source_id, &UniverseSel::Registered(uid), None, None, std::slice::from_ref(&sym), &f.requires)?
             };
-            let mat = qb_factor::compute_factor(&fpanel, &f, &self.workspace_root)?;
+            let mat = self.compute_factor(&fpanel, &f)?;
             if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {
                 let n = fpanel.n_symbols();
                 let points = fpanel

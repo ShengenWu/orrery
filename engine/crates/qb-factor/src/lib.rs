@@ -1,7 +1,12 @@
 use anyhow::{Result, anyhow, bail};
-use qb_data::{MarketPanel, panel::scan_artifact_coverage};
+use qb_data::{
+    MarketPanel,
+    panel::scan_artifact_coverage,
+    sources::{FactorCache, FactorPanel},
+};
 use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve, trading_days_per_year};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn artifact_path(path: &str, workspace_root: &Path) -> PathBuf {
     if Path::new(path).is_absolute() { PathBuf::from(path) } else { workspace_root.join(path) }
@@ -77,6 +82,22 @@ pub fn compute_factor(
             Ok(mat)
         }
     }
+}
+
+/// Share a computed factor matrix across requests for the same immutable panel build.
+pub fn compute_factor_cached(
+    cache: &FactorCache,
+    panel: &FactorPanel,
+    spec: &FactorSpec,
+    workspace_root: &Path,
+) -> Result<Arc<Vec<f64>>> {
+    let artifact = match &spec.source {
+        FactorSource::Dsl { .. } => None,
+        FactorSource::Artifact { path, .. } => Some(artifact_path(path, workspace_root)),
+    };
+    cache.get_or_compute(panel, &spec.source, artifact.as_deref(), || {
+        compute_factor(panel, spec, workspace_root)
+    })
 }
 
 /// Evaluate a single factor using strictly out-of-sample next-open forward returns (t+1 open -> t+1+h open).
@@ -258,7 +279,7 @@ pub fn evaluate_factor(
 /// Samples every `forward_days` dates; each factor is ranked once per date among members.
 pub fn factor_correlation(
     panel: &MarketPanel,
-    mats: &[(String, Vec<f64>)],
+    mats: &[(String, impl AsRef<[f64]>)],
     forward_days: usize,
     window: [&str; 2],
     universe_id: &str,
@@ -303,6 +324,7 @@ pub fn factor_correlation(
         let ranks: Vec<Vec<f64>> = mats
             .iter()
             .map(|(_, m)| {
+                let m = m.as_ref();
                 let idx: Vec<usize> = (0..n).filter(|&s| panel.is_member(t, s) && m[t * n + s].is_finite()).collect();
                 let vals: Vec<f64> = idx.iter().map(|&s| m[t * n + s]).collect();
                 let r = rank_vec(&vals);
@@ -481,6 +503,64 @@ mod tests {
 
     fn whole(p: &MarketPanel) -> [String; 2] {
         [p.dates[0].clone(), p.dates.last().unwrap().clone()]
+    }
+
+    #[test]
+    fn cached_factor_tracks_dsl_source_and_artifact_versions() {
+        use std::fs;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let cache = FactorCache::new(1024 * 1024);
+        let p = cache.snapshot(Arc::new(panel(|_, _| true)));
+        let dir = std::env::temp_dir().join(format!("qb-cached-artifact-{}", std::process::id()));
+        let other = dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let file = dir.join("value.csv");
+        let write_row = |path: &Path, value, seconds| {
+            fs::write(path, format!("date,symbol,value\n{},{},{}\n", p.dates[0], p.symbols[0], value)).unwrap();
+            fs::OpenOptions::new().write(true).open(path).unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+        };
+        write_row(&file, 10, 10_000);
+        write_row(&other.join("value.csv"), 30, 10_000);
+        let mut spec = test_factor(FactorSource::Artifact {
+            path: "value.csv".into(),
+            date_col: "date".into(),
+            symbol_col: "symbol".into(),
+            value_col: "value".into(),
+        });
+        let first = compute_factor_cached(&cache, &p, &spec, &dir).unwrap();
+        assert_eq!(first[0], 10.0);
+        let hit = compute_factor_cached(&cache, &p, &spec, &dir).unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(compute_factor_cached(&cache, &p, &spec, &other).unwrap()[0], 30.0);
+        write_row(&file, 20, 20_000); // Same path and length, new mtime.
+        assert_eq!(compute_factor_cached(&cache, &p, &spec, &dir).unwrap()[0], 20.0);
+        write_row(&file, 100, 20_000); // Same path and mtime, new length.
+        assert_eq!(compute_factor_cached(&cache, &p, &spec, &dir).unwrap()[0], 100.0);
+
+        spec.source = FactorSource::Dsl { expression: "close".into() };
+        let first = compute_factor_cached(&cache, &p, &spec, &dir).unwrap();
+        spec.source = FactorSource::Dsl { expression: "2 * close".into() };
+        let changed = compute_factor_cached(&cache, &p, &spec, &dir).unwrap();
+        assert_eq!(changed[0], 2.0 * first[0]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_factor(source: FactorSource) -> FactorSpec {
+        FactorSpec {
+            id: "test".into(),
+            name: "test".into(),
+            version: "1.0.0".into(),
+            category: "test".into(),
+            source,
+            tags: vec![],
+            description: String::new(),
+            created_by: "test".into(),
+            requires: vec![],
+            scope: None,
+            coverage: None,
+        }
     }
 
     #[test]

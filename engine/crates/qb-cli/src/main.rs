@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -254,7 +255,7 @@ fn bench(
     if symbols < 3 || dates < 84 || runs == 0 {
         bail!("bench requires at least 3 symbols, 84 dates and 1 run");
     }
-    let panel = bench_panel(symbols, dates, seed)?;
+    let panel = Arc::new(bench_panel(symbols, dates, seed)?);
     let split = dates * 7 / 10;
     let context = RunContext {
         window: RunWindow {
@@ -288,6 +289,7 @@ fn bench(
         panel.member.iter().filter(|&&m| m).count(),
     );
 
+    let mut cases = Vec::new();
     for (id, expression) in BENCH_FORMULAS {
         let factor = FactorSpec {
             id: id.into(),
@@ -348,15 +350,51 @@ fn bench(
             );
             timings.push((factor_ms, backtest_ms, total_ms));
         }
-        println!(
-            "median formula={id} factor_ms={:.3} backtest_ms={:.3} total_ms={:.3}",
-            median_ms(timings.iter().map(|x| x.0).collect()),
-            median_ms(timings.iter().map(|x| x.1).collect()),
-            median_ms(timings.iter().map(|x| x.2).collect()),
-        );
+        bench_medians("median", id, &timings);
+        cases.push((factor, strategy, expected.unwrap()));
     }
-    println!("factor_cache_hits=not_applicable (baseline has no factor cache)");
+
+    let cache = qb_data::sources::FactorCache::from_env();
+    let panel = cache.snapshot(panel);
+    for (factor, strategy, expected) in cases {
+        let id = factor.id.as_str();
+        let lookup = || qb_factor::compute_factor_cached(&cache, &panel, &factor, Path::new("."));
+        let primed = lookup()?;
+        if !Arc::ptr_eq(&primed, &lookup()?) {
+            println!("factor_cache_hits=unavailable formula={id} (entry did not fit in the configured cache)");
+            continue;
+        }
+        let mut timings = Vec::with_capacity(runs);
+        for run in 1..=runs {
+            let start = Instant::now();
+            let matrix = lookup()?;
+            let factor_time = start.elapsed();
+            let matrices = [(id.to_owned(), matrix.as_slice())].into();
+            let output = run_backtest(&panel, &matrices, &strategy, &context, id, 0)?;
+            let total = start.elapsed();
+            let (factor_ms, backtest_ms, total_ms) = (
+                factor_time.as_secs_f64() * 1000.0,
+                (total - factor_time).as_secs_f64() * 1000.0,
+                total.as_secs_f64() * 1000.0,
+            );
+            if !Arc::ptr_eq(&primed, &matrix) || bench_output_check(&output, dates)? != expected {
+                bail!("{id} cache-hit run {run} did not reuse the original matrix and reproduce the cold output");
+            }
+            println!("cache_hit formula={id} run={run} factor_ms={factor_ms:.3} backtest_ms={backtest_ms:.3} total_ms={total_ms:.3} {expected}");
+            timings.push((factor_ms, backtest_ms, total_ms));
+        }
+        bench_medians("cache_median", id, &timings);
+    }
     Ok(())
+}
+
+fn bench_medians(label: &str, id: &str, timings: &[(f64, f64, f64)]) {
+    println!(
+        "{label} formula={id} factor_ms={:.3} backtest_ms={:.3} total_ms={:.3}",
+        median_ms(timings.iter().map(|x| x.0).collect()),
+        median_ms(timings.iter().map(|x| x.1).collect()),
+        median_ms(timings.iter().map(|x| x.2).collect()),
+    );
 }
 
 fn bench_output_check(output: &BacktestOutput, dates: usize) -> Result<String> {

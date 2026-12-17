@@ -31,7 +31,7 @@ pub struct RunContext {
 
 pub fn run_backtest(
     panel: &MarketPanel,
-    factor_matrices: &HashMap<String, Vec<f64>>,
+    factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
     spec: &StrategySpec,
     ctx: &RunContext,
     run_id: &str,
@@ -59,7 +59,7 @@ pub fn run_backtest(
             let mat = factor_matrices
                 .get(&sw.factor_id)
                 .ok_or_else(|| anyhow!("missing computed factor '{}'", sw.factor_id))?;
-            let v = mat[i];
+            let v = mat.as_ref()[i];
             if v.is_finite() {
                 acc += v * sw.weight;
                 used += sw.weight.abs();
@@ -246,7 +246,7 @@ pub fn run_backtest(
         };
         for sw in &spec.signals {
             if let Some(mat) = factor_matrices.get(&sw.factor_id) {
-                let fv = mat[src_t * n_len + s];
+                let fv = mat.as_ref()[src_t * n_len + s];
                 if fv.is_finite() {
                     parts.push(format!("{}={:.2}", sw.factor_id, fv));
                 }
