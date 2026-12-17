@@ -1,9 +1,22 @@
+import AppKit
 import Charts
 import SwiftUI
 
 /// 因子: what the factor is (定义, independent of data) above how it did on one dataset (表现).
 struct FactorsView: View {
     @EnvironmentObject var appState: AppState
+    @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
+    @State private var cachedEvalKey: String = ""
+    @State private var cachedMonthlyIc: [MonthIc] = []
+    @State private var cachedQuantileSeries: [QuantilePt] = []
+
+    private struct QuantilePt: Identifiable {
+        let id: String
+        let quantile: Int
+        let label: String
+        let date: Date
+        let value: Double
+    }
 
     /// Sequential palette: Q1 (lowest factor value) faint → Q5 (highest) strong.
     static let quantileColors: [Color] = (0..<5).map { i in
@@ -17,7 +30,17 @@ struct FactorsView: View {
                 set: { select($0) }
             )) {
                 ForEach(appState.factors) { factor in
-                    FactorRow(factor: factor).tag(factor.id)
+                    FactorRow(
+                        factor: factor,
+                        isComparing: comparing,
+                        isIncludedInCompare: comparing
+                            ? appState.compareFactorIds.contains(factor.id)
+                            : appState.selectedFactorId == factor.id,
+                        canToggleCompare: comparing || appState.selectedFactorId != factor.id
+                    ) {
+                        appState.toggleCompareFactor(factor.id)
+                    }
+                    .tag(factor.id)
                 }
             }
             .listStyle(.sidebar)
@@ -56,6 +79,8 @@ struct FactorsView: View {
         .sheet(isPresented: $appState.showNewFactor) {
             NewFactorSheet(isPresented: $appState.showNewFactor)
         }
+        .onAppear { refreshCachedEval() }
+        .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
     }
 
     private var comparing: Bool { appState.compareFactorIds.count >= 2 }
@@ -91,7 +116,7 @@ struct FactorsView: View {
 
             if let err = appState.factorEvalError {
                 Label(err, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(QB.loss)
+                    .foregroundStyle(QB.statusError)
                     .textSelection(.enabled)
             } else if let ev = appState.factorEval, ev.factorId == factor.id {
                 Group {
@@ -230,9 +255,39 @@ struct FactorsView: View {
         }
     }
 
+    private func refreshCachedEval() {
+        guard let ev = appState.factorEval else {
+            cachedEvalKey = ""
+            cachedMonthlyIc = []
+            cachedQuantileSeries = []
+            return
+        }
+        let key = "\(ev.factorId)|\(ev.universeId)|\(ev.sourceId)|\(ev.window.joined())|\(ev.icSeries.count)"
+        guard key != cachedEvalKey else { return }
+        cachedEvalKey = key
+        cachedMonthlyIc = monthlyIc(ev)
+
+        var qPts: [QuantilePt] = []
+        for curve in ev.quantileCurves {
+            let step = max(1, curve.points.count / 260)
+            var i = 0
+            while i < curve.points.count {
+                let p = curve.points[i]
+                if let d = QB.date(p.date) {
+                    qPts.append(QuantilePt(id: "\(curve.quantile)|\(i)", quantile: curve.quantile, label: curve.label, date: d, value: p.value))
+                }
+                i += step
+            }
+            if let last = curve.points.last, (curve.points.count - 1) % step != 0, let d = QB.date(last.date) {
+                qPts.append(QuantilePt(id: "\(curve.quantile)|last", quantile: curve.quantile, label: curve.label, date: d, value: last.value))
+            }
+        }
+        cachedQuantileSeries = qPts
+    }
+
     private func icChart(_ ev: FactorEvaluation) -> some View {
         Chart {
-            ForEach(monthlyIc(ev)) { m in
+            ForEach(cachedMonthlyIc) { m in
                 BarMark(x: .value("月份", m.date, unit: .month), y: .value("IC", m.value))
                     .foregroundStyle(m.value >= 0 ? QB.gain : QB.loss)
             }
@@ -258,22 +313,14 @@ struct FactorsView: View {
     }
 
     private func quantileChart(_ ev: FactorEvaluation) -> some View {
-        Chart {
-            ForEach(ev.quantileCurves) { curve in
-                let step = max(1, curve.points.count / 300)
-                ForEach(Array(stride(from: 0, to: curve.points.count, by: step)), id: \.self) { i in
-                    let p = curve.points[i]
-                    if let d = QB.date(p.date) {
-                        LineMark(
-                            x: .value("日期", d),
-                            y: .value("净值", p.value),
-                            series: .value("分组", curve.label)
-                        )
-                        .foregroundStyle(Self.quantileColors[min(max(curve.quantile - 1, 0), 4)])
-                        .lineStyle(StrokeStyle(lineWidth: curve.quantile == 5 || curve.quantile == 1 ? 2 : 1.2))
-                    }
-                }
-            }
+        Chart(cachedQuantileSeries) { p in
+            LineMark(
+                x: .value("日期", p.date),
+                y: .value("净值", p.value),
+                series: .value("分组", p.label)
+            )
+            .foregroundStyle(Self.quantileColors[min(max(p.quantile - 1, 0), 4)])
+            .lineStyle(StrokeStyle(lineWidth: p.quantile == 5 || p.quantile == 1 ? 2 : 1.2))
         }
         .chartXAxis {
             AxisMarks(values: .stride(by: .year)) { _ in
@@ -295,24 +342,40 @@ struct FactorsView: View {
 
 private struct FactorRow: View {
     let factor: FactorSpec
+    var isComparing: Bool = false
+    var isIncludedInCompare: Bool = false
+    var canToggleCompare: Bool = true
+    var onToggleCompare: () -> Void = {}
+    @State private var isHovered = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(factor.name)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Spacer()
-                Text(Self.categoryName(factor.category))
-                    .font(.caption)
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(factor.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                    Spacer()
+                    Text(Self.categoryName(factor.category))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(factor.id)
+                    .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Text(factor.id)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            if canToggleCompare {
+                HoverCompareToggle(
+                    isIncluded: isComparing && isIncludedInCompare,
+                    isVisible: isHovered || isComparing,
+                    action: onToggleCompare
+                )
+            }
         }
         .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
     }
 
     static func categoryName(_ c: String) -> String {
@@ -330,29 +393,138 @@ private struct FactorRow: View {
 }
 
 private struct NewFactorSheet: View {
+    enum SourceMode: String, CaseIterable, Identifiable {
+        case dsl = "DSL 公式"
+        case artifact = "外部文件"
+        var id: String { rawValue }
+    }
+
+    struct OperatorToken: Identifiable {
+        var id: String { name }
+        let name: String
+        let snippet: String
+        let usage: String
+    }
+
+    static let operators: [OperatorToken] = [
+        OperatorToken(name: "cs_zscore", snippet: "cs_zscore()", usage: "cs_zscore(x) — 截面标准化"),
+        OperatorToken(name: "cs_rank", snippet: "cs_rank()", usage: "cs_rank(x) — 截面分位排名 [0, 1]"),
+        OperatorToken(name: "cs_demean", snippet: "cs_demean()", usage: "cs_demean(x) — 截面去均值"),
+        OperatorToken(name: "ts_ret", snippet: "ts_ret(close, 20)", usage: "ts_ret(x, n) — n 期收益率"),
+        OperatorToken(name: "ts_mean", snippet: "ts_mean(close, 20)", usage: "ts_mean(x, n) — 滚动均值"),
+        OperatorToken(name: "ts_ema", snippet: "ts_ema(close, 20)", usage: "ts_ema(x, n) — 指数移动平均"),
+        OperatorToken(name: "ts_std", snippet: "ts_std(ret, 20)", usage: "ts_std(x, n) — 滚动标准差"),
+        OperatorToken(name: "ts_max", snippet: "ts_max(high, 60)", usage: "ts_max(x, n) — 滚动最大值"),
+        OperatorToken(name: "ts_min", snippet: "ts_min(low, 60)", usage: "ts_min(x, n) — 滚动最小值"),
+        OperatorToken(name: "ts_rank", snippet: "ts_rank(close, 20)", usage: "ts_rank(x, n) — 时序分位排名"),
+        OperatorToken(name: "ts_corr", snippet: "ts_corr(close, volume, 20)", usage: "ts_corr(x, y, n) — 滚动相关系数"),
+        OperatorToken(name: "ts_delay", snippet: "ts_delay(close, 1)", usage: "ts_delay(x, n) — 历史滞后 n 期"),
+        OperatorToken(name: "where", snippet: "where(ret > 0, ret, 0)", usage: "where(cond, a, b) — 条件分支"),
+        OperatorToken(name: "clip", snippet: "clip(ret, -0.1, 0.1)", usage: "clip(x, lo, hi) — 区间截断"),
+        OperatorToken(name: "abs", snippet: "abs()", usage: "abs(x) — 绝对值"),
+        OperatorToken(name: "log", snippet: "log()", usage: "log(x) — 自然对数"),
+    ]
+
+    static let categories: [(String, String)] = [
+        ("momentum", "动量"),
+        ("trend", "趋势"),
+        ("volatility", "波动率"),
+        ("value", "价值"),
+        ("quality", "质量"),
+        ("reversal", "反转"),
+        ("volume", "量能"),
+        ("custom", "自定义"),
+    ]
+
     @EnvironmentObject var appState: AppState
     @Binding var isPresented: Bool
+    @State private var mode: SourceMode = .dsl
     @State private var newId = ""
     @State private var newName = ""
-    @State private var newExpr = "cs_zscore(ts_ret(close, 10))"
     @State private var newCategory = "momentum"
+    @State private var newExpr = "cs_zscore(ts_ret(close, 10))"
+    @State private var filePath = ""
+    @State private var dateCol = "date"
+    @State private var symbolCol = "symbol"
+    @State private var valueCol = "value"
     @State private var errorMsg: String?
     @State private var isSaving = false
 
+    private var availableFields: [String] {
+        var base = ["close", "ret", "adv20", "volume", "vwap", "open", "high", "low", "dividend"]
+        let allSources = appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
+        let extras = Set(allSources.flatMap(\.fields)).subtracting(DataView.barFields).sorted()
+        base.append(contentsOf: extras)
+        return base
+    }
+
+    private var canSubmit: Bool {
+        guard !isSaving, !newId.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        switch mode {
+        case .dsl: return !newExpr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .artifact: return !filePath.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("新建因子").font(.title3.weight(.semibold))
+            HStack {
+                Text("新建因子").font(.title3.weight(.semibold))
+                Spacer()
+                Picker("来源", selection: $mode) {
+                    ForEach(SourceMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+
             Form {
                 TextField("ID", text: $newId, prompt: Text("例如 mom_10"))
                 TextField("名称", text: $newName, prompt: Text("可选，默认同 ID"))
-                TextField("类别", text: $newCategory)
-                TextField("DSL 表达式", text: $newExpr)
-                    .font(.body.monospaced())
+                Picker("类别", selection: $newCategory) {
+                    ForEach(Self.categories, id: \.0) { id, label in
+                        Text(label).tag(id)
+                    }
+                }
+
+                if mode == .dsl {
+                    TextField("表达式", text: $newExpr, axis: .vertical)
+                        .lineLimit(2...5)
+                        .font(.body.monospaced())
+                } else {
+                    HStack {
+                        TextField("文件路径", text: $filePath, prompt: Text("Parquet 或 CSV 信号文件路径"))
+                            .font(.callout.monospaced())
+                        Button("选择…") {
+                            if let p = pickFile() { filePath = p }
+                        }
+                    }
+                    LabeledContent("列名映射") {
+                        HStack(spacing: 8) {
+                            TextField("日期", text: $dateCol).font(.callout.monospaced())
+                            TextField("标的", text: $symbolCol).font(.callout.monospaced())
+                            TextField("数值", text: $valueCol).font(.callout.monospaced())
+                        }
+                    }
+                }
             }
             .formStyle(.columns)
 
+            if mode == .dsl {
+                VStack(alignment: .leading, spacing: 8) {
+                    tokenStrip(title: "字段", items: availableFields.map { ($0, $0, "字段 \($0)") })
+                    tokenStrip(title: "算子", items: Self.operators.map { ($0.name, $0.snippet, $0.usage) })
+                }
+            }
+
             if let errorMsg {
-                Text(errorMsg).font(.callout).foregroundStyle(QB.loss)
+                Text(errorMsg)
+                    .font(.callout)
+                    .foregroundStyle(QB.statusError)
+                    .textSelection(.enabled)
             }
 
             HStack {
@@ -361,22 +533,86 @@ private struct NewFactorSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(isSaving ? "注册中…" : "注册并评估") { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(newId.isEmpty || newExpr.isEmpty || isSaving)
+                    .disabled(!canSubmit)
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 560)
+        .task {
+            if appState.sources.isEmpty {
+                await appState.loadSources()
+            }
+        }
+    }
+
+    private func tokenStrip(title: String, items: [(String, String, String)]) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 30, alignment: .leading)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(items, id: \.0) { label, snippet, helpText in
+                        Button {
+                            insertToken(snippet)
+                        } label: {
+                            Text(label)
+                                .font(.caption.monospaced())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.fill.quaternary, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(helpText)
+                    }
+                }
+            }
+        }
+    }
+
+    private func insertToken(_ snippet: String) {
+        let trimmed = newExpr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            newExpr = snippet
+        } else if newExpr.hasSuffix("(") || newExpr.hasSuffix(" ") || newExpr.hasSuffix(",") {
+            newExpr += snippet
+        } else {
+            newExpr += " " + snippet
+        }
+    }
+
+    private func pickFile() -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        return panel.runModal() == .OK ? panel.url?.path : nil
     }
 
     private func save() async {
         isSaving = true
         defer { isSaving = false }
+        let trimmedId = newId.trimmingCharacters(in: .whitespaces)
+        let src: FactorSource
+        switch mode {
+        case .dsl:
+            src = FactorSource(type: "dsl", expression: newExpr)
+        case .artifact:
+            src = FactorSource(
+                type: "artifact",
+                path: filePath.trimmingCharacters(in: .whitespaces),
+                dateCol: dateCol.isEmpty ? "date" : dateCol,
+                symbolCol: symbolCol.isEmpty ? "symbol" : symbolCol,
+                valueCol: valueCol.isEmpty ? "value" : valueCol
+            )
+        }
         let spec = FactorSpec(
-            id: newId.trimmingCharacters(in: .whitespaces),
-            name: newName.isEmpty ? newId : newName,
+            id: trimmedId,
+            name: newName.isEmpty ? trimmedId : newName,
             version: "1.0.0",
             category: newCategory,
-            source: FactorSource(type: "dsl", expression: newExpr, path: nil),
+            source: src,
             tags: ["ui"],
             description: "",
             createdBy: "human:ui"

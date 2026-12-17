@@ -5,9 +5,9 @@
 `quant-bench` 不是又一个绑定特定数据源或脚本风格的回测脚本库，而是一个**契约驱动的量化研究工作台（Workbench Shell）**：
 
 - **壳子与引擎解耦**：无论是行情数据、因子计算还是策略回测，都通过统一强类型契约驱动。默认内置高性能 **Rust Core Engine**，同时允许任意外部脚本/ML 模型（Python、LightGBM、GP 等）通过标准 Parquet/JSON 契约注册因子与实验结果。
-- **Agent-Native（一等公民）**：人类使用的 macOS 原生 UI 与 AI Agent（通过 MCP / CLI）是**平等客户端**，共享同一套引擎契约与实时事件流。Agent 不仅能提交因子、跑回测，还能直接控制 UI 焦点、给 K 线加批注，并读取人类当前在屏幕上选中的标的、区间与交易。
-- **原生 macOS Liquid Glass + TradingView 级 K 线**：外层基于 macOS 26 SwiftUI 原生 Liquid Glass 与 `Swift Charts` 构建看板；K 线视图离线内嵌 TradingView Lightweight Charts，支持在 K 线上直接叠加策略买卖点、持仓区间、指标与 Agent 批注。
-- **把研究纪律焊死在引擎里**：强制 T+1 成交（防未来函数）、强制点差与滑点成本敏感性、强制样本内外切分与基准对比，并自动记录实验谱系（Lineage）与样本外查看计数（防过拟合）。
+- **Agent-Native（一等公民）**：人类使用的 macOS 原生 UI 与 AI Agent（通过 MCP / CLI）是**平等客户端**，共享同一套引擎契约与实时视口上下文（Shared Gaze）。人类在 K 线上框选回撤区间或点选交易，Agent 无需粘贴 Prompt 即可实时共视并完成归因、批注、改策略重跑与切屏对比。
+- **原生 macOS Liquid Glass + TradingView 级 K 线**：外层基于 macOS 26 SwiftUI 原生悬浮纯图标 Liquid Glass 导航与 `Swift Charts` 构建高密度看板（坚持用纯视觉与交互 Affordance 引导操作，零冗余提示小字）；K 线视图离线内嵌 TradingView Lightweight Charts，直接叠加策略买卖点、均线、因子副图与 Agent 批注。
+- **把真实账务与研究纪律焊死在引擎里**：严格 T+1 成交（语法层阻断未来函数）、逐日时点成分掩码（消除幸存者偏差）、真实持仓漂移与 4 档摩擦成本敏感性测试，并自动记录父子实验演化谱系（Lineage）。
 
 ---
 
@@ -43,11 +43,13 @@
 | 文档 | 内容 |
 |---|---|
 | [01-architecture.md](docs/01-architecture.md) | 整体架构、进程模型、Rust 与 Python 边界、数据流与实时事件机制 |
-| [02-contract-and-agent-protocol.md](docs/02-contract-and-agent-protocol.md) | 核心数据契约（Schema）、MCP/CLI 协议、Agent 双向控制 UI 与防过拟合护栏 |
-| [03-engine-and-dsl.md](docs/03-engine-and-dsl.md) | Rust Core Engine 设计、因子 DSL 语法与算子、外部信号注册与强制纪律回测器 |
-| [04-macos-ui-design.md](docs/04-macos-ui-design.md) | macOS 26 Liquid Glass UI 信息架构、五大视图与 TradingView K 线桥接协议 |
-| [05-roadmap.md](docs/05-roadmap.md) | 分阶段里程碑（M0–M4）、目录规划与首个工作区（`alpha-usmart`）对接计划 |
-| [06-data-model.md](docs/06-data-model.md) | 数据层：数据源注册制、标准数据格式、Rust 适配器（读取时实时转换）、标的与标的池，因子与策略和数据解耦 |
+| [02-contract-and-agent-protocol.md](docs/02-contract-and-agent-protocol.md) | 核心数据契约（Schema）、MCP/CLI 协议、Agent 双向共享视野与研究护栏 |
+| [03-engine-and-dsl.md](docs/03-engine-and-dsl.md) | Rust Core Engine 设计、因子 DSL 语法与算子、外部信号接入与真实账务回测器 |
+| [04-macos-ui-design.md](docs/04-macos-ui-design.md) | macOS 26 纯图标悬浮玻璃 UI 架构、零小字设计铁律与 TradingView K 线桥接协议 |
+| [05-roadmap.md](docs/05-roadmap.md) | 分阶段演进里程碑（M0–M5）与当前实施进度 |
+| [06-data-model.md](docs/06-data-model.md) | 数据底座：数据源注册制、标准格式、Rust 适配器进程协议、标的池与逻辑解耦 |
+| [07-agent-ux-and-interactive-bench.md](docs/07-agent-ux-and-interactive-bench.md) | Agent 灵动光环（Agent Ring）、共享视野共鸣（Shared Gaze）、零小字对比交互与实时调参沙盒 |
+| [08-quant-depth-and-extensibility.md](docs/08-quant-depth-and-extensibility.md) | 精确组合漂移账务、市场微观约束、全市场 `< 400ms` 性能优化、行业中性化与开放策略子进程协议 |
 
 ---
 

@@ -2,12 +2,17 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Date32Type, Float64Type};
+use arrow_array::types::{
+    Date32Type, Float32Type, Float64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
+};
 use arrow_array::{Array, RecordBatch};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use qb_adapter_sdk::date_from_days;
-use qb_schema::OhlcvBar;
+use qb_schema::{Coverage, OhlcvBar};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::path::Path;
 
 /// Contiguous row-major [T x N] panel of aligned OHLCV + total-return fields.
@@ -158,6 +163,16 @@ impl MarketPanel {
         None
     }
 
+    /// Load an external CSV or Parquet artifact (date, symbol, value) aligned to this panel.
+    /// Returns the matrix and how many rows fell outside the panel.
+    pub fn load_artifact(&self, path: &Path, date_col: &str, symbol_col: &str, value_col: &str) -> Result<(Vec<f64>, usize)> {
+        if is_parquet_file(path) {
+            self.load_artifact_parquet(path, date_col, symbol_col, value_col)
+        } else {
+            self.load_artifact_csv(path, date_col, symbol_col, value_col)
+        }
+    }
+
     /// Load an external CSV artifact (date, symbol, value) aligned to this panel.
     /// Returns the matrix and how many rows fell outside the panel.
     pub fn load_artifact_csv(&self, path: &Path, date_col: &str, symbol_col: &str, value_col: &str) -> Result<(Vec<f64>, usize)> {
@@ -180,6 +195,181 @@ impl MarketPanel {
         }
         Ok((mat, outside))
     }
+
+    pub fn load_artifact_parquet(&self, path: &Path, date_col: &str, symbol_col: &str, value_col: &str) -> Result<(Vec<f64>, usize)> {
+        let file = fs::File::open(path).with_context(|| format!("failed to open artifact parquet {}", path.display()))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .with_context(|| format!("invalid parquet artifact {}", path.display()))?;
+        let schema = builder.schema();
+        for c in [date_col, symbol_col, value_col] {
+            if schema.column_with_name(c).is_none() {
+                bail!("column '{}' not found in {}", c, path.display());
+            }
+        }
+        let reader = builder.build()?;
+        let mut mat = vec![f64::NAN; self.dates.len() * self.symbols.len()];
+        let n = self.symbols.len();
+        let mut outside = 0usize;
+        for batch in reader {
+            let b = batch?;
+            let dates = extract_date_strings(b.column_by_name(date_col).unwrap().as_ref(), path)?;
+            let syms = extract_utf8_strings(b.column_by_name(symbol_col).unwrap().as_ref(), symbol_col, path)?;
+            let vals = extract_f64_values(b.column_by_name(value_col).unwrap().as_ref(), value_col, path)?;
+            for i in 0..b.num_rows() {
+                match (self.date_to_idx.get(dates[i].as_str()), self.resolve_symbol(&syms[i])) {
+                    (Some(&ti), Some(si)) => mat[ti * n + si] = vals[i],
+                    _ => outside += 1,
+                }
+            }
+        }
+        Ok((mat, outside))
+    }
+}
+
+fn is_parquet_file(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("parquet")).unwrap_or(false) {
+        return true;
+    }
+    // Check magic bytes `PAR1` if extension is unusual.
+    fs::read(path).ok().map(|b| b.len() >= 4 && &b[..4] == b"PAR1").unwrap_or(false)
+}
+
+/// Scan an external CSV or Parquet artifact to summarize symbol count and date range coverage.
+pub fn scan_artifact_coverage(path: &Path, date_col: &str, symbol_col: &str) -> Result<Coverage> {
+    let mut symbols = BTreeSet::new();
+    let (mut lo, mut hi) = (String::new(), String::new());
+    let mut observe = |d: &str, s: &str| {
+        if !s.is_empty() {
+            symbols.insert(s.to_string());
+        }
+        if !d.is_empty() {
+            if lo.is_empty() || d < lo.as_str() {
+                lo = d.to_string();
+            }
+            if d > hi.as_str() {
+                hi = d.to_string();
+            }
+        }
+    };
+
+    if is_parquet_file(path) {
+        let file = fs::File::open(path).with_context(|| format!("cannot open artifact {}", path.display()))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .with_context(|| format!("invalid parquet {}", path.display()))?;
+        for c in [date_col, symbol_col] {
+            if builder.schema().column_with_name(c).is_none() {
+                bail!("column '{}' not found in {}", c, path.display());
+            }
+        }
+        for batch in builder.build()? {
+            let b = batch?;
+            let dates = extract_date_strings(b.column_by_name(date_col).unwrap().as_ref(), path)?;
+            let syms = extract_utf8_strings(b.column_by_name(symbol_col).unwrap().as_ref(), symbol_col, path)?;
+            for i in 0..b.num_rows() {
+                observe(&dates[i], &syms[i]);
+            }
+        }
+    } else {
+        let mut rdr = csv::Reader::from_path(path).map_err(|e| anyhow!("cannot open artifact {}: {}", path.display(), e))?;
+        let headers = rdr.headers()?.clone();
+        let pos = |c: &str| headers.iter().position(|h| h == c).ok_or_else(|| anyhow!("column '{}' not found in {}", c, path.display()));
+        let (di, si) = (pos(date_col)?, pos(symbol_col)?);
+        for rec in rdr.records() {
+            let rec = rec?;
+            let d = rec.get(di).unwrap_or("").trim();
+            let s = rec.get(si).unwrap_or("").trim();
+            observe(d, s);
+        }
+    }
+    Ok(Coverage { symbols: symbols.len(), date_range: [lo, hi] })
+}
+
+fn extract_date_strings(col: &dyn Array, path: &Path) -> Result<Vec<String>> {
+    let n = col.len();
+    let mut out = Vec::with_capacity(n);
+    match col.data_type() {
+        DataType::Date32 => {
+            let a = col.as_primitive::<Date32Type>();
+            for i in 0..n {
+                out.push(if a.is_null(i) { String::new() } else { date_from_days(a.value(i)).format("%Y-%m-%d").to_string() });
+            }
+        }
+        DataType::Utf8 => {
+            let a = col.as_string::<i32>();
+            for i in 0..n {
+                let s = if a.is_null(i) { "" } else { a.value(i).trim() };
+                out.push(s.get(..10).unwrap_or(s).to_string());
+            }
+        }
+        DataType::LargeUtf8 => {
+            let a = col.as_string::<i64>();
+            for i in 0..n {
+                let s = if a.is_null(i) { "" } else { a.value(i).trim() };
+                out.push(s.get(..10).unwrap_or(s).to_string());
+            }
+        }
+        DataType::Timestamp(unit, _) => {
+            let to_date = |ms: i64| {
+                chrono::DateTime::from_timestamp_millis(ms)
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default()
+            };
+            match unit {
+                TimeUnit::Second => {
+                    let a = col.as_primitive::<TimestampSecondType>();
+                    for i in 0..n { out.push(if a.is_null(i) { String::new() } else { to_date(a.value(i) * 1000) }); }
+                }
+                TimeUnit::Millisecond => {
+                    let a = col.as_primitive::<TimestampMillisecondType>();
+                    for i in 0..n { out.push(if a.is_null(i) { String::new() } else { to_date(a.value(i)) }); }
+                }
+                TimeUnit::Microsecond => {
+                    let a = col.as_primitive::<TimestampMicrosecondType>();
+                    for i in 0..n { out.push(if a.is_null(i) { String::new() } else { to_date(a.value(i) / 1000) }); }
+                }
+                TimeUnit::Nanosecond => {
+                    let a = col.as_primitive::<TimestampNanosecondType>();
+                    for i in 0..n { out.push(if a.is_null(i) { String::new() } else { to_date(a.value(i) / 1_000_000) }); }
+                }
+            }
+        }
+        other => bail!("{}: unsupported date column type {:?}", path.display(), other),
+    }
+    Ok(out)
+}
+
+fn extract_utf8_strings(col: &dyn Array, name: &str, path: &Path) -> Result<Vec<String>> {
+    let n = col.len();
+    let mut out = Vec::with_capacity(n);
+    match col.data_type() {
+        DataType::Utf8 => {
+            let a = col.as_string::<i32>();
+            for i in 0..n { out.push(if a.is_null(i) { String::new() } else { a.value(i).trim().to_string() }); }
+        }
+        DataType::LargeUtf8 => {
+            let a = col.as_string::<i64>();
+            for i in 0..n { out.push(if a.is_null(i) { String::new() } else { a.value(i).trim().to_string() }); }
+        }
+        other => bail!("{}: column '{}' must be Utf8, got {:?}", path.display(), name, other),
+    }
+    Ok(out)
+}
+
+fn extract_f64_values(col: &dyn Array, name: &str, path: &Path) -> Result<Vec<f64>> {
+    let n = col.len();
+    let mut out = Vec::with_capacity(n);
+    match col.data_type() {
+        DataType::Float64 => {
+            let a = col.as_primitive::<Float64Type>();
+            for i in 0..n { out.push(if a.is_null(i) { f64::NAN } else { a.value(i) }); }
+        }
+        DataType::Float32 => {
+            let a = col.as_primitive::<Float32Type>();
+            for i in 0..n { out.push(if a.is_null(i) { f64::NAN } else { a.value(i) as f64 }); }
+        }
+        other => bail!("{}: column '{}' must be Float64/Float32, got {:?}", path.display(), name, other),
+    }
+    Ok(out)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -629,5 +819,58 @@ mod tests {
 
         let bad = ReadRequest { fields: vec!["open_interest".into()], ..Default::default() };
         assert!(read_collect(&a, &desc, &bad).is_err(), "unknown field is refused");
+    }
+
+    #[test]
+    fn loads_parquet_factor_artifact() {
+        use arrow_array::{Date32Array, Float64Array, StringArray};
+        use arrow_schema::{Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use qb_adapter_sdk::days_since_epoch;
+        use std::sync::Arc;
+
+        let panel = MarketPanel::from_prices(
+            vec!["2024-01-02".into(), "2024-01-03".into()],
+            vec!["US:AAA".into(), "US:BBB".into()],
+            vec![100.0; 4],
+            vec![100.0; 4],
+            vec![0.0; 4],
+            vec![true; 4],
+        );
+
+        let path = std::env::temp_dir().join(format!("qb_factor_test_{}.parquet", std::process::id()));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("date", DataType::Date32, false),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("score", DataType::Float64, true),
+        ]));
+        let d0 = days_since_epoch(chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap());
+        let d1 = days_since_epoch(chrono::NaiveDate::from_ymd_opt(2024, 1, 3).unwrap());
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Date32Array::from(vec![d0, d0, d1])),
+                Arc::new(StringArray::from(vec!["US:AAA", "BBB", "US:AAA"])),
+                Arc::new(Float64Array::from(vec![Some(1.25), Some(-0.75), None])),
+            ],
+        )
+        .unwrap();
+        {
+            let file = fs::File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let cov = scan_artifact_coverage(&path, "date", "symbol").unwrap();
+        assert_eq!(cov.symbols, 2);
+        assert_eq!(cov.date_range, ["2024-01-02".to_string(), "2024-01-03".to_string()]);
+
+        let (mat, outside) = panel.load_artifact(&path, "date", "symbol", "score").unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(outside, 0);
+        assert!((mat[0] - 1.25).abs() < 1e-12);
+        assert!((mat[1] - (-0.75)).abs() < 1e-12, "bare code BBB resolved to US:BBB");
+        assert!(mat[2].is_nan());
     }
 }

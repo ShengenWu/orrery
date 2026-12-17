@@ -2,8 +2,13 @@ import SwiftUI
 
 struct ChartReplayView: View {
     @EnvironmentObject var appState: AppState
+    @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
     @State private var range: RangeChoice = .all
     @State private var brushMode = false
+
+    private var priceMode: PriceColorMode {
+        PriceColorMode(rawValue: priceColorRaw) ?? .greenUp
+    }
 
     enum RangeChoice: String, CaseIterable, Identifiable {
         case oneYear = "1 年"
@@ -37,8 +42,11 @@ struct ChartReplayView: View {
                     .padding(.vertical, 10)
                 Divider()
                 TradingViewChartWebView(
+                    isActive: appState.selectedTab == .chart,
                     bundle: appState.chartBundle,
                     focusRange: appState.chartFocusRange,
+                    selectedTradeId: appState.selectedTradeId,
+                    priceMode: priceMode,
                     brushRange: appState.brushedRange,
                     brushMode: brushMode,
                     onVisibleRangeChanged: { from, to in
@@ -55,7 +63,11 @@ struct ChartReplayView: View {
                     },
                     onBrush: { r in
                         Task { @MainActor in
+                            let changedToSelection = (r != nil && r != appState.brushedRange)
                             appState.brushedRange = r
+                            if changedToSelection {
+                                appState.gazePulseToken += 1
+                            }
                             await appState.syncUiContext()
                         }
                     }
@@ -83,10 +95,14 @@ struct ChartReplayView: View {
         }
         .onChange(of: appState.selectedSymbol) { _, _ in
             appState.brushedRange = nil
-            Task { await appState.loadChart() }
+            if appState.selectedTab == .chart { Task { await appState.loadChart() } }
         }
-        .onChange(of: appState.selectedRunId) { _, _ in Task { await appState.loadChart() } }
-        .onChange(of: appState.chartFactorId) { _, _ in Task { await appState.loadChart() } }
+        .onChange(of: appState.selectedRunId) { _, _ in
+            if appState.selectedTab == .chart { Task { await appState.loadChart() } }
+        }
+        .onChange(of: appState.chartFactorId) { _, _ in
+            if appState.selectedTab == .chart { Task { await appState.loadChart() } }
+        }
         .onChange(of: range) { _, r in apply(r) }
     }
 
@@ -142,7 +158,10 @@ struct ChartReplayView: View {
             Spacer()
 
             if let b = appState.brushedRange, b.count == 2 {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
+                    if appState.hasConfiguredAgentMCP || appState.agentWorking {
+                        AgentGazeDot(pulseToken: appState.gazePulseToken)
+                    }
                     Text("\(b[0]) – \(b[1])").monospacedDigit()
                     Button {
                         clearBrush()
@@ -204,20 +223,26 @@ struct ChartReplayView: View {
     }
 
     private var tradesTable: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let trades = visibleTrades ?? []
+        let currentIndex = trades.firstIndex(where: { $0.id == appState.selectedTradeId })
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 8) {
                 Text("交易记录").font(.headline)
                 if let b = appState.chartBundle {
-                    Text("\(b.symbol) · \((visibleTrades ?? []).count) 笔")
-                        .font(.callout)
+                    let countLabel = currentIndex.map { "\($0 + 1) / \(trades.count) 笔" } ?? "\(trades.count) 笔"
+                    Text("\(b.symbol) · \(countLabel)")
+                        .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if !trades.isEmpty, appState.selectedTab == .chart {
+                    tradeStepButtons(trades: trades, currentIndex: currentIndex)
+                }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
 
-            if let trades = visibleTrades, !trades.isEmpty {
+            if !trades.isEmpty, appState.selectedTab == .chart {
                 Table(trades, selection: tradeSelection) {
                     TableColumn("日期") { tr in Text(tr.date).monospacedDigit() }
                         .width(min: 86, ideal: 90)
@@ -268,5 +293,53 @@ struct ChartReplayView: View {
         } else {
             appState.chartFocusRange = [firstStr, lastStr]
         }
+    }
+
+    @ViewBuilder
+    private func tradeStepButtons(trades: [TradeRecord], currentIndex: Int?) -> some View {
+        let prevBtn = Button {
+            stepTrade(trades: trades, delta: -1)
+        } label: {
+            Image(systemName: "chevron.left")
+                .font(.caption.weight(.semibold))
+                .frame(width: 24, height: 22)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .help("上一笔交易（←）")
+
+        let nextBtn = Button {
+            stepTrade(trades: trades, delta: 1)
+        } label: {
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .frame(width: 24, height: 22)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .help("下一笔交易（→）")
+
+        if appState.selectedTab == .chart {
+            HStack(spacing: 4) {
+                prevBtn.keyboardShortcut(.leftArrow, modifiers: [])
+                nextBtn.keyboardShortcut(.rightArrow, modifiers: [])
+            }
+        } else {
+            HStack(spacing: 4) {
+                prevBtn
+                nextBtn
+            }
+        }
+    }
+
+    private func stepTrade(trades: [TradeRecord], delta: Int) {
+        guard !trades.isEmpty else { return }
+        let nextIdx: Int
+        if let cur = trades.firstIndex(where: { $0.id == appState.selectedTradeId }) {
+            nextIdx = (cur + delta + trades.count) % trades.count
+        } else {
+            nextIdx = delta >= 0 ? 0 : trades.count - 1
+        }
+        appState.focusTrade(trades[nextIdx])
     }
 }

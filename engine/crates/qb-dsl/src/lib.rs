@@ -788,18 +788,36 @@ fn eval_call(panel: &MarketPanel, name: &str, args: &[Expr]) -> Result<Vec<f64>,
                             }
                         }
                         "cs_zscore" => {
-                            let mean = valid.iter().map(|(_, v)| *v).sum::<f64>() / valid.len() as f64;
-                            let var = valid
+                            let winsorized: Vec<(usize, f64)> = if valid.len() >= 4 {
+                                let mut vals: Vec<f64> = valid.iter().map(|(_, v)| *v).collect();
+                                vals.sort_by(|a, b| a.total_cmp(b));
+                                let med = median_sorted(&vals);
+                                let mut devs: Vec<f64> = vals.iter().map(|v| (v - med).abs()).collect();
+                                devs.sort_by(|a, b| a.total_cmp(b));
+                                let sigma_mad = 1.4826 * median_sorted(&devs);
+                                if sigma_mad > 1e-12 {
+                                    let lo = med - 3.0 * sigma_mad;
+                                    let hi = med + 3.0 * sigma_mad;
+                                    valid.into_iter().map(|(i, v)| (i, v.clamp(lo, hi))).collect()
+                                } else {
+                                    valid
+                                }
+                            } else {
+                                valid
+                            };
+                            let m = winsorized.len() as f64;
+                            let mean = winsorized.iter().map(|(_, v)| *v).sum::<f64>() / m;
+                            let var = winsorized
                                 .iter()
                                 .map(|(_, v)| {
                                     let d = v - mean;
                                     d * d
                                 })
                                 .sum::<f64>()
-                                / (valid.len() as f64 - 1.0);
+                                / (m - 1.0);
                             let std = var.sqrt();
                             if std > 1e-12 {
-                                for (idx, v) in valid {
+                                for (idx, v) in winsorized {
                                     row[idx] = ((v - mean) / std).clamp(-3.0, 3.0);
                                 }
                             }
@@ -812,6 +830,17 @@ fn eval_call(panel: &MarketPanel, name: &str, args: &[Expr]) -> Result<Vec<f64>,
             Ok(rows.into_iter().flatten().collect())
         }
         _ => Err(DslError::UnknownSymbol(name.to_string())),
+    }
+}
+
+fn median_sorted(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        f64::NAN
+    } else if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
     }
 }
 
@@ -860,5 +889,36 @@ mod tests {
     fn parses_complex_expression() {
         let ast = parse("cs_zscore(ts_ret(close, 20) / (ts_std(ret, 20) + 1e-6))");
         assert!(ast.is_ok());
+    }
+
+    #[test]
+    fn cs_zscore_winsorizes_extreme_outlier_before_scaling() {
+        // 10 normal symbols (1..=10) plus 1 extreme corrupted outlier (1_000_000).
+        // Without MAD pre-winsorization, std explodes to ~301_510 and compresses all 10 normal symbols to ~-0.30.
+        let n = 11usize;
+        let symbols: Vec<String> = (0..n).map(|i| format!("US:S{:02}", i)).collect();
+        let mut close = vec![0.0; n];
+        for i in 0..10 {
+            close[i] = (i + 1) as f64;
+        }
+        close[10] = 1_000_000.0;
+        let panel = MarketPanel::from_prices(
+            vec!["2024-01-02".into()],
+            symbols,
+            close.clone(),
+            close,
+            vec![0.0; n],
+            vec![true; n],
+        );
+        let z = eval(&panel, "cs_zscore(close)").unwrap();
+        let spread_normal = z[9] - z[0];
+        assert!(
+            spread_normal > 1.2,
+            "normal cross-section was squashed by outlier (z[0]={}, z[9]={}, z[10]={})",
+            z[0],
+            z[9],
+            z[10]
+        );
+        assert!(z[10] > z[9] && z[10] <= 3.0);
     }
 }

@@ -27,6 +27,12 @@
     "ExecutionConfig": {
       "description": "Resolved execution rules: the market preset with the strategy's overrides applied.",
       "properties": {
+        "cash_rate_annual": {
+          "default": 0.0,
+          "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",
+          "format": "double",
+          "type": "number"
+        },
         "commission_bps": {
           "default": 0.0,
           "format": "double",

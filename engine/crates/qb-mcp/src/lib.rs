@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const GUIDE_DATA_FORMAT: &str = include_str!("../../../../docs/guides/data-format.md");
@@ -167,6 +168,11 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
 }
 
 fn tool_definitions() -> Value {
+    let exported = qb_schema::export_all_schemas();
+    let factor_input_schema = mcp_input_schema(&exported, "FactorSpec", &["requires", "scope", "coverage"]);
+    let backtest_input_schema = mcp_input_schema(&exported, "BacktestRequest", &[]);
+    let import_input_schema = mcp_input_schema(&exported, "ImportRunRequest", &[]);
+
     json!([
         {
             "name": "get_workspace",
@@ -276,18 +282,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "register_factor",
-            "description": "Register a DSL factor ({type: dsl, expression}) or an external CSV artifact factor ({type: artifact, path, date_col, symbol_col, value_col}). Factors never bind data.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id", "name", "source"],
-                "properties": {
-                    "id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "category": { "type": "string" },
-                    "description": { "type": "string" },
-                    "source": { "type": "object" }
-                }
-            }
+            "description": "Register a DSL factor ({type: \"dsl\", expression}) or an external Parquet/CSV artifact factor ({type: \"artifact\", path, date_col?, symbol_col?, value_col?}). Factors never bind data.",
+            "inputSchema": factor_input_schema
         },
         {
             "name": "factor_correlation",
@@ -322,44 +318,41 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "import_run",
-            "description": "Import a result computed outside the engine. weights: CSV with `date` + one column per instrument (target weight decided at that close) -> replayed by the engine on a registered source (curve, trades, costs, K-line markers). equity: CSV with `date` + an equity or daily-return column -> metrics recomputed, no trades. Imported runs are marked as imported and their OOS count starts unknown. Read prompt import_research for the workflow.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["name", "window"],
-                "properties": {
-                    "name": { "type": "string" },
-                    "change_note": { "type": "string" },
-                    "report": { "type": "string", "description": "Research folder or report this result comes from" },
-                    "universe_id": { "type": "string", "description": "Label (and market) of the run" },
-                    "source_id": { "type": "string", "description": "Source to replay weights on / take the benchmark from; default the market's primary source" },
-                    "window": { "type": "object", "description": "{in_sample: [s,e], out_of_sample: [s,e]} from the research's own split" },
-                    "benchmark": { "type": "string" },
-                    "weights": { "type": "object", "description": "{path, scale?: number | \"equal\", exclude?: [codes]}" },
-                    "equity": { "type": "object", "description": "{path, column, values?: \"equity\" | \"returns\"}" },
-                    "execution_overrides": { "type": "object" }
-                }
-            }
+            "description": "Import a result computed outside the engine. weights: CSV with `date` + one column per instrument (target weight decided at that close) -> replayed by the engine on a registered source (curve, trades, costs, K-line markers). equity: CSV with `date` + an equity or daily-return column -> metrics recomputed, no trades. `window.out_of_sample` may be omitted for single-window runs. Read prompt import_research for the workflow.",
+            "inputSchema": import_input_schema
         },
         {
             "name": "run_backtest",
-            "description": "Run a strategy on universe x source x window with strict T+1 execution, the market's execution preset (+ strategy overrides), cost sensitivity and OOS snooping tracking. Body: {strategy: StrategySpec, universe_id?, source_id?, window: {in_sample: [s,e], out_of_sample: [s,e]}, benchmark?, cost_sensitivity_bps?}.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["strategy", "window"],
-                "properties": {
-                    "strategy": { "type": "object", "description": "StrategySpec: id, name, signals [{factor_id, weight}], portfolio, execution_overrides?" },
-                    "universe_id": { "type": "string" },
-                    "source_id": { "type": "string" },
-                    "window": { "type": "object" },
-                    "benchmark": { "type": "string", "description": "Global id, default market benchmark (US:SPY)" },
-                    "cost_sensitivity_bps": { "type": "array", "items": { "type": "number" } }
-                }
-            }
+            "description": "Run a strategy on universe x source x window with strict T+1 execution, the market's execution preset (+ strategy overrides), cost sensitivity, and optional IS/OOS split (`window.out_of_sample` may be omitted for exploratory single-window runs).",
+            "inputSchema": backtest_input_schema
         },
         {
             "name": "list_runs",
             "description": "List all backtest runs with their universe, source, window, IS/OOS metrics, benchmark comparison and verdict.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "get_run",
+            "description": "Fetch full details of a single backtest run by run_id (strategy spec, execution config, IS/OOS/benchmark metrics, yearly returns, cost sensitivity, compliance warnings, verdict, and optional daily equity curve).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "include_equity": { "type": "boolean", "default": false, "description": "Include full daily equity/drawdown series in response" }
+                }
+            }
+        },
+        {
+            "name": "compare_runs",
+            "description": "Compare two or more backtest runs side by side: full run summaries (strategy spec, IS/OOS metrics, cost sensitivity) plus their pairwise daily return correlation matrix.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_ids"],
+                "properties": {
+                    "run_ids": { "type": "array", "items": { "type": "string" }, "minItems": 2 }
+                }
+            }
         },
         {
             "name": "query_trades",
@@ -377,6 +370,24 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_chart_bundle",
+            "description": "Fetch candlestick bars, strategy trade markers, annotations, overlays, and sub-chart factor series for an instrument. Use start_date/end_date or max_bars to focus on a window without flooding context.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instrument_id"],
+                "properties": {
+                    "instrument_id": { "type": "string", "description": "Global id, e.g. US:QQQ" },
+                    "source_id": { "type": "string" },
+                    "universe_id": { "type": "string" },
+                    "run_id": { "type": "string", "description": "Attach trade markers and annotations from this run" },
+                    "factor_id": { "type": "string", "description": "Attach this factor's series in sub_series" },
+                    "start_date": { "type": "string", "description": "Optional YYYY-MM-DD lower bound" },
+                    "end_date": { "type": "string", "description": "Optional YYYY-MM-DD upper bound" },
+                    "max_bars": { "type": "integer", "default": 250, "description": "Maximum bars to return within range (0 = all bars)" }
+                }
+            }
+        },
+        {
             "name": "set_verdict",
             "description": "Record a research verdict (supported / unsupported / insufficient_evidence) for a run.",
             "inputSchema": {
@@ -384,7 +395,7 @@ fn tool_definitions() -> Value {
                 "required": ["run_id", "verdict"],
                 "properties": {
                     "run_id": { "type": "string" },
-                    "verdict": { "type": "string" },
+                    "verdict": { "type": "string", "enum": ["unreviewed", "supported", "unsupported", "insufficient_evidence"] },
                     "reason": { "type": "string" }
                 }
             }
@@ -416,7 +427,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tab": { "type": "string", "enum": ["factors", "strategies", "chart"], "description": "factors = 因子, strategies = 策略 (run list and run detail), chart = K 线. Data sources live in the app's Settings window, not a tab." },
+                    "tab": { "type": "string", "enum": ["factors", "strategies", "chart", "data"], "description": "factors = 因子, strategies = 策略 (run list and run detail), chart = K 线, data = 数据 (registered sources and universes)." },
                     "instrument_id": { "type": "string", "description": "Global id, e.g. US:QQQ" },
                     "source_id": { "type": "string" },
                     "run_id": { "type": "string" },
@@ -430,6 +441,179 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+/// Convert a `schemars` draft-07 schema from `qb_schema::export_all_schemas()` into a self-contained,
+/// `$ref`-free, `oneOf`-free JSON Schema accepted by every MCP client (Claude Code, Codex, ZCode, Antigravity, Cursor).
+fn mcp_input_schema(exported: &BTreeMap<String, Value>, name: &str, drop_props: &[&str]) -> Value {
+    let Some(raw) = exported.get(name) else {
+        return json!({ "type": "object", "properties": {} });
+    };
+    let defs = raw
+        .get("definitions")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut normalized = normalize_schema_node(raw.clone(), &defs);
+    if let Value::Object(map) = &mut normalized {
+        if let Some(Value::Object(props)) = map.get_mut("properties") {
+            for k in drop_props {
+                props.remove(*k);
+            }
+        }
+        if let Some(Value::Array(req)) = map.get_mut("required") {
+            req.retain(|v| v.as_str().map(|s| !drop_props.contains(&s)).unwrap_or(true));
+        }
+    }
+    normalized
+}
+
+fn is_null_branch(v: &Value) -> bool {
+    v.get("type").and_then(|t| t.as_str()) == Some("null")
+}
+
+fn normalize_schema_node(node: Value, defs: &Map<String, Value>) -> Value {
+    let Value::Object(mut map) = node else {
+        return node;
+    };
+    map.remove("$schema");
+    map.remove("definitions");
+    map.remove("title");
+    if matches!(map.get("format").and_then(|v| v.as_str()), Some("uint" | "double")) {
+        map.remove("format");
+    }
+
+    if let Some(Value::String(ref_str)) = map.remove("$ref") {
+        if let Some(def_name) = ref_str.strip_prefix("#/definitions/") {
+            if let Some(target) = defs.get(def_name) {
+                if let Value::Object(mut resolved) = normalize_schema_node(target.clone(), defs) {
+                    for (k, v) in map {
+                        resolved.insert(k, v);
+                    }
+                    return normalize_schema_node(Value::Object(resolved), defs);
+                }
+            }
+        }
+    }
+
+    if let Some(Value::Array(all_of)) = map.remove("allOf") {
+        if all_of.len() == 1 {
+            if let Value::Object(mut inner) = normalize_schema_node(all_of.into_iter().next().unwrap(), defs) {
+                for (k, v) in map {
+                    inner.insert(k, v);
+                }
+                map = inner;
+            }
+        }
+    }
+
+    if let Some(Value::Array(any_of)) = map.remove("anyOf") {
+        let non_null: Vec<Value> = any_of
+            .into_iter()
+            .filter(|b| !is_null_branch(b))
+            .map(|b| normalize_schema_node(b, defs))
+            .collect();
+        if non_null.len() == 1 {
+            if let Value::Object(mut inner) = non_null.into_iter().next().unwrap() {
+                for (k, v) in map {
+                    if !(k == "default" && v.is_null()) {
+                        inner.insert(k, v);
+                    }
+                }
+                map = inner;
+            }
+        } else if !non_null.is_empty() {
+            if map.get("default") == Some(&Value::Null) {
+                map.remove("default");
+            }
+            map.insert("anyOf".into(), Value::Array(non_null));
+        }
+    }
+
+    if let Some(Value::Array(one_of)) = map.remove("oneOf") {
+        let branches: Vec<Value> = one_of.into_iter().map(|b| normalize_schema_node(b, defs)).collect();
+        let all_objects = !branches.is_empty()
+            && branches.iter().all(|b| {
+                b.get("type").and_then(|t| t.as_str()) == Some("object")
+                    && b.get("properties").and_then(|p| p.as_object()).is_some()
+            });
+        if all_objects {
+            let mut merged_props = Map::new();
+            let mut common_req: Option<Vec<String>> = None;
+            for b in &branches {
+                if let Some(props) = b.get("properties").and_then(|p| p.as_object()) {
+                    for (pk, pv) in props {
+                        if let Some(existing) = merged_props.get_mut(pk) {
+                            if let (Some(e_arr), Some(n_arr)) = (
+                                existing.get_mut("enum").and_then(|v| v.as_array_mut()),
+                                pv.get("enum").and_then(|v| v.as_array()),
+                            ) {
+                                for item in n_arr {
+                                    if !e_arr.contains(item) {
+                                        e_arr.push(item.clone());
+                                    }
+                                }
+                            }
+                        } else {
+                            merged_props.insert(pk.clone(), pv.clone());
+                        }
+                    }
+                }
+                let req_set: Vec<String> = b
+                    .get("required")
+                    .and_then(|r| r.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                common_req = Some(match common_req {
+                    None => req_set,
+                    Some(prev) => prev.into_iter().filter(|k| req_set.contains(k)).collect(),
+                });
+            }
+            map.insert("type".into(), json!("object"));
+            map.insert("properties".into(), Value::Object(merged_props));
+            if let Some(req) = common_req {
+                if !req.is_empty() {
+                    map.insert("required".into(), json!(req));
+                }
+            }
+        } else {
+            map.insert("anyOf".into(), Value::Array(branches));
+        }
+    }
+
+    if let Some(Value::Array(types)) = map.get("type").cloned() {
+        let non_null: Vec<Value> = types.into_iter().filter(|t| t.as_str() != Some("null")).collect();
+        if non_null.len() == 1 {
+            map.insert("type".into(), non_null.into_iter().next().unwrap());
+            if map.get("default") == Some(&Value::Null) {
+                map.remove("default");
+            }
+        }
+    }
+
+    if let Some(Value::Object(props)) = map.remove("properties") {
+        let norm_props: Map<String, Value> = props
+            .into_iter()
+            .map(|(k, v)| (k, normalize_schema_node(v, defs)))
+            .collect();
+        map.insert("properties".into(), Value::Object(norm_props));
+    }
+    if let Some(items) = map.remove("items") {
+        let norm_items = match items {
+            Value::Array(arr) => Value::Array(arr.into_iter().map(|v| normalize_schema_node(v, defs)).collect()),
+            other => normalize_schema_node(other, defs),
+        };
+        map.insert("items".into(), norm_items);
+    }
+    if let Some(ap) = map.remove("additionalProperties") {
+        if ap.is_object() {
+            map.insert("additionalProperties".into(), normalize_schema_node(ap, defs));
+        } else {
+            map.insert("additionalProperties".into(), ap);
+        }
+    }
+
+    Value::Object(map)
 }
 
 /// Run a local command (adapter build / self-test / scaffold) and return its combined output.
@@ -459,23 +643,20 @@ fn kv_args(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: Value) -> Result<Value> {
-    // Every engine request made for a tool names the tool, so the engine can tell the app
-    // an Agent is working (the app shows its glow while this is going on).
-    let mut headers = reqwest::header::HeaderMap::new();
-    if let Ok(v) = reqwest::header::HeaderValue::from_str(name) {
-        headers.insert("x-qb-agent-tool", v);
-    }
-    let owned = reqwest::Client::builder().default_headers(headers).build()?;
-    let client = &owned;
+async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: Value) -> Result<Value> {
+    // Every engine request made for a tool names the tool via `x-qb-agent-tool`, so the engine can broadcast
+    // AgentActivity to the macOS app while reusing the shared HTTP connection pool.
     let url = |path: &str| format!("{}{}", base.trim_end_matches('/'), path);
+    let get = |path: &str| client.get(url(path)).header("x-qb-agent-tool", name);
+    let post = |path: &str| client.post(url(path)).header("x-qb-agent-tool", name);
+    let patch = |path: &str| client.patch(url(path)).header("x-qb-agent-tool", name);
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let resp = match name {
-        "get_workspace" => client.get(url("/api/v1/workspace")).send().await?,
-        "list_sources" => client.get(url("/api/v1/sources")).send().await?,
-        "list_universes" => client.get(url("/api/v1/universes")).send().await?,
+        "get_workspace" => get("/api/v1/workspace").send().await?,
+        "list_sources" => get("/api/v1/sources").send().await?,
+        "list_universes" => get("/api/v1/universes").send().await?,
         "list_instruments" => {
-            let mut req = client.get(url(&format!("/api/v1/sources/{}/instruments", s("source_id"))));
+            let mut req = get(&format!("/api/v1/sources/{}/instruments", s("source_id")));
             if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
                 req = req.query(&[("q", q)]);
             }
@@ -483,8 +664,7 @@ async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: 
             req.send().await?
         }
         "validate_source" => {
-            client
-                .post(url(&format!("/api/v1/sources/{}/validate", s("source_id"))))
+            post(&format!("/api/v1/sources/{}/validate", s("source_id")))
                 .json(&json!({ "symbols": args.get("symbols") }))
                 .send()
                 .await?
@@ -499,7 +679,7 @@ async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: 
                     }
                 }
             }
-            let resp = client.post(url("/api/v1/sources")).json(&body).send().await?;
+            let resp = post("/api/v1/sources").json(&body).send().await?;
             let status = resp.status();
             let report: Value = resp.json().await?;
             if status.as_u16() == 422 {
@@ -510,7 +690,7 @@ async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: 
             }
             return Ok(report);
         }
-        "register_universe" => client.post(url("/api/v1/universes")).json(&args).send().await?,
+        "register_universe" => post("/api/v1/universes").json(&args).send().await?,
         "scaffold_adapter" => {
             let exe = std::env::current_exe()?;
             let mut a = vec!["source".to_string(), "scaffold".to_string(), s("dir")];
@@ -549,27 +729,89 @@ async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: 
             let (_, out) = run_local(exe, a, None).await?;
             return Ok(Value::String(out));
         }
-        "list_factors" => client.get(url("/api/v1/factors")).send().await?,
-        "register_factor" => client.post(url("/api/v1/factors")).json(&args).send().await?,
-        "factor_correlation" => client.post(url("/api/v1/factors/correlation")).json(&args).send().await?,
+        "list_factors" => get("/api/v1/factors").send().await?,
+        "register_factor" => post("/api/v1/factors").json(&args).send().await?,
+        "factor_correlation" => post("/api/v1/factors/correlation").json(&args).send().await?,
         "evaluate_factor" => {
-            client
-                .post(url(&format!("/api/v1/factors/{}/evaluate", s("factor_id"))))
+            post(&format!("/api/v1/factors/{}/evaluate", s("factor_id")))
                 .json(&args)
                 .send()
                 .await?
         }
-        "run_backtest" => client.post(url("/api/v1/runs")).json(&args).send().await?,
+        "run_backtest" => post("/api/v1/runs").json(&args).send().await?,
         "import_run" => {
             let mut body = args.clone();
             if body.get("created_by").is_none() {
                 body["created_by"] = json!("import:agent");
             }
-            client.post(url("/api/v1/runs/import")).json(&body).send().await?
+            post("/api/v1/runs/import").json(&body).send().await?
         }
-        "list_runs" => client.get(url("/api/v1/runs")).send().await?,
+        "list_runs" => get("/api/v1/runs").send().await?,
+        "get_run" => {
+            let run_id = s("run_id");
+            let resp = get(&format!("/api/v1/runs/{}", run_id)).send().await?;
+            let status = resp.status();
+            let mut body: Value = resp.json().await?;
+            if !status.is_success() {
+                bail!("HTTP {}: {}", status, body.get("error").cloned().unwrap_or(body));
+            }
+            if args.get("include_equity").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let eq_resp = get(&format!("/api/v1/runs/{}/equity", run_id)).send().await?;
+                if eq_resp.status().is_success() {
+                    if let (Ok(eq), Some(obj)) = (eq_resp.json::<Value>().await, body.as_object_mut()) {
+                        obj.insert("equity_curve".into(), eq);
+                    }
+                }
+            }
+            return Ok(body);
+        }
+        "compare_runs" => {
+            let ids: Vec<String> = args
+                .get("run_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            if ids.len() < 2 {
+                bail!("compare_runs requires at least 2 run_ids");
+            }
+            let mut runs = Vec::with_capacity(ids.len());
+            let mut ret_maps: Vec<HashMap<String, f64>> = Vec::with_capacity(ids.len());
+            for id in &ids {
+                let r = get(&format!("/api/v1/runs/{}", id)).send().await?;
+                let st = r.status();
+                let summary: Value = r.json().await?;
+                if !st.is_success() {
+                    bail!("HTTP {} fetching run '{}': {}", st, id, summary.get("error").cloned().unwrap_or(summary));
+                }
+                runs.push(summary);
+
+                let eq_r = get(&format!("/api/v1/runs/{}/equity", id)).send().await?;
+                let mut map = HashMap::new();
+                if eq_r.status().is_success() {
+                    if let Ok(Value::Array(pts)) = eq_r.json::<Value>().await {
+                        for pt in pts {
+                            if let (Some(d), Some(ret)) = (
+                                pt.get("date").and_then(|v| v.as_str()),
+                                pt.get("daily_return").and_then(|v| v.as_f64()),
+                            ) {
+                                if ret.is_finite() {
+                                    map.insert(d.to_string(), ret);
+                                }
+                            }
+                        }
+                    }
+                }
+                ret_maps.push(map);
+            }
+            let matrix = pairwise_return_correlation(&ret_maps);
+            return Ok(json!({
+                "run_ids": ids,
+                "runs": runs,
+                "daily_return_correlation": matrix
+            }));
+        }
         "query_trades" => {
-            let mut req = client.get(url(&format!("/api/v1/runs/{}/trades", s("run_id"))));
+            let mut req = get(&format!("/api/v1/runs/{}/trades", s("run_id")));
             if let Some(v) = args.get("symbol").and_then(|v| v.as_str()) {
                 req = req.query(&[("symbol", v)]);
             }
@@ -584,10 +826,36 @@ async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: 
             }
             req.send().await?
         }
-        "set_verdict" => client.patch(url(&format!("/api/v1/runs/{}/verdict", s("run_id")))).json(&args).send().await?,
-        "add_annotation" => client.post(url("/api/v1/annotations")).json(&args).send().await?,
-        "ui_get_context" => client.get(url("/api/v1/ui/context")).send().await?,
-        "ui_focus" => client.post(url("/api/v1/ui/focus")).json(&args).send().await?,
+        "get_chart_bundle" => {
+            let mut req = get(&format!("/api/v1/chart/{}", s("instrument_id")));
+            if let Some(v) = args.get("source_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                req = req.query(&[("source", v)]);
+            }
+            if let Some(v) = args.get("universe_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                req = req.query(&[("universe", v)]);
+            }
+            if let Some(v) = args.get("run_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                req = req.query(&[("run_id", v)]);
+            }
+            if let Some(v) = args.get("factor_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                req = req.query(&[("factor_id", v)]);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let mut bundle: Value = resp.json().await?;
+            if !status.is_success() {
+                bail!("HTTP {}: {}", status, bundle.get("error").cloned().unwrap_or(bundle));
+            }
+            let start = args.get("start_date").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+            let end = args.get("end_date").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+            let max_bars = args.get("max_bars").and_then(|v| v.as_u64()).unwrap_or(250) as usize;
+            slice_chart_bundle(&mut bundle, start, end, max_bars);
+            return Ok(bundle);
+        }
+        "set_verdict" => patch(&format!("/api/v1/runs/{}/verdict", s("run_id"))).json(&args).send().await?,
+        "add_annotation" => post("/api/v1/annotations").json(&args).send().await?,
+        "ui_get_context" => get("/api/v1/ui/context").send().await?,
+        "ui_focus" => post("/api/v1/ui/focus").json(&args).send().await?,
         _ => bail!("unknown tool '{}'", name),
     };
     let status = resp.status();
@@ -596,4 +864,158 @@ async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: 
         bail!("HTTP {}: {}", status, body.get("error").cloned().unwrap_or(body));
     }
     Ok(body)
+}
+
+fn pairwise_return_correlation(series: &[HashMap<String, f64>]) -> Vec<Vec<f64>> {
+    let n = series.len();
+    let mut mat = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        mat[i][i] = 1.0;
+        for j in (i + 1)..n {
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            for (d, &x) in &series[i] {
+                if let Some(&y) = series[j].get(d) {
+                    xs.push(x);
+                    ys.push(y);
+                }
+            }
+            let corr = pearson(&xs, &ys);
+            mat[i][j] = corr;
+            mat[j][i] = corr;
+        }
+    }
+    mat
+}
+
+fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mx = xs.iter().sum::<f64>() / n as f64;
+    let my = ys.iter().sum::<f64>() / n as f64;
+    let (mut num, mut vx, mut vy) = (0.0, 0.0, 0.0);
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        let dx = x - mx;
+        let dy = y - my;
+        num += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    let denom = (vx * vy).sqrt();
+    if denom <= 1e-15 { 0.0 } else { (num / denom).clamp(-1.0, 1.0) }
+}
+
+fn slice_chart_bundle(bundle: &mut Value, start: Option<&str>, end: Option<&str>, max_bars: usize) {
+    let in_range = |t: &str| -> bool {
+        let day = if t.len() >= 10 && t.as_bytes()[4] == b'-' {
+            &t[..10]
+        } else if let Ok(epoch) = t.parse::<i64>() {
+            return chrono::DateTime::from_timestamp(epoch, 0)
+                .map(|dt| {
+                    let ds = dt.format("%Y-%m-%d").to_string();
+                    start.map(|s| ds.as_str() >= s).unwrap_or(true)
+                        && end.map(|e| ds.as_str() <= e).unwrap_or(true)
+                })
+                .unwrap_or(true);
+        } else {
+            t
+        };
+        start.map(|s| day >= s).unwrap_or(true) && end.map(|e| day <= e).unwrap_or(true)
+    };
+
+    if let Some(candles) = bundle.get_mut("candles").and_then(|v| v.as_array_mut()) {
+        if start.is_some() || end.is_some() {
+            candles.retain(|c| c.get("time").and_then(|v| v.as_str()).map(&in_range).unwrap_or(true));
+        }
+        if max_bars > 0 && candles.len() > max_bars {
+            let drain_count = candles.len() - max_bars;
+            candles.drain(0..drain_count);
+        }
+    }
+    for key in ["trades", "annotations"] {
+        let date_field = if key == "trades" { "date" } else { "time" };
+        if start.is_some() || end.is_some() {
+            if let Some(arr) = bundle.get_mut(key).and_then(|v| v.as_array_mut()) {
+                arr.retain(|item| item.get(date_field).and_then(|v| v.as_str()).map(&in_range).unwrap_or(true));
+            }
+        }
+    }
+    for key in ["overlays", "sub_series"] {
+        if let Some(series_arr) = bundle.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for s in series_arr {
+                if let Some(pts) = s.get_mut("points").and_then(|v| v.as_array_mut()) {
+                    if start.is_some() || end.is_some() {
+                        pts.retain(|p| p.get("date").and_then(|v| v.as_str()).map(&in_range).unwrap_or(true));
+                    }
+                    if max_bars > 0 && pts.len() > max_bars {
+                        let drain_count = pts.len() - max_bars;
+                        pts.drain(0..drain_count);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_mcp_safe(node: &Value, path: &str) {
+        if let Value::Object(map) = node {
+            assert!(!map.contains_key("$ref"), "unresolved $ref at {}", path);
+            assert!(!map.contains_key("$schema"), "unexpected $schema at {}", path);
+            assert!(!map.contains_key("definitions"), "unexpected definitions at {}", path);
+            assert!(!map.contains_key("oneOf"), "unexpected oneOf at {}", path);
+            assert!(!map.contains_key("allOf"), "unexpected allOf at {}", path);
+            if let Some(t) = map.get("type") {
+                assert!(t.is_string(), "type must be a single string at {}, got {:?}", path, t);
+            }
+            for (k, v) in map {
+                if k == "properties" {
+                    if let Some(props) = v.as_object() {
+                        for (pk, pv) in props {
+                            assert_mcp_safe(pv, &format!("{}.properties.{}", path, pk));
+                        }
+                    }
+                } else {
+                    assert_mcp_safe(v, &format!("{}.{}", path, k));
+                }
+            }
+        } else if let Value::Array(arr) = node {
+            for (i, v) in arr.iter().enumerate() {
+                assert_mcp_safe(v, &format!("{}[{}]", path, i));
+            }
+        }
+    }
+
+    #[test]
+    fn tool_schemas_are_strong_and_mcp_compatible() {
+        let tools = tool_definitions();
+        let arr = tools.as_array().expect("tools array");
+        let names: Vec<&str> = arr.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str())).collect();
+        for expected in ["run_backtest", "register_factor", "import_run", "get_run", "compare_runs", "get_chart_bundle"] {
+            assert!(names.contains(&expected), "missing tool {}", expected);
+        }
+        for tool in arr {
+            let name = tool["name"].as_str().unwrap();
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "tool {} inputSchema must be object", name);
+            assert_mcp_safe(schema, name);
+        }
+
+        let bt = arr.iter().find(|t| t["name"] == "run_backtest").unwrap();
+        let strat_props = &bt["inputSchema"]["properties"]["strategy"]["properties"];
+        assert!(strat_props.get("signals").is_some(), "StrategySpec.signals missing");
+        assert!(strat_props["portfolio"]["properties"]["selection"]["properties"].get("type").is_some());
+        let win_req = bt["inputSchema"]["properties"]["window"]["required"].as_array().unwrap();
+        assert_eq!(win_req, &[json!("in_sample")], "out_of_sample should be optional in RunWindow");
+
+        let rf = arr.iter().find(|t| t["name"] == "register_factor").unwrap();
+        let src_props = &rf["inputSchema"]["properties"]["source"]["properties"];
+        assert_eq!(src_props["type"]["enum"], json!(["dsl", "artifact"]));
+        assert!(rf["inputSchema"]["properties"].get("requires").is_none());
+    }
 }

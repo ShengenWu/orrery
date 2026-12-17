@@ -34,9 +34,9 @@
 |  - Contract Router: REST API + WS Event Bus + MCP Bridge          |
 |  - UI State Store: Shared Viewport Context & UI Command Queue     |
 |  - Data Registry: 数据源 / 标的 / 标的池注册、格式校验、面板缓存     |
-|  - Factor Engine: 声明式 DSL 求值 + 外部物化信号加载                |
-|  - Backtest Engine: T+1 强制纪律回测器 + 成本敏感性 + 绩效归因       |
-|  - Lineage Store: SQLite 元数据（实验树、参数 diff、OOS 访问计数）   |
+|  - Factor Engine: 声明式 DSL 求值 + 外部物化信号加载 (Parquet/CSV)  |
+|  - Backtest Engine: T+1 真实漂移账务回测器 + 成本敏感性 + 绩效归因   |
+|  - Lineage Store: SQLite 元数据谱系 + Parquet 净值/交易产物         |
 +-------------------------------------------------------------------+
                                  |
                     Arrow / Parquet / Workspace Files
@@ -86,11 +86,13 @@ Engine 内部维护一条轻量的广播事件总线（`tokio::sync::broadcast`�
 
 | 事件类型 | 触发时机 | UI 响应 |
 |---|---|---|
-| `factor.registered` | Agent 或用户新增/更新因子 | 因子列表实时刷新并展示 IC 摘要 |
-| `run.started` / `run.progress` | 回测启动及进度更新 | 顶部状态条显示进度 |
-| `run.completed` / `run.failed` | 回测结束 | 自动加入策略榜单并刷新净值对比图 |
-| `ui.command` | Agent 下发导航/高亮/批注指令 | macOS 窗口自动切视图、跳转 K 线区间、渲染批注 |
-| `ui.context.changed` | 人类在 UI 中切换策略/标的/选区 | 更新 Engine 中的 `UIContext` 快照，供 Agent 随时读取 |
+| `agent_activity` | Agent 通过 MCP 开始/结束工具调用 | 窗口边缘 `AgentGlow` 与左下角 `Agent Ring` 同步流光反馈 |
+| `factor_registered` | Agent 或用户新增/更新因子 | 因子列表实时刷新并自动重评 |
+| `run_completed` | 回测或外部导入完成 | 自动加入策略运行列表并刷新净值与 K 线买卖点 |
+| `verdict_updated` | 更新某次运行的研究结论 | 刷新策略列表与详情页结论状态 |
+| `annotation_added` | Agent 或用户在 K 线上添加批注 | K 线图与检查器实时渲染批注 |
+| `ui_focus` | Agent 下发导航/高亮/对比指令 | macOS 窗口自动切视图、跳转 K 线区间、触发多因子/多运行对比 |
+| `ui_context_updated` | 人类在 UI 中切页/换标的/框选区间/点选交易 | 更新 Engine 中的 `UiContext` 快照，实现与 Agent 的实时共享视野（Shared Gaze） |
 
 ---
 

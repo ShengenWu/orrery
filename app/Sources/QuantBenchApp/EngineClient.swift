@@ -77,6 +77,11 @@ final class EngineClient {
         return try JSONDecoder().decode(ValidationReport.self, from: data)
     }
 
+    func registerUniverse(_ body: [String: Any]) async throws -> UniverseInfo {
+        let data = try JSONSerialization.data(withJSONObject: body)
+        return try await postRaw("/api/v1/universes", data: data)
+    }
+
     func fetchRuns() async throws -> [BacktestRunSummary] {
         try await get("/api/v1/runs")
     }
@@ -86,17 +91,37 @@ final class EngineClient {
         return try await postRaw("/api/v1/runs", data: data)
     }
 
+    func previewBacktest(payload: [String: Any]) async throws -> BacktestPreview {
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try await postRaw("/api/v1/runs/preview", data: data)
+    }
+
     func fetchEquityCurve(runId: String) async throws -> [EquityPoint] {
         try await get("/api/v1/runs/\(runId)/equity")
     }
 
-    func fetchTrades(runId: String, symbol: String? = nil, limit: Int = 500) async throws -> [TradeRecord] {
+    func fetchTrades(runId: String, symbol: String? = nil, limit: Int = 5000) async throws -> [TradeRecord] {
         var comps = URLComponents(url: baseURL.appendingPathComponent("/api/v1/runs/\(runId)/trades"), resolvingAgainstBaseURL: false)!
         var items = [URLQueryItem(name: "limit", value: String(limit))]
         if let symbol { items.append(URLQueryItem(name: "symbol", value: symbol)) }
         comps.queryItems = items
-        let (data, _) = try await session.data(from: comps.url!)
-        return try JSONDecoder().decode([TradeRecord].self, from: data)
+        let (data, resp) = try await session.data(from: comps.url!)
+        try validate(resp: resp, data: data)
+        return try await decodeOffMain([TradeRecord].self, from: data)
+    }
+
+    func updateVerdict(runId: String, verdict: String, reason: String = "") async throws -> BacktestRunSummary {
+        struct Req: Encodable {
+            let verdict: String
+            let reason: String
+        }
+        var req = URLRequest(url: baseURL.appendingPathComponent("/api/v1/runs/\(runId)/verdict"))
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Req(verdict: verdict, reason: reason))
+        let (data, resp) = try await session.data(for: req)
+        try validate(resp: resp, data: data)
+        return try JSONDecoder().decode(BacktestRunSummary.self, from: data)
     }
 
     func fetchChartBundle(instrumentId: String, sourceId: String?, universeId: String?, runId: String?, factorId: String?) async throws -> ChartBundle {
@@ -153,14 +178,14 @@ final class EngineClient {
         if !items.isEmpty { comps.queryItems = items }
         let (data, resp) = try await session.data(from: comps.url!)
         try validate(resp: resp, data: data)
-        return try JSONDecoder().decode(T.self, from: data)
+        return try await decodeOffMain(T.self, from: data)
     }
 
     private func get<T: Decodable>(_ path: String) async throws -> T {
         let url = baseURL.appendingPathComponent(path)
         let (data, resp) = try await session.data(from: url)
         try validate(resp: resp, data: data)
-        return try JSONDecoder().decode(T.self, from: data)
+        return try await decodeOffMain(T.self, from: data)
     }
 
     private func post<Req: Encodable, Res: Decodable>(_ path: String, body: Req) async throws -> Res {
@@ -175,7 +200,13 @@ final class EngineClient {
         req.httpBody = data
         let (respData, resp) = try await session.data(for: req)
         try validate(resp: resp, data: respData)
-        return try JSONDecoder().decode(Res.self, from: respData)
+        return try await decodeOffMain(Res.self, from: respData)
+    }
+
+    private func decodeOffMain<T: Decodable>(_ type: T.Type, from data: Data) async throws -> T {
+        try await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode(T.self, from: data)
+        }.value
     }
 
     func readCacheStats() async throws -> ReadCacheStats {

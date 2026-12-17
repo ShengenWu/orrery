@@ -3,10 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-BUILD_DIR="$APP_DIR/.build/debug"
+CONFIG="${QB_BUILD_CONFIG:-release}"
+BUILD_DIR="$APP_DIR/.build/$CONFIG"
 BUNDLE="$APP_DIR/.build/QuantBench.app"
 
-swift build --package-path "$APP_DIR"
+swift build -c "$CONFIG" --package-path "$APP_DIR"
 
 rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"

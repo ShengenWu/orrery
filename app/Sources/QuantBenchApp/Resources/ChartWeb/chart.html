@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -31,6 +31,7 @@
     min-height: 90px;
     border-top: 1px solid rgba(255,255,255,0.08);
     display: none;
+    position: relative;
   }
   #brush {
     position: absolute;
@@ -43,12 +44,68 @@
     border-left: 1px solid rgba(120, 160, 255, 0.7);
     border-right: 1px solid rgba(120, 160, 255, 0.7);
   }
-  #legend {
+  #legend-bar {
     position: absolute;
-    top: 8px;
+    top: 6px;
     left: 12px;
     z-index: 10;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: rgba(220, 226, 236, 0.82);
+    pointer-events: none;
+  }
+  #legend {
+    white-space: pre;
+  }
+  #overlay-toggles {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    pointer-events: auto;
+  }
+  .ov-toggle {
+    appearance: none;
+    border: 1px solid rgba(128, 138, 156, 0.24);
+    background: rgba(128, 138, 156, 0.10);
+    color: inherit;
+    border-radius: 999px;
+    min-block-size: 24px;
+    padding: 2px 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font: inherit;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: opacity 0.15s ease, background-color 0.15s ease;
+  }
+  .ov-toggle:hover {
+    background: rgba(128, 138, 156, 0.20);
+  }
+  .ov-toggle[aria-pressed="false"] {
+    opacity: 0.42;
+  }
+  .ov-toggle:focus-visible {
+    outline: 2px solid #5c8cff;
+    outline-offset: 2px;
+  }
+  .ov-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  #sub-legend {
+    position: absolute;
+    top: 6px;
+    left: 12px;
+    z-index: 10;
+    font-size: 11px;
     font-variant-numeric: tabular-nums;
     color: rgba(220, 226, 236, 0.75);
     pointer-events: none;
@@ -57,55 +114,86 @@
 </style>
 </head>
 <body>
-<div id="root">
-  <div id="main-chart"><div id="legend"></div><div id="brush"></div></div>
-  <div id="sub-chart"></div>
-</div>
+<main id="root">
+  <div id="main-chart">
+    <div id="legend-bar">
+      <span id="legend"></span>
+      <div id="overlay-toggles"></div>
+    </div>
+    <div id="brush"></div>
+  </div>
+  <div id="sub-chart"><div id="sub-legend"></div></div>
+</main>
 <script>
 (function() {
   const mainEl = document.getElementById('main-chart');
   const subEl = document.getElementById('sub-chart');
+  const legendBarEl = document.getElementById('legend-bar');
   const legendEl = document.getElementById('legend');
+  const overlayTogglesEl = document.getElementById('overlay-toggles');
+  const subLegendEl = document.getElementById('sub-legend');
 
   let mainChart, candleSeries, volumeSeries;
-  let overlaySeries = [];
+  let overlayEntries = []; // [{ id, name, color, visible, series, byTime, lastVal, valEl }]
   let subChart, subLineSeries;
+  let subMeta = null;      // { name, byTime, lastVal }
+  let rawCandles = [];
   let allTrades = [];
+  let allAnnotations = [];
+  let selectedTradeId = null;
   let lastRangeTimer = null;
   let bundleGen = 0, focusGen = -1;
-  // Intraday bundles carry UTC epoch seconds; the chart shows New York wall-clock time by shifting
-  // each timestamp by its offset (the library itself only knows UTC).
+
+  // Intraday bundles carry UTC epoch seconds; display wall-clock time in the source's declared IANA timezone.
   let intraday = false;
-  const nyFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hourCycle: 'h23',
-    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const nyOffsetByDay = new Map();
-  function nyWall(sec) {
+  let sourceTz = 'America/New_York';
+  function makeTzFormatter(tz) {
+    try {
+      return new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        hourCycle: 'h23',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit'
+      });
+    } catch (e) {
+      return new Intl.DateTimeFormat('en-US', {
+        timeZone: 'UTC',
+        hourCycle: 'h23',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit'
+      });
+    }
+  }
+  let tzFmt = makeTzFormatter(sourceTz);
+  const tzOffsetByDay = new Map();
+  function sourceWall(sec) {
     const day = Math.floor(sec / 86400);
-    let off = nyOffsetByDay.get(day);
+    let off = tzOffsetByDay.get(day);
     if (off === undefined) {
       const probe = day * 86400 + 12 * 3600;
-      const p = Object.fromEntries(nyFmt.formatToParts(new Date(probe * 1000)).map(x => [x.type, x.value]));
+      const p = Object.fromEntries(tzFmt.formatToParts(new Date(probe * 1000)).map(x => [x.type, x.value]));
       off = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) / 1000 - probe;
-      nyOffsetByDay.set(day, off);
+      tzOffsetByDay.set(day, off);
     }
     return sec + off;
   }
   /// Bundle time -> chart time.
   function tv(t) {
     if (!intraday) return t;
-    if (/^\d+$/.test(String(t))) return nyWall(Number(t));
+    if (/^\d+$/.test(String(t))) return sourceWall(Number(t));
     const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(t));
     return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) / 1000 : t;
   }
-  /// Chart time -> label ("2026-12-15" or "2026-12-15 09:35", New York).
+  /// Chart time -> label ("2026-12-15" or "2026-12-15 09:35").
   function label(t) {
     if (typeof t === 'number') return new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ');
     if (t && typeof t === 'object' && 'year' in t) return `${t.year}-${String(t.month).padStart(2, '0')}-${String(t.day).padStart(2, '0')}`;
     return String(t);
   }
+
   const brushEl = document.getElementById('brush');
-  let brushMode = false;      // toolbar toggle: plain drag selects instead of panning
-  let brush = null;           // { from, to } as 'YYYY-MM-DD'
+  let brushMode = false;
+  let brush = null;
   let dragStartX = null;
 
   window.addEventListener('error', e => postSwift('onLog', 'JS error: ' + e.message + ' @' + e.lineno));
@@ -116,19 +204,89 @@
     }
   }
 
-  const UP = '#33b378';
-  const DOWN = '#e6544f';
+  let upColor = '#33b378';
+  let downColor = '#e6544f';
+  let currentSymbol = '';
   let lastSummary = '';
 
-  function chartColors() {
-    const isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+  function hexAlpha(hex, alpha) {
+    const h = hex.replace('#', '');
+    if (h.length !== 6) return hex;
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    return `rgba(${r},${g},${b},${alpha})`;
+  }
+
+  function chartColors(isLight) {
     return isLight
       ? { text: 'rgba(28, 32, 40, 0.82)', grid: 'rgba(0, 0, 0, 0.06)', border: 'rgba(0, 0, 0, 0.12)' }
-      : { text: 'rgba(220, 226, 236, 0.85)', grid: 'rgba(255, 255, 255, 0.05)', border: 'rgba(255, 255, 255, 0.1)' };
+      : { text: 'rgba(220, 226, 236, 0.85)', grid: 'rgba(255, 255, 255, 0.05)', border: 'rgba(255, 255, 255, 0.10)' };
+  }
+
+  function updateLegendReadouts(timeKey, bar) {
+    if (bar) {
+      legendEl.textContent = `${currentSymbol}   ${timeKey}   开 ${bar.open.toFixed(2)}   高 ${bar.high.toFixed(2)}   低 ${bar.low.toFixed(2)}   收 ${bar.close.toFixed(2)}`;
+    } else {
+      legendEl.textContent = lastSummary;
+    }
+    overlayEntries.forEach(entry => {
+      const v = timeKey && entry.byTime.has(timeKey) ? entry.byTime.get(timeKey) : entry.lastVal;
+      entry.valEl.textContent = Number.isFinite(v) ? ` ${v.toFixed(2)}` : '';
+    });
+    if (subMeta) {
+      const sv = timeKey && subMeta.byTime.has(timeKey) ? subMeta.byTime.get(timeKey) : subMeta.lastVal;
+      subLegendEl.textContent = Number.isFinite(sv)
+        ? `${subMeta.name}   ${sv.toFixed(4)}`
+        : subMeta.name;
+    }
+  }
+
+  function refreshVolumes() {
+    if (!volumeSeries) return;
+    const upFill = hexAlpha(upColor, 0.25);
+    const downFill = hexAlpha(downColor, 0.25);
+    const vols = rawCandles.map(c => ({
+      time: tv(c.time),
+      value: c.volume,
+      color: c.close >= c.open ? upFill : downFill,
+    }));
+    volumeSeries.setData(vols);
+  }
+
+  function refreshMarkers() {
+    if (!candleSeries) return;
+    const markers = allTrades.map(tr => {
+      const isSel = selectedTradeId && tr.id === selectedTradeId;
+      const isBuy = tr.side === 'buy';
+      return {
+        time: tr.date,
+        position: isBuy ? 'belowBar' : 'aboveBar',
+        color: isBuy ? upColor : downColor,
+        shape: isBuy ? 'arrowUp' : 'arrowDown',
+        size: isSel ? 2 : 1,
+        text: isSel ? (isBuy ? '买' : '卖') : '',
+      };
+    });
+
+    allAnnotations.forEach(ann => {
+      markers.push({
+        time: ann.time,
+        position: 'aboveBar',
+        color: ann.severity === 'critical' || ann.severity === 'warning' ? '#ffb74d' : '#64b5f6',
+        shape: 'circle',
+        size: 1,
+        text: ann.title,
+      });
+    });
+
+    markers.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+    candleSeries.setMarkers(markers);
   }
 
   function init() {
-    const colors = chartColors();
+    const isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+    const colors = chartColors(isLight);
     mainChart = LightweightCharts.createChart(mainEl, {
       autoSize: true,
       layout: { attributionLogo: false,
@@ -146,11 +304,11 @@
     });
 
     candleSeries = mainChart.addCandlestickSeries({
-      upColor: UP,
-      downColor: DOWN,
+      upColor: upColor,
+      downColor: downColor,
       borderVisible: false,
-      wickUpColor: UP,
-      wickDownColor: DOWN,
+      wickUpColor: upColor,
+      wickDownColor: downColor,
     });
 
     volumeSeries = mainChart.addHistogramSeries({
@@ -162,20 +320,25 @@
     });
 
     mainChart.subscribeCrosshairMove(param => {
-      if (!param || !param.time) { legendEl.textContent = lastSummary; return; }
-      const bar = param.seriesData.get(candleSeries);
-      if (bar) {
-        legendEl.textContent = `${label(param.time)}   开 ${bar.open.toFixed(2)}   高 ${bar.high.toFixed(2)}   低 ${bar.low.toFixed(2)}   收 ${bar.close.toFixed(2)}`;
+      if (!param || !param.time) {
+        updateLegendReadouts(null, null);
+        return;
       }
+      const key = label(param.time);
+      const bar = param.seriesData.get(candleSeries);
+      updateLegendReadouts(key, bar || null);
     });
 
     mainChart.subscribeClick(param => {
       if (!param || !param.time) return;
-      const t = String(param.time);
-      const hit = allTrades.find(tr => tr.date === t);
-      if (hit) {
-        postSwift('onMarkerSelected', { tradeId: hit.id, time: hit.date });
-      }
+      const t = label(param.time);
+      const sameDay = allTrades.filter(tr => tr.date === t);
+      if (!sameDay.length) return;
+      const curIdx = sameDay.findIndex(tr => tr.id === selectedTradeId);
+      const hit = sameDay[(curIdx + 1) % sameDay.length];
+      selectedTradeId = hit.id;
+      refreshMarkers();
+      postSwift('onMarkerSelected', { tradeId: hit.id, time: hit.date });
     });
 
     mainChart.timeScale().subscribeVisibleTimeRangeChange(range => {
@@ -193,6 +356,7 @@
     // Range selection: Shift-drag, or any drag while brush mode is on.
     mainEl.addEventListener('mousedown', e => {
       if (!(e.shiftKey || brushMode) || e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('#overlay-toggles')) return;
       dragStartX = localX(e);
       mainChart.applyOptions({ handleScroll: false, handleScale: false });
       showBand(dragStartX, dragStartX);
@@ -219,7 +383,6 @@
     return Math.max(0, Math.min(mainEl.clientWidth, e.clientX - r.left));
   }
 
-  /// Nearest bar time at an x coordinate (coordinateToTime is null between bars and past the ends).
   function timeAt(x) {
     const ts = mainChart.timeScale();
     let t = ts.coordinateToTime(x);
@@ -254,20 +417,20 @@
     if (notify) postSwift('onBrush', b ? { from: label(b.from), to: label(b.to) } : { from: '', to: '' });
   }
 
-  // WKWebView lays the page out at 0×0 first. A chart created (or fitted) at that size
-  // never paints correctly, so wait for a real size before creating it, and queue
-  // whatever Swift sends until then.
   let pendingBundle = null;
-  let pendingTheme = null;
+  let pendingThemeArgs = null;
   let pendingFocus = null;
+  let pendingSelectedTrade = undefined;
+  let hiddenOverlayIds = new Set();
 
   function hasSize() { return mainEl.clientWidth > 0 && mainEl.clientHeight > 0; }
 
   function ensureChart() {
     if (mainChart || !hasSize()) return !!mainChart;
     init();
-    if (pendingTheme) { window.qbChart.setTheme(pendingTheme); }
+    if (pendingThemeArgs) { window.qbChart.setTheme(...pendingThemeArgs); }
     if (pendingBundle) { const b = pendingBundle; pendingBundle = null; window.qbChart.setBundle(b); }
+    if (pendingSelectedTrade !== undefined) { const s = pendingSelectedTrade; pendingSelectedTrade = undefined; window.qbChart.setSelectedTrade(s); }
     if (pendingFocus) { const f = pendingFocus; pendingFocus = null; window.qbChart.focusRange(f[0], f[1]); }
     return true;
   }
@@ -283,69 +446,99 @@
       if (!mainChart) return;
       setBrush(from && to ? { from: tv(from), to: tv(to) } : null, false);
     },
+    setSelectedTrade(tradeId) {
+      if (!mainChart) { pendingSelectedTrade = tradeId; return; }
+      selectedTradeId = tradeId || null;
+      refreshMarkers();
+    },
     setBundle(bundle) {
       if (!ensureChart()) { pendingBundle = bundle; return; }
+      const nextTz = bundle.timezone || 'America/New_York';
+      if (nextTz !== sourceTz) {
+        sourceTz = nextTz;
+        tzFmt = makeTzFormatter(sourceTz);
+        tzOffsetByDay.clear();
+      }
       intraday = !!bundle.frequency && bundle.frequency !== '1d';
+      currentSymbol = bundle.symbol || '';
       mainChart.applyOptions({ timeScale: { timeVisible: intraday, secondsVisible: false } });
-      const candles = (bundle.candles || []).map(c => ({
+
+      rawCandles = bundle.candles || [];
+      const candles = rawCandles.map(c => ({
         time: tv(c.time), open: c.open, high: c.high, low: c.low, close: c.close
       }));
       candleSeries.setData(candles);
-      const vols = (bundle.candles || []).map(c => ({
-        time: tv(c.time),
-        value: c.volume,
-        color: c.close >= c.open ? 'rgba(51,179,120,0.25)' : 'rgba(230,84,79,0.25)',
-      }));
-      volumeSeries.setData(vols);
+      refreshVolumes();
 
-      // Overlays (SMA 20 / SMA 60)
-      overlaySeries.forEach(s => mainChart.removeSeries(s));
-      overlaySeries = [];
-      const palette = ['rgba(120,170,255,0.8)', 'rgba(255,190,100,0.8)', 'rgba(190,140,230,0.8)'];
+      // Overlays (SMA 20 / SMA 60) with accessible toggle buttons
+      overlayEntries.forEach(e => mainChart.removeSeries(e.series));
+      overlayEntries = [];
+      overlayTogglesEl.replaceChildren();
+      const palette = ['#78aaff', '#ffbe64', '#be8ce6'];
       (bundle.overlays || []).forEach((ov, idx) => {
+        const color = palette[idx % palette.length];
+        const visible = !hiddenOverlayIds.has(ov.id);
         const line = mainChart.addLineSeries({
-          color: palette[idx % palette.length],
-          lineWidth: 1,
+          color: color,
+          lineWidth: 1.2,
+          visible: visible,
           priceLineVisible: false,
           lastValueVisible: false,
         });
-        line.setData((ov.points || []).map(p => ({ time: tv(p.date), value: p.value })));
-        overlaySeries.push(line);
+        const pts = ov.points || [];
+        const byTime = new Map();
+        pts.forEach(p => byTime.set(label(tv(p.date)), p.value));
+        const lastVal = pts.length ? pts[pts.length - 1].value : NaN;
+        line.setData(pts.map(p => ({ time: tv(p.date), value: p.value })));
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ov-toggle';
+        btn.setAttribute('aria-pressed', visible ? 'true' : 'false');
+
+        const dot = document.createElement('span');
+        dot.className = 'ov-dot';
+        dot.style.backgroundColor = color;
+        dot.setAttribute('aria-hidden', 'true');
+
+        const nameEl = document.createElement('span');
+        nameEl.textContent = ov.name;
+
+        const valEl = document.createElement('span');
+        btn.append(dot, nameEl, valEl);
+
+        const entry = { id: ov.id, name: ov.name, color, visible, series: line, byTime, lastVal, valEl };
+        btn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          entry.visible = !entry.visible;
+          if (entry.visible) hiddenOverlayIds.delete(entry.id);
+          else hiddenOverlayIds.add(entry.id);
+          entry.series.applyOptions({ visible: entry.visible });
+          btn.setAttribute('aria-pressed', entry.visible ? 'true' : 'false');
+        });
+
+        overlayTogglesEl.appendChild(btn);
+        overlayEntries.push(entry);
       });
 
       // Trade markers + Agent annotations
       allTrades = bundle.trades || [];
-      const markers = allTrades.map(tr => ({
-        time: tr.date,
-        position: tr.side === 'buy' ? 'belowBar' : 'aboveBar',
-        color: tr.side === 'buy' ? UP : DOWN,
-        shape: tr.side === 'buy' ? 'arrowUp' : 'arrowDown',
-        text: '',
-      }));
+      allAnnotations = bundle.annotations || [];
+      refreshMarkers();
 
-      (bundle.annotations || []).forEach(ann => {
-        markers.push({
-          time: ann.time,
-          position: 'aboveBar',
-          color: ann.severity === 'critical' || ann.severity === 'warning' ? '#ffb74d' : '#64b5f6',
-          shape: 'circle',
-          text: ann.title,
-        });
-      });
-
-      markers.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
-      candleSeries.setMarkers(markers);
-
-      // Sub-series (factor value)
+      // Sub-series (factor value) + sub-legend
       if (bundle.sub_series && bundle.sub_series.length > 0) {
+        const sub = bundle.sub_series[0];
         subEl.style.display = 'block';
         if (!subChart) {
+          const isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+          const colors = chartColors(isLight);
           subChart = LightweightCharts.createChart(subEl, {
             autoSize: true,
-            layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: 'rgba(200,210,225,0.8)', fontSize: 10 },
-            grid: { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
-            rightPriceScale: { borderColor: 'rgba(255,255,255,0.1)' },
-            timeScale: { borderColor: 'rgba(255,255,255,0.1)' },
+            layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: colors.text, fontSize: 10 },
+            grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
+            rightPriceScale: { borderColor: colors.border },
+            timeScale: { borderColor: colors.border },
           });
           subLineSeries = subChart.addAreaSeries({
             lineColor: 'rgba(120,170,255,0.9)',
@@ -353,17 +546,42 @@
             bottomColor: 'rgba(120,170,255,0.02)',
             lineWidth: 1.5,
           });
+          subChart.subscribeCrosshairMove(param => {
+            if (!subMeta) return;
+            if (!param || !param.time) {
+              updateLegendReadouts(null, null);
+              return;
+            }
+            const key = label(param.time);
+            const sv = subMeta.byTime.has(key) ? subMeta.byTime.get(key) : subMeta.lastVal;
+            subLegendEl.textContent = Number.isFinite(sv) ? `${subMeta.name}   ${sv.toFixed(4)}` : subMeta.name;
+          });
         }
-        subLineSeries.setData(bundle.sub_series[0].points.map(p => ({ time: p.date, value: p.value })));
+        const spts = sub.points || [];
+        const byTime = new Map();
+        spts.forEach(p => byTime.set(p.date, p.value));
+        subMeta = {
+          name: sub.name || sub.id,
+          byTime,
+          lastVal: spts.length ? spts[spts.length - 1].value : NaN,
+        };
+        subLineSeries.setData(spts.map(p => ({ time: p.date, value: p.value })));
       } else {
+        subMeta = null;
+        subLegendEl.textContent = '';
         subEl.style.display = 'none';
       }
 
-      lastSummary = bundle.symbol;
-      legendEl.textContent = lastSummary;
+      if (rawCandles.length) {
+        const last = rawCandles[rawCandles.length - 1];
+        lastSummary = `${currentSymbol}   ${label(tv(last.time))}   开 ${last.open.toFixed(2)}   高 ${last.high.toFixed(2)}   低 ${last.low.toFixed(2)}   收 ${last.close.toFixed(2)}`;
+      } else {
+        lastSummary = currentSymbol;
+      }
+      updateLegendReadouts(null, null);
+
       const gen = ++bundleGen;
       mainChart.timeScale().fitContent();
-      // A focusRange that arrives right after this bundle wins over the deferred fit.
       requestAnimationFrame(() => { if (focusGen !== gen) mainChart.timeScale().fitContent(); });
       postSwift('onLog', `rendered ${bundle.symbol}: ${candles.length} bars, canvas ${mainEl.clientWidth}x${mainEl.clientHeight}`);
     },
@@ -377,12 +595,12 @@
       } catch (e) {}
     },
 
-    setTheme(mode) {
-      if (!mainChart) { pendingTheme = mode; return; }
+    setTheme(mode, upHex, downHex) {
+      if (upHex) upColor = upHex;
+      if (downHex) downColor = downHex;
+      if (!mainChart) { pendingThemeArgs = [mode, upColor, downColor]; return; }
       const isLight = mode === 'light';
-      const colors = isLight
-        ? { text: 'rgba(28, 32, 40, 0.82)', grid: 'rgba(0, 0, 0, 0.06)', border: 'rgba(0, 0, 0, 0.12)' }
-        : { text: 'rgba(220, 226, 236, 0.85)', grid: 'rgba(255, 255, 255, 0.05)', border: 'rgba(255, 255, 255, 0.10)' };
+      const colors = chartColors(isLight);
       const opts = {
         layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: colors.text },
         grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
@@ -391,7 +609,17 @@
       };
       mainChart.applyOptions(opts);
       if (subChart) subChart.applyOptions(opts);
-      legendEl.style.color = isLight ? 'rgba(24, 28, 36, 0.7)' : 'rgba(220, 226, 236, 0.75)';
+      candleSeries.applyOptions({
+        upColor: upColor,
+        downColor: downColor,
+        wickUpColor: upColor,
+        wickDownColor: downColor,
+      });
+      refreshVolumes();
+      refreshMarkers();
+      const fg = isLight ? 'rgba(24, 28, 36, 0.78)' : 'rgba(220, 226, 236, 0.82)';
+      legendBarEl.style.color = fg;
+      subLegendEl.style.color = fg;
     }
   };
 

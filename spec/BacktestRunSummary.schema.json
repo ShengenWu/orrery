@@ -43,6 +43,12 @@
     "ExecutionConfig": {
       "description": "Resolved execution rules: the market preset with the strategy's overrides applied.",
       "properties": {
+        "cash_rate_annual": {
+          "default": 0.0,
+          "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",
+          "format": "double",
+          "type": "number"
+        },
         "commission_bps": {
           "default": 0.0,
           "format": "double",
@@ -78,6 +84,13 @@
     "ExecutionOverrides": {
       "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
       "properties": {
+        "cash_rate_annual": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "commission_bps": {
           "format": "double",
           "type": [
@@ -296,7 +309,7 @@
       ]
     },
     "RunWindow": {
-      "description": "In-sample and out-of-sample date ranges, inclusive.",
+      "description": "In-sample and optional out-of-sample date ranges, inclusive.",
       "properties": {
         "in_sample": {
           "items": {
@@ -307,6 +320,11 @@
           "type": "array"
         },
         "out_of_sample": {
+          "default": [
+            "",
+            ""
+          ],
+          "description": "Optional out-of-sample range. Omit (or pass `[\"\", \"\"]`) for a single-window run.",
           "items": {
             "type": "string"
           },
@@ -316,8 +334,7 @@
         }
       },
       "required": [
-        "in_sample",
-        "out_of_sample"
+        "in_sample"
       ],
       "type": "object"
     },
@@ -564,6 +581,7 @@
         }
       ],
       "default": {
+        "cash_rate_annual": 0.0,
         "commission_bps": 0.0,
         "fill_price": "next_open",
         "signal_lag_bars": 1,

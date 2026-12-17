@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// Rail item ids: the three pages plus the settings button, so one tooltip mechanism serves all.
+/// Rail item ids: the four pages, settings, and the bottom-left Agent ring.
 enum RailItem: Hashable {
     case tab(SidebarTab)
     case settings
+    case agent
 }
 
 struct RailAnchorKey: PreferenceKey {
@@ -17,8 +18,8 @@ struct ContentView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.openSettings) private var openSettings
     @AppStorage("settingsTab") private var settingsTab: String = SettingsTab.general.rawValue
-    @State private var hovered: RailItem?
     @State private var showInspector = false
+    @State private var chartVisited = false
 
     /// Rail is 64 wide, inset 12: content starts after it and never changes width.
     static let railWidth: CGFloat = 64
@@ -31,9 +32,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.leading, Self.contentLeading)
 
-            rail
-                .padding(.leading, Self.railInset)
-                .padding(.top, Self.railInset)
+            FloatingRailOverlay(openSettingsAt: openSettings(at:))
 
             if let banner = appState.statusBanner {
                 StatusBanner(text: banner) {
@@ -44,30 +43,13 @@ struct ContentView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .overlayPreferenceValue(RailAnchorKey.self) { anchors in
-            GeometryReader { proxy in
-                ZStack(alignment: .topLeading) {
-                    Color.clear
-                    if let item = hovered, let anchor = anchors[item] {
-                        let rect = proxy[anchor]
-                        // Vertically centered on the hovered button, starting just right of the rail.
-                        RailTooltip(title: title(of: item), shortcut: shortcut(of: item))
-                            .fixedSize()
-                            .alignmentGuide(.top) { d in d.height / 2 - rect.midY }
-                            .alignmentGuide(.leading) { _ in -(rect.maxX + Self.railInset + 6) }
-                            .transition(.opacity)
-                    }
-                }
-                .allowsHitTesting(false)
-            }
-        }
         .overlay {
             if appState.agentWorking {
                 AgentGlow().transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.7), value: appState.agentWorking)
-        .navigationTitle(appState.selectedTab.title)
+        .navigationTitle(appState.introFinished ? appState.selectedTab.title : "")
         .inspector(isPresented: Binding(
             get: { showInspector && appState.selectedTab == .chart },
             set: { showInspector = $0 }
@@ -87,8 +69,11 @@ struct ContentView: View {
                 }
                 .keyboardShortcut("k", modifiers: .command)
                 .help("搜索标的并打开 K 线（⌘K）")
+                .opacity(appState.introFinished ? 1 : 0)
             }
+            .sharedBackgroundVisibility(appState.introFinished ? .automatic : .hidden)
             ToolbarItemGroup(placement: .primaryAction) {
+              if appState.introFinished {
                 switch appState.selectedTab {
                 case .factors:
                     Button { appState.showNewFactor = true } label: { Label("新建因子", systemImage: "plus") }
@@ -96,14 +81,17 @@ struct ContentView: View {
                     Button { appState.showComposer = true } label: { Label("新建回测", systemImage: "plus") }
                 case .chart:
                     EmptyView()
+                case .data:
+                    Button { appState.showRegisterUniverse = true } label: { Text("新建标的池") }
+                    Button { appState.showRegisterSource = true } label: { Label("注册数据源", systemImage: "plus") }
                 }
-                if !appState.isConnected {
+                if appState.initialLoadDone && !appState.isConnected {
                     Button {
                         openSettings(at: .engine)
                     } label: {
                         Label("引擎未连接", systemImage: "exclamationmark.triangle.fill")
                             .labelStyle(.titleAndIcon)
-                            .foregroundStyle(QB.loss)
+                            .foregroundStyle(QB.statusError)
                     }
                     .help("打开设置查看引擎连接")
                 }
@@ -115,10 +103,23 @@ struct ContentView: View {
                     }
                     .help(showInspector ? "隐藏 Agent 批注" : "显示 Agent 批注与动态")
                 }
+              }
             }
         }
-        .onChange(of: appState.selectedTab) { _, _ in
-            hovered = nil
+        .onAppear {
+            if appState.selectedTab == .chart { chartVisited = true }
+        }
+        .onChange(of: appState.selectedTab) { _, newTab in
+            if newTab == .chart {
+                chartVisited = true
+                if appState.chartBundle == nil
+                    || appState.chartBundle?.symbol != appState.selectedSymbol
+                    || appState.chartBundle?.runId != appState.selectedRunId {
+                    Task { await appState.loadChart() }
+                }
+            } else if newTab == .factors, appState.factorEval == nil, let fid = appState.selectedFactorId {
+                Task { await appState.evaluateSelectedFactor(factorId: fid) }
+            }
             Task { await appState.syncUiContext() }
         }
         .sheet(isPresented: $appState.showSymbolSearch) {
@@ -126,25 +127,124 @@ struct ContentView: View {
         }
     }
 
-    /// All three pages stay alive; switching only changes which one is shown, so nothing reloads
-    /// (the K-line web view, the charts) and the switch is instant.
+    /// Mount only the active SwiftUI workspace so offscreen Swift Charts/tables consume zero CPU,
+    /// while keeping `ChartReplayView` (`WKWebView`) warm once visited so returning to K-line never reloads HTML.
     private var page: some View {
         ZStack {
-            FactorsView().shown(appState.selectedTab == .factors)
-            StrategiesView().shown(appState.selectedTab == .strategies)
-            ChartReplayView().shown(appState.selectedTab == .chart)
+            if chartVisited || appState.selectedTab == .chart {
+                ChartReplayView()
+                    .shown(appState.selectedTab == .chart)
+            }
+            switch appState.selectedTab {
+            case .factors:
+                FactorsView()
+            case .strategies:
+                StrategiesView()
+            case .data:
+                DataView()
+            case .chart:
+                EmptyView()
+            }
         }
     }
 
-    // MARK: Rail
+    private func openSettings(at tab: SettingsTab?) {
+        if let tab { settingsTab = tab.rawValue }
+        openSettings()
+    }
+}
 
-    /// A short glass pill sized to its items, like a Dock: three pages, a hairline, settings.
+/// Self-contained floating rail + bottom-left Agent ring + beakless card + launch `Q` morph intro.
+private struct FloatingRailOverlay: View {
+    @EnvironmentObject var appState: AppState
+    let openSettingsAt: (SettingsTab?) -> Void
+    @State private var hovered: RailItem?
+    @State private var showAgentCard = false
+    @State private var introCompleted = false
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                rail
+                Spacer(minLength: 16)
+                agentOrb
+                    .opacity(introCompleted ? 1 : 0)
+            }
+            .padding(.leading, ContentView.railInset)
+            .padding(.top, ContentView.railInset)
+            .padding(.bottom, 16)
+
+            if showAgentCard {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.snappy(duration: 0.16)) {
+                            showAgentCard = false
+                        }
+                    }
+
+                VStack {
+                    Spacer()
+                    HStack {
+                        AgentFloatingCard(isPresented: $showAgentCard)
+                            .padding(.leading, ContentView.railInset + ContentView.railWidth - 6)
+                            .padding(.bottom, 14)
+                        Spacer()
+                    }
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomLeading)))
+            }
+        }
+        .overlayPreferenceValue(RailAnchorKey.self) { anchors in
+            GeometryReader { proxy in
+                let agentCenter: CGPoint? = anchors[.agent].map { a in
+                    let r = proxy[a]
+                    return CGPoint(x: r.midX, y: r.midY)
+                }
+
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+
+                    if let item = hovered, !showAgentCard, introCompleted, let anchor = anchors[item] {
+                        let rect = proxy[anchor]
+                        RailTooltip(title: title(of: item), shortcut: shortcut(of: item))
+                            .fixedSize()
+                            .alignmentGuide(.top) { d in d.height / 2 - rect.midY }
+                            .alignmentGuide(.leading) { _ in -(rect.maxX + ContentView.railInset + 6) }
+                            .transition(.opacity)
+                    }
+
+                    if !introCompleted {
+                        LaunchQIntroOverlay(
+                            targetCenter: agentCenter,
+                            isLit: appState.hasConfiguredAgentMCP || appState.agentWorking,
+                            isReady: appState.initialLoadDone,
+                            onLanding: {
+                                withAnimation(.easeOut(duration: 0.4)) { appState.introFinished = true }
+                            },
+                            onFinished: { introCompleted = true }
+                        )
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: appState.selectedTab) { _, _ in
+            hovered = nil
+            showAgentCard = false
+        }
+    }
+
     private var rail: some View {
         GlassEffectContainer(spacing: 8) {
             VStack(spacing: 12) {
                 ForEach(SidebarTab.allCases) { tab in
                     RailButton(
                         systemImage: tab.systemImage,
+                        customGlyph: RailButton.Glyph(tab: tab),
                         isSelected: appState.selectedTab == tab,
                         isHovered: hovered == .tab(tab)
                     ) {
@@ -162,11 +262,11 @@ struct ContentView: View {
                     .padding(.vertical, 2)
 
                 RailButton(systemImage: "gearshape", isSelected: false, isHovered: hovered == .settings) {
-                    openSettings(at: appState.isConnected ? nil : .engine)
+                    openSettingsAt(appState.isConnected ? nil : .engine)
                 }
                 .overlay(alignment: .topTrailing) {
                     if !appState.isConnected {
-                        Circle().fill(QB.loss).frame(width: 8, height: 8).offset(x: -8, y: 8)
+                        Circle().fill(QB.statusError).frame(width: 8, height: 8).offset(x: -8, y: 8)
                     }
                 }
                 .accessibilityLabel("设置")
@@ -176,7 +276,6 @@ struct ContentView: View {
             .padding(.vertical, 12)
             .padding(.horizontal, 8)
             .glassEffect(.regular.interactive(), in: .capsule)
-            // Thickness: a bright rim on top fading down, like the edge of a glass slab catching light.
             .overlay {
                 Capsule()
                     .strokeBorder(
@@ -186,10 +285,17 @@ struct ContentView: View {
                     )
                     .allowsHitTesting(false)
             }
-            // Lift: it floats above the page.
             .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
         }
-        .frame(width: Self.railWidth)
+        .frame(width: ContentView.railWidth)
+    }
+
+    private var agentOrb: some View {
+        AgentRingButton(isHovered: hovered == .agent, showCard: $showAgentCard)
+            .accessibilityLabel(title(of: .agent))
+            .onHover { inside in hover(.agent, inside) }
+            .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.agent: $0] }
+            .frame(width: ContentView.railWidth)
     }
 
     private func hover(_ item: RailItem, _ inside: Bool) {
@@ -202,24 +308,41 @@ struct ContentView: View {
         switch item {
         case .tab(let t): return t.title
         case .settings: return appState.isConnected ? "设置" : "设置 · 引擎未连接"
+        case .agent:
+            if appState.agentWorking {
+                return "Agent 正在工作\(appState.agentTool.map { " · \($0)" } ?? "")"
+            }
+            let count = appState.agentMCPStatuses.filter(\.isMCPConfigured).count
+            return count > 0 ? "Agent 已就绪 · 已添加 \(count) 个客户端" : "接入 Coding Agent"
         }
     }
 
-    private func shortcut(of item: RailItem) -> String {
+    private func shortcut(of item: RailItem) -> String? {
         switch item {
         case .tab(let t): return "⌘\(t.shortcut.character)"
         case .settings: return "⌘,"
+        case .agent: return nil
         }
-    }
-
-    private func openSettings(at tab: SettingsTab?) {
-        if let tab { settingsTab = tab.rawValue }
-        openSettings()
     }
 }
 
 private struct RailButton: View {
+    enum Glyph {
+        case system
+        case candlestick
+        case database
+
+        init(tab: SidebarTab) {
+            switch tab {
+            case .chart: self = .candlestick
+            case .data: self = .database
+            default: self = .system
+            }
+        }
+    }
+
     let systemImage: String
+    var customGlyph: Glyph = .system
     let isSelected: Bool
     let isHovered: Bool
     let action: () -> Void
@@ -229,17 +352,26 @@ private struct RailButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 18, weight: .medium))
-                .frame(width: 48, height: 48)
-                .foregroundStyle(isSelected ? Color.black.opacity(0.82) : Color.primary.opacity(isHovered ? 1 : 0.7))
-                .background {
-                    Circle()
-                        .fill(isSelected ? AnyShapeStyle(Self.selectedFill) : AnyShapeStyle(.white.opacity(0.08)))
-                        .opacity(isSelected || isHovered ? 1 : 0)
+            Group {
+                switch customGlyph {
+                case .candlestick:
+                    CandlestickGlyph(size: 19)
+                case .database:
+                    DatabaseGlyph(size: 19)
+                case .system:
+                    Image(systemName: systemImage)
+                        .font(.system(size: 18, weight: .medium))
                 }
-                .contentShape(Circle())
-                .animation(.snappy(duration: 0.18), value: isSelected)
+            }
+            .frame(width: 48, height: 48)
+            .foregroundStyle(isSelected ? Color.black.opacity(0.82) : Color.primary.opacity(isHovered ? 1 : 0.7))
+            .background {
+                Circle()
+                    .fill(isSelected ? AnyShapeStyle(Self.selectedFill) : AnyShapeStyle(.white.opacity(0.08)))
+                    .opacity(isSelected || isHovered ? 1 : 0)
+            }
+            .contentShape(Circle())
+            .animation(.snappy(duration: 0.18), value: isSelected)
         }
         .buttonStyle(.plain)
     }
@@ -257,20 +389,22 @@ private extension View {
 
 private struct RailTooltip: View {
     let title: String
-    let shortcut: String
+    let shortcut: String?
 
     var body: some View {
         HStack(spacing: 10) {
             Text(title).font(.body.weight(.medium))
-            Text(shortcut)
-                .font(.callout.monospaced())
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            if let shortcut {
+                Text(shortcut)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
         }
         .padding(.leading, 16)
-        .padding(.trailing, 10)
+        .padding(.trailing, shortcut == nil ? 16 : 10)
         .padding(.vertical, 8)
         .glassEffect(.regular, in: .capsule)
         .overlay {

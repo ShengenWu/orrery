@@ -1,124 +1,397 @@
 import AppKit
 import SwiftUI
 
-/// Settings → 数据源 / 标的池: what is registered, whether it reads correctly, and how to add more.
+/// 数据 (`⌘4`): primary canvas for registered data sources and universes.
 struct DataView: View {
-    enum Part { case sources, universes }
-    var section: Part = .sources
+    enum Selection: Hashable {
+        case source(String)
+        case universe(String)
+    }
 
     static let barFields: Set<String> = ["open", "high", "low", "close", "volume", "vwap", "dividend", "amount", "split_ratio"]
+
     @EnvironmentObject var appState: AppState
+    @State private var selection: Selection?
     @State private var report: ValidationReport?
     @State private var validatingId: String?
-    @State private var showRegister = false
 
     private var sources: [SourceInfo] {
         appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
     }
 
+    private var universes: [UniverseInfo] {
+        appState.workspace?.universes ?? []
+    }
+
     var body: some View {
-        Form {
-            if section == .universes {
-                universeRows
-            } else {
-                sourceSections
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            detailCanvas
+        }
+        .sheet(isPresented: $appState.showRegisterSource) {
+            RegisterSourceSheet(isPresented: $appState.showRegisterSource) { newId in
+                selection = .source(newId)
             }
         }
-        .formStyle(.grouped)
-        .sheet(isPresented: $showRegister) {
-            RegisterSourceSheet(isPresented: $showRegister)
+        .sheet(isPresented: $appState.showRegisterUniverse) {
+            RegisterUniverseSheet(isPresented: $appState.showRegisterUniverse) { newId in
+                selection = .universe(newId)
+            }
         }
         .task {
-            if section == .sources, appState.sources.isEmpty { await appState.loadSources() }
+            ensureSelection()
+            if appState.sources.isEmpty {
+                await appState.loadSources()
+                ensureSelection()
+            }
         }
-        .overlay {
-            if section == .sources, appState.isLoadingSources, appState.sources.isEmpty {
-                ProgressView()
+        .onChange(of: sources.count) { _, _ in ensureSelection() }
+        .onChange(of: universes.count) { _, _ in ensureSelection() }
+    }
+
+    private func ensureSelection() {
+        if let selection {
+            switch selection {
+            case .source(let id) where sources.contains(where: { $0.id == id }):
+                return
+            case .universe(let id) where universes.contains(where: { $0.id == id }):
+                return
+            default:
+                break
+            }
+        }
+        if let firstSource = sources.first {
+            selection = .source(firstSource.id)
+        } else if let firstUniverse = universes.first {
+            selection = .universe(firstUniverse.id)
+        }
+    }
+
+    // MARK: - Left Sidebar
+
+    private var sidebar: some View {
+        List(selection: $selection) {
+            Section("数据源") {
+                ForEach(sources) { s in
+                    SourceRow(
+                        source: s,
+                        isPrimary: appState.primarySource(forMarket: s.market) == s.id
+                    )
+                    .tag(Selection.source(s.id))
+                }
+            }
+
+            Section("标的池") {
+                ForEach(universes) { u in
+                    UniverseRow(
+                        universe: u,
+                        isDefault: appState.workspace?.defaultUniverse == u.id
+                    )
+                    .tag(Selection.universe(u.id))
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .frame(width: 280)
+    }
+
+    // MARK: - Right Detail Canvas
+
+    @ViewBuilder
+    private var detailCanvas: some View {
+        ScrollView {
+            switch selection {
+            case .source(let id):
+                if let s = sources.first(where: { $0.id == id }) {
+                    sourceDetail(s)
+                        .padding(.horizontal, 32)
+                        .padding(.vertical, 28)
+                        .frame(maxWidth: 1040, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                }
+            case .universe(let id):
+                if let u = universes.first(where: { $0.id == id }) {
+                    universeDetail(u)
+                        .padding(.horizontal, 32)
+                        .padding(.vertical, 28)
+                        .frame(maxWidth: 1040, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                }
+            case nil:
+                ContentUnavailableView {
+                    Label(sources.isEmpty ? "尚未注册数据源" : "选择一项数据资产", systemImage: "internaldrive")
+                } actions: {
+                    Button("注册数据源") { appState.showRegisterSource = true }
+                }
+                .padding(.top, 120)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topTrailing) {
+            if appState.isLoadingSources {
+                ProgressView().controlSize(.small).padding(16)
             }
         }
     }
 
-    // MARK: 数据源 — one section per source, same grouped form as every other settings page
+    // MARK: - Source Detail
 
-    @ViewBuilder
-    private var sourceSections: some View {
-        ForEach(sources) { s in
-            Section {
-                LabeledContent("状态") { statusCell(s) }
-                LabeledContent("市场 · 频率 · 复权", value: "\(s.market) · \(s.frequency) · \(s.adjustmentLabel)")
-                if let c = s.coverage {
-                    LabeledContent("标的数", value: c.symbols.formatted())
-                    LabeledContent("日期范围", value: c.dateRange.joined(separator: " – "))
-                }
-                let bar = s.fields.filter { Self.barFields.contains($0) }
-                let extra = s.fields.filter { !Self.barFields.contains($0) }
-                LabeledContent("行情字段", value: bar.isEmpty ? "—" : bar.joined(separator: ", "))
-                if !extra.isEmpty {
-                    LabeledContent("附加字段 · \(extra.count)") {
-                        Text(extra.joined(separator: ", "))
-                            .font(.callout.monospaced())
-                            .multilineTextAlignment(.trailing)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                }
-                if !s.memberships.isEmpty {
-                    LabeledContent("成分数据", value: s.memberships.joined(separator: ", "))
-                }
-                LabeledContent("时区 · 币种", value: "\(s.timezone) · \(s.currency)")
-                LabeledContent("数据位置") { pathText(s.path) }
-                LabeledContent("适配器") { pathText(s.adapter == "standard" ? "内置标准格式" : s.adapter) }
-                if let err = s.error {
-                    Text(err).foregroundStyle(QB.loss).textSelection(.enabled)
-                }
-                if let r = report, r.sourceId == s.id {
-                    ForEach(r.samples, id: \.self) { sample in
-                        LabeledContent(sample.what, value: "\(sample.rows) 行 · \(sample.millis) ms")
-                    }
-                    ForEach(r.errors, id: \.self) { e in
-                        Label(e, systemImage: "xmark.circle").foregroundStyle(QB.loss)
-                    }
-                    ForEach(r.warnings.prefix(10), id: \.self) { w in
-                        Label(w, systemImage: "exclamationmark.triangle").foregroundStyle(QB.caution)
-                    }
-                }
-            } header: {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+    private func sourceDetail(_ s: SourceInfo) -> some View {
+        let barFields = s.fields.filter { Self.barFields.contains($0) }
+        let extraFields = s.fields.filter { !Self.barFields.contains($0) }
+        let isPrimary = appState.primarySource(forMarket: s.market) == s.id
+
+        return VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(s.name)
-                    if appState.primarySource(forMarket: s.market) == s.id {
-                        Text("主数据源").foregroundStyle(.secondary)
+                        .font(.largeTitle.weight(.semibold))
+                        .textSelection(.enabled)
+                    if isPrimary {
+                        Text("主数据源")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
                     }
                     Spacer()
-                    Text(s.id).font(.callout.monospaced()).foregroundStyle(.secondary)
-                    Button(validatingId == s.id ? "校验中…" : "重新校验") { Task { await validate(s.id) } }
-                        .disabled(validatingId != nil)
+                    Button(validatingId == s.id ? "校验中…" : "重新校验") {
+                        Task { await validate(s.id) }
+                    }
+                    .disabled(validatingId != nil)
+                }
+
+                HStack(spacing: 8) {
+                    sourceStatusBadge(s)
+                    FactTag(text: "\(s.market) · \(s.frequency)")
+                    FactTag(text: s.adjustmentLabel)
+                    FactTag(text: "\(s.timezone) · \(s.currency)")
+                    Spacer()
+                    Text(s.id)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+
+            if let c = s.coverage {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 10)], spacing: 10) {
+                    MetricTile(label: "覆盖标的", value: "\(c.symbols.formatted())")
+                    MetricTile(label: "起始日期", value: c.dateRange.first ?? "—")
+                    MetricTile(label: "最新日期", value: c.dateRange.last ?? "—")
+                    MetricTile(label: "可用字段", value: "\(s.fields.count)")
+                }
+            }
+
+            if let err = s.error {
+                Panel(title: "读取错误") {
+                    Text(err)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(QB.statusError)
+                        .textSelection(.enabled)
+                }
+            }
+
+            Panel(title: "行情字段", detail: barFields.isEmpty ? "待探测" : "\(barFields.count) 列") {
+                if barFields.isEmpty {
+                    Text("—").foregroundStyle(.secondary)
+                } else {
+                    fieldGrid(barFields)
+                }
+            }
+
+            if !extraFields.isEmpty {
+                Panel(title: "扩展字段", detail: "\(extraFields.count) 列（可在因子公式中直接引用）") {
+                    fieldGrid(extraFields)
+                }
+            }
+
+            Panel(title: "位置与适配器") {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                    GridRow {
+                        Text("数据路径").foregroundStyle(.secondary)
+                        Text(s.path).font(.callout.monospaced()).textSelection(.enabled)
+                    }
+                    GridRow {
+                        Text("适配器").foregroundStyle(.secondary)
+                        Text(s.adapter == "standard" ? "内置标准格式 (standard)" : s.adapter)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                    }
+                    if let order = s.naturalOrder, !order.isEmpty {
+                        GridRow {
+                            Text("读取顺序").foregroundStyle(.secondary)
+                            Text(order == "by_time" ? "按时间截面分片 (by_time)" : "按标的分片 (by_symbol)")
+                        }
+                    }
+                    if !s.memberships.isEmpty {
+                        GridRow {
+                            Text("时点成分表").foregroundStyle(.secondary)
+                            Text(s.memberships.joined(separator: ", ")).font(.callout.monospaced())
+                        }
+                    }
+                }
+            }
+
+            if let r = report, r.sourceId == s.id {
+                Panel(title: r.ok ? "抽样校验通过" : "抽样校验未通过", detail: "\(r.instruments) 个标的") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(r.samples, id: \.self) { sample in
+                            HStack {
+                                Text(sample.what).font(.callout.monospaced())
+                                Spacer()
+                                Text("\(sample.rows) 行 · \(sample.millis) ms")
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        ForEach(r.errors, id: \.self) { e in
+                            Label(e, systemImage: "xmark.circle")
+                                .font(.callout)
+                                .foregroundStyle(QB.statusError)
+                                .textSelection(.enabled)
+                        }
+                        ForEach(r.warnings.prefix(10), id: \.self) { w in
+                            Label(w, systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .foregroundStyle(QB.caution)
+                                .textSelection(.enabled)
+                        }
+                    }
                 }
             }
         }
-        Section {
-            HStack {
-                Spacer()
-                Button("注册数据源…") { showRegister = true }
+    }
+
+    private func fieldGrid(_ names: [String]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], alignment: .leading, spacing: 8) {
+            ForEach(names, id: \.self) { f in
+                Text(f)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
         }
     }
 
-    private func pathText(_ p: String) -> some View {
-        Text(p)
-            .font(.callout.monospaced())
-            .textSelection(.enabled)
-            .lineLimit(1)
-            .truncationMode(.middle)
+    @ViewBuilder
+    private func sourceStatusBadge(_ s: SourceInfo) -> some View {
+        let (color, text): (Color, String) = {
+            if s.error != nil { return (QB.statusError, "无法读取") }
+            if s.coverage != nil { return (QB.statusOk, "可用") }
+            return (.secondary, "待检查")
+        }()
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text)
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .overlay(Capsule().strokeBorder(.separator))
     }
 
-    @ViewBuilder
-    private func statusCell(_ s: SourceInfo) -> some View {
-        if s.error != nil {
-            Text("无法读取").foregroundStyle(QB.loss)
-        } else if s.coverage != nil {
-            Text("可用").foregroundStyle(QB.gain)
-        } else {
-            Text("未检查").foregroundStyle(.secondary)
+    // MARK: - Universe Detail
+
+    private func universeDetail(_ u: UniverseInfo) -> some View {
+        let isDefault = appState.workspace?.defaultUniverse == u.id
+
+        return VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(u.name)
+                        .font(.largeTitle.weight(.semibold))
+                        .textSelection(.enabled)
+                    if isDefault {
+                        Text("默认标的池")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    Spacer()
+                    Text(u.id)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 8) {
+                    FactTag(text: u.market)
+                    FactTag(text: u.kindLabel)
+                    if let src = u.source {
+                        FactTag(text: appState.sourceName(src))
+                    }
+                }
+            }
+
+            if u.kind == "static" {
+                Panel(title: "固定成分标的", detail: "\(u.symbols.count) 只") {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 8)], alignment: .leading, spacing: 8) {
+                        ForEach(u.symbols, id: \.self) { sym in
+                            Button {
+                                appState.openInstrument(sym, sourceId: nil)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(sym)
+                                        .font(.callout.monospaced().weight(.medium))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 2)
+                                    CandlestickGlyph(size: 12)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else if u.kind == "membership" {
+                Panel(title: "时点动态成分") {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                        GridRow {
+                            Text("成分数据源").foregroundStyle(.secondary)
+                            if let src = u.source {
+                                Button(appState.sourceName(src)) {
+                                    selection = .source(src)
+                                }
+                                .buttonStyle(.link)
+                            } else {
+                                Text("市场主数据源")
+                            }
+                        }
+                        GridRow {
+                            Text("成分表名").foregroundStyle(.secondary)
+                            Text(u.membership ?? u.id).font(.callout.monospaced())
+                        }
+                    }
+                }
+            } else {
+                Panel(title: "全市场动态覆盖") {
+                    if let src = u.source {
+                        HStack {
+                            Text("绑定数据源").foregroundStyle(.secondary)
+                            Button(appState.sourceName(src)) {
+                                selection = .source(src)
+                            }
+                            .buttonStyle(.link)
+                        }
+                    } else {
+                        Text("每个交易日自动取当前数据源有行情的全部在市标的。")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
     }
 
@@ -132,44 +405,78 @@ struct DataView: View {
             appState.statusBanner = error.localizedDescription
         }
     }
+}
 
-    // MARK: 标的池
+private struct SourceRow: View {
+    let source: SourceInfo
+    let isPrimary: Bool
 
-    private var universeRows: some View {
-        Section {
-            ForEach(appState.workspace?.universes ?? []) { u in
-                LabeledContent {
-                    Text(universeFacts(u)).foregroundStyle(.secondary)
-                } label: {
-                    HStack(spacing: 8) {
-                        Text(u.name)
-                        if appState.workspace?.defaultUniverse == u.id {
-                            Text("默认").foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-        }
+    private var dotColor: Color {
+        if source.error != nil { return QB.statusError }
+        if source.coverage != nil { return QB.statusOk }
+        return .secondary.opacity(0.4)
     }
 
-    private func universeFacts(_ u: UniverseInfo) -> String {
-        switch u.kind {
-        case "static": return "\(u.market) · \(u.symbols.count) 只"
-        case "membership": return "\(u.market) · 时点成分 · \(appState.sourceName(u.source))"
-        default: return "\(u.market) · 全部标的"
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .center, spacing: 6) {
+                Circle().fill(dotColor).frame(width: 7, height: 7)
+                Text(source.name)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                Spacer()
+                if isPrimary {
+                    Text("主")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("\(source.market) · \(source.frequency)\(source.coverage.map { " · \($0.symbols) 只" } ?? "")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
+        .padding(.vertical, 3)
     }
 }
 
-/// Register a source: path + market facts, then the engine checks a sample before keeping it.
+private struct UniverseRow: View {
+    let universe: UniverseInfo
+    let isDefault: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(universe.name)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                Spacer()
+                if isDefault {
+                    Text("默认")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("\(universe.market) · \(universe.kind == "static" ? "\(universe.symbols.count) 只" : universe.kindLabel)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+/// Register a source: path + market + frequency facts, then the engine checks a sample before keeping it.
 private struct RegisterSourceSheet: View {
     @EnvironmentObject var appState: AppState
     @Binding var isPresented: Bool
+    var onRegistered: (String) -> Void = { _ in }
 
     @State private var id = ""
     @State private var name = ""
     @State private var path = ""
     @State private var market = "US"
+    @State private var frequency = "1d"
     @State private var timezone = "America/New_York"
     @State private var currency = "USD"
     @State private var adjustment = "split"
@@ -210,6 +517,12 @@ private struct RegisterSourceSheet: View {
                 .onChange(of: market) { _, m in
                     if let d = Self.marketDefaults[m] { timezone = d.0; currency = d.1 }
                 }
+                Picker("频率", selection: $frequency) {
+                    Text("日线 (1d)").tag("1d")
+                    Text("1 小时 (1h)").tag("1h")
+                    Text("5 分钟 (5m)").tag("5m")
+                    Text("1 分钟 (1m)").tag("1m")
+                }
                 TextField("时区", text: $timezone)
                 TextField("币种", text: $currency)
                 Picker("复权口径", selection: $adjustment) {
@@ -228,7 +541,7 @@ private struct RegisterSourceSheet: View {
                     }
                 } else {
                     HStack {
-                        TextField("适配器", text: $adapterPath, prompt: Text("适配器 Rust 工程目录"))
+                        TextField("适配器", text: $adapterPath, prompt: Text("适配器 Rust 工程目录或可执行文件"))
                         Button("选择…") { if let p = pick(directory: true) { adapterPath = p } }
                     }
                 }
@@ -239,17 +552,15 @@ private struct RegisterSourceSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("检查未通过，未注册：").font(.callout.weight(.medium))
                     ForEach(r.errors.prefix(6), id: \.self) { e in
-                        Text("• \(e)").font(.callout).foregroundStyle(QB.loss).textSelection(.enabled)
+                        Text("• \(e)").font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
                     }
                 }
             }
             if let errorMsg {
-                Text(errorMsg).font(.callout).foregroundStyle(QB.loss).textSelection(.enabled)
+                Text(errorMsg).font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
             }
 
             HStack {
-                Button("复制给 Agent 的提示词") { copyPrompt() }
-                    .help("格式不符时，把这段话交给 Agent，它会生成并测试一个 Rust 适配器")
                 Spacer()
                 Button("取消") { isPresented = false }.keyboardShortcut(.cancelAction)
                 Button(isSaving ? "检查中…" : "检查并注册") { Task { await save() } }
@@ -269,24 +580,15 @@ private struct RegisterSourceSheet: View {
         return panel.runModal() == .OK ? panel.url?.path : nil
     }
 
-    private func copyPrompt() {
-        let text = """
-        用 quant-bench 的 MCP 注册一份行情数据。数据在 \(path.isEmpty ? "<数据路径>" : path)，市场 \(market)，日线，时区 \(timezone)，币种 \(currency)，复权口径 \(adjustment)。
-        先读 qb://guides/register-source；如果格式不是标准格式，按 write_adapter 提示词生成 Rust 适配器、用 test_adapter 跑通后再 register_source。
-        """
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        appState.statusBanner = "已复制提示词，粘贴给 Agent 即可"
-    }
-
     private func save() async {
         isSaving = true
         defer { isSaving = false }
+        let trimmedId = id.trimmingCharacters(in: .whitespaces)
         var body: [String: Any] = [
-            "id": id.trimmingCharacters(in: .whitespaces),
-            "name": name.isEmpty ? id : name,
+            "id": trimmedId,
+            "name": name.isEmpty ? trimmedId : name,
             "market": market,
-            "frequency": "1d",
+            "frequency": frequency,
             "timezone": timezone,
             "currency": currency,
             "adjustment": adjustment,
@@ -301,9 +603,129 @@ private struct RegisterSourceSheet: View {
             if r.ok {
                 await appState.refreshAll()
                 await appState.loadSources()
-                appState.statusBanner = "已注册数据源 \(name.isEmpty ? id : name)（\(r.instruments) 个标的）"
+                onRegistered(trimmedId)
+                appState.statusBanner = "已注册数据源 \(name.isEmpty ? trimmedId : name)（\(r.instruments) 个标的）"
                 isPresented = false
             }
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+}
+
+/// Create or update a universe (`static` symbol list, `membership` PIT table, or `all` instruments of a source).
+private struct RegisterUniverseSheet: View {
+    @EnvironmentObject var appState: AppState
+    @Binding var isPresented: Bool
+    var onRegistered: (String) -> Void = { _ in }
+
+    @State private var id = ""
+    @State private var name = ""
+    @State private var market = "US"
+    @State private var kind = "static"
+    @State private var symbolsText = "US:SPY, US:QQQ, US:TLT"
+    @State private var sourceId: String = ""
+    @State private var membershipName = ""
+    @State private var errorMsg: String?
+    @State private var isSaving = false
+
+    private var marketSources: [SourceInfo] {
+        let all = appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
+        return all.filter { $0.market == market }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("新建标的池").font(.title3.weight(.semibold))
+
+            Form {
+                TextField("ID", text: $id, prompt: Text("例如 us_tech_core"))
+                TextField("名称", text: $name, prompt: Text("例如 美股核心科技池"))
+                Picker("市场", selection: $market) {
+                    ForEach(["US", "CN", "HK", "CRYPTO"], id: \.self) { Text($0).tag($0) }
+                }
+                .onChange(of: market) { _, _ in
+                    sourceId = marketSources.first?.id ?? ""
+                }
+                Picker("类型", selection: $kind) {
+                    Text("固定列表").tag("static")
+                    Text("时点成分").tag("membership")
+                    Text("数据源全部标的").tag("all")
+                }
+                .pickerStyle(.segmented)
+
+                if kind == "static" {
+                    TextField("标的列表", text: $symbolsText, prompt: Text("逗号或空格分隔，如 US:AAPL, US:MSFT"))
+                        .font(.body.monospaced())
+                } else {
+                    Picker("数据源", selection: $sourceId) {
+                        ForEach(marketSources) { s in
+                            Text(s.name).tag(s.id)
+                        }
+                    }
+                    if kind == "membership" {
+                        TextField("成分表名", text: $membershipName, prompt: Text("例如 sp500"))
+                            .font(.body.monospaced())
+                    }
+                }
+            }
+            .formStyle(.columns)
+
+            if let errorMsg {
+                Text(errorMsg).font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { isPresented = false }.keyboardShortcut(.cancelAction)
+                Button(isSaving ? "保存中…" : "创建标的池") { Task { await save() } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isSaving || id.trimmingCharacters(in: .whitespaces).isEmpty || (kind != "static" && sourceId.isEmpty))
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .onAppear {
+            if sourceId.isEmpty { sourceId = marketSources.first?.id ?? "" }
+        }
+    }
+
+    private func save() async {
+        isSaving = true
+        defer { isSaving = false }
+        let trimmedId = id.trimmingCharacters(in: .whitespaces)
+        var body: [String: Any] = [
+            "id": trimmedId,
+            "name": name.isEmpty ? trimmedId : name,
+            "market": market,
+            "type": kind,
+        ]
+        if kind == "static" {
+            let parsed = symbolsText
+                .split(whereSeparator: { $0 == "," || $0.isWhitespace })
+                .map { raw -> String in
+                    let s = String(raw).trimmingCharacters(in: .whitespaces)
+                    return s.contains(":") ? s.uppercased() : "\(market):\(s.uppercased())"
+                }
+                .filter { !$0.isEmpty }
+            if parsed.isEmpty {
+                errorMsg = "请至少填写一个标的代码"
+                return
+            }
+            body["symbols"] = parsed
+        } else {
+            body["source"] = sourceId
+            if kind == "membership", !membershipName.trimmingCharacters(in: .whitespaces).isEmpty {
+                body["membership"] = membershipName.trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        do {
+            let info = try await appState.client.registerUniverse(body)
+            await appState.refreshAll()
+            onRegistered(info.id)
+            appState.statusBanner = "已创建标的池 \(info.name)"
+            isPresented = false
         } catch {
             errorMsg = error.localizedDescription
         }

@@ -1366,6 +1366,7 @@ dependencies = [
  "chrono",
  "csv",
  "dirs",
+ "parquet",
  "qb-adapter-sdk",
  "qb-schema",
  "serde",
@@ -1399,6 +1400,7 @@ name = "qb-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "qb-schema",
  "reqwest",
  "serde",

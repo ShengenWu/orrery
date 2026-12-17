@@ -11,6 +11,13 @@
     "ExecutionOverrides": {
       "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
       "properties": {
+        "cash_rate_annual": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "commission_bps": {
           "format": "double",
           "type": [
@@ -101,7 +108,7 @@
       "type": "string"
     },
     "RunWindow": {
-      "description": "In-sample and out-of-sample date ranges, inclusive.",
+      "description": "In-sample and optional out-of-sample date ranges, inclusive.",
       "properties": {
         "in_sample": {
           "items": {
@@ -112,6 +119,11 @@
           "type": "array"
         },
         "out_of_sample": {
+          "default": [
+            "",
+            ""
+          ],
+          "description": "Optional out-of-sample range. Omit (or pass `[\"\", \"\"]`) for a single-window run.",
           "items": {
             "type": "string"
           },
@@ -121,8 +133,7 @@
         }
       },
       "required": [
-        "in_sample",
-        "out_of_sample"
+        "in_sample"
       ],
       "type": "object"
     },

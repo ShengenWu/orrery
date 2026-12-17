@@ -2,12 +2,11 @@ import AppKit
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case general, sources, universes, engine
+    case general, engine
     var id: String { rawValue }
 }
 
-/// The Settings window (⌘,): everything configured once and rarely touched —
-/// appearance, registered data, and the engine / Agent connection.
+/// The Settings window (⌘,): appearance, palette, and engine / cache configuration.
 struct SettingsView: View {
     @AppStorage("settingsTab") private var tab: String = SettingsTab.general.rawValue
 
@@ -16,28 +15,30 @@ struct SettingsView: View {
             GeneralSettings()
                 .tabItem { Label("通用", systemImage: "gearshape") }
                 .tag(SettingsTab.general.rawValue)
-            DataView(section: .sources)
-                .tabItem { Label("数据源", systemImage: "cylinder.split.1x2") }
-                .tag(SettingsTab.sources.rawValue)
-            DataView(section: .universes)
-                .tabItem { Label("标的池", systemImage: "square.stack.3d.up") }
-                .tag(SettingsTab.universes.rawValue)
             EngineSettings()
-                .tabItem { Label("引擎与 Agent", systemImage: "point.3.connected.trianglepath.dotted") }
+                .tabItem { Label("引擎与缓存", systemImage: "point.3.connected.trianglepath.dotted") }
                 .tag(SettingsTab.engine.rawValue)
         }
         // One size for every tab: switching tabs must not make the window jump.
-        .frame(width: 880, height: 600)
+        .frame(width: 640, height: 460)
     }
 }
 
 private struct GeneralSettings: View {
     @AppStorage("appearanceMode") private var appearanceRaw: String = AppearanceMode.dark.rawValue
+    @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
 
     var body: some View {
         Form {
             Picker("外观", selection: $appearanceRaw) {
                 ForEach(AppearanceMode.allCases) { mode in
+                    Text(mode.label).tag(mode.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Picker("涨跌配色", selection: $priceColorRaw) {
+                ForEach(PriceColorMode.allCases) { mode in
                     Text(mode.label).tag(mode.rawValue)
                 }
             }
@@ -141,11 +142,11 @@ private struct EngineSettings: View {
 private struct StatusDot: View {
     let ok: Bool
     let text: String
-    var idleColor: Color = QB.loss
+    var idleColor: Color = QB.statusError
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(ok ? QB.gain : idleColor).frame(width: 8, height: 8)
+            Circle().fill(ok ? QB.statusOk : idleColor).frame(width: 8, height: 8)
             Text(text)
         }
     }

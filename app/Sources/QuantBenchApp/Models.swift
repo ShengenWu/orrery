@@ -101,6 +101,7 @@ struct ExecutionConfig: Codable, Hashable {
     let commissionBps: Double
     let slippageBps: Double
     let spreadBps: Double
+    let cashRateAnnual: Double?
 
     enum CodingKeys: String, CodingKey {
         case signalLagBars = "signal_lag_bars"
@@ -108,7 +109,90 @@ struct ExecutionConfig: Codable, Hashable {
         case commissionBps = "commission_bps"
         case slippageBps = "slippage_bps"
         case spreadBps = "spread_bps"
+        case cashRateAnnual = "cash_rate_annual"
     }
+
+    var totalCostBps: Double { commissionBps + slippageBps + spreadBps }
+
+    var summaryLabel: String {
+        let fill = fillPrice == "next_close" ? "T+\(signalLagBars) 收盘" : "T+\(signalLagBars) 开盘"
+        return "\(fill) · 摩擦 \(QB.num(totalCostBps, digits: 0)) bp"
+    }
+}
+
+struct SignalWeight: Codable, Hashable {
+    let factorId: String
+    let weight: Double
+
+    enum CodingKeys: String, CodingKey {
+        case factorId = "factor_id"
+        case weight
+    }
+}
+
+struct SelectionRuleSpec: Codable, Hashable {
+    let type: String
+    let n: Int?
+    let pct: Double?
+    let minScore: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case type, n, pct
+        case minScore = "min_score"
+    }
+
+    var label: String {
+        switch type {
+        case "top_n": return "Top \(n ?? 0)"
+        case "top_pct": return "前 \(QB.pct(pct ?? 0, digits: 0))"
+        case "threshold": return "阈值 ≥ \(QB.num(minScore ?? 0))"
+        default: return type
+        }
+    }
+}
+
+struct PortfolioConfigSpec: Codable, Hashable {
+    let direction: String
+    let selection: SelectionRuleSpec
+    let weighting: String
+    let rebalance: String
+    let maxPositionWeight: Double?
+    let allowLeverage: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case direction, selection, weighting, rebalance
+        case maxPositionWeight = "max_position_weight"
+        case allowLeverage = "allow_leverage"
+    }
+
+    var weightingLabel: String {
+        switch weighting {
+        case "equal": return "等权"
+        case "inv_vol20d": return "20日低波加权"
+        case "signal_proportional": return "信号强度加权"
+        default: return weighting
+        }
+    }
+
+    var rebalanceLabel: String {
+        switch rebalance {
+        case "daily": return "每日调仓"
+        case "weekly_mon": return "每周一调仓"
+        case "monthly_first": return "每月首日调仓"
+        default: return rebalance
+        }
+    }
+
+    var directionLabel: String {
+        direction == "long_short" ? "多空" : "纯多头"
+    }
+}
+
+struct StrategySpecSummary: Codable, Hashable {
+    let id: String
+    let name: String
+    let signals: [SignalWeight]
+    let portfolio: PortfolioConfigSpec
 }
 
 struct MarketInfo: Codable, Hashable {
@@ -171,8 +255,18 @@ struct RunWindow: Codable, Hashable {
 
 struct FactorSource: Codable, Hashable {
     let type: String
-    let expression: String?
-    let path: String?
+    var expression: String? = nil
+    var path: String? = nil
+    var dateCol: String? = nil
+    var symbolCol: String? = nil
+    var valueCol: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case type, expression, path
+        case dateCol = "date_col"
+        case symbolCol = "symbol_col"
+        case valueCol = "value_col"
+    }
 }
 
 struct FactorSpec: Codable, Identifiable, Hashable {
@@ -382,6 +476,7 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
     let sourceId: String?
     let window: RunWindow?
     let benchmark: String?
+    let execution: ExecutionConfig?
     let parentRunId: String?
     let changeNote: String
     let createdAt: String
@@ -392,6 +487,7 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
     let metrics: RunMetricsBundle
     let costSensitivity: [CostSensitivityPoint]
     let yearlyReturns: [YearlyReturnRow]
+    let spec: StrategySpecSummary?
     /// Set for runs imported from outside the engine.
     let origin: RunOrigin?
 
@@ -401,7 +497,7 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
         case strategyName = "strategy_name"
         case universeId = "universe_id"
         case sourceId = "source_id"
-        case window, benchmark
+        case window, benchmark, execution, spec
         case parentRunId = "parent_run_id"
         case changeNote = "change_note"
         case createdAt = "created_at"
@@ -413,6 +509,16 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
         case costSensitivity = "cost_sensitivity"
         case yearlyReturns = "yearly_returns"
         case origin
+    }
+}
+
+struct BacktestPreview: Codable, Hashable {
+    let summary: BacktestRunSummary
+    let equityCurve: [EquityPoint]
+
+    enum CodingKeys: String, CodingKey {
+        case summary
+        case equityCurve = "equity_curve"
     }
 }
 
@@ -510,6 +616,7 @@ struct ChartBundle: Codable, Hashable {
     let sourceId: String
     /// `1d`, or `1m` / `5m` / `1h` (candle time = UTC epoch seconds).
     var frequency: String = "1d"
+    var timezone: String = "America/New_York"
     let symbol: String
     let runId: String?
     let candles: [OhlcvBar]
@@ -521,7 +628,7 @@ struct ChartBundle: Codable, Hashable {
     var isIntraday: Bool { frequency != "1d" }
 
     enum CodingKeys: String, CodingKey {
-        case symbol, candles, trades, annotations, overlays, frequency
+        case symbol, candles, trades, annotations, overlays, frequency, timezone
         case sourceId = "source_id"
         case runId = "run_id"
         case subSeries = "sub_series"
@@ -531,6 +638,7 @@ struct ChartBundle: Codable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sourceId = try c.decode(String.self, forKey: .sourceId)
         frequency = try c.decodeIfPresent(String.self, forKey: .frequency) ?? "1d"
+        timezone = try c.decodeIfPresent(String.self, forKey: .timezone) ?? "America/New_York"
         symbol = try c.decode(String.self, forKey: .symbol)
         runId = try c.decodeIfPresent(String.self, forKey: .runId)
         candles = try c.decode([OhlcvBar].self, forKey: .candles)
@@ -592,11 +700,12 @@ struct UiFocusCommand: Codable, Hashable {
     }
 }
 
-/// The three objects the app is about. Data, connection and Agent settings live in the Settings window.
+/// The four primary workspaces in the floating rail. Appearance and engine connection live in Settings.
 enum SidebarTab: String, CaseIterable, Identifiable {
     case factors = "factors"
     case strategies = "strategies"
     case chart = "chart"
+    case data = "data"
 
     var id: String { rawValue }
 
@@ -604,6 +713,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
     init?(agentName: String) {
         switch agentName {
         case "overview", "lineage", "runs", "backtests": self = .strategies
+        case "sources", "universes", "data": self = .data
         default: self.init(rawValue: agentName)
         }
     }
@@ -613,6 +723,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
         case .factors: return "因子"
         case .strategies: return "策略"
         case .chart: return "K 线"
+        case .data: return "数据"
         }
     }
 
@@ -621,6 +732,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
         case .factors: return "function"
         case .strategies: return "chart.line.uptrend.xyaxis"
         case .chart: return "chart.bar.xaxis"
+        case .data: return "cylinder.split.1x2"
         }
     }
 
@@ -629,6 +741,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
         case .factors: return "1"
         case .strategies: return "2"
         case .chart: return "3"
+        case .data: return "4"
         }
     }
 }

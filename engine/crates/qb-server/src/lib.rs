@@ -14,7 +14,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig};
 use qb_schema::{
-    AnnotationSeverity, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
+    AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo,
 };
@@ -197,7 +197,7 @@ impl EngineState {
         Ok(out)
     }
 
-    pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
+    fn simulate_request(&self, req: &BacktestRequest, run_id: &str, persist_oos_count: bool) -> Result<qb_backtest::BacktestOutput> {
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let reg = self.data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
@@ -205,8 +205,11 @@ impl EngineState {
             bail!("benchmark '{}' must be a global id in market {} (e.g. {})", benchmark, b.market, reg.benchmark(&b.market));
         }
         let w = &req.window;
-        if !(w.in_sample[0] <= w.in_sample[1] && w.in_sample[1] < w.out_of_sample[0] && w.out_of_sample[0] <= w.out_of_sample[1]) {
-            bail!("window must satisfy in_sample start <= end < out_of_sample start <= end");
+        if w.in_sample[0].is_empty() || w.in_sample[1].is_empty() || w.in_sample[0] > w.in_sample[1] {
+            bail!("window must satisfy in_sample start <= end");
+        }
+        if w.has_oos() && !(w.in_sample[1] < w.out_of_sample[0] && w.out_of_sample[0] <= w.out_of_sample[1]) {
+            bail!("window must satisfy in_sample end < out_of_sample start <= end");
         }
         let start = shift_date(w.start(), WARMUP_DAYS)?;
         let mut fields: Vec<String> = Vec::new();
@@ -228,16 +231,33 @@ impl EngineState {
             execution: ExecutionConfig::preset(&b.market).with_overrides(&req.strategy.execution_overrides),
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
         };
+        let oos_count = if persist_oos_count && w.has_oos() {
+            self.store.increment_oos_access(&b.universe_id, &b.source_id, &w.out_of_sample[0], &w.out_of_sample[1])?
+        } else {
+            0
+        };
+        qb_backtest::run_backtest(&panel, &factor_mats, &req.strategy, &ctx, run_id, oos_count)
+    }
+
+    pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
         let run_id = format!(
             "run_{}_{}",
             chrono::Utc::now().format("%Y%m%d_%H%M%S"),
             &uuid::Uuid::new_v4().simple().to_string()[..6]
         );
-        let oos_count = self.store.increment_oos_access(&b.universe_id, &b.source_id, &w.out_of_sample[0], &w.out_of_sample[1])?;
-        let output = qb_backtest::run_backtest(&panel, &factor_mats, &req.strategy, &ctx, &run_id, oos_count)?;
+        let output = self.simulate_request(&req, &run_id, true)?;
         self.store.save_run(&output.summary, &output.equity_curve, &output.trades)?;
         let _ = self.events_tx.send(EngineEvent::RunCompleted { run: output.summary.clone() });
         Ok(output.summary)
+    }
+
+    /// Run a backtest in memory without saving to SQLite or incrementing counters (for UI Live Sandbox).
+    pub fn preview_backtest(&self, req: BacktestRequest) -> Result<BacktestPreview> {
+        let output = self.simulate_request(&req, "preview", false)?;
+        Ok(BacktestPreview {
+            summary: output.summary,
+            equity_curve: output.equity_curve,
+        })
     }
 
     /// K-line payload for one instrument. The source defaults to the run's source, else the market's primary source.
@@ -261,7 +281,9 @@ impl EngineState {
             (None, Some(r)) if !r.source_id.is_empty() => r.source_id.clone(),
             _ => reg.primary_source(market)?,
         };
-        let frequency = reg.source(&source_id)?.frequency.clone();
+        let src_entry = reg.source(&source_id)?;
+        let frequency = src_entry.frequency.clone();
+        let timezone = src_entry.timezone.clone();
         let intraday = frequency != "1d";
         // Intraday sources: the latest bars only (runs, trades and factors are daily).
         let (panel, candles) = if intraday {
@@ -329,6 +351,7 @@ impl EngineState {
         Ok(ChartBundle {
             source_id,
             frequency,
+            timezone,
             symbol: sym,
             run_id: run_id.map(str::to_string),
             candles,
@@ -369,6 +392,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/factors/{id}/evaluate", post(evaluate_factor_handler))
         .route("/api/v1/factors/correlation", post(factor_correlation_handler))
         .route("/api/v1/runs", get(list_runs).post(run_backtest_handler))
+        .route("/api/v1/runs/preview", post(preview_backtest_handler))
         .route("/api/v1/runs/import", post(import_run_handler))
         .route("/api/v1/runs/{run_id}", get(get_run_handler))
         .route("/api/v1/runs/{run_id}/equity", get(get_equity_handler))
@@ -614,6 +638,11 @@ async fn import_run_handler(State(st): State<Arc<EngineState>>, Json(req): Json<
 async fn run_backtest_handler(State(st): State<Arc<EngineState>>, Json(req): Json<BacktestRequest>) -> Result<impl IntoResponse, ApiError> {
     let summary = blocking(&st, move |st| st.execute_backtest(req)).await?;
     Ok((StatusCode::CREATED, Json(summary)))
+}
+
+async fn preview_backtest_handler(State(st): State<Arc<EngineState>>, Json(req): Json<BacktestRequest>) -> Result<impl IntoResponse, ApiError> {
+    let preview = blocking(&st, move |st| st.preview_backtest(req)).await?;
+    Ok(Json(preview))
 }
 
 async fn get_run_handler(

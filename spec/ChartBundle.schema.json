@@ -252,6 +252,11 @@
       "description": "Global instrument id.",
       "type": "string"
     },
+    "timezone": {
+      "default": "America/New_York",
+      "description": "IANA timezone of the source (e.g. `America/New_York`, `Asia/Shanghai`, `UTC`).",
+      "type": "string"
+    },
     "trades": {
       "items": {
         "$ref": "#/definitions/TradeRecord"

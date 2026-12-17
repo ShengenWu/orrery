@@ -24,16 +24,49 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum PriceColorMode: String, CaseIterable, Identifiable {
+    case greenUp = "green_up"
+    case redUp = "red_up"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .greenUp: return "绿涨红跌"
+        case .redUp: return "红涨绿跌"
+        }
+    }
+
+    static let green = Color(red: 0.20, green: 0.70, blue: 0.47)
+    static let red = Color(red: 0.90, green: 0.33, blue: 0.31)
+    static let greenHex = "#33b378"
+    static let redHex = "#e6544f"
+
+    var gainColor: Color { self == .greenUp ? Self.green : Self.red }
+    var lossColor: Color { self == .greenUp ? Self.red : Self.green }
+    var upHex: String { self == .greenUp ? Self.greenHex : Self.redHex }
+    var downHex: String { self == .greenUp ? Self.redHex : Self.greenHex }
+}
+
 // MARK: - Design tokens
 
 /// One small palette used everywhere, so colors carry meaning instead of decoration:
-/// strategy = accent blue, benchmark = gray, gain = green, loss = red, caution = orange.
+/// strategy = accent blue, benchmark = gray, gain/loss follow market up/down convention,
+/// while system health/errors always stay semantic green/red.
 enum QB {
     static let strategy = Color.accentColor
     static let benchmark = Color.secondary
-    static let gain = Color(red: 0.20, green: 0.70, blue: 0.47)
-    static let loss = Color(red: 0.90, green: 0.33, blue: 0.31)
     static let caution = Color.orange
+    static let statusOk = PriceColorMode.green
+    static let statusError = PriceColorMode.red
+
+    static var priceMode: PriceColorMode {
+        let raw = UserDefaults.standard.string(forKey: "priceColorMode") ?? PriceColorMode.greenUp.rawValue
+        return PriceColorMode(rawValue: raw) ?? .greenUp
+    }
+
+    static var gain: Color { priceMode.gainColor }
+    static var loss: Color { priceMode.lossColor }
 
     static func signColor(_ v: Double) -> Color { v >= 0 ? gain : loss }
 
@@ -51,7 +84,40 @@ enum QB {
 
     static let dateParser: DateFormatter = ISO8601DateFormatter.yyyyMMdd
 
-    static func date(_ s: String) -> Date? { dateParser.date(from: s) }
+    /// Fast pure-Swift parser for `YYYY-MM-DD` (~5ns integer math vs ~3µs NSDateFormatter ICU lock),
+    /// anchored at 12:00 UTC so calendar year/month/day labels match across timezones.
+    static func date(_ s: String) -> Date? {
+        if let fast = fastParseYMD(s) {
+            return fast
+        }
+        return dateParser.date(from: s)
+    }
+
+    private static func fastParseYMD(_ s: String) -> Date? {
+        let utf8 = s.utf8
+        return utf8.withContiguousStorageIfAvailable { buf -> Date? in
+            guard buf.count >= 10, buf[4] == 45, buf[7] == 45 else { return nil }
+            let d0 = Int(buf[0]) - 48, d1 = Int(buf[1]) - 48, d2 = Int(buf[2]) - 48, d3 = Int(buf[3]) - 48
+            let m0 = Int(buf[5]) - 48, m1 = Int(buf[6]) - 48
+            let a0 = Int(buf[8]) - 48, a1 = Int(buf[9]) - 48
+            guard (0...9).contains(d0), (0...9).contains(d1), (0...9).contains(d2), (0...9).contains(d3),
+                  (0...9).contains(m0), (0...9).contains(m1),
+                  (0...9).contains(a0), (0...9).contains(a1) else { return nil }
+            let y = d0 * 1000 + d1 * 100 + d2 * 10 + d3
+            let m = m0 * 10 + m1
+            let d = a0 * 10 + a1
+            guard (1...12).contains(m), (1...31).contains(d) else { return nil }
+            var yr = y
+            if m <= 2 { yr -= 1 }
+            let era = (yr >= 0 ? yr : yr - 399) / 400
+            let yoe = yr - era * 400
+            let mp = m + (m > 2 ? -3 : 9)
+            let doy = (153 * mp + 2) / 5 + d - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = era * 146097 + doe - 719468
+            return Date(timeIntervalSince1970: TimeInterval(days * 86400 + 43200))
+        } ?? nil
+    }
 }
 
 // MARK: - Verdict
@@ -81,8 +147,8 @@ struct VerdictLabel: View {
 
     var color: Color {
         switch verdict {
-        case "supported": return QB.gain
-        case "unsupported": return QB.loss
+        case "supported": return QB.statusOk
+        case "unsupported": return QB.statusError
         case "insufficient_evidence": return QB.caution
         default: return .gray
         }
@@ -206,5 +272,146 @@ struct FactTag: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
             .overlay(Capsule().strokeBorder(.separator))
+    }
+}
+
+/// Custom dual-candlestick vector glyph (two candles with upper and lower wicks) so the K-line
+/// icon is unmistakable next to a line-chart strategy icon, with zero text needed.
+struct CandlestickGlyph: View {
+    var size: CGFloat = 18
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let w = canvasSize.width
+            let h = canvasSize.height
+            let wickWidth = max(1.4, w * 0.085)
+            let bodyWidth = w * 0.26
+            let radius = bodyWidth * 0.28
+
+            // Left candle (lower)
+            let x1 = w * 0.29
+            let wick1 = Path(CGRect(x: x1 - wickWidth / 2, y: h * 0.22, width: wickWidth, height: h * 0.68))
+            let body1 = Path(roundedRect: CGRect(x: x1 - bodyWidth / 2, y: h * 0.40, width: bodyWidth, height: h * 0.34), cornerRadius: radius)
+            ctx.fill(wick1, with: .foreground)
+            ctx.fill(body1, with: .foreground)
+
+            // Right candle (higher, hollow-stroked body for classic bull/bear contrast)
+            let x2 = w * 0.71
+            let topWick2 = Path(CGRect(x: x2 - wickWidth / 2, y: h * 0.08, width: wickWidth, height: h * 0.16))
+            let botWick2 = Path(CGRect(x: x2 - wickWidth / 2, y: h * 0.62, width: wickWidth, height: h * 0.22))
+            let bodyRect2 = CGRect(x: x2 - bodyWidth / 2, y: h * 0.24, width: bodyWidth, height: h * 0.38)
+            let body2 = Path(roundedRect: bodyRect2, cornerRadius: radius)
+            ctx.fill(topWick2, with: .foreground)
+            ctx.fill(botWick2, with: .foreground)
+            ctx.stroke(body2, with: .foreground, lineWidth: max(1.5, w * 0.09))
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Custom floating 3-disc database vector glyph: crisp separated elliptical discs with open
+/// air gaps between tiers instead of a heavy soup-can cylinder, matching Apple Tahoe monoline weight.
+struct DatabaseGlyph: View {
+    var size: CGFloat = 19
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let w = canvasSize.width
+            let h = canvasSize.height
+            let cx = w * 0.50
+            let rx = w * 0.36
+            let ry = h * 0.13
+            let line = max(1.5, w * 0.084)
+            let style = StrokeStyle(lineWidth: line, lineCap: .round, lineJoin: .round)
+
+            // Top disc (full ellipse with subtle inner tint for glass depth)
+            let topRect = CGRect(x: cx - rx, y: h * 0.23 - ry, width: rx * 2, height: ry * 2)
+            let topEllipse = Path(ellipseIn: topRect)
+            var fillCtx = ctx
+            fillCtx.opacity = 0.14
+            fillCtx.fill(topEllipse, with: .foreground)
+            ctx.stroke(topEllipse, with: .foreground, style: style)
+
+            // Middle & bottom floating disc trays (short side rims + smooth bottom half-ellipse)
+            for (rimTop, centerY) in [(h * 0.43, h * 0.50), (h * 0.69, h * 0.76)] {
+                var tray = Path()
+                tray.move(to: CGPoint(x: cx - rx, y: rimTop))
+                tray.addLine(to: CGPoint(x: cx - rx, y: centerY))
+                // Approximate bottom half of ellipse with two cubic Bézier quadrants
+                let k: CGFloat = 0.55228475
+                tray.addCurve(
+                    to: CGPoint(x: cx, y: centerY + ry),
+                    control1: CGPoint(x: cx - rx, y: centerY + ry * k),
+                    control2: CGPoint(x: cx - rx * k, y: centerY + ry)
+                )
+                tray.addCurve(
+                    to: CGPoint(x: cx + rx, y: centerY),
+                    control1: CGPoint(x: cx + rx * k, y: centerY + ry),
+                    control2: CGPoint(x: cx + rx, y: centerY + ry * k)
+                )
+                tray.addLine(to: CGPoint(x: cx + rx, y: rimTop))
+                ctx.stroke(tray, with: .foreground, style: style)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Trailing hover toggle on sidebar rows for zero-text multi-select comparison discovery.
+struct HoverCompareToggle: View {
+    let isIncluded: Bool
+    let isVisible: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .strokeBorder(isIncluded ? Color.accentColor : Color.secondary.opacity(0.45), lineWidth: 1.4)
+                    .background(Circle().fill(isIncluded ? Color.accentColor : Color.clear))
+                Image(systemName: isIncluded ? "checkmark" : "plus")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(isIncluded ? Color.white : Color.secondary)
+            }
+            .frame(width: 18, height: 18)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .opacity(isVisible || isIncluded ? 1 : 0)
+        .allowsHitTesting(isVisible || isIncluded)
+        .help(isIncluded ? "移出对比" : "加入对比")
+    }
+}
+
+/// Color-coded removable entity chip at the top of comparison views.
+struct CompareItemChip: View {
+    let title: String
+    let color: Color
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+            Text(title)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("移出对比")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .background(.fill.quaternary, in: Capsule())
     }
 }
