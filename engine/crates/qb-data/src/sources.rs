@@ -1,5 +1,6 @@
 //! Adapter processes, source metadata caches, and the panel cache.
 
+use crate::disk_cache::{CacheStats, ReadCache};
 use crate::panel::{MarketPanel, PanelBuilder};
 use crate::registry::{Registry, SourceEntry, UniverseKind};
 use anyhow::{Context, Result, anyhow, bail};
@@ -139,6 +140,7 @@ pub struct DataManager {
     registry: RwLock<Registry>,
     handles: Mutex<HashMap<String, Arc<SourceHandle>>>,
     cache: Mutex<PanelCache>,
+    reads: ReadCache,
 }
 
 impl DataManager {
@@ -150,6 +152,7 @@ impl DataManager {
             registry: RwLock::new(registry),
             handles: Mutex::new(HashMap::new()),
             cache: Mutex::new(PanelCache { capacity_bytes: cap_mb << 20, used_bytes: 0, tick: 0, entries: HashMap::new() }),
+            reads: ReadCache::open(),
         })
     }
 
@@ -272,6 +275,56 @@ impl DataManager {
             tracing::warn!("source '{}': {} data-quality warning(s), first: {}", id, warn.len(), warn[0]);
         }
         Ok((batches, warn))
+    }
+
+    /// `read`, through the on-disk cache. The key covers the source entry, the adapter binary, the
+    /// instrument list (new data changes it) and the request, so a hit is the same bars the adapter
+    /// would return now.
+    fn read_cached(&self, id: &str, entry: &SourceEntry, req: &ReadRequest) -> Result<(Vec<RecordBatch>, usize)> {
+        let key = (|| -> Result<String> {
+            let entry_bytes = toml::to_string(entry)?.into_bytes();
+            let (exe, lead) = entry.adapter_command()?;
+            let exe_stamp = ReadCache::file_stamp(&exe);
+            let lead_bytes = lead.join("\u{1f}").into_bytes();
+            let mut inst = Vec::new();
+            for e in self.instruments(id)?.iter() {
+                inst.extend_from_slice(e.symbol.as_bytes());
+                inst.push(0);
+                inst.extend_from_slice(e.start.as_bytes());
+                inst.extend_from_slice(e.end.as_bytes());
+                inst.push(1);
+            }
+            let req_bytes = serde_json::to_vec(req)?;
+            Ok(ReadCache::key(&[b"read-v1", id.as_bytes(), &entry_bytes, &exe_stamp, &lead_bytes, &inst, &req_bytes]))
+        })();
+        let key = match key {
+            Ok(k) => Some(k),
+            Err(e) => {
+                tracing::warn!("source '{}': read cache disabled for this request: {:#}", id, e);
+                None
+            }
+        };
+        if let Some(k) = &key {
+            if let Some(hit) = self.reads.get(k) {
+                tracing::info!("source '{}': read from disk cache", id);
+                return Ok(hit);
+            }
+        }
+        let (batches, warnings) = self.read(id, req)?;
+        if let Some(k) = &key {
+            if let Err(e) = self.reads.put(k, &batches, warnings.len()) {
+                tracing::warn!("source '{}': could not write read cache: {:#}", id, e);
+            }
+        }
+        Ok((batches, warnings.len()))
+    }
+
+    pub fn read_cache_stats(&self) -> CacheStats {
+        self.reads.stats()
+    }
+
+    pub fn clear_read_cache(&self) -> Result<CacheStats> {
+        self.reads.clear()
     }
 
     pub fn source_info(&self, id: &str, probe: bool) -> Result<SourceInfo> {
@@ -471,7 +524,7 @@ impl DataManager {
             }
         }
         let req = ReadRequest { symbols: read_symbols, start: start.map(str::to_string), end: end.map(str::to_string), fields };
-        let (batches, warnings) = self.read(source_id, &req)?;
+        let (batches, warning_count) = self.read_cached(source_id, &entry, &req)?;
 
         let mut builder = PanelBuilder::new();
         for b in &batches {
@@ -496,7 +549,7 @@ impl DataManager {
                 }
                 !extra_set.contains(sym)
             },
-            warnings.len(),
+            warning_count,
         )?;
         if panel.n_symbols() == 0 || panel.n_dates() == 0 {
             bail!("source '{}' returned no bars for universe '{}' in {:?}..{:?}", source_id, universe_id, start, end);

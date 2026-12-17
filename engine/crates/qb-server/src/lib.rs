@@ -342,6 +342,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/universes", get(list_universes).post(register_universe))
         .route("/api/v1/universes/{id}", axum::routing::delete(remove_universe))
         .route("/api/v1/registry/reload", post(reload_registry))
+        .route("/api/v1/cache", get(get_read_cache).delete(clear_read_cache))
         .route("/api/v1/factors", get(list_factors).post(register_factor))
         .route("/api/v1/factors/{id}/evaluate", post(evaluate_factor_handler))
         .route("/api/v1/factors/correlation", post(factor_correlation_handler))
@@ -547,6 +548,14 @@ async fn list_factors(State(st): State<Arc<EngineState>>) -> Result<impl IntoRes
 async fn register_factor(State(st): State<Arc<EngineState>>, Json(spec): Json<FactorSpec>) -> Result<impl IntoResponse, ApiError> {
     let spec = blocking(&st, move |st| st.register_factor(spec)).await?;
     Ok((StatusCode::CREATED, Json(spec)))
+}
+
+async fn get_read_cache(State(st): State<Arc<EngineState>>) -> Json<qb_data::CacheStats> {
+    Json(st.data.read_cache_stats())
+}
+
+async fn clear_read_cache(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(&st, move |st| st.data.clear_read_cache()).await?))
 }
 
 async fn factor_correlation_handler(

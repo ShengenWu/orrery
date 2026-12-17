@@ -178,6 +178,18 @@ final class EngineClient {
         return try JSONDecoder().decode(Res.self, from: respData)
     }
 
+    func readCacheStats() async throws -> ReadCacheStats {
+        try await get("/api/v1/cache")
+    }
+
+    func clearReadCache() async throws -> ReadCacheStats {
+        var req = URLRequest(url: baseURL.appendingPathComponent("/api/v1/cache"))
+        req.httpMethod = "DELETE"
+        let (data, resp) = try await session.data(for: req)
+        try validate(resp: resp, data: data)
+        return try JSONDecoder().decode(ReadCacheStats.self, from: data)
+    }
+
     private func validate(resp: URLResponse, data: Data) throws {
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             // The engine answers {"error": "..."}: show that sentence, not the raw JSON.

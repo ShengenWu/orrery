@@ -210,6 +210,18 @@ struct QuantileCurve: Codable, Identifiable, Hashable {
     let points: [DateValuePoint]
 }
 
+struct ReadCacheStats: Codable, Hashable {
+    let path: String
+    let files: Int
+    let bytes: Int64
+    let maxBytes: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case path, files, bytes
+        case maxBytes = "max_bytes"
+    }
+}
+
 struct FactorCorrelation: Codable, Hashable {
     let factorIds: [String]
     let universeId: String

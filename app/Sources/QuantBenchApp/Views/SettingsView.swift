@@ -57,6 +57,8 @@ private struct EngineSettings: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("engineURL") private var engineURL: String = ""
     @State private var copied = false
+    @State private var cache: ReadCacheStats?
+    @State private var clearing = false
 
     private var effectiveURL: String { appState.client.baseURL.absoluteString }
     private var mcpCommand: String { "qb mcp --engine-url \(effectiveURL)" }
@@ -92,6 +94,28 @@ private struct EngineSettings: View {
                 }
             }
 
+            Section("缓存") {
+                LabeledContent("读取缓存") {
+                    HStack {
+                        Text(cache.map { "\(bytes($0.bytes)) / \(bytes($0.maxBytes))" } ?? "—")
+                            .monospacedDigit()
+                        Button("清除") {
+                            clearing = true
+                            Task {
+                                cache = try? await appState.client.clearReadCache()
+                                clearing = false
+                            }
+                        }
+                        .disabled(clearing || (cache?.files ?? 0) == 0)
+                    }
+                }
+                if let c = cache, !c.path.isEmpty {
+                    LabeledContent("位置") {
+                        Text(c.path).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    }
+                }
+            }
+
             Section("最近的 Agent 动态") {
                 if appState.recentAgentLog.isEmpty {
                     Text("暂无").foregroundStyle(.secondary)
@@ -103,6 +127,14 @@ private struct EngineSettings: View {
             }
         }
         .formStyle(.grouped)
+        .task { cache = try? await appState.client.readCacheStats() }
+    }
+
+    private func bytes(_ n: Int64) -> String {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowsNonnumericFormatting = false
+        return f.string(fromByteCount: n)
     }
 }
 
