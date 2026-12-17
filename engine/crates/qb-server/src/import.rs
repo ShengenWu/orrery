@@ -29,8 +29,11 @@ struct ImportBinding {
 impl EngineState {
     pub fn import_run(&self, req: ImportRunRequest) -> Result<BacktestRunSummary> {
         let w = &req.window;
-        if !(w.in_sample[0] <= w.in_sample[1] && w.in_sample[1] < w.out_of_sample[0] && w.out_of_sample[0] <= w.out_of_sample[1]) {
-            bail!("window must satisfy in_sample start <= end < out_of_sample start <= end");
+        if w.in_sample[0].is_empty() || w.in_sample[1].is_empty() || w.in_sample[0] > w.in_sample[1] {
+            bail!("window must satisfy in_sample start <= end");
+        }
+        if w.has_oos() && !(w.in_sample[1] < w.out_of_sample[0] && w.out_of_sample[0] <= w.out_of_sample[1]) {
+            bail!("window must satisfy in_sample end < out_of_sample start <= end");
         }
         let b = self.import_binding(&req)?;
         let reg = self.data.registry();

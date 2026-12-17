@@ -13,27 +13,112 @@ private struct DatedEquity: Identifiable {
 }
 
 struct OverviewView: View {
+    enum SymbolSort: String, CaseIterable, Identifiable {
+        case pnl = "按盈亏"
+        case count = "按笔数"
+        var id: String { rawValue }
+    }
+
+    struct SandboxSignal: Identifiable, Equatable {
+        var id: String { factorId }
+        let factorId: String
+        var weight: Double
+    }
+
     @EnvironmentObject var appState: AppState
-    @State private var hovered: DatedEquity?
+    @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
+    @State private var symbolSort: SymbolSort = .pnl
+    @State private var showAllSymbols = false
+
+    // Cached derived chart/table models so body evaluation never parses dates or sorts thousands of trades.
+    @State private var cachedBaseKey: String = ""
+    @State private var cachedBasePoints: [DatedEquity] = []
+    @State private var cachedPreviewPoints: [DatedEquity]?
+    @State private var cachedSymbolsKey: String = ""
+    @State private var cachedSymbolRows: [SymbolSummary] = []
+
+    // Live Sandbox state
+    @State private var sandboxOpen = false
+    @State private var sandboxSignals: [SandboxSignal] = []
+    @State private var sandboxTopN: Int = 5
+    @State private var sandboxWeighting: String = "inv_vol20d"
+    @State private var sandboxRebalance: String = "weekly_mon"
+    @State private var sandboxSlippage: Double = 5.0
+    @State private var sandboxPreview: BacktestPreview?
+    @State private var sandboxError: String?
+    @State private var isPreviewing = false
+    @State private var isSavingSandbox = false
+    @State private var previewTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
             if let run = appState.selectedRun {
+                let activeSummary = (sandboxOpen ? sandboxPreview?.summary : nil) ?? run
                 VStack(alignment: .leading, spacing: 20) {
                     header(run)
-                    keyNumbers(run)
 
-                    if let raw = appState.equityCurves[run.runId], !raw.isEmpty {
-                        let pts = Self.dated(raw, maxPoints: 600)
-                        equityPanel(run: run, points: pts)
-                        detailGrid(run: run, points: pts)
+                    if sandboxOpen, canSandbox(run) {
+                        sandboxPanel(baseRun: run)
+                    }
+
+                    keyNumbers(activeSummary)
+
+                    if !cachedBasePoints.isEmpty {
+                        let previewPts = sandboxOpen ? cachedPreviewPoints : nil
+                        EquityChartSection(
+                            run: activeSummary,
+                            basePoints: cachedBasePoints,
+                            previewPoints: previewPts
+                        )
+                        detailGrid(run: activeSummary, points: previewPts ?? cachedBasePoints)
                     } else {
                         ProgressView().frame(maxWidth: .infinity).padding(40)
+                    }
+
+                    if run.origin?.kind != "equity" {
+                        tradedSymbolsPanel(run: run)
                     }
                 }
                 .padding(24)
                 .frame(maxWidth: 1200, alignment: .leading)
                 .frame(maxWidth: .infinity)
+                .onAppear {
+                    refreshCachedBasePoints(for: run)
+                    refreshCachedSymbols(for: run)
+                }
+                .onChange(of: run.runId) { _, _ in
+                    showAllSymbols = false
+                    refreshCachedBasePoints(for: run)
+                    refreshCachedSymbols(for: run)
+                }
+                .onChange(of: appState.equityCurves[run.runId]?.count) { _, _ in
+                    refreshCachedBasePoints(for: run)
+                }
+                .onChange(of: appState.runTrades[run.runId]?.count) { _, _ in
+                    refreshCachedSymbols(for: run)
+                }
+                .onChange(of: symbolSort) { _, _ in
+                    cachedSymbolsKey = ""
+                    refreshCachedSymbols(for: run)
+                }
+                .task(id: run.runId) {
+                    if sandboxOpen {
+                        if canSandbox(run) {
+                            resetSandbox(from: run)
+                        } else {
+                            sandboxOpen = false
+                        }
+                    } else {
+                        sandboxPreview = nil
+                        cachedPreviewPoints = nil
+                    }
+                    if appState.equityCurves[run.runId] == nil {
+                        await appState.loadEquity(runId: run.runId)
+                    }
+                    if appState.runTrades[run.runId] == nil, run.origin?.kind != "equity" {
+                        await appState.loadRunTrades(runId: run.runId)
+                    }
+                }
             } else {
                 ContentUnavailableView {
                     Label("还没有回测结果", systemImage: "play.rectangle")
@@ -46,31 +131,73 @@ struct OverviewView: View {
     // MARK: Header
 
     private func header(_ run: BacktestRunSummary) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+        let parentRun = run.parentRunId.flatMap { pid in appState.runs.first(where: { $0.runId == pid }) }
+        let childRuns = appState.runs.filter { $0.parentRunId == run.runId }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
                 Text(run.strategyName)
                     .font(.largeTitle.weight(.semibold))
                     .lineLimit(1)
                     .textSelection(.enabled)
+
+                verdictMenu(run)
+
                 Spacer()
+
+                if canSandbox(run) {
+                    Toggle(isOn: Binding(
+                        get: { sandboxOpen },
+                        set: { on in
+                            withAnimation(.snappy(duration: 0.2)) {
+                                sandboxOpen = on
+                                if on {
+                                    resetSandbox(from: run)
+                                } else {
+                                    previewTask?.cancel()
+                                    sandboxPreview = nil
+                                    cachedPreviewPoints = nil
+                                    sandboxError = nil
+                                }
+                            }
+                        }
+                    )) {
+                        Label("调参沙盒", systemImage: "slider.horizontal.3")
+                    }
+                    .toggleStyle(.button)
+                }
+
                 Button {
-                    appState.selectedTab = .chart
+                    appState.openChartForRun(run)
                 } label: {
-                    Label("K 线", systemImage: "chart.bar.xaxis")
+                    HStack(spacing: 6) {
+                        CandlestickGlyph(size: 14)
+                        Text("K 线")
+                    }
                 }
             }
             HStack(spacing: 8) {
                 if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
                 if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
                 if let w = run.window {
-                    FactTag(text: "样本内 \(span(w.inSample))")
-                    FactTag(text: "样本外 \(span(w.outOfSample))")
-                } else if run.snoopingGuard.oosWindow.count == 2 {
+                    if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
+                        FactTag(text: "样本内 \(span(w.inSample))")
+                        FactTag(text: "样本外 \(span(w.outOfSample))")
+                    } else {
+                        FactTag(text: "区间 \(span(w.inSample))")
+                    }
+                } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
                     FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow))")
                 }
                 if let origin = run.origin {
                     FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
                         .help(origin.report ?? origin.path)
+                }
+                if let parent = parentRun {
+                    lineageParentChip(run: run, parent: parent)
+                }
+                if !childRuns.isEmpty {
+                    lineageChildrenMenu(run: run, children: childRuns)
                 }
                 Spacer()
                 Text(run.runId)
@@ -78,7 +205,112 @@ struct OverviewView: View {
                     .foregroundStyle(.tertiary)
                     .textSelection(.enabled)
             }
+            if let recipe = recipeTags(run), !recipe.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(recipe, id: \.self) { item in
+                        FactTag(text: item)
+                    }
+                }
+            }
         }
+    }
+
+    private func verdictMenu(_ run: BacktestRunSummary) -> some View {
+        Menu {
+            Button("结论成立") { Task { await appState.setRunVerdict(runId: run.runId, verdict: "supported") } }
+            Button("证据不足") { Task { await appState.setRunVerdict(runId: run.runId, verdict: "insufficient_evidence") } }
+            Button("结论不成立") { Task { await appState.setRunVerdict(runId: run.runId, verdict: "unsupported") } }
+            Divider()
+            Button("未审核") { Task { await appState.setRunVerdict(runId: run.runId, verdict: "unreviewed") } }
+        } label: {
+            VerdictLabel(verdict: run.verdict)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(.fill.quaternary, in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(run.verdictReason.isEmpty ? "标记研究结论" : run.verdictReason)
+    }
+
+    private func lineageParentChip(run: BacktestRunSummary, parent: BacktestRunSummary) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                appState.selectedRunId = parent.runId
+                Task {
+                    await appState.loadEquity(runId: parent.runId)
+                    await appState.loadRunTrades(runId: parent.runId)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.turn.up.left")
+                        .font(.caption2)
+                    Text(parent.strategyName)
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+            .help("跳转至父实验 \(parent.runId)")
+
+            Divider().frame(height: 11)
+
+            Button("对比") {
+                Task { await appState.compareRuns([parent.runId, run.runId]) }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.accentColor)
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .overlay(Capsule().strokeBorder(.separator))
+    }
+
+    private func lineageChildrenMenu(run: BacktestRunSummary, children: [BacktestRunSummary]) -> some View {
+        Menu {
+            ForEach(children) { child in
+                Button("\(child.strategyName) (\(QB.signedPct(child.metrics.outOfSample.cagr, digits: 1)))") {
+                    appState.selectedRunId = child.runId
+                    Task {
+                        await appState.loadEquity(runId: child.runId)
+                        await appState.loadRunTrades(runId: child.runId)
+                    }
+                }
+            }
+            Divider()
+            Button("与全部衍生实验对比") {
+                Task { await appState.compareRuns([run.runId] + children.map(\.runId)) }
+            }
+        } label: {
+            Text("衍生 \(children.count)")
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .overlay(Capsule().strokeBorder(.separator))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private func recipeTags(_ run: BacktestRunSummary) -> [String]? {
+        guard run.origin == nil, let spec = run.spec else { return nil }
+        var tags: [String] = []
+        if !spec.signals.isEmpty {
+            let weights = Set(spec.signals.map { QB.num($0.weight, digits: 2) })
+            let sigText = spec.signals.map { sw in
+                let fname = appState.factors.first(where: { $0.id == sw.factorId })?.name ?? sw.factorId
+                return weights.count == 1 ? fname : "\(fname) ×\(QB.num(sw.weight, digits: 2))"
+            }.joined(separator: " + ")
+            tags.append(sigText)
+        }
+        let p = spec.portfolio
+        tags.append("\(p.directionLabel) · \(p.selection.label) · \(p.weightingLabel) · \(p.rebalanceLabel)")
+        if let exec = run.execution {
+            tags.append(exec.summaryLabel)
+        }
+        return tags
     }
 
     private func span(_ w: [String]) -> String {
@@ -87,108 +319,284 @@ struct OverviewView: View {
 
     private func keyNumbers(_ run: BacktestRunSummary) -> some View {
         let oos = run.metrics.outOfSample
+        let inSample = run.metrics.inSample
         let benchOos = run.metrics.benchmarkOos
         let excess = oos.cagr - benchOos.cagr
         let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 }.map { $0.split(separator: ":").last.map(String.init) ?? $0 } ?? "基准"
         let equityOnly = run.origin?.kind == "equity"
-        let views: String = run.origin != nil ? "—" : "\(run.snoopingGuard.oosAccessCount)"
 
         return LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
             MetricTile(label: "样本外年化", value: QB.signedPct(oos.cagr), color: QB.signColor(oos.cagr))
             MetricTile(label: "\(bench) 同期", value: QB.signedPct(benchOos.cagr))
-            MetricTile(label: "超额", value: QB.signedPct(excess), color: QB.signColor(excess))
-            MetricTile(label: "全区间年化", value: QB.signedPct(run.metrics.full.cagr))
+            MetricTile(label: "样本外超额", value: QB.signedPct(excess), color: QB.signColor(excess))
+            MetricTile(label: "样本内年化", value: QB.signedPct(inSample.cagr), color: QB.signColor(inSample.cagr))
             MetricTile(label: "样本外夏普", value: QB.num(oos.sharpe))
             MetricTile(label: "样本外索提诺", value: QB.num(oos.sortino))
             MetricTile(label: "样本外卡玛", value: QB.num(oos.calmar))
             MetricTile(label: "样本外年化波动", value: QB.pct(oos.annualVol, digits: 1))
             MetricTile(label: "最大回撤", value: QB.pct(run.metrics.full.maxDd), color: QB.loss)
+            MetricTile(label: "年化换手", value: equityOnly ? "—" : String(format: "%.1f×", run.metrics.full.turnoverAnnual))
             MetricTile(label: "胜率", value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
             MetricTile(label: "交易次数", value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)")
-            MetricTile(label: "样本外查看次数", value: views)
         }
     }
 
-    // MARK: Equity
+    // MARK: Live Sandbox
 
-    private func equityPanel(run: BacktestRunSummary, points: [DatedEquity]) -> some View {
-        let oosStart = run.snoopingGuard.oosWindow.first.flatMap(QB.date)
-        let lastDate = points.last?.date
-        let shown = hovered ?? points.last
+    private func canSandbox(_ run: BacktestRunSummary) -> Bool {
+        run.origin == nil && !(run.spec?.signals.isEmpty ?? true) && run.window != nil
+    }
 
-        return Panel(
-            title: "净值曲线",
-            detail: shown.map { "\($0.label)  策略 \(QB.num($0.equity))  基准 \(QB.num($0.benchmark))" }
-        ) {
-            HStack(spacing: 14) {
-                LegendItem(label: "策略", color: QB.strategy)
-                LegendItem(label: "基准", color: QB.benchmark, dashed: true)
-                if oosStart != nil {
-                    HStack(spacing: 5) {
-                        RoundedRectangle(cornerRadius: 2).fill(.primary.opacity(0.10)).frame(width: 12, height: 10)
-                        Text("样本外区间").font(.caption).foregroundStyle(.secondary)
+    private func resetSandbox(from run: BacktestRunSummary) {
+        previewTask?.cancel()
+        sandboxPreview = nil
+        cachedPreviewPoints = nil
+        sandboxError = nil
+        guard let spec = run.spec else { return }
+        sandboxSignals = spec.signals.map { SandboxSignal(factorId: $0.factorId, weight: $0.weight) }
+        sandboxTopN = max(1, spec.portfolio.selection.n ?? 5)
+        sandboxWeighting = spec.portfolio.weighting
+        sandboxRebalance = spec.portfolio.rebalance
+        sandboxSlippage = run.execution?.slippageBps ?? 5.0
+    }
+
+    private func sandboxPanel(baseRun: BacktestRunSummary) -> some View {
+        let unusedFactors = appState.factors.filter { f in !sandboxSignals.contains(where: { $0.factorId == f.id }) }
+        let hasChanges = sandboxPreview != nil
+
+        return Panel(title: "调参沙盒", detail: sandboxPreview != nil ? "实时预览中（未落库）" : nil) {
+            HStack(spacing: 8) {
+                if isPreviewing {
+                    ProgressView().controlSize(.small)
+                }
+                if hasChanges {
+                    Button("重置") {
+                        resetSandbox(from: baseRun)
                     }
+                    .controlSize(.small)
+
+                    Button(isSavingSandbox ? "保存中…" : "保存为新运行") {
+                        Task { await commitSandbox(baseRun: baseRun) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isSavingSandbox)
                 }
             }
         } content: {
-            Chart {
-                if let oosStart, let lastDate {
-                    RectangleMark(
-                        xStart: .value("开始", oosStart),
-                        xEnd: .value("结束", lastDate)
-                    )
-                    .foregroundStyle(.primary.opacity(0.06))
-                }
-
-                ForEach(points) { p in
-                    LineMark(x: .value("日期", p.date), y: .value("净值", p.benchmark), series: .value("系列", "基准"))
-                        .foregroundStyle(QB.benchmark.opacity(0.7))
-                        .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                }
-
-                ForEach(points) { p in
-                    LineMark(x: .value("日期", p.date), y: .value("净值", p.equity), series: .value("系列", "策略"))
-                        .foregroundStyle(QB.strategy)
-                        .lineStyle(StrokeStyle(lineWidth: 2))
-                }
-
-                if let h = hovered {
-                    RuleMark(x: .value("日期", h.date))
-                        .foregroundStyle(.primary.opacity(0.25))
-                    PointMark(x: .value("日期", h.date), y: .value("净值", h.equity))
-                        .foregroundStyle(QB.strategy)
-                        .symbolSize(40)
-                }
-            }
-            .chartXAxis {
-                AxisMarks(values: .stride(by: .year)) { _ in
-                    AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                    AxisValueLabel(format: .dateTime.year())
-                }
-            }
-            .chartYAxis {
-                AxisMarks(position: .trailing) { v in
-                    AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                    AxisValueLabel {
-                        if let d = v.as(Double.self) { Text(String(format: "%.1f×", d)) }
-                    }
-                }
-            }
-            .chartOverlay { proxy in
-                Rectangle().fill(.clear).contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let loc):
-                            if let d: Date = proxy.value(atX: loc.x) {
-                                hovered = Self.nearest(points, to: d)
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach($sandboxSignals) { $sig in
+                        let fname = appState.factors.first(where: { $0.id == sig.factorId })?.name ?? sig.factorId
+                        HStack(spacing: 12) {
+                            Text(fname)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                                .frame(width: 200, alignment: .leading)
+                            Slider(value: $sig.weight, in: -1.0...1.0, step: 0.05)
+                                .onChange(of: sig.weight) { _, _ in schedulePreview(baseRun: baseRun) }
+                            Text(String(format: "%+.2f", sig.weight))
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 52, alignment: .trailing)
+                            if sandboxSignals.count > 1 {
+                                Button {
+                                    sandboxSignals.removeAll { $0.factorId == sig.factorId }
+                                    schedulePreview(baseRun: baseRun)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 18, height: 18)
+                                }
+                                .buttonStyle(.plain)
                             }
-                        case .ended:
-                            hovered = nil
                         }
                     }
+
+                    if !unusedFactors.isEmpty {
+                        Menu {
+                            ForEach(unusedFactors) { f in
+                                Button(f.name) {
+                                    sandboxSignals.append(SandboxSignal(factorId: f.id, weight: 0.5))
+                                    schedulePreview(baseRun: baseRun)
+                                }
+                            }
+                        } label: {
+                            Label("叠加因子", systemImage: "plus")
+                                .font(.caption)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 20) {
+                    if baseRun.spec?.portfolio.selection.type == "top_n" {
+                        Stepper("Top \(sandboxTopN)", value: $sandboxTopN, in: 1...50)
+                            .font(.callout.monospacedDigit())
+                            .fixedSize()
+                            .onChange(of: sandboxTopN) { _, _ in schedulePreview(baseRun: baseRun) }
+                    }
+
+                    Picker("加权", selection: $sandboxWeighting) {
+                        Text("等权").tag("equal")
+                        Text("20日低波").tag("inv_vol20d")
+                        Text("信号强度").tag("signal_proportional")
+                    }
+                    .fixedSize()
+                    .onChange(of: sandboxWeighting) { _, _ in schedulePreview(baseRun: baseRun) }
+
+                    Picker("调仓", selection: $sandboxRebalance) {
+                        Text("每日").tag("daily")
+                        Text("每周一").tag("weekly_mon")
+                        Text("每月首日").tag("monthly_first")
+                    }
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    .onChange(of: sandboxRebalance) { _, _ in schedulePreview(baseRun: baseRun) }
+
+                    HStack(spacing: 8) {
+                        Text("滑点")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $sandboxSlippage, in: 0...30, step: 1)
+                            .frame(width: 110)
+                            .onChange(of: sandboxSlippage) { _, _ in schedulePreview(baseRun: baseRun) }
+                        Text("\(Int(sandboxSlippage)) bp")
+                            .font(.callout.monospacedDigit())
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+
+                if let sandboxError {
+                    Text(sandboxError)
+                        .font(.caption)
+                        .foregroundStyle(QB.statusError)
+                }
             }
-            .frame(height: 280)
         }
+    }
+
+    private func buildSandboxPayload(baseRun: BacktestRunSummary, forCommit: Bool) -> [String: Any]? {
+        guard let spec = baseRun.spec, let w = baseRun.window else { return nil }
+        let activeSignals = sandboxSignals.filter { abs($0.weight) > 1e-6 }
+        guard !activeSignals.isEmpty else { return nil }
+
+        let selectionDict: [String: Any]
+        switch spec.portfolio.selection.type {
+        case "top_pct":
+            selectionDict = ["type": "top_pct", "pct": spec.portfolio.selection.pct ?? 0.2]
+        case "threshold":
+            selectionDict = ["type": "threshold", "min_score": spec.portfolio.selection.minScore ?? 0.0]
+        default:
+            selectionDict = ["type": "top_n", "n": sandboxTopN]
+        }
+
+        let note = "沙盒调参 · Top \(sandboxTopN) · \(Int(sandboxSlippage))bp"
+        let stratName = forCommit ? "\(baseRun.strategyName) (调参)" : baseRun.strategyName
+        var payload: [String: Any] = [
+            "strategy": [
+                "id": spec.id,
+                "name": stratName,
+                "parent_run_id": baseRun.runId,
+                "change_note": note,
+                "signals": activeSignals.map { ["factor_id": $0.factorId, "weight": $0.weight] },
+                "portfolio": [
+                    "direction": spec.portfolio.direction,
+                    "selection": selectionDict,
+                    "weighting": sandboxWeighting,
+                    "rebalance": sandboxRebalance,
+                    "max_position_weight": spec.portfolio.maxPositionWeight ?? 0.35,
+                    "allow_leverage": spec.portfolio.allowLeverage ?? false
+                ] as [String: Any],
+                "execution_overrides": [
+                    "slippage_bps": sandboxSlippage
+                ],
+                "created_by": "human:sandbox"
+            ] as [String: Any],
+            "window": [
+                "in_sample": w.inSample,
+                "out_of_sample": w.outOfSample
+            ],
+            "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
+        ]
+        if let uid = baseRun.universeId, !uid.isEmpty { payload["universe_id"] = uid }
+        if let sid = baseRun.sourceId, !sid.isEmpty { payload["source_id"] = sid }
+        if let bench = baseRun.benchmark, !bench.isEmpty { payload["benchmark"] = bench }
+        return payload
+    }
+
+    private func schedulePreview(baseRun: BacktestRunSummary) {
+        previewTask?.cancel()
+        guard let payload = buildSandboxPayload(baseRun: baseRun, forCommit: false) else {
+            sandboxError = "至少保留一个非零权重因子"
+            return
+        }
+        sandboxError = nil
+        previewTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled else { return }
+            isPreviewing = true
+            defer { isPreviewing = false }
+            do {
+                let res = try await appState.client.previewBacktest(payload: payload)
+                let pts = Self.dated(res.equityCurve, maxPoints: 500)
+                guard !Task.isCancelled else { return }
+                sandboxPreview = res
+                cachedPreviewPoints = pts
+            } catch {
+                guard !Task.isCancelled else { return }
+                sandboxError = error.localizedDescription
+            }
+        }
+    }
+
+    private func commitSandbox(baseRun: BacktestRunSummary) async {
+        guard let payload = buildSandboxPayload(baseRun: baseRun, forCommit: true) else { return }
+        isSavingSandbox = true
+        defer { isSavingSandbox = false }
+        do {
+            let saved = try await appState.client.runBacktest(payload: payload)
+            if let runs = try? await appState.client.fetchRuns() {
+                appState.runs = runs
+            }
+            appState.selectedRunId = saved.runId
+            await appState.loadEquity(runId: saved.runId)
+            await appState.loadRunTrades(runId: saved.runId)
+            sandboxOpen = false
+            sandboxPreview = nil
+            cachedPreviewPoints = nil
+            appState.statusBanner = "已保存沙盒派生运行"
+        } catch {
+            sandboxError = error.localizedDescription
+        }
+    }
+
+    private func refreshCachedBasePoints(for run: BacktestRunSummary) {
+        guard let raw = appState.equityCurves[run.runId], !raw.isEmpty else {
+            cachedBaseKey = ""
+            cachedBasePoints = []
+            return
+        }
+        let key = "\(run.runId)|\(raw.count)|\(raw.last?.date ?? "")"
+        guard key != cachedBaseKey else { return }
+        cachedBaseKey = key
+        cachedBasePoints = Self.dated(raw, maxPoints: 500)
+    }
+
+    private func refreshCachedSymbols(for run: BacktestRunSummary) {
+        guard let trades = appState.runTrades[run.runId] else {
+            cachedSymbolsKey = ""
+            cachedSymbolRows = []
+            return
+        }
+        let key = "\(run.runId)|\(trades.count)|\(symbolSort.rawValue)"
+        guard key != cachedSymbolsKey else { return }
+        cachedSymbolsKey = key
+        cachedSymbolRows = Self.summarizeSymbols(trades, sort: symbolSort)
     }
 
     // MARK: Detail grid
@@ -284,6 +692,122 @@ struct OverviewView: View {
         }
     }
 
+    // MARK: Traded Instruments Breakdown
+
+    fileprivate struct SymbolSummary: Identifiable {
+        var id: String { symbol }
+        let symbol: String
+        let tradeCount: Int
+        let closedCount: Int
+        let winRate: Double?
+        let cumRealizedPnl: Double?
+        let endingWeight: Double
+    }
+
+    private static func summarizeSymbols(_ trades: [TradeRecord], sort: SymbolSort) -> [SymbolSummary] {
+        var grouped: [String: [TradeRecord]] = [:]
+        for tr in trades {
+            grouped[tr.symbol, default: []].append(tr)
+        }
+        var rows: [SymbolSummary] = grouped.map { symbol, list in
+            let sorted = list.sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+            let closed = sorted.compactMap(\.realizedPnlPct)
+            let wins = closed.filter { $0 > 0 }.count
+            let winRate = closed.isEmpty ? nil : Double(wins) / Double(closed.count)
+            let cumPnl: Double? = closed.isEmpty ? nil : (closed.reduce(1.0) { $0 * (1.0 + $1) } - 1.0)
+            let endW = sorted.last?.weightAfter ?? 0
+            return SymbolSummary(
+                symbol: symbol,
+                tradeCount: sorted.count,
+                closedCount: closed.count,
+                winRate: winRate,
+                cumRealizedPnl: cumPnl,
+                endingWeight: endW
+            )
+        }
+        switch sort {
+        case .pnl:
+            rows.sort { a, b in
+                switch (a.cumRealizedPnl, b.cumRealizedPnl) {
+                case let (pa?, pb?) where pa != pb: return pa > pb
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return a.tradeCount != b.tradeCount ? a.tradeCount > b.tradeCount : a.symbol < b.symbol
+                }
+            }
+        case .count:
+            rows.sort { a, b in
+                if a.tradeCount != b.tradeCount { return a.tradeCount > b.tradeCount }
+                return (a.cumRealizedPnl ?? -.infinity) > (b.cumRealizedPnl ?? -.infinity)
+            }
+        }
+        return rows
+    }
+
+    private func tradedSymbolsPanel(run: BacktestRunSummary) -> some View {
+        let trades = appState.runTrades[run.runId]
+        let rows = cachedSymbolRows
+        let maxAbsPnl = max(0.01, rows.compactMap { $0.cumRealizedPnl.map(abs) }.max() ?? 0.01)
+        let displayedRows = showAllSymbols || rows.count <= 30 ? rows : Array(rows.prefix(30))
+
+        return Panel(
+            title: "交易标的明细",
+            detail: trades == nil ? nil : "\(rows.count) 只标的 · \(trades?.count ?? 0) 笔交易"
+        ) {
+            if rows.count > 1 {
+                Picker("排序", selection: $symbolSort) {
+                    ForEach(SymbolSort.allCases) { s in
+                        Text(s.rawValue).tag(s)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+        } content: {
+            if trades == nil {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+            } else if rows.isEmpty {
+                Text("—")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 2) {
+                    HStack(spacing: 12) {
+                        Text("标的").frame(width: 150, alignment: .leading)
+                        Text("交易").frame(width: 68, alignment: .trailing)
+                        Text("胜率").frame(width: 64, alignment: .trailing)
+                        Spacer()
+                        Text("累计盈亏").frame(width: 92, alignment: .trailing)
+                        Color.clear.frame(width: 18, height: 1)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 4)
+
+                    ForEach(displayedRows) { row in
+                        TradedSymbolRow(row: row, maxAbsPnl: maxAbsPnl) {
+                            appState.openChartForRun(run, symbol: row.symbol)
+                        }
+                    }
+
+                    if !showAllSymbols, rows.count > 30 {
+                        Button("展开全部 \(rows.count) 只标的") {
+                            showAllSymbols = true
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.callout)
+                        .padding(.top, 8)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: Helpers
 
     private static func dated(_ raw: [EquityPoint], maxPoints: Int) -> [DatedEquity] {
@@ -304,7 +828,7 @@ struct OverviewView: View {
         return out
     }
 
-    private static func nearest(_ pts: [DatedEquity], to d: Date) -> DatedEquity? {
+    fileprivate static func nearest(_ pts: [DatedEquity], to d: Date) -> DatedEquity? {
         guard !pts.isEmpty else { return nil }
         var lo = 0, hi = pts.count - 1
         while lo < hi {
@@ -315,5 +839,215 @@ struct OverviewView: View {
             return pts[lo - 1]
         }
         return pts[lo]
+    }
+}
+
+/// Isolated equity chart card: hover state lives here and draws its crosshair in `.chartOverlay`
+/// so 120Hz cursor movement never rebuilds `Chart` marks or invalidates `OverviewView`.
+private struct EquityChartSection: View {
+    let run: BacktestRunSummary
+    let basePoints: [DatedEquity]
+    let previewPoints: [DatedEquity]?
+    @State private var hovered: DatedEquity?
+
+    private var activePoints: [DatedEquity] { previewPoints ?? basePoints }
+
+    var body: some View {
+        let pts = activePoints
+        let oosStart: Date? = {
+            let first = run.snoopingGuard.oosWindow.first ?? ""
+            return first.isEmpty ? nil : QB.date(first)
+        }()
+        let lastDate = pts.last?.date
+        let shown = hovered ?? pts.last
+
+        Panel(
+            title: "净值曲线",
+            detail: shown.map { "\($0.label)  策略 \(QB.num($0.equity))  基准 \(QB.num($0.benchmark))" }
+        ) {
+            HStack(spacing: 14) {
+                if previewPoints != nil {
+                    LegendItem(label: "沙盒预览", color: QB.strategy)
+                    LegendItem(label: "原方案", color: QB.strategy.opacity(0.42), dashed: true)
+                } else {
+                    LegendItem(label: "策略", color: QB.strategy)
+                }
+                LegendItem(label: "基准", color: QB.benchmark, dashed: true)
+                if oosStart != nil, run.window?.outOfSample.first?.isEmpty == false {
+                    HStack(spacing: 5) {
+                        RoundedRectangle(cornerRadius: 2).fill(.primary.opacity(0.10)).frame(width: 12, height: 10)
+                        Text("样本外区间").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } content: {
+            Chart {
+                if let oosStart, let lastDate, run.window?.outOfSample.first?.isEmpty == false {
+                    RectangleMark(
+                        xStart: .value("开始", oosStart),
+                        xEnd: .value("结束", lastDate)
+                    )
+                    .foregroundStyle(.primary.opacity(0.06))
+                }
+
+                ForEach(pts) { p in
+                    LineMark(x: .value("日期", p.date), y: .value("净值", p.benchmark), series: .value("系列", "基准"))
+                        .foregroundStyle(QB.benchmark.opacity(0.7))
+                        .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                }
+
+                if previewPoints != nil {
+                    ForEach(basePoints) { p in
+                        LineMark(x: .value("日期", p.date), y: .value("净值", p.equity), series: .value("系列", "原方案"))
+                            .foregroundStyle(QB.strategy.opacity(0.38))
+                            .lineStyle(StrokeStyle(lineWidth: 1.3, dash: [3, 3]))
+                    }
+                }
+
+                ForEach(pts) { p in
+                    LineMark(x: .value("日期", p.date), y: .value("净值", p.equity), series: .value("系列", "策略"))
+                        .foregroundStyle(QB.strategy)
+                        .lineStyle(StrokeStyle(lineWidth: 2))
+                }
+            }
+            .chartXAxis {
+                AxisMarks(values: .stride(by: .year)) { _ in
+                    AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                    AxisValueLabel(format: .dateTime.year())
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .trailing) { v in
+                    AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                    AxisValueLabel {
+                        if let d = v.as(Double.self) { Text(String(format: "%.1f×", d)) }
+                    }
+                }
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    let plotFrame = proxy.plotFrame.map { geo[$0] } ?? .zero
+                    ZStack(alignment: .topLeading) {
+                        Rectangle()
+                            .fill(.clear)
+                            .contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let loc):
+                                    let relX = loc.x - plotFrame.origin.x
+                                    if let d: Date = proxy.value(atX: relX) {
+                                        let hit = OverviewView.nearest(pts, to: d)
+                                        if hit?.id != hovered?.id {
+                                            hovered = hit
+                                        }
+                                    }
+                                case .ended:
+                                    if hovered != nil { hovered = nil }
+                                }
+                            }
+
+                        if let h = hovered,
+                           let px = proxy.position(forX: h.date),
+                           let py = proxy.position(forY: h.equity) {
+                            let x = plotFrame.origin.x + px
+                            let y = plotFrame.origin.y + py
+                            Path { path in
+                                path.move(to: CGPoint(x: x, y: plotFrame.minY))
+                                path.addLine(to: CGPoint(x: x, y: plotFrame.maxY))
+                            }
+                            .stroke(Color.primary.opacity(0.24), lineWidth: 1)
+                            .allowsHitTesting(false)
+
+                            Circle()
+                                .fill(QB.strategy)
+                                .frame(width: 7, height: 7)
+                                .position(x: x, y: y)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+            }
+            .frame(height: 280)
+        }
+    }
+}
+
+/// Self-contained symbol row so hovering rows never invalidates `OverviewView`, and without `GeometryReader` layout passes.
+private struct TradedSymbolRow: View {
+    let row: OverviewView.SymbolSummary
+    let maxAbsPnl: Double
+    let action: () -> Void
+    @State private var isHovered = false
+
+    private static let barMaxWidth: CGFloat = 160
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text(row.symbol)
+                        .font(.callout.monospaced().weight(.medium))
+                        .lineLimit(1)
+                    if abs(row.endingWeight) > 1e-4 {
+                        Text(String(format: "%.0f%%", row.endingWeight * 100))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(.fill.tertiary, in: Capsule())
+                    }
+                }
+                .frame(width: 150, alignment: .leading)
+
+                Text("\(row.tradeCount) 笔")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 68, alignment: .trailing)
+
+                Text(row.winRate.map { QB.pct($0, digits: 0) } ?? "—")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 64, alignment: .trailing)
+
+                Spacer(minLength: 8)
+
+                if let pnl = row.cumRealizedPnl {
+                    let barW = max(4, Self.barMaxWidth * CGFloat(min(1, abs(pnl) / maxAbsPnl)))
+                    ZStack(alignment: pnl >= 0 ? .leading : .trailing) {
+                        Color.clear.frame(width: Self.barMaxWidth, height: 6)
+                        Capsule()
+                            .fill(QB.signColor(pnl).opacity(0.68))
+                            .frame(width: barW, height: 6)
+                    }
+                } else {
+                    Color.clear.frame(width: Self.barMaxWidth, height: 6)
+                }
+
+                if let pnl = row.cumRealizedPnl {
+                    Text(QB.signedPct(pnl))
+                        .font(.callout.monospacedDigit().weight(.medium))
+                        .foregroundStyle(QB.signColor(pnl))
+                        .frame(width: 92, alignment: .trailing)
+                } else {
+                    Text("持仓中")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 92, alignment: .trailing)
+                }
+
+                CandlestickGlyph(size: 13)
+                    .foregroundStyle(isHovered ? Color.accentColor : Color.secondary.opacity(0.5))
+                    .frame(width: 18)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHovered ? AnyShapeStyle(.fill.quaternary) : AnyShapeStyle(.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

@@ -235,7 +235,14 @@ fn serve(workspace: PathBuf, port: u16) -> Result<()> {
 
 /// Tell a running daemon (if any) to re-read the registry.
 fn notify_daemon() {
-    let Ok(mut s) = std::net::TcpStream::connect_timeout(&"127.0.0.1:17321".parse().unwrap(), std::time::Duration::from_millis(300)) else {
+    let port = fs::read_to_string(".quant-bench/daemon.json")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("port").and_then(|p| p.as_u64()))
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(17321);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)) else {
         return;
     };
     let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
@@ -505,9 +512,14 @@ fn import_run(a: ImportRunArgs) -> Result<()> {
         serde_json::from_str(&raw).with_context(|| format!("{} is not an ImportRunRequest", spec.display()))?
     } else {
         let name = a.name.clone().ok_or_else(|| anyhow::anyhow!("--name is required (or use --spec)"))?;
-        if a.in_sample.len() != 2 || a.out_of_sample.len() != 2 {
-            anyhow::bail!("--is START,END and --oos START,END are required");
+        if a.in_sample.len() != 2 || (!a.out_of_sample.is_empty() && a.out_of_sample.len() != 2) {
+            anyhow::bail!("--is START,END is required (and optional --oos must be START,END)");
         }
+        let oos_window = if a.out_of_sample.len() == 2 {
+            [a.out_of_sample[0].clone(), a.out_of_sample[1].clone()]
+        } else {
+            [String::new(), String::new()]
+        };
         let abs = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
         let weights = a.weights.as_ref().map(|p| qb_schema::ImportWeights {
             path: abs(p),
@@ -536,7 +548,7 @@ fn import_run(a: ImportRunArgs) -> Result<()> {
             source_id: a.source.clone(),
             window: qb_schema::RunWindow {
                 in_sample: [a.in_sample[0].clone(), a.in_sample[1].clone()],
-                out_of_sample: [a.out_of_sample[0].clone(), a.out_of_sample[1].clone()],
+                out_of_sample: oos_window,
             },
             benchmark: a.benchmark.clone(),
             weights,

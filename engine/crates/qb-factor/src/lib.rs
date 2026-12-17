@@ -1,7 +1,6 @@
 use anyhow::{Result, anyhow, bail};
-use qb_data::MarketPanel;
-use qb_schema::{Coverage, DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve};
-use std::collections::BTreeSet;
+use qb_data::{MarketPanel, panel::scan_artifact_coverage};
+use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve, trading_days_per_year};
 use std::path::{Path, PathBuf};
 
 fn artifact_path(path: &str, workspace_root: &Path) -> PathBuf {
@@ -20,26 +19,10 @@ pub fn enrich_factor(spec: &mut FactorSpec, workspace_root: &Path) -> Result<()>
         }
         FactorSource::Artifact { path, date_col, symbol_col, .. } => {
             let full = artifact_path(path, workspace_root);
-            let mut rdr = csv::Reader::from_path(&full).map_err(|e| anyhow!("cannot open artifact {}: {}", full.display(), e))?;
-            let headers = rdr.headers()?.clone();
-            let pos = |c: &str| headers.iter().position(|h| h == c).ok_or_else(|| anyhow!("column '{}' not found in {}", c, full.display()));
-            let (di, si) = (pos(date_col)?, pos(symbol_col)?);
-            let mut symbols = BTreeSet::new();
-            let (mut lo, mut hi) = (String::new(), String::new());
-            for rec in rdr.records() {
-                let rec = rec?;
-                let d = rec.get(di).unwrap_or("").trim().to_string();
-                symbols.insert(rec.get(si).unwrap_or("").trim().to_string());
-                if lo.is_empty() || d < lo {
-                    lo = d.clone();
-                }
-                if d > hi {
-                    hi = d;
-                }
-            }
+            let cov = scan_artifact_coverage(&full, date_col, symbol_col)?;
             spec.requires = Vec::new();
             spec.scope = Some(FactorScope::CrossSectional);
-            spec.coverage = Some(Coverage { symbols: symbols.len(), date_range: [lo, hi] });
+            spec.coverage = Some(cov);
         }
     }
     Ok(())
@@ -81,7 +64,7 @@ pub fn compute_factor(
             value_col,
         } => {
             let full_path = artifact_path(path, workspace_root);
-            let (mat, _outside) = panel.load_artifact_csv(&full_path, date_col, symbol_col, value_col)?;
+            let (mat, _outside) = panel.load_artifact(&full_path, date_col, symbol_col, value_col)?;
             if !mat.iter().any(|v| v.is_finite()) {
                 bail!(
                     "artifact factor '{}' has no values for source '{}' / universe '{}' in this window: it only covers what it was computed on{}",
@@ -232,7 +215,8 @@ pub fn evaluate_factor(
     let avg_daily_turnover = mean(&turnovers);
 
     let n_days = quantile_points.first().map(|p| p.len()).unwrap_or(0) as f64;
-    let years = (n_days / 252.0).max(1.0 / 252.0);
+    let ann = trading_days_per_year(&panel.market);
+    let years = (n_days / ann).max(1.0 / ann);
     let quantile_cagr: Vec<f64> = quantile_eq
         .iter()
         .map(|&eq| if eq > 0.0 { eq.powf(1.0 / years) - 1.0 } else { -1.0 })

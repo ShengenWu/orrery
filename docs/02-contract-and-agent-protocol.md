@@ -45,14 +45,16 @@
 }
 ```
 
-当因子来自 Python / LightGBM / GP 等外部流程时，`source` 切换为 `artifact`：
+当因子来自 Python / LightGBM / GP 等外部流程时，`source` 切换为 `artifact`（支持 Parquet 与 CSV）：
 
 ```json
 {
   "source": {
     "type": "artifact",
-    "parquet_path": ".quant-bench/factors/lgbm_v10_pred.parquet",
-    "columns": { "date": "date", "symbol": "symbol", "value": "score" }
+    "path": ".quant-bench/factors/lgbm_v10_pred.parquet",
+    "date_col": "date",
+    "symbol_col": "symbol",
+    "value_col": "score"
   }
 }
 ```
@@ -71,7 +73,7 @@
   "portfolio": {
     "direction": "long_only",
     "selection": { "type": "top_n", "n": 5 },
-    "weighting": "inv_vol_20d",
+    "weighting": "inv_vol20d",
     "rebalance": "weekly_mon",
     "max_position_weight": 0.30,
     "allow_leverage": false
@@ -186,18 +188,20 @@
 | | `validate_source` | 按标准格式校验一份数据，逐条返回可操作的错误 |
 | | `scaffold_adapter` / `test_adapter` | 生成 Rust 适配器工程模板（读取原始数据并实时输出标准格式）；抽样读取、校验并报告耗时 |
 | | `register_source` / `register_universe` | 注册数据源（原始数据路径 + 适配器）与标的池 |
-| **因子** | `list_factors` | 按类别、所需字段、作用范围筛选因子库 |
-| | `register_factor` | 注册 DSL 因子或外部 Parquet 因子 |
+| **因子** | `list_factors` | 列出已注册因子（含自动推导的 `requires`、`scope` 或外部因子的 `coverage`） |
+| | `register_factor` | 注册 DSL 因子或外部 Parquet / CSV 因子 |
 | | `evaluate_factor` | 在指定标的池、数据源与窗口上计算 IC / RankIC / ICIR / 分层收益 / 换手率 |
-| **策略与回测** | `run_backtest` | 提交策略 + 标的池 + 数据源 + 窗口执行回测，返回 `BacktestRun` |
-| | `get_run` | 查询指定回测的完整指标、成本敏感性与谱系 |
-| | `compare_runs` | 横向对比多个 `run_id`（收益、回撤、相关性、分年表现） |
-| | `query_trades` | 按标的、日期、盈亏排序筛选某次运行的逐笔交易 |
+| | `factor_correlation` | 计算多个因子在同一标的池与窗口上的截面因子值秩相关矩阵与 RankIC 相关矩阵 |
+| **策略与回测** | `run_backtest` | 提交策略 + 标的池 + 数据源 + 窗口执行回测（`inputSchema` 直接内联 `qb-schema` 强类型定义） |
+| | `import_run` | 导入外部研究结果（逐日目标仓位表交由引擎回放，或导入净值/日收益序列重算指标） |
+| | `list_runs` / `get_run` | 查询回测运行列表、完整指标、成本敏感性与谱系 |
+| | `compare_runs` | 横向对比多个 `run_id`（同起点样本外净值、超额、回撤、换手、分年表现） |
+| | `query_trades` | 按标的、年份、盈亏排序筛选某次运行的逐笔交易 |
 | | `set_verdict` | 为某次运行标记结论（`supported` / `unsupported` / `insufficient_evidence`）及理由 |
 | **K 线与诊断** | `get_chart_bundle` | 获取某标的（可指定数据源）的 OHLCV + 指定运行的买卖点 + 因子副图序列 |
 | | `add_annotation` | 在指定标的与日期上添加文字批注，实时渲染在 K 线上 |
-| **UI 双向控制** | `ui_get_context` | 读取人类当前在 macOS 窗口中正在看什么（视图、run、标的、时间窗、选中交易） |
-| | `ui_focus` | 控制 macOS 窗口切换到指定视图 / 标的 / 日期区间 / 叠加指标并高亮指定交易 |
+| **UI 双向控制** | `ui_get_context` | 读取人类当前在 macOS 窗口中的共享视野（视图、run、标的、时间窗、框选区间、选中交易） |
+| | `ui_focus` | 控制 macOS 窗口切换视图 / 标的 / 日期区间 / 高亮交易，或触发多因子 / 多运行横向对比 |
 
 ### 2.2 双向联动典型场景
 
@@ -222,7 +226,7 @@
      ```
    - Agent 基于该 `parent_run_id` 衍生出带 `ma200` 过滤的新 `StrategySpec` → 调 `run_backtest` → 调 `compare_runs` → 再把对比结果推回 UI。
 
-### 2.3 防过拟合与研究谱系护栏（Guardrails）
-- **谱系树（Lineage）**：每次 `run_backtest` 推荐带上 `parent_run_id` 和变更说明，SQLite 自动维护演化树，防止“跑了一百次却忘了怎么改出来的”。
-- **样本外访问计数（Snooping Counter）**：Engine 按 `(universe_id, source_id, oos_window)` 统计该样本外窗口被查询/回测了多少次。一旦超过 1 次，`snooping_guard.is_truly_unseen` 自动标为 `false`，UI 以文字提示“样本外已查看 N 次”（对研究者不再是纯样本外）。
-- **强制审计字段**：`signal_lag_bars < 1` 或 `slippage_bps + spread_bps == 0` 时，Engine 拒绝标记为“合规回测”，并在 UI 中打上红色告警标签。
+### 2.3 研究纪律与实验谱系护栏（Guardrails）
+- **单一事实源 Schema 防漂移**：Swift 客户端结构体与 MCP `tools/list` 的 `inputSchema` 严格对齐 `qb-schema` 自动导出的 JSON Schema，避免手工维护两份字段命名。
+- **实验演化谱系（Lineage）**：每次 `run_backtest` 记录 `parent_run_id`、`change_note` 与完整策略配方 `spec`，SQLite 自动维护演化树，清晰追溯每一次参数或因子调整带来的边际变化。
+- **实战稳健性检验（替代教条式盲测计数）**：通过**样本内 vs 样本外（IS/OOS）衰减对比**、**年化换手率**与**4 档交易成本敏感性测试**检验策略真实容量；当 `signal_lag_bars < 1` 或零摩擦成本时，自动生成 `compliance_warnings` 并在 UI 醒目标示。

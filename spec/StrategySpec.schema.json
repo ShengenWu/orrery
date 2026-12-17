@@ -11,6 +11,13 @@
     "ExecutionOverrides": {
       "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
       "properties": {
+        "cash_rate_annual": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "commission_bps": {
           "format": "double",
           "type": [

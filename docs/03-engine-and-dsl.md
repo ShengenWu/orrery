@@ -10,14 +10,16 @@
 engine/
 ├── Cargo.toml                  # Rust workspace
 └── crates/
+    ├── qb-adapter-sdk/         # 数据适配器 Trait、stdin JSON + stdout Arrow IPC 进程协议与流式校验器
+    ├── qb-adapter-standard/    # 内置标准格式（Parquet / CSV，long / per_symbol）适配器
     ├── qb-schema/              # 所有契约结构体 + JSON Schema 导出（无重依赖）
-    ├── qb-data/                # Parquet/CSV 面板加载、对齐、缓存、复权与公司行为
+    ├── qb-data/                # 全局数据源注册表、适配器进程监管、读取缓存与对齐面板 [T x N]
     ├── qb-dsl/                 # 因子表达式词法/语法解析 + 向量化求值引擎
-    ├── qb-factor/              # 单因子检验（IC / RankIC / ICIR / 分层回测 / 相关性）
-    ├── qb-backtest/            # 组合构建 + 强制 T+1 回测器 + 成本敏感性 + 绩效归因
-    ├── qb-store/               # SQLite 谱系库 + Parquet 产物读写 + 历史研究导入器
-    ├── qb-server/              # axum HTTP/WS 服务 + Shared Viewport 状态机
-    ├── qb-mcp/                 # MCP Server（stdio / Streamable HTTP）
+    ├── qb-factor/              # 单因子检验（IC / RankIC / ICIR / 分层回测 / 相关性矩阵）
+    ├── qb-backtest/            # 组合构建 + 真实漂移 T+1 回测器 + 成本敏感性 + 绩效归因
+    ├── qb-store/               # SQLite 元数据谱系库 + 净值/交易产物存储
+    ├── qb-server/              # axum HTTP/WS 服务 + Shared Viewport 状态机 + 外部结果导入器
+    ├── qb-mcp/                 # MCP Server（stdio / Streamable HTTP）及内置操作指南/提示词
     └── qb-cli/                 # `qb` 命令行客户端与 daemon 入口
 ```
 
@@ -44,9 +46,9 @@ engine/
 | | `ts_min(x, n)` / `ts_max(x, n)` | 滚动最小 / 最大（可直接表达唐奇安通道） |
 | | `ts_rank(x, n)` | 当前值在过去 `n` 日内的分位排名 `[0, 1]` |
 | | `ts_corr(x, y, n)` | 滚动相关系数 |
-| **截面算子 (`cs_*`)** | `cs_rank(x)` | 当日全标的池截面分位排名 `[0, 1]` |
-| | `cs_zscore(x)` | 当日截面去极值（MAD/3σ）+ 标准化 |
-| | `cs_demean(x)` | 当日截面去均值 |
+| **截面算子 (`cs_*`)** | `cs_rank(x)` | 当日仅在池成分股（`is_member`）截面分位排名 `[0, 1]` |
+| | `cs_zscore(x)` | 当日在池成分股**先做 MAD / 3σ 去极值（Winsorize），再计算均值与标准差**做标准化（防止单只极端异常值撑爆标准差） |
+| | `cs_demean(x)` | 当日在池成分股截面去均值 |
 | **数学与逻辑** | `+ - * /`, `abs`, `log`, `sign`, `clip(x, lo, hi)`, `where(cond, a, b)` | 逐元素运算 |
 
 ### 2.3 未来函数编译期阻断
@@ -57,33 +59,36 @@ engine/
 
 ## 3. 外部物化因子接入（Python / ML 兼容）
 
-对于无法用简单 DSL 表达的模型因子（例如 LightGBM 截面打分、遗传规划树、基本面 PIT 财务指标、财报事件信号），只需输出标准 Parquet 文件：
+对于无法用简单 DSL 表达的模型因子（例如 LightGBM 截面打分、遗传规划树、另类特征信号），只需输出标准 **Parquet 或 CSV** 文件：
 
-| 列名 | 类型 | 说明 |
+| 默认列名（可映射） | 类型 | 说明 |
 |---|---|---|
-| `date` | `Date32` | 信号生成日期 `t`（收盘后已知） |
-| `symbol` | `Utf8` | 标的代码（与 Dataset 一致） |
-| `value` | `Float64` | 因子值（允许 `NaN` 表示当日无信号） |
+| `date` (`date_col`) | `Date32` / `YYYY-MM-DD` | 信号生成日期 `t`（收盘后已知） |
+| `symbol` (`symbol_col`) | `Utf8` | 标的代码（全局 ID 如 `US:AAPL`，或当前市场裸代码 `AAPL`） |
+| `value` (`value_col`) | `Float64` | 因子值（允许 `NaN` / `null` 表示当日无信号） |
 
-然后通过 `qb factor register --name lgbm_v10 --parquet path/to/file.parquet` 或 MCP 工具 `register_factor` 注册，引擎即可直接将其与 DSL 因子混编组合、评估 IC、跑回测并在 K 线副图展示。
+通过 MCP 工具 `register_factor` 注册时自动扫描并记录 `coverage`（标的数与起止日期），引擎即可直接将其与 DSL 因子混编组合、评估相关性与 IC、跑回测并在 K 线副图展示。
 
 ---
 
-## 4. 强制纪律回测器（`qb-backtest`）
+## 4. 真实账务与纪律回测器（`qb-backtest`）
 
-回测引擎将研究纪律内置为默认行为：
+回测引擎将真实组合账务与研究纪律内置为默认行为（深层扩展规范见 [08-quant-depth-and-extensibility.md](08-quant-depth-and-extensibility.md)）：
 
-1. **严格 T+1 成交**：
-   - `t` 日收盘产生的信号与目标权重，默认最早在 `t+1` 日开盘（`next_open`）成交（可选 `next_close`，严禁 `same_close` 作为合规回测）。
-2. **完整成本模型**：
+1. **严格 T+1 成交与停牌锁仓**：
+   - `t` 日收盘产生的信号与目标权重，默认最早在 `t+1` 日开盘（`next_open`）成交（可选 `next_close`）。当日停牌（无有效成交价）的标的保持原持仓冻结，禁止无成交隔空平仓。
+2. **真实持仓市值漂移（Buy-and-Hold Weight Drift）**：
+   - 在非调仓日，各持仓权重按当日真实收益率自然漂移 $w_{t+1,i} = w_{t,i}(1+r_{t,i}) / (1 + r_{p,t})$，严禁在非调仓日做隐式零成本的固定权重重置。
+   - 按市场交易日历动态选择年化基数（股票市场 `252`，数字货币 `365`）。
+3. **完整成本模型**：
    - 换手成本 = `|w_new - w_old| * (commission_bps + slippage_bps + spread_bps) / 10000`。
-   - 每次回测**自动附带 4 档成本敏感性**（例如 0 / 5 / 10 / 20 bps），直接在看板上展示策略对交易摩擦的脆弱度。
-3. **逐笔成交与原因记录（为 K 线买卖点服务）**：
-   - 每次调仓生成 `trades.parquet`，记录 `date, symbol, side, fill_price, qty_or_weight_delta, realized_pnl, holding_days, trigger_reason`（包含触发当日各因子的贡献分值），让 K 线图上的每一个箭头点开都能看到“当时为什么买/卖”。
-4. **单次运行性能目标**：
-   - 25 只 ETF × 10 年日线：`< 5 ms`
+   - 每次回测**自动附带 4 档成本敏感性**（默认 0 / 5 / 10 / 20 bps），直接在看板上展示策略对交易摩擦的脆弱度。
+4. **按需延迟格式化的逐笔成交记录（为 K 线买卖点服务）**：
+   - 仅对实际发生仓位变动的交易延迟生成 `reason` 字符串（包含触发当日排名与各因子贡献分值），避免在全市场未成交候选股上浪费字符串分配，让 K 线图上的每一个箭头点开都能看到“当时为什么买/卖”。
+5. **单次运行性能目标**：
+   - 38 只 ETF × 10 年日线：`< 5 ms`
    - 500 只 SP500 × 10 年日线：`< 50 ms`
-   - 5000 只全市场 × 10 年日线：`< 400 ms`
+   - 5000 只全市场 × 10 年日线：`< 400 ms`（依赖 DSL 标量广播、公共子表达式消除与 $O(T \cdot N)$ 顺序滑窗）
 
 ---
 

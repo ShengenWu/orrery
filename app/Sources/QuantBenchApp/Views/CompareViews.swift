@@ -22,12 +22,18 @@ enum ComparePalette {
 /// Several factors selected: value correlation and Rank IC correlation, as matrices.
 struct FactorCompareView: View {
     @EnvironmentObject var appState: AppState
+    @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
+
+    private var remainingFactors: [FactorSpec] {
+        appState.factors.filter { !appState.compareFactorIds.contains($0.id) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
+            compareChips
             if let err = appState.factorCorrError {
                 Label(err, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(QB.loss)
+                    .foregroundStyle(QB.statusError)
                     .textSelection(.enabled)
             } else if let c = appState.factorCorr, c.factorIds == appState.compareFactorIds {
                 Group {
@@ -56,6 +62,31 @@ struct FactorCompareView: View {
 
     private func name(_ id: String) -> String {
         appState.factors.first(where: { $0.id == id })?.name ?? id
+    }
+
+    private var compareChips: some View {
+        HStack(spacing: 8) {
+            ForEach(Array(appState.compareFactorIds.enumerated()), id: \.element) { i, id in
+                CompareItemChip(title: name(id), color: ComparePalette.color(i)) {
+                    appState.toggleCompareFactor(id)
+                }
+            }
+            if !remainingFactors.isEmpty {
+                Menu {
+                    ForEach(remainingFactors) { f in
+                        Button(f.name) { appState.toggleCompareFactor(f.id) }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .background(.fill.quaternary, in: Capsule())
+            }
+        }
     }
 
     private func rankIcRow(_ c: FactorCorrelation) -> some View {
@@ -115,14 +146,26 @@ struct FactorCompareView: View {
 /// Several runs selected: their out-of-sample curves on a shared start, and their numbers in one table.
 struct RunCompareView: View {
     @EnvironmentObject var appState: AppState
+    @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
 
     private var runs: [BacktestRunSummary] {
         appState.compareRunIds.compactMap { id in appState.runs.first(where: { $0.runId == id }) }
     }
 
-    /// Latest out-of-sample start among the runs: every curve is rebased to 1 there.
+    private var remainingRuns: [BacktestRunSummary] {
+        appState.runs.filter { !appState.compareRunIds.contains($0.runId) }
+    }
+
+    private func effectiveWindow(_ run: BacktestRunSummary) -> [String] {
+        if let oos = run.window?.outOfSample, oos.count == 2, !oos[0].isEmpty {
+            return oos
+        }
+        return run.window?.inSample ?? []
+    }
+
+    /// Latest out-of-sample (or single-window) start among the runs: every curve is rebased to 1 there.
     private var commonStart: String? {
-        runs.compactMap { $0.window?.outOfSample.first }.max()
+        runs.compactMap { effectiveWindow($0).first }.filter { !$0.isEmpty }.max()
     }
 
     private struct Point: Identifiable {
@@ -157,6 +200,7 @@ struct RunCompareView: View {
                     Spacer()
                     if let s = commonStart { FactTag(text: "\(s) 起") }
                 }
+                runChips
                 curves
                 table
             }
@@ -201,8 +245,36 @@ struct RunCompareView: View {
             Column(title: "卡玛", value: { $0.metrics.outOfSample.calmar }, format: { QB.num($0) }),
             Column(title: "年化波动", value: { $0.metrics.outOfSample.annualVol }, format: { QB.pct($0, digits: 1) }),
             Column(title: "最大回撤", value: { $0.metrics.outOfSample.maxDd }, format: { QB.pct($0) }),
-            Column(title: "全区间年化", value: { $0.metrics.full.cagr }, format: { QB.signedPct($0) }, signed: true),
+            Column(title: "年化换手", value: { $0.origin?.kind == "equity" ? nil : $0.metrics.full.turnoverAnnual }, format: { String(format: "%.1f×", $0) }),
+            Column(title: "样本内年化", value: { $0.metrics.inSample.cagr }, format: { QB.signedPct($0) }, signed: true),
         ]
+    }
+
+    private var runChips: some View {
+        HStack(spacing: 8) {
+            ForEach(Array(runs.enumerated()), id: \.element.runId) { i, r in
+                CompareItemChip(title: r.strategyName, color: ComparePalette.color(i)) {
+                    appState.toggleCompareRun(r.runId)
+                }
+            }
+            if !remainingRuns.isEmpty {
+                Menu {
+                    ForEach(remainingRuns) { r in
+                        Button("\(r.strategyName) (\(QB.signedPct(r.metrics.outOfSample.cagr, digits: 1)))") {
+                            appState.toggleCompareRun(r.runId)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .background(.fill.quaternary, in: Capsule())
+            }
+        }
     }
 
     private var table: some View {
@@ -221,7 +293,7 @@ struct RunCompareView: View {
                         Circle().fill(ComparePalette.color(i)).frame(width: 9, height: 9)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(run.strategyName).lineLimit(1)
-                            Text(span(run.window?.outOfSample ?? []))
+                            Text(span(effectiveWindow(run)))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }

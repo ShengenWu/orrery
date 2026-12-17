@@ -66,6 +66,23 @@ final class AppState: ObservableObject {
     @Published var statusBanner: String?
     @Published var showNewFactor = false
     @Published var showComposer = false
+    @Published var showRegisterSource = false
+    @Published var showRegisterUniverse = false
+
+    /// Coding Agents on this Mac and whether each has `quant-bench` MCP configured.
+    @Published var agentMCPStatuses: [AgentMCPStatus] = []
+    /// Incremented when the human updates a Shared Gaze selection (e.g. K-line brush) so the Agent Ring pulses.
+    @Published var gazePulseToken: Int = 0
+    @Published var recentAgentActions: [AgentActionEvent] = []
+
+    /// Set once the first workspace load has finished, whether or not it succeeded.
+    @Published var initialLoadDone = false
+    /// The launch intro has landed; window chrome shows from here on.
+    @Published var introFinished = false
+
+    var hasConfiguredAgentMCP: Bool {
+        agentMCPStatuses.contains(where: \.isMCPConfigured)
+    }
 
     @Published var workspace: WorkspaceInfo?
     @Published var selectedTab: SidebarTab = .factors
@@ -94,6 +111,7 @@ final class AppState: ObservableObject {
     @Published var runs: [BacktestRunSummary] = []
     @Published var selectedRunId: String?
     @Published var equityCurves: [String: [EquityPoint]] = [:]
+    @Published var runTrades: [String: [TradeRecord]] = [:]
 
     /// Global instrument id shown on the K-line page.
     @Published var selectedSymbol: String = "US:SPY"
@@ -106,9 +124,11 @@ final class AppState: ObservableObject {
     @Published var chartBundle: ChartBundle?
     @Published var chartFocusRange: [String]?
     @Published var selectedTradeId: String?
-    @Published var visibleRange: [String]?
+    /// Not `@Published`: no SwiftUI view renders `visibleRange`; keeping it non-published avoids full-app re-renders while panning the K-line.
+    var visibleRange: [String]?
     /// Range the human selected on the K-line (Shift-drag or 框选 mode); the Agent reads it from the UI context.
     @Published var brushedRange: [String]?
+    private var uiContextSyncTask: Task<Void, Never>?
 
     @Published var recentAgentLog: [String] = []
 
@@ -157,6 +177,16 @@ final class AppState: ObservableObject {
     }
 
     func bootstrap() async {
+        refreshAgentMCPStatuses()
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshAgentMCPStatuses()
+            }
+        }
         await refreshAll()
         client.connectEvents(
             onEvent: { [weak self] data in
@@ -175,38 +205,92 @@ final class AppState: ObservableObject {
 
     func refreshAll() async {
         do {
-            let ws = try await client.fetchWorkspace()
+            async let wsReq = client.fetchWorkspace()
+            async let facReq = client.fetchFactors()
+            async let runsReq = client.fetchRuns()
+            let (ws, fetchedFactors, fetchedRuns) = try await (wsReq, facReq, runsReq)
+
             self.workspace = ws
             self.isConnected = true
             if !ws.sources.contains(where: { $0.market == marketOf(selectedSymbol) }),
                let m = ws.markets.first {
                 selectedSymbol = m.defaultBenchmark
             }
-            self.factors = try await client.fetchFactors()
+            self.factors = fetchedFactors
             if selectedFactorId == nil {
-                selectedFactorId = factors.first?.id
+                selectedFactorId = fetchedFactors.first?.id
             }
-            self.runs = try await client.fetchRuns()
+            self.runs = fetchedRuns
             if selectedRunId == nil {
-                selectedRunId = runs.first?.runId
+                selectedRunId = fetchedRuns.first?.runId
             }
-            if let rid = selectedRunId {
-                await loadEquity(runId: rid)
+
+            // Load only what the active tab immediately shows; other tabs load lazily when visited.
+            switch selectedTab {
+            case .factors:
+                if let fid = selectedFactorId {
+                    await evaluateSelectedFactor(factorId: fid)
+                }
+            case .strategies:
+                if let rid = selectedRunId {
+                    await loadEquity(runId: rid)
+                    await loadRunTrades(runId: rid)
+                }
+            case .chart:
+                await loadChart()
+            case .data:
+                await loadSources()
             }
-            if let fid = selectedFactorId {
-                await evaluateSelectedFactor(factorId: fid)
-            }
-            await loadChart()
         } catch {
             self.isConnected = false
             self.statusBanner = "无法连接引擎 (\(client.baseURL.absoluteString))：\(error.localizedDescription)"
         }
+        initialLoadDone = true
     }
 
     func loadEquity(runId: String) async {
         if let eq = try? await client.fetchEquityCurve(runId: runId) {
             equityCurves[runId] = eq
         }
+    }
+
+    func loadRunTrades(runId: String) async {
+        if let tr = try? await client.fetchTrades(runId: runId, limit: 5000) {
+            runTrades[runId] = tr
+        }
+    }
+
+    func setRunVerdict(runId: String, verdict: String, reason: String = "") async {
+        do {
+            let updated = try await client.updateVerdict(runId: runId, verdict: verdict, reason: reason)
+            if let idx = runs.firstIndex(where: { $0.runId == runId }) {
+                runs[idx] = updated
+            }
+        } catch {
+            statusBanner = error.localizedDescription
+        }
+    }
+
+    /// Open K-line for a specific run and instrument (or pick the run's most actively traded instrument if nil).
+    func openChartForRun(_ run: BacktestRunSummary, symbol: String? = nil) {
+        selectedRunId = run.runId
+        if let src = run.sourceId, !src.isEmpty {
+            chartSourceId = src
+        }
+        if let symbol {
+            selectedSymbol = symbol
+        } else if let trades = runTrades[run.runId], !trades.isEmpty {
+            let tradedSymbols = Set(trades.map(\.symbol))
+            if !tradedSymbols.contains(selectedSymbol) {
+                var counts: [String: Int] = [:]
+                for t in trades { counts[t.symbol, default: 0] += 1 }
+                if let topSym = counts.max(by: { $0.value < $1.value })?.key {
+                    selectedSymbol = topSym
+                }
+            }
+        }
+        selectedTab = .chart
+        Task { await loadChart() }
     }
 
     /// Whether a run's universe can contain the instrument (same market; listed, for a fixed list).
@@ -275,6 +359,52 @@ final class AppState: ObservableObject {
         }
     }
 
+    func toggleCompareFactor(_ id: String) {
+        var set: Set<String> = compareFactorIds.count >= 2
+            ? Set(compareFactorIds)
+            : (selectedFactorId.map { [$0] } ?? [])
+        if set.contains(id) {
+            set.remove(id)
+        } else {
+            set.insert(id)
+        }
+        let ordered = factors.map(\.id).filter(set.contains)
+        if ordered.count >= 2 {
+            Task { await correlateFactors(ordered) }
+        } else {
+            compareFactorIds = []
+            factorCorr = nil
+            factorCorrError = nil
+            if let remaining = ordered.first {
+                Task { await evaluateSelectedFactor(factorId: remaining) }
+            }
+        }
+    }
+
+    func toggleCompareRun(_ id: String) {
+        var set: Set<String> = compareRunIds.count >= 2
+            ? Set(compareRunIds)
+            : (selectedRunId.map { [$0] } ?? [])
+        if set.contains(id) {
+            set.remove(id)
+        } else {
+            set.insert(id)
+        }
+        let ordered = runs.map(\.runId).filter(set.contains)
+        if ordered.count >= 2 {
+            Task { await compareRuns(ordered) }
+        } else {
+            compareRunIds = []
+            if let remaining = ordered.first {
+                selectedRunId = remaining
+                Task {
+                    await loadEquity(runId: remaining)
+                    await loadChart()
+                }
+            }
+        }
+    }
+
     /// Latest date any registered source has (for relative windows); falls back to today.
     private var workspaceDataEnd: String {
         let ends = (sources.isEmpty ? workspace?.sources ?? [] : sources).compactMap { $0.coverage?.dateRange.last }
@@ -327,39 +457,110 @@ final class AppState: ObservableObject {
     }
 
     func syncUiContext() async {
-        let ctx = UiContext(
-            activeTab: selectedTab.rawValue,
-            sourceId: chartBundle?.sourceId ?? chartSourceId,
-            universeId: selectedRun?.universeId ?? effectiveEvalUniverse?.id,
-            activeRunId: selectedRunId,
-            activeFactorId: selectedFactorId,
-            instrumentId: selectedSymbol,
-            visibleRange: visibleRange,
-            brushedRange: brushedRange,
-            selectedTradeId: selectedTradeId
-        )
-        await client.pushUiContext(ctx)
+        uiContextSyncTask?.cancel()
+        uiContextSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            let ctx = UiContext(
+                activeTab: self.selectedTab.rawValue,
+                sourceId: self.chartBundle?.sourceId ?? self.chartSourceId,
+                universeId: self.selectedRun?.universeId ?? self.effectiveEvalUniverse?.id,
+                activeRunId: self.selectedRunId,
+                activeFactorId: self.selectedFactorId,
+                instrumentId: self.selectedSymbol,
+                visibleRange: self.visibleRange,
+                brushedRange: self.brushedRange,
+                selectedTradeId: self.selectedTradeId
+            )
+            await self.client.pushUiContext(ctx)
+        }
     }
 
+    func refreshAgentMCPStatuses() {
+        agentMCPStatuses = AgentMCPManager.detectAll()
+    }
+
+    func jumpToAgentAction(_ action: AgentActionEvent) {
+        switch action.target {
+        case .factor(let id):
+            compareFactorIds = []
+            selectedTab = .factors
+            Task { await evaluateSelectedFactor(factorId: id) }
+        case .run(let id):
+            compareRunIds = []
+            selectedRunId = id
+            selectedTab = .strategies
+            Task {
+                await loadEquity(runId: id)
+                await loadChart()
+            }
+        case .chart(let symbol, let date):
+            selectedSymbol = symbol
+            selectedTab = .chart
+            Task {
+                await loadChart()
+                if let date, let d = QB.date(date) {
+                    let cal = Calendar.current
+                    if let from = cal.date(byAdding: .day, value: -35, to: d),
+                       let to = cal.date(byAdding: .day, value: 35, to: d) {
+                        chartFocusRange = [QB.dateParser.string(from: from), QB.dateParser.string(from: to)]
+                    }
+                }
+            }
+        }
+    }
+
+    private func recordAgentAction(_ action: AgentActionEvent) {
+        recentAgentActions.insert(action, at: 0)
+        if recentAgentActions.count > 12 {
+            recentAgentActions = Array(recentAgentActions.prefix(12))
+        }
+    }
+
+    private static let ignoredContextMarker = Data("\"ui_context_updated\"".utf8)
+
     private func handleEvent(_ data: Data) {
+        if data.range(of: Self.ignoredContextMarker) != nil { return }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else { return }
         switch type {
         case "factor_registered":
-            recentAgentLog.insert("Agent 注册了新因子", at: 0)
+            let fObj = obj["factor"] as? [String: Any]
+            let fid = (fObj?["id"] as? String) ?? ""
+            let fname = (fObj?["name"] as? String) ?? fid
+            recentAgentLog.insert("注册因子 \(fname)", at: 0)
+            if !fid.isEmpty {
+                recordAgentAction(AgentActionEvent(label: fname, iconName: "function", target: .factor(fid)))
+            }
             Task { await refreshAll() }
         case "run_completed":
-            recentAgentLog.insert("收到新回测结果", at: 0)
+            let rObj = obj["run"] as? [String: Any]
+            let rid = (rObj?["run_id"] as? String) ?? ""
+            let rname = (rObj?["strategy_name"] as? String) ?? "新回测"
+            recentAgentLog.insert("完成回测 \(rname)", at: 0)
+            if !rid.isEmpty {
+                recordAgentAction(AgentActionEvent(label: rname, iconName: "chart.line.uptrend.xyaxis", target: .run(rid)))
+            }
             Task {
                 self.runs = (try? await client.fetchRuns()) ?? self.runs
                 if let first = self.runs.first {
                     self.selectedRunId = first.runId
                     await self.loadEquity(runId: first.runId)
+                    await self.loadRunTrades(runId: first.runId)
                     await self.loadChart()
                 }
             }
+        case "verdict_updated":
+            Task {
+                self.runs = (try? await client.fetchRuns()) ?? self.runs
+            }
         case "annotation_added":
-            recentAgentLog.insert("Agent 添加了 K 线批注", at: 0)
+            let aObj = obj["annotation"] as? [String: Any]
+            let sym = (aObj?["symbol"] as? String) ?? selectedSymbol
+            let time = aObj?["time"] as? String
+            let title = (aObj?["title"] as? String) ?? "K 线批注"
+            recentAgentLog.insert("批注 \(sym)：\(title)", at: 0)
+            recordAgentAction(AgentActionEvent(label: "\(sym) · \(title)", iconName: "text.bubble", target: .chart(symbol: sym, date: time)))
             Task { await loadChart() }
         case "agent_activity":
             agentActivity(tool: obj["tool"] as? String, active: obj["active"] as? Bool ?? false)
@@ -428,6 +629,20 @@ final class AppState: ObservableObject {
             if let range = cmd.visibleRange, range.count == 2 { chartFocusRange = range }
         }
     }
+}
+
+/// Clickable entity action recorded from live Engine events so the user can jump to what the Agent touched.
+struct AgentActionEvent: Identifiable {
+    enum Target {
+        case factor(String)
+        case run(String)
+        case chart(symbol: String, date: String?)
+    }
+
+    let id = UUID()
+    let label: String
+    let iconName: String
+    let target: Target
 }
 
 /// Factor evaluation window, relative to the latest date in the data.

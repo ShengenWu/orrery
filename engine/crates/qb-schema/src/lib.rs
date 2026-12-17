@@ -326,6 +326,9 @@ pub struct ExecutionConfig {
     pub slippage_bps: f64,
     #[serde(default = "default_spread_bps")]
     pub spread_bps: f64,
+    /// Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.
+    #[serde(default)]
+    pub cash_rate_annual: f64,
 }
 
 fn default_signal_lag() -> usize {
@@ -350,7 +353,14 @@ impl ExecutionConfig {
             "CRYPTO" => (10.0, 5.0, 2.0),
             _ => (0.0, 5.0, 2.0),
         };
-        ExecutionConfig { signal_lag_bars: 1, fill_price: FillPrice::NextOpen, commission_bps, slippage_bps, spread_bps }
+        ExecutionConfig {
+            signal_lag_bars: 1,
+            fill_price: FillPrice::NextOpen,
+            commission_bps,
+            slippage_bps,
+            spread_bps,
+            cash_rate_annual: 0.0,
+        }
     }
 
     pub fn with_overrides(mut self, o: &ExecutionOverrides) -> Self {
@@ -368,6 +378,9 @@ impl ExecutionConfig {
         }
         if let Some(v) = o.spread_bps {
             self.spread_bps = v;
+        }
+        if let Some(v) = o.cash_rate_annual {
+            self.cash_rate_annual = v;
         }
         self
     }
@@ -389,6 +402,16 @@ pub fn default_benchmark(market: &str) -> &'static str {
     }
 }
 
+/// Trading bars per year for a market's daily calendar (used for annualizing CAGR, volatility, Sharpe, and IC).
+pub fn trading_days_per_year(market: &str) -> f64 {
+    match market {
+        "CRYPTO" => 365.0,
+        "CN" => 242.0,
+        "HK" => 246.0,
+        _ => 252.0,
+    }
+}
+
 /// Strategy-level changes to the market's execution preset. Unset fields keep the preset.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionOverrides {
@@ -402,21 +425,28 @@ pub struct ExecutionOverrides {
     pub slippage_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spread_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash_rate_annual: Option<f64>,
 }
 
-/// In-sample and out-of-sample date ranges, inclusive.
+/// In-sample and optional out-of-sample date ranges, inclusive.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunWindow {
     pub in_sample: [String; 2],
+    /// Optional out-of-sample range. Omit (or pass `["", ""]`) for a single-window run.
+    #[serde(default)]
     pub out_of_sample: [String; 2],
 }
 
 impl RunWindow {
+    pub fn has_oos(&self) -> bool {
+        !self.out_of_sample[0].is_empty() && !self.out_of_sample[1].is_empty()
+    }
     pub fn start(&self) -> &str {
         &self.in_sample[0]
     }
     pub fn end(&self) -> &str {
-        &self.out_of_sample[1]
+        if self.has_oos() { &self.out_of_sample[1] } else { &self.in_sample[1] }
     }
 }
 
@@ -551,6 +581,13 @@ pub struct BacktestRunSummary {
     /// Set for runs brought in from outside the engine (`qb import-run`); absent for engine backtests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<RunOrigin>,
+}
+
+/// Ephemeral backtest result returned by `/api/v1/runs/preview` for UI Live Sandbox sliders (never saved to SQLite).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BacktestPreview {
+    pub summary: BacktestRunSummary,
+    pub equity_curve: Vec<EquityPoint>,
 }
 
 /// Where an imported run came from and how much of it the engine recomputed.
@@ -730,6 +767,9 @@ pub struct ChartBundle {
     /// `1d`, or `1m` / `5m` / `1h`: then candle `time` is the bar's open as UTC epoch seconds.
     #[serde(default = "default_frequency")]
     pub frequency: String,
+    /// IANA timezone of the source (e.g. `America/New_York`, `Asia/Shanghai`, `UTC`).
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
     /// Global instrument id.
     pub symbol: String,
     pub run_id: Option<String>,
@@ -742,6 +782,10 @@ pub struct ChartBundle {
 
 fn default_frequency() -> String {
     "1d".into()
+}
+
+fn default_timezone() -> String {
+    "America/New_York".into()
 }
 
 /// Shared Viewport Context reported by the macOS UI so Agents know what the human sees.
@@ -815,6 +859,7 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("FactorCorrelation".into(), serde_json::to_value(schema_for!(FactorCorrelation)).unwrap());
     map.insert("StrategySpec".into(), serde_json::to_value(schema_for!(StrategySpec)).unwrap());
     map.insert("BacktestRunSummary".into(), serde_json::to_value(schema_for!(BacktestRunSummary)).unwrap());
+    map.insert("BacktestPreview".into(), serde_json::to_value(schema_for!(BacktestPreview)).unwrap());
     map.insert("TradeRecord".into(), serde_json::to_value(schema_for!(TradeRecord)).unwrap());
     map.insert("ChartBundle".into(), serde_json::to_value(schema_for!(ChartBundle)).unwrap());
     map.insert("ChartAnnotation".into(), serde_json::to_value(schema_for!(ChartAnnotation)).unwrap());

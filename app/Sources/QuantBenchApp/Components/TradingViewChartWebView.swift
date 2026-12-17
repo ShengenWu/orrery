@@ -3,8 +3,11 @@ import WebKit
 
 struct TradingViewChartWebView: NSViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
+    var isActive: Bool = true
     let bundle: ChartBundle?
     let focusRange: [String]?
+    var selectedTradeId: String? = nil
+    var priceMode: PriceColorMode = .greenUp
     var brushRange: [String]? = nil
     var brushMode: Bool = false
     let onVisibleRangeChanged: (String, String) -> Void
@@ -45,10 +48,13 @@ struct TradingViewChartWebView: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {
         context.coordinator.pendingBundle = bundle
         context.coordinator.pendingFocusRange = focusRange
+        context.coordinator.pendingSelectedTradeId = selectedTradeId
         context.coordinator.pendingTheme = colorScheme == .dark ? "dark" : "light"
+        context.coordinator.pendingUpHex = priceMode.upHex
+        context.coordinator.pendingDownHex = priceMode.downHex
         context.coordinator.pendingBrush = brushRange
         context.coordinator.pendingBrushMode = brushMode
-        if context.coordinator.isReady {
+        if context.coordinator.isReady, isActive {
             context.coordinator.flushPending()
         }
     }
@@ -58,7 +64,10 @@ struct TradingViewChartWebView: NSViewRepresentable {
         var isReady = false
         var pendingBundle: ChartBundle?
         var pendingFocusRange: [String]?
+        var pendingSelectedTradeId: String?
         var pendingTheme: String = "dark"
+        var pendingUpHex: String = PriceColorMode.greenHex
+        var pendingDownHex: String = PriceColorMode.redHex
         var pendingBrush: [String]?
         var pendingBrushMode = false
         /// What the page shows now; the page itself reports drags, so only push changes made in Swift.
@@ -66,7 +75,8 @@ struct TradingViewChartWebView: NSViewRepresentable {
         private var shownBrushMode = false
         private var lastRenderedKey: String = ""
         private var lastFocusKey: String = ""
-        private var lastTheme: String = ""
+        private var lastSelectedTradeId: String? = nil
+        private var lastPaletteKey: String = ""
 
         let onVisibleRangeChanged: (String, String) -> Void
         let onMarkerSelected: (String, String) -> Void
@@ -112,9 +122,13 @@ struct TradingViewChartWebView: NSViewRepresentable {
 
         func flushPending() {
             guard let webView else { return }
-            if pendingTheme != lastTheme {
-                lastTheme = pendingTheme
-                webView.evaluateJavaScript("window.qbChart && window.qbChart.setTheme('\(pendingTheme)');", completionHandler: nil)
+            let paletteKey = "\(pendingTheme)|\(pendingUpHex)|\(pendingDownHex)"
+            if paletteKey != lastPaletteKey {
+                lastPaletteKey = paletteKey
+                webView.evaluateJavaScript(
+                    "window.qbChart && window.qbChart.setTheme('\(pendingTheme)', '\(pendingUpHex)', '\(pendingDownHex)');",
+                    completionHandler: nil
+                )
             }
             if let bundle = pendingBundle {
                 let key = "\(bundle.sourceId)|\(bundle.symbol)|\(bundle.runId ?? "")|\(bundle.trades.count)|\(bundle.annotations.count)|\(bundle.subSeries.first?.id ?? "")"
@@ -125,6 +139,11 @@ struct TradingViewChartWebView: NSViewRepresentable {
                         webView.evaluateJavaScript("window.qbChart && window.qbChart.setBundle(\(jsonStr));", completionHandler: nil)
                     }
                 }
+            }
+            if pendingSelectedTradeId != lastSelectedTradeId {
+                lastSelectedTradeId = pendingSelectedTradeId
+                let arg = pendingSelectedTradeId.map { "'\($0)'" } ?? "null"
+                webView.evaluateJavaScript("window.qbChart && window.qbChart.setSelectedTrade(\(arg));", completionHandler: nil)
             }
             if pendingBrushMode != shownBrushMode {
                 shownBrushMode = pendingBrushMode

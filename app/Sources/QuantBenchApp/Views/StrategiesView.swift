@@ -3,6 +3,7 @@ import SwiftUI
 /// 策略: every run on the left, the selected run on the right.
 struct StrategiesView: View {
     @EnvironmentObject var appState: AppState
+    @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
 
     private var comparing: Bool { appState.compareRunIds.count >= 2 }
 
@@ -24,7 +25,7 @@ struct StrategiesView: View {
                 appState.selectedRunId = id
                 Task {
                     await appState.loadEquity(runId: id)
-                    await appState.loadChart()
+                    await appState.loadRunTrades(runId: id)
                 }
             }
         )
@@ -34,7 +35,18 @@ struct StrategiesView: View {
         HStack(spacing: 0) {
             List(selection: selection) {
                 ForEach(appState.runs) { run in
-                    RunRow(run: run).tag(run.runId)
+                    RunRow(
+                        run: run,
+                        subtitle: runSubtitle(run),
+                        isComparing: comparing,
+                        isIncludedInCompare: comparing
+                            ? appState.compareRunIds.contains(run.runId)
+                            : appState.selectedRunId == run.runId,
+                        canToggleCompare: comparing || appState.selectedRunId != run.runId
+                    ) {
+                        appState.toggleCompareRun(run.runId)
+                    }
+                    .tag(run.runId)
                 }
             }
             .listStyle(.sidebar)
@@ -75,30 +87,85 @@ struct StrategiesView: View {
     }
 
     private func openChart(_ runId: String) {
-        appState.selectedRunId = runId
-        appState.selectedTab = .chart
-        Task {
-            await appState.loadEquity(runId: runId)
-            await appState.loadChart()
+        if let run = appState.runs.first(where: { $0.runId == runId }) {
+            Task {
+                if appState.runTrades[runId] == nil {
+                    await appState.loadRunTrades(runId: runId)
+                }
+                appState.openChartForRun(run)
+            }
         }
+    }
+
+    private func runSubtitle(_ run: BacktestRunSummary) -> String {
+        var parts: [String] = []
+        if let uid = run.universeId, !uid.isEmpty {
+            parts.append(appState.universeName(uid))
+        }
+        let note = run.changeNote.trimmingCharacters(in: .whitespaces)
+        if !note.isEmpty && note != "Interactive UI run" {
+            parts.append(note)
+        } else if let p = run.spec?.portfolio {
+            parts.append("\(p.selection.label) · \(p.rebalanceLabel)")
+        } else if run.origin != nil {
+            parts.append("导入")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
-/// One run: what it is (name, where it came from) and the one number that judges it.
+/// One run: what it is (name, context) and the one number that judges it.
 private struct RunRow: View {
     let run: BacktestRunSummary
+    var subtitle: String = ""
+    var isComparing: Bool = false
+    var isIncludedInCompare: Bool = false
+    var canToggleCompare: Bool = true
+    var onToggleCompare: () -> Void = {}
+    @State private var isHovered = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Text(run.strategyName)
-                .font(.body.weight(.medium))
-                .lineLimit(1)
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    if let vColor = verdictDotColor {
+                        Circle().fill(vColor).frame(width: 6.5, height: 6.5)
+                    }
+                    Text(run.strategyName)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                }
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
             Spacer(minLength: 6)
             Text(QB.signedPct(run.metrics.outOfSample.cagr, digits: 1))
                 .font(.body.monospacedDigit().weight(.medium))
                 .foregroundStyle(QB.signColor(run.metrics.outOfSample.cagr))
+            if canToggleCompare {
+                HoverCompareToggle(
+                    isIncluded: isComparing && isIncludedInCompare,
+                    isVisible: isHovered || isComparing,
+                    action: onToggleCompare
+                )
+            }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+    }
+
+    private var verdictDotColor: Color? {
+        switch run.verdict {
+        case "supported": return QB.statusOk
+        case "unsupported": return QB.statusError
+        case "insufficient_evidence": return QB.caution
+        default: return nil
+        }
     }
 }
 
@@ -205,7 +272,7 @@ private struct BacktestComposer: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if let errorMsg {
-                Text(errorMsg).font(.callout).foregroundStyle(QB.loss).textSelection(.enabled)
+                Text(errorMsg).font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
             }
 
             HStack {
@@ -303,6 +370,7 @@ private struct BacktestComposer: View {
                 appState.runs = runs
             }
             await appState.loadEquity(runId: summary.runId)
+            await appState.loadRunTrades(runId: summary.runId)
             await appState.loadChart()
             appState.statusBanner = String(format: "回测完成，用时 %.0f ms", ms)
             isPresented = false
