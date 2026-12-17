@@ -52,6 +52,7 @@
 | [08-quant-depth-and-extensibility.md](docs/08-quant-depth-and-extensibility.md) | 精确组合漂移账务、市场微观约束、全市场 `< 400ms` 性能优化、行业中性化与开放策略子进程协议 |
 | [09-agent-native-research-coverage.md](docs/09-agent-native-research-coverage.md) | Agent Native 研究台的覆盖范围、三层架构、分阶段策略、Python 桥与引擎强制的研究纪律 |
 | [10-open-source-landscape.md](docs/10-open-source-landscape.md) | 开源量化框架调研（Qlib、Zipline、vectorbt、LEAN、NautilusTrader、skfolio、RD-Agent 等）与借鉴清单 |
+| [11-agent-native-criteria-and-research-gaps.md](docs/11-agent-native-criteria-and-research-gaps.md) | Agent Native 的六条判定标准，量化 Agent 研究的已有工作与空白（在线 FDR、选题泄露、零假设市场基准） |
 
 ---
 
