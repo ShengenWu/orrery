@@ -73,7 +73,13 @@ struct ContentView: View {
 
     @ViewBuilder
     private var datasetMenu: some View {
-        if let ws = appState.workspace {
+        if let ws = appState.workspace, ws.datasets.count <= 1 {
+            // Nothing to switch to: show where the data comes from, not a one-item menu.
+            Text("\(ws.name) / \(appState.currentDataset?.name ?? appState.selectedDatasetId)")
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .help(datasetHelp(appState.currentDataset))
+        } else if let ws = appState.workspace {
             Menu {
                 ForEach(ws.datasets) { ds in
                     Button {
@@ -86,8 +92,14 @@ struct ContentView: View {
             } label: {
                 Text("\(ws.name) / \(appState.currentDataset?.name ?? appState.selectedDatasetId)")
             }
-            .help("切换数据集")
+            .help("切换行情数据集：因子评估、回测和 K 线都基于所选数据集")
         }
+    }
+
+    private func datasetHelp(_ ds: DatasetInfo?) -> String {
+        guard let ds else { return "行情数据集" }
+        let range = ds.dateRange.count == 2 ? "\(ds.dateRange[0]) 至 \(ds.dateRange[1])" : ""
+        return "行情数据集：\(ds.symbolCount) 个标的，\(ds.frequency) 频率 \(range)\n因子评估、回测和 K 线都基于这份数据"
     }
 }
 
