@@ -163,7 +163,6 @@ impl EngineState {
 
         // A row is the target decided at that day's close; days without a row keep the last target.
         let mut weights = vec![0.0_f64; panel.n_dates() * n];
-        let mut reasons = vec![vec![String::new(); n]; panel.n_dates()];
         let mut current = vec![0.0_f64; n];
         let mut rows = table.rows.iter().peekable();
         let mut gross_max = 0.0_f64;
@@ -192,12 +191,7 @@ impl EngineState {
             }
             let gross: f64 = current.iter().map(|w| w.abs()).sum();
             gross_max = gross_max.max(gross);
-            for s in 0..n {
-                weights[t * n + s] = current[s];
-                if current[s] != 0.0 {
-                    reasons[t][s] = format!("导入目标仓位 {:.1}%", current[s] * 100.0);
-                }
-            }
+            weights[t * n..(t + 1) * n].copy_from_slice(&current);
         }
 
         let mut warnings = vec![UNKNOWN_OOS.to_string()];
@@ -208,7 +202,15 @@ impl EngineState {
             warnings.push(format!("{} weight rows fall on days the source has no bar; they apply from the next trading day", off_calendar));
         }
         let origin = RunOrigin { kind: RunOriginKind::Weights, path: abs(&wt.path), report };
-        qb_backtest::run_from_weights(&panel, &weights, &reasons, spec, ctx, run_id, 0, warnings, Some(origin))
+        let reason_at = |t: usize, s: usize| {
+            let target = weights[t * n + s];
+            if target != 0.0 {
+                format!("导入目标仓位 {:.1}%", target * 100.0)
+            } else {
+                String::new()
+            }
+        };
+        qb_backtest::run_from_weights_with_reason(&panel, &weights, &reason_at, spec, ctx, run_id, 0, warnings, Some(origin))
     }
 
     fn import_equity(

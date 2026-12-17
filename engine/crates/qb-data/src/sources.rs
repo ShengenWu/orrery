@@ -8,10 +8,13 @@ use arrow_array::RecordBatch;
 use qb_adapter_sdk::client::AdapterProcess;
 use qb_adapter_sdk::validate::{Issue, StreamValidator};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
-use qb_schema::{Coverage, InstrumentInfo, SourceInfo};
+use qb_schema::{Coverage, FactorSource, InstrumentInfo, SourceInfo};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::SystemTime;
 
 /// Issue rules that mean the adapter is broken (the read is rejected). Others are data-quality warnings.
 const FATAL_RULES: [&str; 7] = ["column", "column_type", "symbol_format", "symbol_market", "order", "pushdown_symbol", "pushdown_range"];
@@ -94,6 +97,11 @@ struct PanelCache {
 }
 
 impl PanelCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.used_bytes = 0;
+    }
+
     fn get(&mut self, k: &PanelKey) -> Option<Arc<MarketPanel>> {
         self.tick += 1;
         let t = self.tick;
@@ -126,6 +134,208 @@ impl PanelCache {
     }
 }
 
+/// An immutable panel and the cache generation in which it was acquired.
+#[derive(Clone)]
+pub struct FactorPanel {
+    panel: Arc<MarketPanel>,
+    generation: Arc<()>,
+}
+
+impl Deref for FactorPanel {
+    type Target = MarketPanel;
+
+    fn deref(&self) -> &MarketPanel {
+        &self.panel
+    }
+}
+
+// A weak reference identifies the actual immutable build without pinning its matrices
+// or letting an allocator reuse its identity while a factor entry still exists.
+#[derive(Clone)]
+struct PanelBuild(Weak<MarketPanel>);
+
+impl PartialEq for PanelBuild {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PanelBuild {}
+
+impl Hash for PanelBuild {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ArtifactVersion {
+    absolute: PathBuf,
+    target: PathBuf,
+    modified: SystemTime,
+    len: u64,
+}
+
+impl ArtifactVersion {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let absolute = std::path::absolute(path)?;
+        let target = absolute.canonicalize()?;
+        let metadata = target.metadata()?;
+        Ok(Self { absolute, target, modified: metadata.modified()?, len: metadata.len() })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FactorKey {
+    source_id: String,
+    universe_id: String,
+    start: Option<String>,
+    end: Option<String>,
+    dimensions: (usize, usize),
+    symbols: u64,
+    build: PanelBuild,
+    // Hash the serialized FactorSource as part of the key and compare the bytes on collisions.
+    source: Vec<u8>,
+    artifact: Option<ArtifactVersion>,
+}
+
+impl FactorKey {
+    fn new(panel: &FactorPanel, source: &FactorSource, artifact: Option<ArtifactVersion>) -> Result<Self> {
+        let mut symbols = DefaultHasher::new();
+        panel.symbols.hash(&mut symbols);
+        Ok(Self {
+            source_id: panel.source_id.clone(),
+            universe_id: panel.universe_id.clone(),
+            start: panel.dates.first().cloned(),
+            end: panel.dates.last().cloned(),
+            dimensions: (panel.n_dates(), panel.n_symbols()),
+            symbols: symbols.finish(),
+            build: PanelBuild(Arc::downgrade(&panel.panel)),
+            source: serde_json::to_vec(source)?,
+            artifact,
+        })
+    }
+}
+
+struct FactorEntry {
+    matrix: Arc<Vec<f64>>,
+    bytes: usize,
+    used: u64,
+}
+
+struct FactorCacheState {
+    generation: Arc<()>,
+    tick: u64,
+    bytes: usize,
+    entries: HashMap<FactorKey, FactorEntry>,
+}
+
+impl FactorCacheState {
+    fn get(&mut self, key: &FactorKey) -> Option<Arc<Vec<f64>>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick += 1;
+        entry.used = self.tick;
+        Some(entry.matrix.clone())
+    }
+}
+
+/// Byte-limited LRU for factor matrices, independent of the panel and disk read caches.
+pub struct FactorCache {
+    capacity_bytes: usize,
+    state: Mutex<FactorCacheState>,
+}
+
+impl FactorCache {
+    pub fn from_env() -> Self {
+        let megabytes: usize = std::env::var("QB_FACTOR_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1024);
+        Self::new(megabytes.saturating_mul(1 << 20))
+    }
+
+    pub fn new(capacity_bytes: usize) -> Self {
+        Self {
+            capacity_bytes,
+            state: Mutex::new(FactorCacheState {
+                generation: Arc::new(()),
+                tick: 0,
+                bytes: 0,
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Bind an in-memory panel to this cache, for callers that build their own panels.
+    pub fn snapshot(&self, panel: Arc<MarketPanel>) -> FactorPanel {
+        FactorPanel { panel, generation: self.generation() }
+    }
+
+    fn generation(&self) -> Arc<()> {
+        self.state.lock().unwrap().generation.clone()
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.generation = Arc::new(());
+        state.entries.clear();
+        state.bytes = 0;
+        state.tick = 0;
+    }
+
+    pub fn get_or_compute(
+        &self,
+        panel: &FactorPanel,
+        source: &FactorSource,
+        artifact_path: Option<&Path>,
+        compute: impl FnOnce() -> Result<Vec<f64>>,
+    ) -> Result<Arc<Vec<f64>>> {
+        if self.capacity_bytes == 0 {
+            return Ok(Arc::new(compute()?));
+        }
+        let artifact = match artifact_path.map(ArtifactVersion::read).transpose() {
+            Ok(version) => version,
+            // Let the normal factor reader report any errors for unstatable artifacts.
+            Err(_) => return Ok(Arc::new(compute()?)),
+        };
+        let key = FactorKey::new(panel, source, artifact)?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if Arc::ptr_eq(&panel.generation, &state.generation) {
+                if let Some(matrix) = state.get(&key) {
+                    return Ok(matrix);
+                }
+            }
+        }
+        let matrix = Arc::new(compute()?);
+        let bytes = matrix.capacity() * size_of::<f64>();
+        if bytes == 0 || bytes > self.capacity_bytes {
+            return Ok(matrix);
+        }
+        if let Some(path) = artifact_path {
+            if ArtifactVersion::read(path).ok() != key.artifact {
+                return Ok(matrix);
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        if !Arc::ptr_eq(&panel.generation, &state.generation) {
+            return Ok(matrix);
+        }
+        if let Some(existing) = state.get(&key) {
+            return Ok(existing);
+        }
+        while state.bytes > self.capacity_bytes - bytes {
+            let oldest = state.entries.iter().min_by_key(|(_, entry)| entry.used).unwrap().0.clone();
+            state.bytes -= state.entries.remove(&oldest).unwrap().bytes;
+        }
+        state.tick += 1;
+        let used = state.tick;
+        state.entries.insert(key, FactorEntry { matrix: matrix.clone(), bytes, used });
+        state.bytes += bytes;
+        Ok(matrix)
+    }
+}
+
 /// Which instruments a panel covers.
 #[derive(Debug, Clone)]
 pub enum UniverseSel {
@@ -141,6 +351,7 @@ pub struct DataManager {
     registry: RwLock<Registry>,
     handles: Mutex<HashMap<String, Arc<SourceHandle>>>,
     cache: Mutex<PanelCache>,
+    factors: FactorCache,
     reads: ReadCache,
 }
 
@@ -153,6 +364,7 @@ impl DataManager {
             registry: RwLock::new(registry),
             handles: Mutex::new(HashMap::new()),
             cache: Mutex::new(PanelCache { capacity_bytes: cap_mb << 20, used_bytes: 0, tick: 0, entries: HashMap::new() }),
+            factors: FactorCache::from_env(),
             reads: ReadCache::open(),
         })
     }
@@ -165,30 +377,27 @@ impl DataManager {
         self.registry.read().unwrap().clone()
     }
 
+    pub fn factor_cache(&self) -> &FactorCache {
+        &self.factors
+    }
+
     /// Replace the registry (after validating and saving it). Sources whose entry changed are restarted.
     pub fn update_registry(&self, f: impl FnOnce(&mut Registry) -> Result<()>) -> Result<Registry> {
+        self.replace_registry(f, false)
+    }
+
+    fn replace_registry(&self, f: impl FnOnce(&mut Registry) -> Result<()>, reload: bool) -> Result<Registry> {
         let mut reg = self.registry.write().unwrap();
         let mut next = reg.clone();
         f(&mut next)?;
         next.save(&self.registry_path)?;
-        let mut handles = self.handles.lock().unwrap();
-        let mut cache = self.cache.lock().unwrap();
-        for (id, old) in &reg.sources {
-            if next.sources.get(id) != Some(old) {
-                handles.remove(id);
-                cache.clear_source(id);
-            }
-        }
-        // Universe definitions are part of panel keys by id: drop panels of changed universes.
-        for (id, old) in &reg.universes {
-            if next.universes.get(id) != Some(old) {
-                let keys: Vec<PanelKey> = cache.entries.keys().filter(|k| &k.universe == id).cloned().collect();
-                for k in keys {
-                    if let Some((p, _)) = cache.entries.remove(&k) {
-                        cache.used_bytes -= p.approx_bytes();
-                    }
-                }
-            }
+        if reload || reg.sources != next.sources || reg.universes != next.universes {
+            let mut handles = self.handles.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap();
+            handles.retain(|id, _| !reload && reg.sources.get(id) == next.sources.get(id));
+            // A changed source can supply the membership for another source's panel.
+            cache.clear();
+            self.factors.clear();
         }
         *reg = next.clone();
         Ok(next)
@@ -197,17 +406,18 @@ impl DataManager {
     /// Re-read the registry file (after a hand edit).
     pub fn reload(&self) -> Result<()> {
         let fresh = Registry::load(&self.registry_path)?;
-        self.update_registry(|r| {
+        self.replace_registry(|r| {
             *r = fresh;
             Ok(())
-        })
+        }, true)
         .map(|_| ())
     }
 
     fn handle(&self, id: &str) -> Result<Arc<SourceHandle>> {
-        let entry = self.registry.read().unwrap().source(id)?.clone();
+        let registry = self.registry.read().unwrap();
+        let entry = registry.source(id)?;
         let mut handles = self.handles.lock().unwrap();
-        Ok(handles.entry(id.to_string()).or_insert_with(|| Arc::new(SourceHandle::new(entry))).clone())
+        Ok(handles.entry(id.to_string()).or_insert_with(|| Arc::new(SourceHandle::new(entry.clone()))).clone())
     }
 
     pub fn describe(&self, id: &str) -> Result<SourceDescription> {
@@ -281,7 +491,7 @@ impl DataManager {
     /// `read`, through the on-disk cache. The key covers the source entry, the adapter binary, the
     /// instrument list (new data changes it) and the request, so a hit is the same bars the adapter
     /// would return now.
-    fn read_cached(&self, id: &str, entry: &SourceEntry, req: &ReadRequest) -> Result<(Vec<RecordBatch>, usize)> {
+    fn read_cached(&self, id: &str, entry: &SourceEntry, req: &ReadRequest, generation: &Arc<()>) -> Result<(Vec<RecordBatch>, usize)> {
         let key = (|| -> Result<String> {
             let entry_bytes = toml::to_string(entry)?.into_bytes();
             let (exe, lead) = entry.adapter_command()?;
@@ -313,8 +523,12 @@ impl DataManager {
         }
         let (batches, warnings) = self.read(id, req)?;
         if let Some(k) = &key {
-            if let Err(e) = self.reads.put(k, &batches, warnings.len()) {
-                tracing::warn!("source '{}': could not write read cache: {:#}", id, e);
+            // Serialize publication with a cache clear so earlier reads cannot refill it.
+            let _cache = self.cache.lock().unwrap();
+            if Arc::ptr_eq(generation, &self.factors.generation()) {
+                if let Err(e) = self.reads.put(k, &batches, warnings.len()) {
+                    tracing::warn!("source '{}': could not write read cache: {:#}", id, e);
+                }
             }
         }
         Ok((batches, warnings.len()))
@@ -375,7 +589,11 @@ impl DataManager {
     }
 
     pub fn clear_read_cache(&self) -> Result<CacheStats> {
-        self.reads.clear()
+        let mut cache = self.cache.lock().unwrap();
+        let stats = self.reads.clear()?;
+        cache.clear();
+        self.factors.clear();
+        Ok(stats)
     }
 
     pub fn source_info(&self, id: &str, probe: bool) -> Result<SourceInfo> {
@@ -486,18 +704,22 @@ impl DataManager {
         extra_symbols: &[String],
         fields: &[String],
     ) -> Result<Arc<MarketPanel>> {
+        Ok(self.factor_panel(source_id, universe, start, end, extra_symbols, fields)?.panel)
+    }
+
+    /// Load a panel while retaining its generation for factor-cache lookups.
+    pub fn factor_panel(
+        &self,
+        source_id: &str,
+        universe: &UniverseSel,
+        start: Option<&str>,
+        end: Option<&str>,
+        extra_symbols: &[String],
+        fields: &[String],
+    ) -> Result<FactorPanel> {
         let mut source_fields: Vec<String> = fields.iter().filter(|f| !crate::panel::is_bar_field(f)).cloned().collect();
         source_fields.sort();
         source_fields.dedup();
-        let reg = self.registry();
-        let entry = reg.source(source_id)?.clone();
-        if entry.frequency != "1d" {
-            bail!(
-                "source '{}' is {} data; factor evaluation and backtests currently run on daily (1d) sources only",
-                source_id,
-                entry.frequency
-            );
-        }
         let mut extras: Vec<String> = extra_symbols.to_vec();
         extras.sort();
         extras.dedup();
@@ -512,9 +734,23 @@ impl DataManager {
             extra_symbols: extras.clone(),
             fields: source_fields.clone(),
         };
-        if let Some(p) = self.cache.lock().unwrap().get(&key) {
-            return Ok(p);
-        }
+        let (reg, entry, generation) = {
+            let reg = self.registry.read().unwrap();
+            let entry = reg.source(source_id)?;
+            if entry.frequency != "1d" {
+                bail!(
+                    "source '{}' is {} data; factor evaluation and backtests currently run on daily (1d) sources only",
+                    source_id,
+                    entry.frequency
+                );
+            }
+            let mut cache = self.cache.lock().unwrap();
+            let generation = self.factors.generation();
+            if let Some(panel) = cache.get(&key) {
+                return Ok(FactorPanel { panel, generation });
+            }
+            (reg.clone(), entry.clone(), generation)
+        };
         let desc = self.describe(source_id)?;
         let t0 = std::time::Instant::now();
 
@@ -603,7 +839,7 @@ impl DataManager {
         }
         fields.extend(source_fields.iter().cloned());
         let req = ReadRequest { symbols: read_symbols, start: start.map(str::to_string), end: end.map(str::to_string), fields };
-        let (batches, warning_count) = self.read_cached(source_id, &entry, &req)?;
+        let (batches, warning_count) = self.read_cached(source_id, &entry, &req, &generation)?;
 
         let mut builder = PanelBuilder::new();
         for b in &batches {
@@ -641,9 +877,16 @@ impl DataManager {
             panel.n_symbols(),
             t0.elapsed().as_secs_f64() * 1e3
         );
-        let panel = Arc::new(panel);
-        self.cache.lock().unwrap().put(key, panel.clone());
-        Ok(panel)
+        let mut panel = Arc::new(panel);
+        let mut cache = self.cache.lock().unwrap();
+        if Arc::ptr_eq(&generation, &self.factors.generation()) {
+            if let Some(existing) = cache.get(&key) {
+                panel = existing;
+            } else {
+                cache.put(key, panel.clone());
+            }
+        }
+        Ok(FactorPanel { panel, generation })
     }
 }
 
@@ -762,5 +1005,222 @@ impl DataManager {
         }
         r.ok = r.errors.is_empty();
         r
+    }
+}
+
+#[cfg(test)]
+mod factor_cache_tests {
+    use super::*;
+    use crate::registry::UniverseEntry;
+    use std::fs;
+    use std::sync::mpsc::channel;
+
+    fn dsl(expression: &str) -> FactorSource {
+        FactorSource::Dsl {
+            expression: expression.into(),
+        }
+    }
+
+    fn matrix(v: f64) -> Result<Vec<f64>> {
+        Ok(vec![v])
+    }
+
+    fn panel(universe_id: &str, date: &str, symbols: &[&str], v: f64) -> Arc<MarketPanel> {
+        let n = symbols.len();
+        let mut p = MarketPanel::from_prices(
+            vec![date.into()],
+            symbols.iter().map(|s| (*s).into()).collect(),
+            vec![v; n],
+            vec![v; n],
+            vec![0.0; n],
+            vec![true; n],
+        );
+        p.universe_id = universe_id.into();
+        Arc::new(p)
+    }
+
+    #[test]
+    fn factor_cache_reuses_arc_and_evicts_least_recently_used() {
+        let cache = FactorCache::new(2 * size_of::<f64>());
+        let p = cache.snapshot(panel("u", "2024-01-02", &["US:A"], 1.0));
+        let a = dsl("close");
+        let b = dsl("high");
+        let c = dsl("low");
+        let first = cache.get_or_compute(&p, &a, None, || matrix(1.0)).unwrap();
+        let second = cache.get_or_compute(&p, &b, None, || matrix(2.0)).unwrap();
+        let hit = cache
+            .get_or_compute(&p, &a, None, || panic!("hit recomputed"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        cache.get_or_compute(&p, &c, None, || matrix(3.0)).unwrap();
+        let hit = cache
+            .get_or_compute(&p, &a, None, || panic!("MRU was evicted"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        let reloaded = cache.get_or_compute(&p, &b, None, || matrix(4.0)).unwrap();
+        assert!(!Arc::ptr_eq(&second, &reloaded));
+        assert_eq!(reloaded.as_slice(), &[4.0]);
+        assert_eq!(cache.state.lock().unwrap().bytes, 2 * size_of::<f64>());
+    }
+
+    #[test]
+    fn factor_cache_skips_disabled_and_oversized_allocations() {
+        for budget in [0, size_of::<f64>()] {
+            let cache = FactorCache::new(budget);
+            let p = cache.snapshot(panel("u", "2024-01-02", &["US:A"], 1.0));
+            let a = dsl("close");
+            let first = cache
+                .get_or_compute(&p, &a, None, || {
+                    let mut v = Vec::with_capacity(2);
+                    v.push(1.0);
+                    Ok(v)
+                })
+                .unwrap();
+            let second = cache.get_or_compute(&p, &a, None, || matrix(2.0)).unwrap();
+            assert_eq!(second.as_slice(), &[2.0]);
+            assert!(!Arc::ptr_eq(&first, &second));
+        }
+    }
+
+    #[test]
+    fn factor_cache_isolates_order_build_window_extra_symbols_and_ad_hoc_universe() {
+        let cache = FactorCache::new(1024);
+        let source = dsl("close");
+        let base = cache.snapshot(panel("u", "2024-01-02", &["US:A", "US:B"], 1.0));
+        let variants = [
+            ("u", "2024-01-02", vec!["US:A", "US:B"], 2.0),
+            ("u", "2024-01-02", vec!["US:B", "US:A"], 3.0),
+            ("u", "2024-01-03", vec!["US:A", "US:B"], 4.0),
+            ("u", "2024-01-02", vec!["US:A", "US:B", "US:SPY"], 5.0),
+            ("[US:A]", "2024-01-02", vec!["US:A"], 6.0),
+        ];
+        let fill = |p: &FactorPanel| {
+            cache
+                .get_or_compute(p, &source, None, || Ok(p.close.clone()))
+                .unwrap()
+        };
+        let first = fill(&base);
+        let base_key = FactorKey::new(&base, &source, None).unwrap();
+        for (i, (universe, date, symbols, v)) in variants.into_iter().enumerate() {
+            let p = cache.snapshot(panel(universe, date, &symbols, v));
+            let mut key = FactorKey::new(&p, &source, None).unwrap();
+            assert_ne!(&base_key.build.0.as_ptr(), &key.build.0.as_ptr());
+            if i > 0 {
+                key.build = base_key.build.clone();
+                assert!(
+                    key != base_key,
+                    "panel metadata failed to isolate variant {i}"
+                );
+            }
+            let observed = fill(&p);
+            assert_eq!(observed.as_slice(), vec![v; symbols.len()]);
+            assert!(!Arc::ptr_eq(&first, &observed));
+        }
+        assert!(Arc::ptr_eq(&first, &fill(&base)));
+    }
+
+    #[test]
+    fn data_manager_invalidates_factors_and_rejects_in_flight_publication() {
+        let dir =
+            std::env::temp_dir().join(format!("qb-factor-invalidation-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut dm = DataManager::open(&dir.join("registry.toml")).unwrap();
+        dm.reads = ReadCache::at(dir.join("reads"), 1024);
+        dm.factors = FactorCache::new(1024);
+
+        let prices = panel("u", "2024-01-02", &["US:A"], 1.0);
+        let factor = dsl("close");
+        let mut snapshot = dm.factor_cache().snapshot(prices.clone());
+        for action in 0..4 {
+            let old = dm
+                .factors
+                .get_or_compute(&snapshot, &factor, None, || matrix(1.0))
+                .unwrap();
+            match action {
+                0 => {
+                    dm.clear_read_cache().unwrap();
+                }
+                1 => {
+                    dm.update_registry(|reg| {
+                        reg.universes.insert(
+                            "u".into(),
+                            UniverseEntry {
+                                name: None,
+                                market: "US".into(),
+                                kind: UniverseKind::Static,
+                                symbols: vec!["US:A".into()],
+                                source: None,
+                                membership: None,
+                            },
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                2 => {
+                    dm.update_registry(|reg| {
+                        reg.sources.insert(
+                            "test".into(),
+                            SourceEntry {
+                                name: "fixture".into(),
+                                market: "US".into(),
+                                frequency: "1d".into(),
+                                timezone: "UTC".into(),
+                                currency: "USD".into(),
+                                adjustment: "split".into(),
+                                path: dir.display().to_string(),
+                                adapter: "standard".into(),
+                                adapter_args: Default::default(),
+                            },
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                _ => dm.reload().unwrap(),
+            }
+            assert!(dm.factors.state.lock().unwrap().entries.is_empty());
+            snapshot = dm.factors.snapshot(prices.clone());
+            let fresh = dm
+                .factors
+                .get_or_compute(&snapshot, &factor, None, || matrix(1.0))
+                .unwrap();
+            assert!(!Arc::ptr_eq(&old, &fresh));
+        }
+
+        let factor = dsl("close + 1");
+        let (started_tx, started_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| {
+                dm.factors
+                    .get_or_compute(&snapshot, &factor, None, move || {
+                        started_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                        matrix(9.0)
+                    })
+                    .unwrap()
+            });
+            started_rx.recv().unwrap();
+            dm.clear_read_cache().unwrap();
+            let current = dm.factors.snapshot(prices);
+            let fresh = dm
+                .factors
+                .get_or_compute(&current, &factor, None, || matrix(2.0))
+                .unwrap();
+            resume_tx.send(()).unwrap();
+            assert_eq!(old.join().unwrap().as_slice(), &[9.0]);
+            let reused = dm
+                .factors
+                .get_or_compute(&current, &factor, None, || panic!("fresh entry replaced"))
+                .unwrap();
+            assert!(Arc::ptr_eq(&fresh, &reused));
+            let stale = dm
+                .factors
+                .get_or_compute(&snapshot, &factor, None, || matrix(4.0))
+                .unwrap();
+            assert_eq!(stale.as_slice(), &[4.0]);
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 }

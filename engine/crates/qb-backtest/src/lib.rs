@@ -31,7 +31,7 @@ pub struct RunContext {
 
 pub fn run_backtest(
     panel: &MarketPanel,
-    factor_matrices: &HashMap<String, Vec<f64>>,
+    factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
     spec: &StrategySpec,
     ctx: &RunContext,
     run_id: &str,
@@ -52,27 +52,32 @@ pub fn run_backtest(
     // 1. Composite signal matrix [T x N]
     let mut composite = vec![f64::NAN; total];
     let weight_sum: f64 = spec.signals.iter().map(|s| s.weight.abs()).sum::<f64>().max(1e-12);
-    for i in 0..total {
-        let mut acc = 0.0;
-        let mut used = 0.0;
-        for sw in &spec.signals {
-            let mat = factor_matrices
+    if total > 0 {
+        let signals: Vec<_> = spec.signals.iter().map(|sw| {
+            let matrix = factor_matrices
                 .get(&sw.factor_id)
                 .ok_or_else(|| anyhow!("missing computed factor '{}'", sw.factor_id))?;
-            let v = mat[i];
-            if v.is_finite() {
-                acc += v * sw.weight;
-                used += sw.weight.abs();
+            Ok((matrix.as_ref(), sw.weight))
+        }).collect::<Result<_>>()?;
+        for (i, dst) in composite.iter_mut().enumerate() {
+            let mut acc = 0.0;
+            let mut used = 0.0;
+            for &(matrix, weight) in &signals {
+                let v = matrix[i];
+                if v.is_finite() {
+                    acc += v * weight;
+                    used += weight.abs();
+                }
             }
-        }
-        if used > 0.0 {
-            composite[i] = acc / weight_sum;
+            if used > 0.0 {
+                *dst = acc / weight_sum;
+            }
         }
     }
 
     // 2. Rolling 20-day volatility for InvVol20d weighting
-    let mut vol20 = vec![f64::NAN; total];
-    if matches!(spec.portfolio.weighting, WeightingScheme::InvVol20d) {
+    let vol20 = if matches!(spec.portfolio.weighting, WeightingScheme::InvVol20d) {
+        let mut vol20 = vec![f64::NAN; total];
         for s in 0..n_len {
             for t in 19..t_len {
                 let mut sum = 0.0;
@@ -101,7 +106,10 @@ pub fn run_backtest(
                 }
             }
         }
-    }
+        vol20
+    } else {
+        Vec::new()
+    };
 
     // 3. Rebalance schedule at signal-decision close `t`
     let parsed_dates: Vec<Option<NaiveDate>> = panel
@@ -246,7 +254,7 @@ pub fn run_backtest(
         };
         for sw in &spec.signals {
             if let Some(mat) = factor_matrices.get(&sw.factor_id) {
-                let fv = mat[src_t * n_len + s];
+                let fv = mat.as_ref()[src_t * n_len + s];
                 if fv.is_finite() {
                     parts.push(format!("{}={:.2}", sw.factor_id, fv));
                 }
@@ -285,6 +293,22 @@ pub fn run_from_weights(
     origin: Option<RunOrigin>,
 ) -> Result<BacktestOutput> {
     run_from_weights_scheduled(panel, signal_weights, None, trigger_reasons, spec, ctx, run_id, oos_access_count, warnings, origin)
+}
+
+/// Replay a daily weight table and generate reasons only for executed trades, using the signal bar.
+#[allow(clippy::too_many_arguments)]
+pub fn run_from_weights_with_reason(
+    panel: &MarketPanel,
+    signal_weights: &[f64],
+    reason_at: &dyn Fn(usize, usize) -> String,
+    spec: &StrategySpec,
+    ctx: &RunContext,
+    run_id: &str,
+    oos_access_count: u64,
+    warnings: Vec<String>,
+    origin: Option<RunOrigin>,
+) -> Result<BacktestOutput> {
+    run_from_weights_inner(panel, signal_weights, None, reason_at, spec, ctx, run_id, oos_access_count, warnings, origin)
 }
 
 /// Like `run_from_weights`, with an explicit `signal_rebalance` mask indicating on which signal dates
@@ -1232,6 +1256,47 @@ mod tests {
             f[t * n + 1] = -f[t * n];
         }
         HashMap::from([("f".to_string(), f)])
+    }
+
+    #[test]
+    fn lazy_weight_reasons_match_import_replay_and_only_format_trades() {
+        let mut panel = synthetic_panel(false);
+        let n = panel.n_symbols();
+        panel.open[n] = f64::NAN;
+        panel.close[n] = f64::NAN;
+        let mut weights = vec![0.0; panel.n_dates() * n];
+        for t in 0..3 {
+            weights[t * n] = 0.25125;
+        }
+        for t in 3..6 {
+            weights[t * n + 1] = -0.125;
+        }
+        let reason = |t: usize, s: usize| match weights[t * n + s] {
+            0.0 => String::new(),
+            weight => format!("导入目标仓位 {:.1}%", weight * 100.0),
+        };
+        let eager: Vec<_> = (0..panel.n_dates())
+            .map(|t| (0..n).map(|s| reason(t, s)).collect())
+            .collect();
+        let spec = spec_top1("import");
+        let context = ctx_with_costs(vec![0.0, 5.0, 10.0, 20.0]);
+        let old = run_from_weights(&panel, &weights, &eager, &spec, &context, "import", 0, vec![], None).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let new = run_from_weights_with_reason(
+            &panel, &weights, &|t, s| {
+                calls.set(calls.get() + 1);
+                reason(t, s)
+            },
+            &spec, &context, "import", 0, vec![], None,
+        ).unwrap();
+        assert_eq!(format!("{:?}", old.trades), format!("{:?}", new.trades));
+        assert_eq!(format!("{:?}", old.equity_curve), format!("{:?}", new.equity_curve));
+        assert_eq!(old.realized_weights, new.realized_weights);
+        assert_eq!(calls.get(), new.trades.len());
+        assert_eq!(new.trades[0].date, panel.dates[2]);
+        assert_eq!(new.trades[0].reason, "导入目标仓位 25.1%");
+        assert!(new.trades.iter().any(|trade| trade.reason == "导入目标仓位 -12.5%"));
+        assert!(new.trades.iter().any(|trade| trade.reason.is_empty()));
     }
 
     #[test]
