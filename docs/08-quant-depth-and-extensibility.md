@@ -60,11 +60,15 @@
 - DSL 支持 `let name = expr; body` 局部变量绑定与工作区级自定义函数宏（`[macros]`）。
 
 ### 3.2 内置组合构建增强（免写脚本覆盖 80% 实战规则）
+> 已由 [09](09-agent-native-research-coverage.md) §4.1 分阶段 StrategySpec 取代。
+
 在声明式 `PortfolioConfig` 中渐进扩充高频实战原语：
 - **换手缓冲区（Rank Buffer）**：`TopNBuffer { entry_n: 5, keep_n: 15 }`（进前 5 买入，跌出前 15 才卖出，大幅降低边界噪音换手）；
 - **单票/组合风控与择时 Overlay**：支持引用一个时序过滤表达式（如大盘 `close > ts_mean(close, 200)`）动态调节组合总仓位上限，以及单票移动回撤止损。
 
 ### 3.3 开放策略子进程协议（Strategy Subprocess over Arrow IPC）
+> 协议改为逐调仓日回调，见 [09](09-agent-native-research-coverage.md) §4.2。
+
 为了支持任意复杂的机器学习动态组合优化（MVO、风险平价、非线性状态机、配对套利）而不强迫用户放弃引擎的统一撮合、成本压力测试与 K 线复盘，复刻 `qb-adapter-sdk` 的成功模式，开放**跨语言策略子进程协议**：
 
 ```text

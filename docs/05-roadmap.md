@@ -51,16 +51,35 @@
 
 ---
 
-## M4：全市场性能扩展与开放策略深水区（下一阶段）
-详见 [08-quant-depth-and-extensibility.md](08-quant-depth-and-extensibility.md) §2–§3。
+## M4：全市场性能扩展与因子纵深（进行中）
+详见 [08-quant-depth-and-extensibility.md](08-quant-depth-and-extensibility.md) §2、§3.1。
 - [ ] 全市场 `< 400ms` 性能优化：DSL 标量广播 + AST 公共子表达式消除（CSE）+ $O(T \cdot N)$ 行主序流式滑窗；回测 `trigger_reasons` 延迟格式化；因子矩阵 LRU 缓存。
 - [ ] 存储扩展：`StandardAdapter` Parquet RowGroup 谓词下推与轻量索引；`qb-store` 净值与成交迁移为 Parquet 列式落盘。
-- [ ] 量化纵深：支持分类字段与 `group_demean / group_zscore / cs_neutralize` 行业市值中性化；内置换手缓冲区（`TopNBuffer`）与择时风控 Overlay；支持日内分钟线聚合因子与市场冲击成本模型。
-- [ ] **开放生态**：落地 **Strategy Subprocess（Arrow IPC）跨语言策略协议** 与极薄 Python SDK（`quant-bench-py`），支持用 Python 无缝编写数据适配器与复杂组合优化器。
+- [ ] 因子纵深：支持分类字段与 `group_demean / group_zscore / cs_neutralize` 行业市值中性化；支持日内分钟线聚合因子与市场冲击成本模型。
 
 ---
 
-## M5：开源打磨与开箱即用生态
+## M5：探索层与策略表达力
+详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §4。
+- [ ] **Python 桥（`quant-bench-py`）**：Arrow IPC 零拷贝读取引擎面板（同一数据源、标的池、时间窗与 PIT 规则）；分析结果一键保存为 `Factor` / `Run` / `Finding`；同一 SDK 支持用 Python 编写数据适配器。
+- [ ] **分阶段 StrategySpec（一）**：`selection` 改为筛选链（双重排序）；`TopNBuffer { entry_n, keep_n }` 换手缓冲。
+- [ ] **分阶段 StrategySpec（二）**：组合状态变量（`portfolio.*`、`pos.*`、`ref(...)`）；`overlay` 仓位调节与 `exit` 逐日离场规则；每笔交易记录触发原因并在 K 线复盘展示。
+
+## M6：研究纪律与自主研究
+详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §6。
+- [ ] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
+- [ ] 多重检验校正：按假设族统计试验次数与参数个数，自动给出 Deflated Sharpe。
+- [ ] `Hypothesis` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
+- [ ] 每个 `Run` 记录数据快照哈希与引擎版本。
+
+## M7：组合构建、归因与开放策略协议
+- [ ] 风险模型、组合优化器与风格归因。
+- [ ] **Strategy Subprocess（Arrow IPC）逐调仓日回调协议**（[09](09-agent-native-research-coverage.md) §4.2）。
+- [ ] 模拟盘与实盘对照回测、因子衰减监控。
+
+---
+
+## M8：开源打磨与开箱即用生态
 - [ ] 支持 macOS App 内多工作区（Workspace）直接打开与热切换，以及 App 自动拉起/托管本地 Engine 子进程。
 - [ ] 提供含公开样本数据与演示策略的 `examples/demo-workspace`，做到 `clone` 后 1 分钟开箱体验。
 - [ ] 补全中英文文档与自定义适配器 / 自定义策略子进程示例。
