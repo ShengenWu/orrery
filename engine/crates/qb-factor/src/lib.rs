@@ -449,3 +449,105 @@ fn spearman(xs: &[f64], ys: &[f64]) -> Option<f64> {
     let ry = rank_vec(ys);
     pearson(&rx, &ry)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 12 symbols x 80 days of deterministic, cross-sectionally varied prices.
+    fn panel(member: impl Fn(usize, usize) -> bool) -> MarketPanel {
+        let (t_len, n) = (80usize, 12usize);
+        let dates: Vec<String> = (0..t_len).map(|t| format!("2024-{:02}-{:02}", 1 + t / 28, 1 + t % 28)).collect();
+        let symbols: Vec<String> = (0..n).map(|s| format!("US:S{:02}", s)).collect();
+        let mut open = vec![0.0; t_len * n];
+        for s in 0..n {
+            let mut p = 100.0;
+            for t in 0..t_len {
+                // Pseudo-random daily move per (t, s), different ordering every day.
+                let x = ((t * 7919 + s * 104729) % 997) as f64 / 997.0 - 0.5;
+                p *= 1.0 + 0.04 * x;
+                open[t * n + s] = p;
+            }
+        }
+        let member = (0..t_len * n).map(|i| member(i / n, i % n)).collect();
+        MarketPanel::from_prices(dates, symbols, open.clone(), open, vec![0.0; t_len * n], member)
+    }
+
+    /// Factor at t = the very forward return the evaluation scores against (t+1 open -> t+2 open).
+    fn oracle(p: &MarketPanel) -> Vec<f64> {
+        let (t_len, n) = (p.n_dates(), p.n_symbols());
+        let mut f = vec![f64::NAN; t_len * n];
+        for t in 0..t_len.saturating_sub(1) {
+            for s in 0..n {
+                f[t * n + s] = p.open_to_next_open_ret[(t + 1) * n + s];
+            }
+        }
+        f
+    }
+
+    fn whole(p: &MarketPanel) -> [String; 2] {
+        [p.dates[0].clone(), p.dates.last().unwrap().clone()]
+    }
+
+    #[test]
+    fn oracle_factor_scores_perfect_rank_ic() {
+        let p = panel(|_, _| true);
+        let w = whole(&p);
+        let ev = evaluate_factor(&p, &oracle(&p), "oracle", 1, 4, [&w[0], &w[1]]).unwrap();
+        assert!((ev.mean_rank_ic - 1.0).abs() < 1e-9, "rank ic {}", ev.mean_rank_ic);
+        assert!((ev.ic_positive_ratio - 1.0).abs() < 1e-9);
+        // Top quantile beats bottom every day, so long-short is positive and quantiles are ordered.
+        assert!(ev.long_short_cagr > 0.0);
+        let q = &ev.quantile_cagr;
+        assert!(q.windows(2).all(|w| w[0] <= w[1]), "quantile cagr not ordered: {:?}", q);
+
+        let neg: Vec<f64> = oracle(&p).iter().map(|v| -v).collect();
+        let ev = evaluate_factor(&p, &neg, "neg", 1, 4, [&w[0], &w[1]]).unwrap();
+        assert!((ev.mean_rank_ic + 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evaluation_only_scores_universe_members() {
+        // Symbols 0..3 are outside the universe; give them a factor that is exactly wrong.
+        let p = panel(|_, s| s >= 4);
+        let mut f = oracle(&p);
+        let n = p.n_symbols();
+        for t in 0..p.n_dates() {
+            for s in 0..4 {
+                f[t * n + s] = -f[t * n + s] * 1000.0;
+            }
+        }
+        let w = whole(&p);
+        let ev = evaluate_factor(&p, &f, "masked", 1, 4, [&w[0], &w[1]]).unwrap();
+        assert!((ev.mean_rank_ic - 1.0).abs() < 1e-9, "non-members leaked into IC: {}", ev.mean_rank_ic);
+    }
+
+    #[test]
+    fn evaluation_respects_window() {
+        let p = panel(|_, _| true);
+        let full = whole(&p);
+        let a = evaluate_factor(&p, &oracle(&p), "o", 1, 4, [&full[0], &full[1]]).unwrap();
+        let b = evaluate_factor(&p, &oracle(&p), "o", 1, 4, [&p.dates[40], &full[1]]).unwrap();
+        assert!(b.ic_series.len() < a.ic_series.len());
+        assert!(b.ic_series.iter().all(|pt| pt.date.as_str() >= p.dates[40].as_str()));
+    }
+
+    #[test]
+    fn correlation_of_same_and_opposite_factors() {
+        let p = panel(|_, _| true);
+        let f = oracle(&p);
+        let neg: Vec<f64> = f.iter().map(|v| -v).collect();
+        // A monotone transform has the same ranks.
+        let cubed: Vec<f64> = f.iter().map(|v| v * v * v).collect();
+        let mats = vec![("f".to_string(), f), ("neg".to_string(), neg), ("cubed".to_string(), cubed)];
+        let w = whole(&p);
+        let c = factor_correlation(&p, &mats, 1, [&w[0], &w[1]], "u").unwrap();
+        assert!(c.sample_dates > 10);
+        assert!((c.value_corr[0][1] + 1.0).abs() < 1e-9, "{:?}", c.value_corr);
+        assert!((c.value_corr[0][2] - 1.0).abs() < 1e-9, "{:?}", c.value_corr);
+        assert_eq!(c.value_corr[1][0], c.value_corr[0][1], "matrix is symmetric");
+        assert!((c.mean_rank_ic[0] - 1.0).abs() < 1e-9);
+        assert!((c.mean_rank_ic[1] + 1.0).abs() < 1e-9);
+        assert!(factor_correlation(&p, &mats[..1], 1, [&w[0], &w[1]], "u").is_err(), "one factor is refused");
+    }
+}

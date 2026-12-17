@@ -796,7 +796,7 @@ fn compute_yearly_returns(curve: &[EquityPoint]) -> Vec<YearlyReturnRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qb_schema::{ExecutionConfig, ExecutionOverrides, PortfolioConfig, RunWindow, SignalWeight};
+    use qb_schema::{ExecutionConfig, ExecutionOverrides, PortfolioConfig, RunOriginKind, RunWindow, SignalWeight};
     use std::collections::HashMap;
 
     fn synthetic_panel(spike_after: bool) -> MarketPanel {
@@ -911,5 +911,122 @@ mod tests {
                 r2.equity_curve[t].equity
             );
         }
+    }
+
+    fn spec_top1(id: &str) -> StrategySpec {
+        StrategySpec {
+            id: id.into(),
+            name: id.into(),
+            parent_run_id: None,
+            change_note: String::new(),
+            signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
+            portfolio: PortfolioConfig {
+                direction: Direction::LongOnly,
+                selection: SelectionRule::TopN { n: 1 },
+                weighting: WeightingScheme::Equal,
+                rebalance: RebalanceSchedule::Daily,
+                max_position_weight: 1.0,
+                allow_leverage: false,
+            },
+            execution_overrides: ExecutionOverrides::default(),
+            created_by: "test".into(),
+        }
+    }
+
+    fn ctx_with_costs(bps: Vec<f64>) -> RunContext {
+        RunContext {
+            window: RunWindow {
+                in_sample: ["2024-01-01".into(), "2024-01-15".into()],
+                out_of_sample: ["2024-01-16".into(), "2024-02-12".into()],
+            },
+            benchmark: "US:BBB".into(),
+            execution: ExecutionConfig::preset("US"),
+            cost_sensitivity_bps: bps,
+        }
+    }
+
+    /// Picks AAA on even days and BBB on odd days: a full switch every day.
+    fn flip_factor(p: &MarketPanel) -> HashMap<String, Vec<f64>> {
+        let n = p.n_symbols();
+        let mut f = vec![0.0; p.n_dates() * n];
+        for t in 0..p.n_dates() {
+            f[t * n] = if t % 2 == 0 { 1.0 } else { -1.0 };
+            f[t * n + 1] = -f[t * n];
+        }
+        HashMap::from([("f".to_string(), f)])
+    }
+
+    #[test]
+    fn cost_grid_falls_as_costs_rise() {
+        let p = synthetic_panel(false);
+        let grid = vec![0.0, 10.0, 50.0, 200.0];
+        let r = run_backtest(&p, &flip_factor(&p), &spec_top1("cost"), &ctx_with_costs(grid.clone()), "c", 1).unwrap();
+        let pts = &r.summary.cost_sensitivity;
+        assert_eq!(pts.len(), grid.len());
+        for w in pts.windows(2) {
+            assert!(w[1].full_cagr < w[0].full_cagr, "cagr did not fall from {} to {} bps", w[0].total_bps, w[1].total_bps);
+        }
+        assert!(r.trades.len() > 10, "flip strategy should trade daily");
+    }
+
+    #[test]
+    fn equity_import_reproduces_engine_metrics() {
+        // Replaying an engine run's own equity curve as an imported series gives the same numbers.
+        let p = synthetic_panel(false);
+        let ctx = ctx_with_costs(vec![]);
+        let spec = spec_top1("parity");
+        let r = run_backtest(&p, &flip_factor(&p), &spec, &ctx, "p", 1).unwrap();
+        let dates: Vec<String> = r.equity_curve.iter().map(|e| e.date.clone()).collect();
+        let equity: Vec<f64> = r.equity_curve.iter().map(|e| e.equity).collect();
+        let mut bench = vec![0.0; dates.len()];
+        for i in 1..dates.len() {
+            bench[i] = r.equity_curve[i].benchmark_equity / r.equity_curve[i - 1].benchmark_equity - 1.0;
+        }
+        let origin = RunOrigin { kind: RunOriginKind::Equity, path: "/tmp/x.csv".into(), report: None };
+        let imp = run_from_equity(&dates, &equity, &bench, &spec, &ctx, "u", "s", "i", vec![], origin).unwrap();
+        let (a, b) = (&r.summary.metrics, &imp.summary.metrics);
+        for (name, x, y) in [
+            ("full cagr", a.full.cagr, b.full.cagr),
+            ("full max dd", a.full.max_dd, b.full.max_dd),
+            ("full sharpe", a.full.sharpe, b.full.sharpe),
+            ("oos cagr", a.out_of_sample.cagr, b.out_of_sample.cagr),
+            ("bench oos cagr", a.benchmark_oos.cagr, b.benchmark_oos.cagr),
+        ] {
+            assert!((x - y).abs() < 1e-9, "{}: engine {} vs import {}", name, x, y);
+        }
+    }
+
+    #[test]
+    fn constant_weight_replay_is_buy_and_hold() {
+        // 100% AAA every day, no costs: one entry, never rebalanced, equity tracks AAA's open price.
+        let p = synthetic_panel(false);
+        let mut ctx = ctx_with_costs(vec![]);
+        ctx.execution.commission_bps = 0.0;
+        ctx.execution.slippage_bps = 0.0;
+        ctx.execution.spread_bps = 0.0;
+        let n = p.n_symbols();
+        let (t0, t1) = window_range(&p, &ctx.window).unwrap();
+        let mut w = vec![0.0; p.n_dates() * n];
+        for t in t0..=t1 {
+            w[t * n] = 1.0;
+        }
+        let reasons = vec![vec![String::new(); n]; p.n_dates()];
+        let origin = RunOrigin { kind: RunOriginKind::Weights, path: "/tmp/w.csv".into(), report: None };
+        let r = run_from_weights(&p, &w, &reasons, &spec_top1("bh"), &ctx, "bh", 0, vec![], Some(origin)).unwrap();
+        let buys = r.trades.iter().filter(|t| t.symbol == "US:AAA").count();
+        assert_eq!(buys, 1, "constant weight should trade once, got {:?}", r.trades.len());
+        // Final equity equals AAA's open-to-open growth over the held days.
+        let last = r.equity_curve.last().unwrap().equity;
+        let entry = t0 + ctx.execution.signal_lag_bars;
+        let exit = p.n_dates() - 1;
+        let expected = p.open[exit * n] / p.open[entry * n];
+        let expected_close = p.close[exit * n] / p.open[entry * n];
+        assert!(
+            (last - expected).abs() < 1e-9 || (last - expected_close).abs() < 1e-9,
+            "equity {} vs AAA growth {} (open) / {} (close)",
+            last,
+            expected,
+            expected_close
+        );
     }
 }

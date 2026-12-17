@@ -370,3 +370,65 @@ impl SourceEntry {
         Ok((p, Vec::new()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qb-registry-test-{}-{}", std::process::id(), name));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("registry.toml")
+    }
+
+    const ONE_SOURCE: &str = r#"
+[sources.test_us]
+name = "Test US"
+market = "US"
+frequency = "1d"
+timezone = "America/New_York"
+currency = "USD"
+adjustment = "total_return"
+path = "/tmp/qb-test-data"
+adapter = "builtin:parquet"
+
+[universes.two]
+market = "US"
+type = "static"
+symbols = ["US:AAA", "US:BBB"]
+"#;
+
+    #[test]
+    fn builtin_all_universe_is_added_and_never_saved() {
+        let path = temp_path("builtin");
+        fs::write(&path, ONE_SOURCE).unwrap();
+        let reg = Registry::load(&path).unwrap();
+        let all = reg.universe("us_all").expect("us_all is built in");
+        assert_eq!(all.kind, UniverseKind::All);
+        assert!(all.source.is_none());
+        assert!(reg.universe("two").is_ok());
+
+        reg.save(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("us_all"), "built-in universe written to registry.toml:\n{}", raw);
+        assert!(raw.contains("[universes.two]"));
+        // Reload still has it.
+        assert!(Registry::load(&path).unwrap().universe("us_all").is_ok());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn validation_rejects_bad_entries() {
+        let path = temp_path("invalid");
+        for (bad, why) in [
+            (ONE_SOURCE.replace("frequency = \"1d\"", "frequency = \"2d\""), "frequency"),
+            (ONE_SOURCE.replace("path = \"/tmp/qb-test-data\"", "path = \"relative/dir\""), "absolute"),
+            (ONE_SOURCE.replace("\"US:AAA\"", "\"AAA\""), "global id"),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            let err = Registry::load(&path).err().map(|e| format!("{:#}", e)).unwrap_or_default();
+            assert!(err.contains(why), "expected '{}' in error, got '{}'", why, err);
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

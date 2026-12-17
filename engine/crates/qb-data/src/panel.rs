@@ -185,6 +185,56 @@ struct Row {
     dividend: f64,
 }
 
+impl MarketPanel {
+    /// A panel from aligned [T x N] prices, for tests and synthetic studies. Returns are derived
+    /// exactly as for adapter data (total return with `dividend`).
+    pub fn from_prices(
+        dates: Vec<String>,
+        symbols: Vec<String>,
+        open: Vec<f64>,
+        close: Vec<f64>,
+        dividend: Vec<f64>,
+        member: Vec<bool>,
+    ) -> MarketPanel {
+        let (t_len, n_len) = (dates.len(), symbols.len());
+        let total = t_len * n_len;
+        assert!(open.len() == total && close.len() == total && dividend.len() == total && member.len() == total);
+        let volume = vec![1_000_000.0; total];
+        let (ret, open_to_next_open_ret, close_to_next_close_ret, adv20) = derive(&open, &close, &volume, &dividend, t_len, n_len);
+        MarketPanel {
+            source_id: "synthetic".into(),
+            source_name: "synthetic".into(),
+            universe_id: "synthetic".into(),
+            market: "US".into(),
+            price_adjusted: true,
+            has_dividends: dividend.iter().any(|d| *d != 0.0),
+            has_vwap: false,
+            quality_warnings: 0,
+            date_to_idx: dates.iter().enumerate().map(|(i, d)| (d.clone(), i)).collect(),
+            symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
+            dates,
+            symbols,
+            member,
+            high: close.clone(),
+            low: close.clone(),
+            vwap: close.clone(),
+            open,
+            close,
+            volume,
+            dividend,
+            ret,
+            open_to_next_open_ret,
+            close_to_next_close_ret,
+            adv20,
+        }
+    }
+}
+
+/// Whether `date` falls in any membership range (`start` and `end` inclusive; no `end` = still a member).
+pub fn in_membership(ranges: &[(String, Option<String>)], date: &str) -> bool {
+    ranges.iter().any(|(s, e)| date >= s.as_str() && e.as_deref().map(|e| date <= e).unwrap_or(true))
+}
+
 /// Accumulates standard daily bar batches into a panel.
 #[derive(Default)]
 pub struct PanelBuilder {
@@ -364,4 +414,136 @@ fn derive(open: &[f64], close: &[f64], volume: &[f64], dividend: &[f64], t_len: 
         }
     }
     (ret, o2o, c2c, adv20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_return_includes_dividend() {
+        // Close 100 -> 99 with a 2.00 dividend on day 1 is +1%, not -1%.
+        let p = MarketPanel::from_prices(
+            vec!["2024-01-02".into(), "2024-01-03".into()],
+            vec!["US:A".into()],
+            vec![100.0, 99.0],
+            vec![100.0, 99.0],
+            vec![0.0, 2.0],
+            vec![true, true],
+        );
+        assert!((p.ret[1] - 0.01).abs() < 1e-12);
+        assert!((p.open_to_next_open_ret[0] - 0.01).abs() < 1e-12);
+        assert!(p.ret[0].is_nan(), "no return on the first day");
+        assert!(p.open_to_next_open_ret[1].is_nan(), "no forward return on the last day");
+    }
+
+    #[test]
+    fn membership_ranges_are_inclusive() {
+        let r = vec![("2020-01-01".to_string(), Some("2020-06-30".to_string())), ("2021-01-01".to_string(), None)];
+        assert!(!in_membership(&r, "2019-12-31"));
+        assert!(in_membership(&r, "2020-01-01"));
+        assert!(in_membership(&r, "2020-06-30"));
+        assert!(!in_membership(&r, "2020-07-01"));
+        assert!(!in_membership(&r, "2020-12-31"));
+        assert!(in_membership(&r, "2021-01-01"));
+        assert!(in_membership(&r, "2030-01-01"), "open-ended range stays a member");
+        assert!(!in_membership(&[], "2020-01-01"));
+    }
+
+    use qb_adapter_sdk::{Adapter, Bar, BarSink, InstrumentEntry, NaturalOrder, ReadRequest, SourceDescription, Ts, read_collect};
+
+    /// Two symbols, five days; BBB has no bar on day 3 and no vwap anywhere; AAA pays a dividend on day 4.
+    struct ToyAdapter;
+
+    impl Adapter for ToyAdapter {
+        fn describe(&self) -> anyhow::Result<SourceDescription> {
+            Ok(SourceDescription {
+                market: "US".into(),
+                frequency: "1d".into(),
+                timezone: "America/New_York".into(),
+                currency: "USD".into(),
+                adjustment: "split".into(),
+                fields: ["open", "high", "low", "close", "volume", "vwap", "dividend"].iter().map(|s| s.to_string()).collect(),
+                natural_order: NaturalOrder::BySymbol,
+                memberships: vec![],
+            })
+        }
+        fn instruments(&self) -> anyhow::Result<Vec<InstrumentEntry>> {
+            Ok(vec![])
+        }
+        fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> anyhow::Result<()> {
+            for sym in ["US:AAA", "US:BBB"] {
+                if !req.wants_symbol(sym) {
+                    continue;
+                }
+                for d in 1..=5u32 {
+                    let ts = Ts::date(2024, 1, d + 1);
+                    if !req.wants_date_str(&format!("2024-01-{:02}", d + 1)) || (sym == "US:BBB" && d == 3) {
+                        continue;
+                    }
+                    let px = if sym == "US:AAA" { 100.0 + d as f64 } else { 50.0 };
+                    let mut bar = Bar::ohlcv(px, px, px, px, 1000.0);
+                    if sym == "US:AAA" {
+                        bar.vwap = Some(px);
+                        bar.dividend = Some(if d == 4 { 1.0 } else { 0.0 });
+                    }
+                    sink.push(sym, ts, &bar)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn adapter_stream_builds_aligned_panel() {
+        let a = ToyAdapter;
+        let desc = a.describe().unwrap();
+        let req = ReadRequest { symbols: None, start: Some("2024-01-03".into()), end: None, fields: vec![] };
+        let batches = read_collect(&a, &desc, &req).unwrap();
+        let mut b = PanelBuilder::new();
+        for batch in &batches {
+            b.add_batch(batch).unwrap();
+        }
+        // BBB joins the universe from 2024-01-05.
+        let p = b.finish("toy", "Toy", "u", "US", true, |sym, date| sym == "US:AAA" || date >= "2024-01-05", 0).unwrap();
+
+        assert_eq!(p.dates, vec!["2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"], "start is pushed down");
+        assert_eq!(p.symbols, vec!["US:AAA", "US:BBB"]);
+        let (aaa, bbb) = (0, 1);
+        // BBB's missing day is a gap, not a carried-forward price.
+        let t4 = p.date_to_idx["2024-01-04"];
+        assert!(p.close[p.idx(t4, bbb)].is_nan());
+        assert!(p.ret[p.idx(t4 + 1, bbb)].is_nan(), "no return across a missing bar");
+        // Missing vwap falls back to close; dividend enters total return.
+        assert_eq!(p.vwap[p.idx(0, bbb)], p.close[p.idx(0, bbb)]);
+        assert!(p.has_dividends);
+        let t5 = p.date_to_idx["2024-01-05"];
+        assert!((p.ret[p.idx(t5, aaa)] - ((104.0 + 1.0) / 103.0 - 1.0)).abs() < 1e-12);
+        // Membership mask follows the closure, date by date.
+        assert!(!p.is_member(0, bbb) && !p.is_member(t4, bbb));
+        assert!(p.is_member(t5, bbb));
+        assert!(p.is_member(0, aaa));
+    }
+
+    #[test]
+    fn adapter_reads_only_requested_symbols_and_fields() {
+        let a = ToyAdapter;
+        let desc = a.describe().unwrap();
+        let req = ReadRequest {
+            symbols: Some(vec!["US:BBB".into()]),
+            start: None,
+            end: Some("2024-01-03".into()),
+            fields: vec!["close".into(), "vwap".into()],
+        };
+        let batches = read_collect(&a, &desc, &req).unwrap();
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 2);
+        let schema = batches[0].schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, vec!["symbol", "ts", "close", "vwap"]);
+        assert_eq!(batches[0].column(3).null_count(), 2, "absent vwap is null, not NaN or 0");
+
+        let bad = ReadRequest { fields: vec!["open_interest".into()], ..Default::default() };
+        assert!(read_collect(&a, &desc, &bad).is_err(), "unknown field is refused");
+    }
 }

@@ -489,7 +489,7 @@ impl DataManager {
                     return true;
                 }
                 if let Some(m) = &membership {
-                    return m.get(sym).map(|ranges| ranges.iter().any(|(s, e)| date >= s.as_str() && e.as_deref().map(|e| date <= e).unwrap_or(true))).unwrap_or(false);
+                    return m.get(sym).map(|ranges| crate::panel::in_membership(ranges, date)).unwrap_or(false);
                 }
                 if let Some(m) = &members {
                     return m.contains(sym);
