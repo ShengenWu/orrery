@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "A named set of instruments inside one market.",
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "kind": {
+      "description": "`static` / `membership` / `all`.",
+      "type": "string"
+    },
+    "market": {
+      "type": "string"
+    },
+    "membership": {
+      "description": "For `membership`: the membership table name.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "type": "string"
+    },
+    "source": {
+      "description": "For `membership` / `all`: the source that defines membership.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "symbols": {
+      "description": "For `static`: the fixed list.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "kind",
+    "market",
+    "name",
+    "symbols"
+  ],
+  "title": "UniverseInfo",
+  "type": "object"
+}

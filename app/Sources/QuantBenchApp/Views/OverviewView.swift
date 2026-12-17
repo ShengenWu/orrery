@@ -1,385 +1,319 @@
 import Charts
 import SwiftUI
 
+/// Equity point with a parsed date, so Swift Charts gets a real time axis
+/// (plotting date *strings* made the axis categorical and scrambled the curve).
+private struct DatedEquity: Identifiable {
+    let id: Int
+    let date: Date
+    let label: String
+    let equity: Double
+    let benchmark: Double
+    let drawdown: Double
+}
+
 struct OverviewView: View {
     @EnvironmentObject var appState: AppState
-    @State private var hoveredPoint: EquityPoint?
-
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
-    ]
+    @State private var hovered: DatedEquity?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                if let run = appState.selectedRun {
-                    heroHeader(run)
+            if let run = appState.selectedRun {
+                VStack(alignment: .leading, spacing: 20) {
+                    header(run)
+                    keyNumbers(run)
 
-                    if let points = appState.equityCurves[run.runId], !points.isEmpty {
-                        heroEquityBento(run: run, points: points)
-                        bentoMetricsGrid(run: run, points: points)
+                    if let raw = appState.equityCurves[run.runId], !raw.isEmpty {
+                        let pts = Self.dated(raw, maxPoints: 600)
+                        equityPanel(run: run, points: pts)
+                        detailGrid(run: run, points: pts)
+                    } else {
+                        ProgressView().frame(maxWidth: .infinity).padding(40)
                     }
-                } else {
-                    VStack(spacing: 14) {
-                        Image(systemName: "sparkles.rectangle.stack")
-                            .font(.system(size: 44, weight: .ultraLight))
-                            .foregroundStyle(.secondary)
-                        Text("尚无策略回测记录")
-                            .font(.title2.weight(.medium))
-                        Text("前往 Strategies 组合因子一键运行 Rust 引擎，或让 Agent 通过 MCP 提交策略。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Button {
-                            appState.selectedTab = .strategies
-                        } label: {
-                            Label("前往 Strategies 运行回测", systemImage: "play.fill")
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .padding(.top, 6)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 120)
                 }
+                .padding(24)
+                .frame(maxWidth: 1200, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            } else {
+                ContentUnavailableView {
+                    Label("还没有回测结果", systemImage: "play.rectangle")
+                }
+                .padding(.top, 120)
             }
-            .padding(.horizontal, 26)
-            .padding(.top, 18)
-            .padding(.bottom, 32)
         }
     }
 
-    private func heroHeader(_ run: BacktestRunSummary) -> some View {
-        let oosCagr = run.metrics.outOfSample.cagr
-        let benchCagr = run.metrics.benchmarkOos.cagr
-        let excess = oosCagr - benchCagr
+    // MARK: Header
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Menu {
-                    ForEach(appState.runs) { r in
-                        Button {
-                            appState.selectedRunId = r.runId
-                            Task {
-                                await appState.loadEquity(runId: r.runId)
-                                await appState.loadChart()
-                            }
-                        } label: {
-                            Text("\(r.strategyName) · OOS \(pct(r.metrics.outOfSample.cagr))")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(run.strategyName)
-                            .font(.title3.weight(.semibold))
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .menuStyle(.borderlessButton)
-
-                Text(run.verdict.replacingOccurrences(of: "_", with: " ").uppercased())
-                    .font(.caption2.weight(.bold))
-                    .tracking(0.6)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(verdictColor(run.verdict).opacity(0.20), in: Capsule())
-                    .foregroundStyle(verdictColor(run.verdict))
-
+    private func header(_ run: BacktestRunSummary) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(run.strategyName)
+                    .font(.largeTitle.weight(.semibold))
+                    .lineLimit(1)
+                    .textSelection(.enabled)
                 Spacer()
-
                 Button {
                     appState.selectedTab = .chart
                 } label: {
-                    Label("K 线复盘", systemImage: "chart.bar.xaxis")
-                        .font(.callout.weight(.medium))
+                    Label("K 线", systemImage: "chart.bar.xaxis")
                 }
-                .buttonStyle(.glass)
             }
+            HStack(spacing: 8) {
+                if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
+                if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
+                if let w = run.window {
+                    FactTag(text: "样本内 \(span(w.inSample))")
+                    FactTag(text: "样本外 \(span(w.outOfSample))")
+                } else if run.snoopingGuard.oosWindow.count == 2 {
+                    FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow))")
+                }
+                if let origin = run.origin {
+                    FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
+                        .help(origin.report ?? origin.path)
+                }
+                Spacer()
+                Text(run.runId)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
 
-            HStack(alignment: .firstTextBaseline, spacing: 16) {
-                Text(signedPct(oosCagr))
-                    .font(.system(size: 52, weight: .light, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(oosCagr >= 0 ? Color.primary : Color.red)
+    private func span(_ w: [String]) -> String {
+        w.count == 2 ? "\(w[0]) – \(w[1])" : w.joined(separator: " – ")
+    }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("OUT-OF-SAMPLE CAGR")
-                        .font(.caption2.weight(.semibold))
-                        .tracking(0.8)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        Text("vs \(appState.workspace?.defaultBenchmark ?? "SPY") \(signedPct(excess))")
-                            .font(.callout.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(excess >= 0 ? Color.mint : Color.orange)
-                        Text("·")
-                            .foregroundStyle(.tertiary)
-                        Text("Bench \(pct(benchCagr))")
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
+    private func keyNumbers(_ run: BacktestRunSummary) -> some View {
+        let oos = run.metrics.outOfSample
+        let benchOos = run.metrics.benchmarkOos
+        let excess = oos.cagr - benchOos.cagr
+        let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 }.map { $0.split(separator: ":").last.map(String.init) ?? $0 } ?? "基准"
+        let equityOnly = run.origin?.kind == "equity"
+        let views: String = run.origin != nil ? "—" : "\(run.snoopingGuard.oosAccessCount)"
+
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+            MetricTile(label: "样本外年化", value: QB.signedPct(oos.cagr), color: QB.signColor(oos.cagr))
+            MetricTile(label: "\(bench) 同期", value: QB.signedPct(benchOos.cagr))
+            MetricTile(label: "超额", value: QB.signedPct(excess), color: QB.signColor(excess))
+            MetricTile(label: "全区间年化", value: QB.signedPct(run.metrics.full.cagr))
+            MetricTile(label: "样本外夏普", value: QB.num(oos.sharpe))
+            MetricTile(label: "样本外索提诺", value: QB.num(oos.sortino))
+            MetricTile(label: "样本外卡玛", value: QB.num(oos.calmar))
+            MetricTile(label: "样本外年化波动", value: QB.pct(oos.annualVol, digits: 1))
+            MetricTile(label: "最大回撤", value: QB.pct(run.metrics.full.maxDd), color: QB.loss)
+            MetricTile(label: "胜率", value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
+            MetricTile(label: "交易次数", value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)")
+            MetricTile(label: "样本外查看次数", value: views)
+        }
+    }
+
+    // MARK: Equity
+
+    private func equityPanel(run: BacktestRunSummary, points: [DatedEquity]) -> some View {
+        let oosStart = run.snoopingGuard.oosWindow.first.flatMap(QB.date)
+        let lastDate = points.last?.date
+        let shown = hovered ?? points.last
+
+        return Panel(
+            title: "净值曲线",
+            detail: shown.map { "\($0.label)  策略 \(QB.num($0.equity))  基准 \(QB.num($0.benchmark))" }
+        ) {
+            HStack(spacing: 14) {
+                LegendItem(label: "策略", color: QB.strategy)
+                LegendItem(label: "基准", color: QB.benchmark, dashed: true)
+                if oosStart != nil {
+                    HStack(spacing: 5) {
+                        RoundedRectangle(cornerRadius: 2).fill(.primary.opacity(0.10)).frame(width: 12, height: 10)
+                        Text("样本外区间").font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
-
-            HStack(spacing: 18) {
-                inlineStat("Full CAGR", pct(run.metrics.full.cagr))
-                inlineStat("OOS Sharpe", String(format: "%.2f", run.metrics.outOfSample.sharpe))
-                inlineStat("Max Drawdown", pct(run.metrics.full.maxDd))
-                inlineStat("Win Rate", pct(run.metrics.full.winRate))
-                inlineStat("Trades", "\(run.metrics.full.tradeCount)")
-            }
-            .padding(.top, 2)
-        }
-        .padding(.bottom, 4)
-    }
-
-    private func heroEquityBento(run: BacktestRunSummary, points: [EquityPoint]) -> some View {
-        let sampled = stride(from: 0, to: points.count, by: max(1, points.count / 360)).map { points[$0] }
-        let oosStart = run.snoopingGuard.oosWindow.first ?? ""
-        let oosMarkerDate = sampled.first(where: { $0.date >= oosStart })?.date
-        let activePt = hoveredPoint ?? sampled.last
-
-        return WeatherBentoCard(
-            title: "Cumulative Equity · IS / OOS",
-            systemImage: "waveform.path.ecg",
-            trailing: activePt.map { "\($0.date)   Strategy \(String(format: "%.2fx", $0.equity))   Bench \(String(format: "%.2fx", $0.benchmarkEquity))" }
-        ) {
+        } content: {
             Chart {
-                if let oosDate = oosMarkerDate {
-                    RuleMark(x: .value("OOS", oosDate))
-                        .foregroundStyle(.secondary.opacity(0.45))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                        .annotation(position: .top, alignment: .leading) {
-                            Text("OOS")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.ultraThinMaterial, in: Capsule())
-                        }
+                if let oosStart, let lastDate {
+                    RectangleMark(
+                        xStart: .value("开始", oosStart),
+                        xEnd: .value("结束", lastDate)
+                    )
+                    .foregroundStyle(.primary.opacity(0.06))
                 }
 
-                ForEach(sampled) { pt in
-                    AreaMark(
-                        x: .value("Date", pt.date),
-                        y: .value("Strategy", pt.equity)
-                    )
-                    .interpolationMethod(.catmullRom)
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color.cyan.opacity(0.28), Color.cyan.opacity(0.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-
-                    LineMark(
-                        x: .value("Date", pt.date),
-                        y: .value("Strategy", pt.equity)
-                    )
-                    .interpolationMethod(.catmullRom)
-                    .foregroundStyle(Color.cyan)
-                    .lineStyle(StrokeStyle(lineWidth: 2.2))
-
-                    LineMark(
-                        x: .value("Date", pt.date),
-                        y: .value("Benchmark", pt.benchmarkEquity)
-                    )
-                    .foregroundStyle(Color.secondary.opacity(0.65))
-                    .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
+                ForEach(points) { p in
+                    LineMark(x: .value("日期", p.date), y: .value("净值", p.benchmark), series: .value("系列", "基准"))
+                        .foregroundStyle(QB.benchmark.opacity(0.7))
+                        .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
                 }
 
-                if let hp = hoveredPoint {
-                    RuleMark(x: .value("Hover", hp.date))
-                        .foregroundStyle(.primary.opacity(0.28))
-                    PointMark(x: .value("Hover", hp.date), y: .value("Strategy", hp.equity))
-                        .foregroundStyle(Color.cyan)
-                        .symbolSize(48)
+                ForEach(points) { p in
+                    LineMark(x: .value("日期", p.date), y: .value("净值", p.equity), series: .value("系列", "策略"))
+                        .foregroundStyle(QB.strategy)
+                        .lineStyle(StrokeStyle(lineWidth: 2))
+                }
+
+                if let h = hovered {
+                    RuleMark(x: .value("日期", h.date))
+                        .foregroundStyle(.primary.opacity(0.25))
+                    PointMark(x: .value("日期", h.date), y: .value("净值", h.equity))
+                        .foregroundStyle(QB.strategy)
+                        .symbolSize(40)
                 }
             }
-            .chartXAxis(.hidden)
+            .chartXAxis {
+                AxisMarks(values: .stride(by: .year)) { _ in
+                    AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                    AxisValueLabel(format: .dateTime.year())
+                }
+            }
             .chartYAxis {
-                AxisMarks(position: .trailing) { _ in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(.primary.opacity(0.08))
-                    AxisValueLabel().font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                AxisMarks(position: .trailing) { v in
+                    AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                    AxisValueLabel {
+                        if let d = v.as(Double.self) { Text(String(format: "%.1f×", d)) }
+                    }
                 }
             }
             .chartOverlay { proxy in
-                GeometryReader { _ in
-                    Rectangle()
-                        .fill(.clear)
-                        .contentShape(Rectangle())
-                        .onContinuousHover { phase in
-                            switch phase {
-                            case .active(let loc):
-                                if let dateStr: String = proxy.value(atX: loc.x),
-                                   let hit = sampled.first(where: { $0.date == dateStr }) {
-                                    hoveredPoint = hit
-                                }
-                            case .ended:
-                                hoveredPoint = nil
+                Rectangle().fill(.clear).contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let loc):
+                            if let d: Date = proxy.value(atX: loc.x) {
+                                hovered = Self.nearest(points, to: d)
                             }
+                        case .ended:
+                            hovered = nil
                         }
-                }
+                    }
             }
-            .frame(height: 270)
+            .frame(height: 280)
         }
     }
 
-    private func bentoMetricsGrid(run: BacktestRunSummary, points: [EquityPoint]) -> some View {
-        let sampled = stride(from: 0, to: points.count, by: max(1, points.count / 240)).map { points[$0] }
-        let sharpeNorm = (run.metrics.outOfSample.sharpe + 0.5) / 3.0
+    // MARK: Detail grid
 
-        return LazyVGrid(columns: gridColumns, spacing: 14) {
-            // 1. Risk-Adjusted Gauge (Apple Weather UV/AQI style)
-            WeatherBentoCard(title: "Risk-Adjusted Quality", systemImage: "dial.medium", trailing: "OOS") {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(String(format: "%.2f", run.metrics.outOfSample.sharpe))
-                            .font(.system(size: 34, weight: .light, design: .rounded))
-                            .monospacedDigit()
-                        Text("Sharpe")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    WeatherRangeGauge(
-                        value: sharpeNorm,
-                        gradient: [.red, .orange, .yellow, .mint, .cyan]
-                    )
-                    HStack {
-                        miniPair("Sortino", String(format: "%.2f", run.metrics.outOfSample.sortino))
-                        Spacer()
-                        miniPair("Calmar", String(format: "%.2f", run.metrics.outOfSample.calmar))
-                        Spacer()
-                        miniPair("Vol", pct(run.metrics.outOfSample.annualVol))
-                    }
-                }
-            }
-
-            // 2. Drawdown Profile (Apple Weather Precipitation style)
-            WeatherBentoCard(title: "Drawdown Profile", systemImage: "arrow.down.right", trailing: "Full") {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(pct(run.metrics.full.maxDd))
-                            .font(.system(size: 34, weight: .light, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.42))
-                        Text("OOS \(pct(run.metrics.outOfSample.maxDd))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Chart {
-                        ForEach(sampled) { pt in
-                            AreaMark(
-                                x: .value("Date", pt.date),
-                                y: .value("DD", pt.drawdown * 100)
-                            )
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [Color.red.opacity(0.35), Color.red.opacity(0.03)],
-                                    startPoint: .bottom,
-                                    endPoint: .top
-                                )
-                            )
-                            LineMark(
-                                x: .value("Date", pt.date),
-                                y: .value("DD", pt.drawdown * 100)
-                            )
-                            .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.42))
-                            .lineStyle(StrokeStyle(lineWidth: 1.5))
-                        }
+    private func detailGrid(run: BacktestRunSummary, points: [DatedEquity]) -> some View {
+        Grid(horizontalSpacing: 14, verticalSpacing: 14) {
+            GridRow {
+                Panel(title: "回撤") {
+                    Chart(points) { p in
+                        AreaMark(x: .value("日期", p.date), y: .value("回撤", p.drawdown))
+                            .foregroundStyle(QB.loss.opacity(0.25))
+                        LineMark(x: .value("日期", p.date), y: .value("回撤", p.drawdown))
+                            .foregroundStyle(QB.loss)
+                            .lineStyle(StrokeStyle(lineWidth: 1.2))
                     }
                     .chartXAxis(.hidden)
-                    .chartYAxis(.hidden)
-                    .frame(height: 68)
-                }
-            }
-
-            // 3. Cost Sensitivity
-            WeatherBentoCard(title: "Friction Sensitivity", systemImage: "slider.horizontal.below.rectangle", trailing: "OOS CAGR") {
-                VStack(alignment: .leading, spacing: 9) {
-                    let maxAbs = max(0.05, run.costSensitivity.map { abs($0.oosCagr) }.max() ?? 0.1)
-                    ForEach(run.costSensitivity) { pt in
-                        HStack(spacing: 10) {
-                            Text("\(Int(pt.totalBps)) bp")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 42, alignment: .leading)
-                            GeometryReader { geo in
-                                let frac = min(1.0, max(0.04, abs(pt.oosCagr) / maxAbs))
-                                Capsule()
-                                    .fill(pt.oosCagr >= 0 ? Color.cyan.opacity(0.75) : Color.red.opacity(0.75))
-                                    .frame(width: geo.size.width * frac, height: 6)
-                                    .frame(maxHeight: .infinity, alignment: .center)
+                    .chartYAxis {
+                        AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { v in
+                            AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                            AxisValueLabel {
+                                if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)) }
                             }
-                            .frame(height: 14)
-                            Text(pct(pt.oosCagr))
-                                .font(.caption.monospacedDigit().weight(.medium))
-                                .frame(width: 56, alignment: .trailing)
-                            Text("SR \(String(format: "%.2f", pt.oosSharpe))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 48, alignment: .trailing)
                         }
                     }
+                    .frame(height: 120)
                 }
+                .gridCellColumns(2)
             }
 
-            // 4. Yearly Excess Bars
-            WeatherBentoCard(title: "Yearly Excess vs Benchmark", systemImage: "calendar", trailing: "Recent") {
-                let recent = Array(run.yearlyReturns.suffix(7))
-                Chart {
-                    RuleMark(y: .value("Zero", 0))
-                        .foregroundStyle(.secondary.opacity(0.35))
-                    ForEach(recent) { row in
-                        BarMark(
-                            x: .value("Year", String(row.year)),
-                            y: .value("Excess", row.excessReturn * 100)
-                        )
-                        .cornerRadius(4)
-                        .foregroundStyle(row.excessReturn >= 0 ? Color.mint : Color(red: 0.98, green: 0.44, blue: 0.42))
+            GridRow {
+                Panel(title: "成本 → 样本外年化") {
+                    if run.costSensitivity.isEmpty {
+                        Text("—")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        costTable(run)
                     }
                 }
-                .chartYAxis {
-                    AxisMarks(position: .trailing) { _ in
-                        AxisValueLabel().font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                .frame(maxHeight: .infinity, alignment: .top)
+
+                Panel(title: "逐年超额") {
+                    let rows = Array(run.yearlyReturns.suffix(8))
+                    Chart(rows) { row in
+                        BarMark(x: .value("年份", String(row.year)), y: .value("超额", row.excessReturn))
+                            .foregroundStyle(QB.signColor(row.excessReturn))
+                            .cornerRadius(3)
                     }
+                    .chartYAxis {
+                        AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
+                            AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                            AxisValueLabel {
+                                if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)) }
+                            }
+                        }
+                    }
+                    .frame(height: 130)
                 }
-                .frame(height: 112)
             }
         }
     }
 
-    private func inlineStat(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 5) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.caption.monospacedDigit().weight(.semibold))
+    private func costTable(_ run: BacktestRunSummary) -> some View {
+        let maxAbs = max(0.01, run.costSensitivity.map { abs($0.oosCagr) }.max() ?? 0.01)
+        return Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+            GridRow {
+                Text("成本").gridColumnAlignment(.leading)
+                Text("")
+                Text("年化").gridColumnAlignment(.trailing)
+                Text("夏普").gridColumnAlignment(.trailing)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            ForEach(run.costSensitivity) { pt in
+                GridRow {
+                    Text("\(Int(pt.totalBps)) bp")
+                        .foregroundStyle(.secondary)
+                    GeometryReader { geo in
+                        Capsule()
+                            .fill(QB.signColor(pt.oosCagr).opacity(0.7))
+                            .frame(width: max(3, geo.size.width * abs(pt.oosCagr) / maxAbs), height: 6)
+                            .frame(maxHeight: .infinity)
+                    }
+                    .frame(height: 12)
+                    Text(QB.signedPct(pt.oosCagr))
+                        .foregroundStyle(QB.signColor(pt.oosCagr))
+                    Text(QB.num(pt.oosSharpe))
+                        .foregroundStyle(.secondary)
+                }
+                .font(.callout.monospacedDigit())
+            }
         }
     }
 
-    private func miniPair(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.callout.monospacedDigit().weight(.medium))
+    // MARK: Helpers
+
+    private static func dated(_ raw: [EquityPoint], maxPoints: Int) -> [DatedEquity] {
+        let step = max(1, raw.count / maxPoints)
+        var out: [DatedEquity] = []
+        out.reserveCapacity(raw.count / step + 1)
+        var i = 0
+        while i < raw.count {
+            let p = raw[i]
+            if let d = QB.date(p.date) {
+                out.append(DatedEquity(id: i, date: d, label: p.date, equity: p.equity, benchmark: p.benchmarkEquity, drawdown: p.drawdown))
+            }
+            i += step
         }
-    }
-
-    private func verdictColor(_ verdict: String) -> Color {
-        switch verdict {
-        case "supported": return .mint
-        case "unsupported": return Color(red: 0.98, green: 0.44, blue: 0.42)
-        case "insufficient_evidence": return .orange
-        default: return .cyan
+        if let last = raw.last, out.last?.label != last.date, let d = QB.date(last.date) {
+            out.append(DatedEquity(id: raw.count - 1, date: d, label: last.date, equity: last.equity, benchmark: last.benchmarkEquity, drawdown: last.drawdown))
         }
+        return out
     }
 
-    private func pct(_ v: Double) -> String {
-        String(format: "%.2f%%", v * 100.0)
-    }
-
-    private func signedPct(_ v: Double) -> String {
-        String(format: "%+.2f%%", v * 100.0)
+    private static func nearest(_ pts: [DatedEquity], to d: Date) -> DatedEquity? {
+        guard !pts.isEmpty else { return nil }
+        var lo = 0, hi = pts.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if pts[mid].date < d { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0, abs(pts[lo - 1].date.timeIntervalSince(d)) < abs(pts[lo].date.timeIntervalSince(d)) {
+            return pts[lo - 1]
+        }
+        return pts[lo]
     }
 }

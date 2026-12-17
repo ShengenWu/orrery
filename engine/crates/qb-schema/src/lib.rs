@@ -8,21 +8,85 @@ pub struct WorkspaceInfo {
     pub name: String,
     pub root_dir: String,
     pub base_currency: String,
-    pub default_benchmark: String,
-    pub datasets: Vec<DatasetInfo>,
+    /// Universe used when a request does not name one.
+    pub default_universe: Option<String>,
+    /// Path of the global data registry shared by all research projects.
+    pub registry_path: String,
+    pub sources: Vec<SourceInfo>,
+    pub universes: Vec<UniverseInfo>,
+    pub markets: Vec<MarketInfo>,
 }
 
-/// Summary of an available market dataset.
+/// What a data source covers.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct DatasetInfo {
+pub struct Coverage {
+    pub symbols: usize,
+    pub date_range: [String; 2],
+}
+
+/// A registered data source (raw data read in place through an adapter).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SourceInfo {
     pub id: String,
     pub name: String,
+    /// `US` / `CN` / `HK` / `CRYPTO`.
+    pub market: String,
+    /// `1d` / `1h` / `5m` / `1m`.
     pub frequency: String,
-    pub symbol_count: usize,
+    pub timezone: String,
+    pub currency: String,
+    /// `raw` / `split` / `total_return`.
+    pub adjustment: String,
+    /// Raw data location.
+    pub path: String,
+    /// `standard` or the path of a custom adapter executable.
+    pub adapter: String,
+    /// Bar fields the adapter provides (empty until the adapter has been started).
+    pub fields: Vec<String>,
+    /// `by_symbol` / `by_time`.
+    pub natural_order: Option<String>,
+    /// Point-in-time membership tables the adapter can serve.
+    pub memberships: Vec<String>,
+    pub coverage: Option<Coverage>,
+    /// Last adapter error, if the source could not be started or read.
+    pub error: Option<String>,
+}
+
+/// A named set of instruments inside one market.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UniverseInfo {
+    pub id: String,
+    pub name: String,
+    pub market: String,
+    /// `static` / `membership` / `all`.
+    pub kind: String,
+    /// For `membership` / `all`: the source that defines membership.
+    pub source: Option<String>,
+    /// For `membership`: the membership table name.
+    pub membership: Option<String>,
+    /// For `static`: the fixed list.
     pub symbols: Vec<String>,
-    pub date_range: [String; 2],
-    pub price_adjusted: bool,
-    pub has_dividends: bool,
+}
+
+/// Per-market defaults.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MarketInfo {
+    pub market: String,
+    pub primary_source: Option<String>,
+    pub default_benchmark: String,
+    pub execution: ExecutionConfig,
+}
+
+/// One instrument offered by a source.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InstrumentInfo {
+    /// Global id `MARKET:CODE`.
+    pub id: String,
+    pub source_id: String,
+    pub start: String,
+    pub end: String,
+    pub name: Option<String>,
+    pub kind: Option<String>,
 }
 
 /// Source definition for a factor: either an engine-native DSL expression or an external artifact.
@@ -69,6 +133,23 @@ pub struct FactorSpec {
     pub description: String,
     #[serde(default = "default_creator")]
     pub created_by: String,
+    /// Derived by the engine for DSL factors: standard fields the expression reads.
+    #[serde(default)]
+    pub requires: Vec<String>,
+    /// Derived by the engine for DSL factors.
+    #[serde(default)]
+    pub scope: Option<FactorScope>,
+    /// Recorded by the engine for artifact factors: what the file covers.
+    #[serde(default)]
+    pub coverage: Option<Coverage>,
+}
+
+/// Whether a factor needs a universe (`cross_sectional`) or works on any single instrument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FactorScope {
+    TimeSeries,
+    CrossSectional,
 }
 
 fn default_version() -> String {
@@ -81,11 +162,69 @@ fn default_creator() -> String {
     "user".to_string()
 }
 
-/// Evaluation summary for a single factor on a dataset.
+/// Request to evaluate a factor on a universe x source x window.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FactorEvalRequest {
+    /// Defaults to the workspace's default universe.
+    #[serde(default)]
+    pub universe_id: Option<String>,
+    /// Defaults to the market's primary source.
+    #[serde(default)]
+    pub source_id: Option<String>,
+    /// `[start, end]`, inclusive; defaults to everything the source has.
+    #[serde(default)]
+    pub window: Option<[String; 2]>,
+    #[serde(default = "default_forward_days")]
+    pub forward_days: usize,
+    #[serde(default = "default_quantiles")]
+    pub quantiles: usize,
+}
+
+/// Pairwise correlation of several factors on one universe / source / window.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FactorCorrelationRequest {
+    pub factor_ids: Vec<String>,
+    #[serde(default)]
+    pub universe_id: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub window: Option<[String; 2]>,
+    #[serde(default = "default_forward_days")]
+    pub forward_days: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FactorCorrelation {
+    pub factor_ids: Vec<String>,
+    pub universe_id: String,
+    pub source_id: String,
+    pub window: [String; 2],
+    pub forward_days: usize,
+    /// Dates sampled (every `forward_days`, so forward returns do not overlap).
+    pub sample_dates: usize,
+    /// [i][j]: mean over sampled dates of the cross-sectional rank correlation of factor i and j values.
+    pub value_corr: Vec<Vec<f64>>,
+    /// [i][j]: correlation of factor i and j daily Rank IC series.
+    pub ic_corr: Vec<Vec<f64>>,
+    /// Mean Rank IC of each factor on the sampled dates.
+    pub mean_rank_ic: Vec<f64>,
+}
+
+fn default_forward_days() -> usize {
+    5
+}
+fn default_quantiles() -> usize {
+    5
+}
+
+/// Evaluation summary for a single factor on a universe x source x window.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FactorEvaluation {
     pub factor_id: String,
-    pub dataset_id: String,
+    pub universe_id: String,
+    pub source_id: String,
+    pub window: [String; 2],
     pub forward_days: usize,
     pub mean_ic: f64,
     pub std_ic: f64,
@@ -167,14 +306,15 @@ fn default_max_weight() -> f64 {
     1.0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FillPrice {
     NextOpen,
     NextClose,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// Resolved execution rules: the market preset with the strategy's overrides applied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionConfig {
     #[serde(default = "default_signal_lag")]
     pub signal_lag_bars: usize,
@@ -201,11 +341,99 @@ fn default_spread_bps() -> f64 {
     2.0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct EvaluationConfig {
+impl ExecutionConfig {
+    /// Market default (docs/06 §3.5). All markets fill at the next bar's open after a one-bar signal lag.
+    pub fn preset(market: &str) -> Self {
+        let (commission_bps, slippage_bps, spread_bps) = match market {
+            "CN" => (3.0, 5.0, 2.0),
+            "HK" => (8.0, 5.0, 5.0),
+            "CRYPTO" => (10.0, 5.0, 2.0),
+            _ => (0.0, 5.0, 2.0),
+        };
+        ExecutionConfig { signal_lag_bars: 1, fill_price: FillPrice::NextOpen, commission_bps, slippage_bps, spread_bps }
+    }
+
+    pub fn with_overrides(mut self, o: &ExecutionOverrides) -> Self {
+        if let Some(v) = o.signal_lag_bars {
+            self.signal_lag_bars = v;
+        }
+        if let Some(v) = &o.fill_price {
+            self.fill_price = v.clone();
+        }
+        if let Some(v) = o.commission_bps {
+            self.commission_bps = v;
+        }
+        if let Some(v) = o.slippage_bps {
+            self.slippage_bps = v;
+        }
+        if let Some(v) = o.spread_bps {
+            self.spread_bps = v;
+        }
+        self
+    }
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self::preset("US")
+    }
+}
+
+/// Default benchmark of a market (docs/06 §3.5).
+pub fn default_benchmark(market: &str) -> &'static str {
+    match market {
+        "CN" => "CN:000300.SH",
+        "HK" => "HK:2800",
+        "CRYPTO" => "CRYPTO:BTC-USDT",
+        _ => "US:SPY",
+    }
+}
+
+/// Strategy-level changes to the market's execution preset. Unset fields keep the preset.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_lag_bars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_price: Option<FillPrice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slippage_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_bps: Option<f64>,
+}
+
+/// In-sample and out-of-sample date ranges, inclusive.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunWindow {
     pub in_sample: [String; 2],
     pub out_of_sample: [String; 2],
-    pub benchmark: String,
+}
+
+impl RunWindow {
+    pub fn start(&self) -> &str {
+        &self.in_sample[0]
+    }
+    pub fn end(&self) -> &str {
+        &self.out_of_sample[1]
+    }
+}
+
+/// Request to run a strategy: this is where data gets bound.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BacktestRequest {
+    pub strategy: StrategySpec,
+    /// Defaults to the workspace's default universe.
+    #[serde(default)]
+    pub universe_id: Option<String>,
+    /// Defaults to the market's primary source.
+    #[serde(default)]
+    pub source_id: Option<String>,
+    pub window: RunWindow,
+    /// Global instrument id; defaults to the market's benchmark (e.g. `US:SPY`).
+    #[serde(default)]
+    pub benchmark: Option<String>,
     #[serde(default = "default_cost_grid")]
     pub cost_sensitivity_bps: Vec<f64>,
 }
@@ -223,13 +451,11 @@ pub struct StrategySpec {
     pub parent_run_id: Option<String>,
     #[serde(default)]
     pub change_note: String,
-    pub dataset_id: String,
-    #[serde(default)]
-    pub symbols: Vec<String>,
     pub signals: Vec<SignalWeight>,
     pub portfolio: PortfolioConfig,
-    pub execution: ExecutionConfig,
-    pub evaluation: EvaluationConfig,
+    /// Changes to the market's execution preset; data, universe and window are given per run.
+    #[serde(default)]
+    pub execution_overrides: ExecutionOverrides,
     #[serde(default = "default_creator")]
     pub created_by: String,
 }
@@ -300,7 +526,17 @@ pub struct BacktestRunSummary {
     pub run_id: String,
     pub strategy_id: String,
     pub strategy_name: String,
-    pub dataset_id: String,
+    #[serde(default)]
+    pub universe_id: String,
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub window: RunWindow,
+    #[serde(default)]
+    pub benchmark: String,
+    /// Execution rules actually used (preset + overrides).
+    #[serde(default)]
+    pub execution: ExecutionConfig,
     pub parent_run_id: Option<String>,
     pub change_note: String,
     pub created_at: String,
@@ -312,6 +548,105 @@ pub struct BacktestRunSummary {
     pub cost_sensitivity: Vec<CostSensitivityPoint>,
     pub yearly_returns: Vec<YearlyReturnRow>,
     pub spec: StrategySpec,
+    /// Set for runs brought in from outside the engine (`qb import-run`); absent for engine backtests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RunOrigin>,
+}
+
+/// Where an imported run came from and how much of it the engine recomputed.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RunOrigin {
+    pub kind: RunOriginKind,
+    /// File the run was imported from (absolute path).
+    pub path: String,
+    /// Research folder or report the file belongs to, when known.
+    #[serde(default)]
+    pub report: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOriginKind {
+    /// Daily target weights replayed by the engine on a registered source: curve, trades and costs are the engine's.
+    Weights,
+    /// Only an equity (or return) series: the engine recomputes metrics; there are no trades.
+    Equity,
+}
+
+/// `POST /api/v1/runs/import`: bring an existing result into the run list.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportRunRequest {
+    pub name: String,
+    /// Defaults to a slug of `name`.
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub change_note: String,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default = "default_import_creator")]
+    pub created_by: String,
+    /// Research folder or report this result comes from (shown with the run).
+    #[serde(default)]
+    pub report: Option<String>,
+    /// Market data to replay weights on / take the benchmark from. Defaults like a backtest.
+    #[serde(default)]
+    pub universe_id: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    pub window: RunWindow,
+    #[serde(default)]
+    pub benchmark: Option<String>,
+    /// Exactly one of `weights` / `equity`.
+    #[serde(default)]
+    pub weights: Option<ImportWeights>,
+    #[serde(default)]
+    pub equity: Option<ImportEquity>,
+    #[serde(default)]
+    pub execution_overrides: ExecutionOverrides,
+    #[serde(default = "default_cost_grid")]
+    pub cost_sensitivity_bps: Vec<f64>,
+}
+
+fn default_import_creator() -> String {
+    "import".into()
+}
+
+/// A CSV with a `date` column and one column per instrument: the target weight decided at that day's close.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportWeights {
+    pub path: String,
+    /// Multiply every weight by this. `equal` (= 1 / number of instrument columns) turns per-instrument
+    /// 0/1 positions into an equal-weight portfolio.
+    #[serde(default)]
+    pub scale: Option<WeightScale>,
+    /// Instrument columns to leave out.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum WeightScale {
+    Factor(f64),
+    Named(String),
+}
+
+/// A CSV with a `date` column and a column holding equity (any starting level) or daily returns.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportEquity {
+    pub path: String,
+    pub column: String,
+    #[serde(default)]
+    pub values: EquityValues,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EquityValues {
+    #[default]
+    Equity,
+    Returns,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -391,7 +726,11 @@ pub struct SubSeries {
 /// Complete chart payload for TradingView Lightweight Charts.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ChartBundle {
-    pub dataset_id: String,
+    pub source_id: String,
+    /// `1d`, or `1m` / `5m` / `1h`: then candle `time` is the bar's open as UTC epoch seconds.
+    #[serde(default = "default_frequency")]
+    pub frequency: String,
+    /// Global instrument id.
     pub symbol: String,
     pub run_id: Option<String>,
     pub candles: Vec<OhlcvBar>,
@@ -401,14 +740,23 @@ pub struct ChartBundle {
     pub sub_series: Vec<SubSeries>,
 }
 
+fn default_frequency() -> String {
+    "1d".into()
+}
+
 /// Shared Viewport Context reported by the macOS UI so Agents know what the human sees.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct UiContext {
     pub active_tab: String,
-    pub active_dataset_id: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub universe_id: Option<String>,
     pub active_run_id: Option<String>,
     pub active_factor_id: Option<String>,
-    pub symbol: Option<String>,
+    /// Global instrument id on screen.
+    #[serde(default, alias = "symbol")]
+    pub instrument_id: Option<String>,
     pub visible_range: Option<[String; 2]>,
     pub brushed_range: Option<[String; 2]>,
     pub selected_trade_id: Option<String>,
@@ -419,13 +767,22 @@ pub struct UiContext {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct UiFocusCommand {
     pub tab: Option<String>,
-    pub dataset_id: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
     pub run_id: Option<String>,
     pub factor_id: Option<String>,
-    pub symbol: Option<String>,
+    /// Global instrument id to show.
+    #[serde(default, alias = "symbol")]
+    pub instrument_id: Option<String>,
     pub visible_range: Option<[String; 2]>,
     pub highlight_trade_id: Option<String>,
     pub message: Option<String>,
+    /// Two or more factor ids: the 因子 tab shows their correlation.
+    #[serde(default)]
+    pub compare_factor_ids: Option<Vec<String>>,
+    /// Two or more run ids: the 策略 tab shows them side by side.
+    #[serde(default)]
+    pub compare_run_ids: Option<Vec<String>>,
 }
 
 /// Real-time WebSocket event broadcast from Engine to all connected UIs.
@@ -438,15 +795,24 @@ pub enum EngineEvent {
     AnnotationAdded { annotation: ChartAnnotation },
     UiFocus { command: UiFocusCommand },
     UiContextUpdated { context: UiContext },
+    /// An Agent tool call started (`active: true`) or finished, seen on requests tagged `x-qb-agent-tool`.
+    AgentActivity { tool: String, active: bool },
 }
 
 /// Export all core JSON Schemas as a map of name -> JSON Value.
 pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     let mut map = BTreeMap::new();
     map.insert("WorkspaceInfo".into(), serde_json::to_value(schema_for!(WorkspaceInfo)).unwrap());
-    map.insert("DatasetInfo".into(), serde_json::to_value(schema_for!(DatasetInfo)).unwrap());
+    map.insert("SourceInfo".into(), serde_json::to_value(schema_for!(SourceInfo)).unwrap());
+    map.insert("UniverseInfo".into(), serde_json::to_value(schema_for!(UniverseInfo)).unwrap());
+    map.insert("InstrumentInfo".into(), serde_json::to_value(schema_for!(InstrumentInfo)).unwrap());
+    map.insert("FactorEvalRequest".into(), serde_json::to_value(schema_for!(FactorEvalRequest)).unwrap());
+    map.insert("BacktestRequest".into(), serde_json::to_value(schema_for!(BacktestRequest)).unwrap());
+    map.insert("ImportRunRequest".into(), serde_json::to_value(schema_for!(ImportRunRequest)).unwrap());
     map.insert("FactorSpec".into(), serde_json::to_value(schema_for!(FactorSpec)).unwrap());
     map.insert("FactorEvaluation".into(), serde_json::to_value(schema_for!(FactorEvaluation)).unwrap());
+    map.insert("FactorCorrelationRequest".into(), serde_json::to_value(schema_for!(FactorCorrelationRequest)).unwrap());
+    map.insert("FactorCorrelation".into(), serde_json::to_value(schema_for!(FactorCorrelation)).unwrap());
     map.insert("StrategySpec".into(), serde_json::to_value(schema_for!(StrategySpec)).unwrap());
     map.insert("BacktestRunSummary".into(), serde_json::to_value(schema_for!(BacktestRunSummary)).unwrap());
     map.insert("TradeRecord".into(), serde_json::to_value(schema_for!(TradeRecord)).unwrap());

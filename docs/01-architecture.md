@@ -33,7 +33,7 @@
 | Layer 2: Control Plane & Core Engine (`quant-bench-engine`, Rust) |
 |  - Contract Router: REST API + WS Event Bus + MCP Bridge          |
 |  - UI State Store: Shared Viewport Context & UI Command Queue     |
-|  - Data Catalog: Parquet / CSV 面板索引与内存缓存                   |
+|  - Data Registry: 数据源 / 标的 / 标的池注册、格式校验、面板缓存     |
 |  - Factor Engine: 声明式 DSL 求值 + 外部物化信号加载                |
 |  - Backtest Engine: T+1 强制纪律回测器 + 成本敏感性 + 绩效归因       |
 |  - Lineage Store: SQLite 元数据（实验树、参数 diff、OOS 访问计数）   |
@@ -43,7 +43,7 @@
                                  |
 +-------------------------------------------------------------------+
 | Layer 1: Workspace & External Producers (可插拔数据与研究层)        |
-|  - 行情与基本面数据 (Parquet / CSV)                                |
+|  - 原始数据（原地读取）+ 内置 / 用户编写的 Rust 适配器              |
 |  - 外部因子产物 (Python / LightGBM / GP 输出的信号 Parquet)         |
 |  - 历史研究归档导入 (如已有 research/ 目录)                         |
 +-------------------------------------------------------------------+
@@ -59,31 +59,24 @@
   - 打开 macOS App 时，App 自动检测当前 Workspace 是否已有运行中的 Engine；若无，则以子进程方式拉起，并在退出时按策略优雅关闭或驻留。
   - 纯命令行 / Agent 使用时，通过 `qb serve` 或 MCP server 自动拉起同一个 Engine，不强制打开 GUI。
 
-### 3.2 Workspace 目录模型
-一个研究项目（例如 `alpha-usmart`）就是一个 **Workspace**，无需把研究数据搬进 `quant-bench` 仓库，只需在研究目录中放一份 `quant-bench.toml` 声明数据路径：
+### 3.2 数据注册表与 Workspace
+
+数据层的完整定义见 [06-data-model.md](06-data-model.md)。要点：
+
+- **数据源采用注册制**：全局注册表 `~/Library/Application Support/quant-bench/registry.toml` 声明每个数据源的位置、适配器、市场、频率、复权口径，以及由数据源组成的标的池。数据留在原处，`quant-bench` 不复制。
+- **数据只存一份**：原始数据已是标准格式时用内置适配器读取；否则由用户（或其 Agent）编写 Rust 适配器注册进来，引擎读取时实时转换为标准格式（独立常驻进程，Arrow IPC 通信，内存缓存）。
+- **一个研究项目就是一个 Workspace**（例如 `alpha-usmart`），其 `quant-bench.toml` 只引用注册表中的数据源与标的池，并存放本项目的因子、策略与运行记录：
 
 ```toml
 [workspace]
 name = "alpha-usmart"
-base_currency = "USD"
-default_benchmark = "SPY"
-
-[datasets.etf_daily]
-format = "csv_dir" # 或 "parquet_dir" / "parquet_file"
-path = "data/alpaca/daily_clean"
-frequency = "1d"
-schema = { date = "date", open = "open", high = "high", low = "low", close = "close", volume = "volume" }
-
-[datasets.sp500_pit]
-format = "parquet_dir"
-path = "data/sp500_pit"
-frequency = "1d"
+default_universe = "us_etf_38"
 
 [storage]
 state_dir = ".quant-bench" # SQLite 谱系库、物化因子缓存、回测产物
 ```
 
-这种设计让 `quant-bench` 保持干净的**通用工具**定位，可以同时切换多个不同市场或研究仓库的 Workspace。
+- 因子与策略不绑定数据；数据只在「运行」时绑定（策略 × 标的池 × 数据源 × 时间窗 × 成本）。
 
 ---
 

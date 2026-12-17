@@ -1,6 +1,37 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "Coverage": {
+      "description": "What a data source covers.",
+      "properties": {
+        "date_range": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "symbols": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "date_range",
+        "symbols"
+      ],
+      "type": "object"
+    },
+    "FactorScope": {
+      "description": "Whether a factor needs a universe (`cross_sectional`) or works on any single instrument.",
+      "enum": [
+        "time_series",
+        "cross_sectional"
+      ],
+      "type": "string"
+    },
     "FactorSource": {
       "description": "Source definition for a factor: either an engine-native DSL expression or an external artifact.",
       "oneOf": [
@@ -61,6 +92,18 @@
       "default": "custom",
       "type": "string"
     },
+    "coverage": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Coverage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Recorded by the engine for artifact factors: what the file covers."
+    },
     "created_by": {
       "default": "user",
       "type": "string"
@@ -74,6 +117,26 @@
     },
     "name": {
       "type": "string"
+    },
+    "requires": {
+      "default": [],
+      "description": "Derived by the engine for DSL factors: standard fields the expression reads.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "scope": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/FactorScope"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Derived by the engine for DSL factors."
     },
     "source": {
       "$ref": "#/definitions/FactorSource"

@@ -1,0 +1,247 @@
+import Charts
+import SwiftUI
+
+/// Series colors for side-by-side views, in list order.
+enum ComparePalette {
+    static let colors: [Color] = [
+        Color(red: 0.36, green: 0.55, blue: 1.00),
+        Color(red: 1.00, green: 0.62, blue: 0.30),
+        Color(red: 0.30, green: 0.78, blue: 0.55),
+        Color(red: 0.86, green: 0.42, blue: 0.86),
+        Color(red: 0.95, green: 0.80, blue: 0.30),
+        Color(red: 0.36, green: 0.80, blue: 0.90),
+        Color(red: 0.95, green: 0.45, blue: 0.45),
+        Color(red: 0.62, green: 0.62, blue: 0.68),
+    ]
+
+    static func color(_ i: Int) -> Color { colors[i % colors.count] }
+}
+
+// MARK: - 因子相关性
+
+/// Several factors selected: value correlation and Rank IC correlation, as matrices.
+struct FactorCompareView: View {
+    @EnvironmentObject var appState: AppState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            if let err = appState.factorCorrError {
+                Label(err, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(QB.loss)
+                    .textSelection(.enabled)
+            } else if let c = appState.factorCorr, c.factorIds == appState.compareFactorIds {
+                Group {
+                    HStack(spacing: 8) {
+                        FactTag(text: "\(c.window.first ?? "") – \(c.window.last ?? "")")
+                        FactTag(text: "\(c.forwardDays) 日")
+                        FactTag(text: "\(c.sampleDates) 个截面")
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Rank IC").font(.headline)
+                        rankIcRow(c)
+                    }
+                    HStack(alignment: .top, spacing: 16) {
+                        matrixCard("因子值相关", c.valueCorr, ids: c.factorIds)
+                        matrixCard("Rank IC 相关", c.icCorr, ids: c.factorIds)
+                    }
+                }
+                .opacity(appState.isCorrelating ? 0.5 : 1)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 60)
+            }
+        }
+    }
+
+    private func name(_ id: String) -> String {
+        appState.factors.first(where: { $0.id == id })?.name ?? id
+    }
+
+    private func rankIcRow(_ c: FactorCorrelation) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
+            ForEach(Array(c.factorIds.enumerated()), id: \.offset) { i, id in
+                let v = i < c.meanRankIc.count ? c.meanRankIc[i] : 0
+                MetricTile(label: name(id), value: String(format: "%+.3f", v), color: QB.signColor(v))
+            }
+        }
+    }
+
+    private func matrixCard(_ title: String, _ m: [[Double?]], ids: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline)
+            Grid(horizontalSpacing: 4, verticalSpacing: 4) {
+                GridRow {
+                    Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                    ForEach(Array(ids.enumerated()), id: \.offset) { j, _ in
+                        Text("\(j + 1)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(Array(ids.enumerated()), id: \.offset) { i, id in
+                    GridRow {
+                        Text("\(i + 1)  \(name(id))")
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 170, alignment: .leading)
+                        ForEach(0..<ids.count, id: \.self) { j in
+                            cell(i < m.count && j < m[i].count ? m[i][j] : nil, diagonal: i == j)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func cell(_ v: Double?, diagonal: Bool) -> some View {
+        let text = v.map { String(format: "%.2f", $0) } ?? "—"
+        let tint: Color = (v ?? 0) >= 0 ? QB.strategy : QB.loss
+        let strength = diagonal ? 0.08 : min(1, abs(v ?? 0)) * 0.75
+        return Text(text)
+            .font(.callout.monospacedDigit())
+            .foregroundStyle(diagonal ? .secondary : .primary)
+            .frame(width: 52, height: 30)
+            .background(tint.opacity(strength), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+    }
+}
+
+// MARK: - 多次运行对比
+
+/// Several runs selected: their out-of-sample curves on a shared start, and their numbers in one table.
+struct RunCompareView: View {
+    @EnvironmentObject var appState: AppState
+
+    private var runs: [BacktestRunSummary] {
+        appState.compareRunIds.compactMap { id in appState.runs.first(where: { $0.runId == id }) }
+    }
+
+    /// Latest out-of-sample start among the runs: every curve is rebased to 1 there.
+    private var commonStart: String? {
+        runs.compactMap { $0.window?.outOfSample.first }.max()
+    }
+
+    private struct Point: Identifiable {
+        let id: String
+        let run: String
+        let date: Date
+        let value: Double
+    }
+
+    private var points: [Point] {
+        guard let start = commonStart else { return [] }
+        var out: [Point] = []
+        for (i, run) in runs.enumerated() {
+            guard let eq = appState.equityCurves[run.runId] else { continue }
+            let tail = eq.filter { $0.date >= start }
+            guard let base = tail.first?.equity, base > 0 else { continue }
+            let label = "\(i + 1)"
+            for p in tail {
+                if let d = QB.date(p.date) {
+                    out.append(Point(id: "\(label)|\(p.date)", run: label, date: d, value: p.equity / base))
+                }
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(runs.count) 次运行").font(.largeTitle.weight(.semibold))
+                    Spacer()
+                    if let s = commonStart { FactTag(text: "\(s) 起") }
+                }
+                curves
+                table
+            }
+            .padding(.horizontal, 32)
+            .padding(.vertical, 28)
+            .frame(maxWidth: 1100, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var curves: some View {
+        let pts = points
+        let domain = runs.indices.map { "\($0 + 1)" }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("样本外净值").font(.headline)
+            Chart(pts) { p in
+                LineMark(x: .value("日期", p.date), y: .value("净值", p.value), series: .value("运行", p.run))
+                    .foregroundStyle(by: .value("运行", p.run))
+                    .lineStyle(StrokeStyle(lineWidth: 1.6))
+            }
+            .chartForegroundStyleScale(domain: domain, range: domain.indices.map(ComparePalette.color))
+            .chartLegend(.hidden)
+            .chartYScale(domain: .automatic(includesZero: false))
+            .frame(height: 300)
+        }
+        .padding(16)
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private struct Column {
+        let title: String
+        let value: (BacktestRunSummary) -> Double?
+        let format: (Double) -> String
+        var signed = false
+    }
+
+    private var columns: [Column] {
+        [
+            Column(title: "样本外年化", value: { $0.metrics.outOfSample.cagr }, format: { QB.signedPct($0) }, signed: true),
+            Column(title: "超额", value: { $0.metrics.outOfSample.cagr - $0.metrics.benchmarkOos.cagr }, format: { QB.signedPct($0) }, signed: true),
+            Column(title: "夏普", value: { $0.metrics.outOfSample.sharpe }, format: { QB.num($0) }),
+            Column(title: "卡玛", value: { $0.metrics.outOfSample.calmar }, format: { QB.num($0) }),
+            Column(title: "年化波动", value: { $0.metrics.outOfSample.annualVol }, format: { QB.pct($0, digits: 1) }),
+            Column(title: "最大回撤", value: { $0.metrics.outOfSample.maxDd }, format: { QB.pct($0) }),
+            Column(title: "全区间年化", value: { $0.metrics.full.cagr }, format: { QB.signedPct($0) }, signed: true),
+        ]
+    }
+
+    private var table: some View {
+        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
+            GridRow {
+                Text("")
+                ForEach(columns, id: \.title) { c in
+                    Text(c.title).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+                }
+            }
+            .font(.callout)
+            Divider().gridCellUnsizedAxes(.horizontal)
+            ForEach(Array(runs.enumerated()), id: \.element.runId) { i, run in
+                GridRow {
+                    HStack(spacing: 8) {
+                        Circle().fill(ComparePalette.color(i)).frame(width: 9, height: 9)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(run.strategyName).lineLimit(1)
+                            Text(span(run.window?.outOfSample ?? []))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: 300, alignment: .leading)
+                    ForEach(columns, id: \.title) { c in
+                        let v = c.value(run)
+                        Text(v.map(c.format) ?? "—")
+                            .monospacedDigit()
+                            .foregroundStyle(c.signed ? QB.signColor(v ?? 0) : (c.title == "最大回撤" ? QB.loss : .primary))
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func span(_ w: [String]) -> String {
+        w.count == 2 ? "\(w[0]) – \(w[1])" : w.joined(separator: " – ")
+    }
+}

@@ -5,13 +5,17 @@ struct TradingViewChartWebView: NSViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
     let bundle: ChartBundle?
     let focusRange: [String]?
+    var brushRange: [String]? = nil
+    var brushMode: Bool = false
     let onVisibleRangeChanged: (String, String) -> Void
     let onMarkerSelected: (String, String) -> Void
+    var onBrush: ([String]?) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onVisibleRangeChanged: onVisibleRangeChanged,
-            onMarkerSelected: onMarkerSelected
+            onMarkerSelected: onMarkerSelected,
+            onBrush: onBrush
         )
     }
 
@@ -20,6 +24,8 @@ struct TradingViewChartWebView: NSViewRepresentable {
         contentController.add(context.coordinator, name: "onChartReady")
         contentController.add(context.coordinator, name: "onVisibleRangeChanged")
         contentController.add(context.coordinator, name: "onMarkerSelected")
+        contentController.add(context.coordinator, name: "onLog")
+        contentController.add(context.coordinator, name: "onBrush")
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
@@ -27,6 +33,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.setValue(false, forKey: "drawsBackground")
+        webView.isInspectable = true
         context.coordinator.webView = webView
 
         if let htmlURL = Bundle.module.url(forResource: "chart", withExtension: "html", subdirectory: "Resources/ChartWeb") {
@@ -39,6 +46,8 @@ struct TradingViewChartWebView: NSViewRepresentable {
         context.coordinator.pendingBundle = bundle
         context.coordinator.pendingFocusRange = focusRange
         context.coordinator.pendingTheme = colorScheme == .dark ? "dark" : "light"
+        context.coordinator.pendingBrush = brushRange
+        context.coordinator.pendingBrushMode = brushMode
         if context.coordinator.isReady {
             context.coordinator.flushPending()
         }
@@ -50,19 +59,27 @@ struct TradingViewChartWebView: NSViewRepresentable {
         var pendingBundle: ChartBundle?
         var pendingFocusRange: [String]?
         var pendingTheme: String = "dark"
+        var pendingBrush: [String]?
+        var pendingBrushMode = false
+        /// What the page shows now; the page itself reports drags, so only push changes made in Swift.
+        var shownBrush: [String]?
+        private var shownBrushMode = false
         private var lastRenderedKey: String = ""
         private var lastFocusKey: String = ""
         private var lastTheme: String = ""
 
         let onVisibleRangeChanged: (String, String) -> Void
         let onMarkerSelected: (String, String) -> Void
+        let onBrush: ([String]?) -> Void
 
         init(
             onVisibleRangeChanged: @escaping (String, String) -> Void,
-            onMarkerSelected: @escaping (String, String) -> Void
+            onMarkerSelected: @escaping (String, String) -> Void,
+            onBrush: @escaping ([String]?) -> Void
         ) {
             self.onVisibleRangeChanged = onVisibleRangeChanged
             self.onMarkerSelected = onMarkerSelected
+            self.onBrush = onBrush
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -80,6 +97,14 @@ struct TradingViewChartWebView: NSViewRepresentable {
                    let tradeId = dict["tradeId"], let time = dict["time"] {
                     onMarkerSelected(tradeId, time)
                 }
+            case "onBrush":
+                if let dict = message.body as? [String: String], let from = dict["from"], let to = dict["to"] {
+                    let r: [String]? = from.isEmpty ? nil : [from, to]
+                    shownBrush = r
+                    onBrush(r)
+                }
+            case "onLog":
+                print("[chart] \(message.body)")
             default:
                 break
             }
@@ -92,7 +117,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
                 webView.evaluateJavaScript("window.qbChart && window.qbChart.setTheme('\(pendingTheme)');", completionHandler: nil)
             }
             if let bundle = pendingBundle {
-                let key = "\(bundle.datasetId)|\(bundle.symbol)|\(bundle.runId ?? "")|\(bundle.trades.count)|\(bundle.annotations.count)|\(bundle.subSeries.first?.id ?? "")"
+                let key = "\(bundle.sourceId)|\(bundle.symbol)|\(bundle.runId ?? "")|\(bundle.trades.count)|\(bundle.annotations.count)|\(bundle.subSeries.first?.id ?? "")"
                 if key != lastRenderedKey {
                     lastRenderedKey = key
                     if let data = try? JSONEncoder().encode(bundle),
@@ -100,6 +125,16 @@ struct TradingViewChartWebView: NSViewRepresentable {
                         webView.evaluateJavaScript("window.qbChart && window.qbChart.setBundle(\(jsonStr));", completionHandler: nil)
                     }
                 }
+            }
+            if pendingBrushMode != shownBrushMode {
+                shownBrushMode = pendingBrushMode
+                webView.evaluateJavaScript("window.qbChart && window.qbChart.setBrushMode(\(pendingBrushMode));", completionHandler: nil)
+            }
+            if pendingBrush != shownBrush {
+                shownBrush = pendingBrush
+                let js = pendingBrush.map { "window.qbChart && window.qbChart.setBrush('\($0[0])', '\($0[1])');" }
+                    ?? "window.qbChart && window.qbChart.setBrush(null, null);"
+                webView.evaluateJavaScript(js, completionHandler: nil)
             }
             if let range = pendingFocusRange, range.count == 2 {
                 let fkey = "\(range[0])|\(range[1])"

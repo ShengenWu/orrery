@@ -2,8 +2,8 @@ use anyhow::{Result, anyhow};
 use chrono::{Datelike, NaiveDate};
 use qb_data::MarketPanel;
 use qb_schema::{
-    BacktestRunSummary, CostSensitivityPoint, Direction, EquityPoint, FillPrice,
-    PerformanceMetrics, RebalanceSchedule, RunMetricsBundle, SelectionRule, SnoopingGuard,
+    BacktestRunSummary, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice,
+    PerformanceMetrics, RebalanceSchedule, RunMetricsBundle, RunOrigin, RunWindow, SelectionRule, SnoopingGuard,
     StrategySpec, TradeRecord, TradeSide, Verdict, WeightingScheme, YearlyReturnRow,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -18,10 +18,22 @@ pub struct BacktestOutput {
     pub realized_weights: Vec<f64>,
 }
 
+/// Everything a run binds besides the strategy itself.
+#[derive(Debug, Clone)]
+pub struct RunContext {
+    pub window: RunWindow,
+    /// Global id of the benchmark instrument; must be loaded in the panel (falls back to equal-weight members).
+    pub benchmark: String,
+    /// Resolved execution rules (market preset + strategy overrides).
+    pub execution: ExecutionConfig,
+    pub cost_sensitivity_bps: Vec<f64>,
+}
+
 pub fn run_backtest(
     panel: &MarketPanel,
     factor_matrices: &HashMap<String, Vec<f64>>,
     spec: &StrategySpec,
+    ctx: &RunContext,
     run_id: &str,
     oos_access_count: u64,
 ) -> Result<BacktestOutput> {
@@ -33,27 +45,13 @@ pub fn run_backtest(
     let n_len = panel.n_symbols();
     let total = t_len * n_len;
 
-    // 1. Validate compliance guardrails
-    let mut warnings = Vec::new();
-    let lag = spec.execution.signal_lag_bars;
-    if lag < 1 {
-        warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
-    }
-    let total_bps = spec.execution.commission_bps + spec.execution.slippage_bps + spec.execution.spread_bps;
-    if total_bps <= 0.0 {
-        warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
-    }
+    // The panel may start before the window (warm-up history for rolling factors): trade only inside it.
+    let (t_start, t_end) = window_range(panel, &ctx.window)?;
 
-    // 2. Universe mask
-    let allowed: Vec<bool> = if spec.symbols.is_empty() {
-        vec![true; n_len]
-    } else {
-        panel
-            .symbols
-            .iter()
-            .map(|s| spec.symbols.iter().any(|u| u.eq_ignore_ascii_case(s)))
-            .collect()
-    };
+    // 1. Compliance guardrails are checked in run_from_weights (shared with imports).
+    let warnings = Vec::new();
+
+    // 2. Universe: candidates on day t are the panel's members on day t (point-in-time).
 
     // 3. Composite signal matrix [T x N]
     let mut composite = vec![f64::NAN; total];
@@ -143,10 +141,15 @@ pub fn run_backtest(
     let mut trigger_reasons: Vec<Vec<String>> = vec![vec![String::new(); n_len]; t_len];
 
     for t in 0..t_len {
-        if is_rebalance_day(t) {
+        if t < t_start || t > t_end {
+            // No positions outside the window.
+            last_target = vec![0.0_f64; n_len];
+            continue;
+        }
+        if is_rebalance_day(t) || t == t_start {
             let mut candidates: Vec<(usize, f64)> = Vec::new();
             for s in 0..n_len {
-                if !allowed[s] {
+                if !panel.is_member(t, s) {
                     continue;
                 }
                 let v = composite[t * n_len + s];
@@ -235,51 +238,89 @@ pub fn run_backtest(
         }
     }
 
+    let mut out = run_from_weights(panel, &signal_weights, &trigger_reasons, spec, ctx, run_id, oos_access_count, warnings, None)?;
+    out.composite_signal = composite;
+    Ok(out)
+}
+
+/// Shared second half of every engine-simulated run: target weights decided at each close
+/// (T x N, zero outside the window) -> lagged execution, costs, trades, metrics.
+/// Factor backtests and imported weight tables both go through here.
+#[allow(clippy::too_many_arguments)]
+pub fn run_from_weights(
+    panel: &MarketPanel,
+    signal_weights: &[f64],
+    trigger_reasons: &[Vec<String>],
+    spec: &StrategySpec,
+    ctx: &RunContext,
+    run_id: &str,
+    oos_access_count: u64,
+    mut warnings: Vec<String>,
+    origin: Option<RunOrigin>,
+) -> Result<BacktestOutput> {
+    let t_len = panel.n_dates();
+    let n_len = panel.n_symbols();
+    let total = t_len * n_len;
+    let exec = &ctx.execution;
+    let lag = exec.signal_lag_bars;
+    let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
+    let (t_start, t_end) = window_range(panel, &ctx.window)?;
+    if lag < 1 {
+        warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
+    }
+    if total_bps <= 0.0 {
+        warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
+    }
     // 7. Shift weights by execution lag so signal at t executes at t + lag
     let mut exec_weights = vec![0.0_f64; total];
     let mut exec_reasons: Vec<Vec<String>> = vec![vec![String::new(); n_len]; t_len];
     for t in lag..t_len {
         let src_t = t - lag;
         for s in 0..n_len {
-            exec_weights[t * n_len + s] = signal_weights[src_t * n_len + s];
+            if src_t >= t_start && src_t <= t_end {
+                exec_weights[t * n_len + s] = signal_weights[src_t * n_len + s];
+            }
             exec_reasons[t][s] = trigger_reasons[src_t][s].clone();
         }
     }
 
     // 8. Simulate portfolio & benchmark
-    let bench_idx = panel
-        .symbol_to_idx
-        .get(&spec.evaluation.benchmark.to_uppercase())
-        .copied();
+    let bench_idx = panel.symbol_to_idx.get(&ctx.benchmark).copied();
+    if bench_idx.is_none() {
+        warnings.push(format!("benchmark {} has no data in source '{}'; using an equal-weight universe benchmark", ctx.benchmark, panel.source_id));
+    }
+    let range = (t_start, t_end);
     let sim = simulate_with_cost(
         panel,
         &exec_weights,
         &exec_reasons,
-        &spec.execution.fill_price,
+        &exec.fill_price,
         total_bps,
         bench_idx,
         run_id,
         true,
+        range,
     );
 
     // 9. Cost sensitivity grid
     let mut cost_sensitivity = Vec::new();
-    for &bps in &spec.evaluation.cost_sensitivity_bps {
+    for &bps in &ctx.cost_sensitivity_bps {
         let s_run = simulate_with_cost(
             panel,
             &exec_weights,
             &exec_reasons,
-            &spec.execution.fill_price,
+            &exec.fill_price,
             bps,
             bench_idx,
             run_id,
             false,
+            range,
         );
         let full_m = compute_metrics(&s_run.equity_curve, None, None, &s_run.trades, false);
         let oos_m = compute_metrics(
             &s_run.equity_curve,
-            Some(&spec.evaluation.out_of_sample[0]),
-            Some(&spec.evaluation.out_of_sample[1]),
+            Some(&ctx.window.out_of_sample[0]),
+            Some(&ctx.window.out_of_sample[1]),
             &s_run.trades,
             false,
         );
@@ -297,23 +338,23 @@ pub fn run_backtest(
         full: compute_metrics(&sim.equity_curve, None, None, &sim.trades, false),
         in_sample: compute_metrics(
             &sim.equity_curve,
-            Some(&spec.evaluation.in_sample[0]),
-            Some(&spec.evaluation.in_sample[1]),
+            Some(&ctx.window.in_sample[0]),
+            Some(&ctx.window.in_sample[1]),
             &sim.trades,
             false,
         ),
         out_of_sample: compute_metrics(
             &sim.equity_curve,
-            Some(&spec.evaluation.out_of_sample[0]),
-            Some(&spec.evaluation.out_of_sample[1]),
+            Some(&ctx.window.out_of_sample[0]),
+            Some(&ctx.window.out_of_sample[1]),
             &sim.trades,
             false,
         ),
         benchmark_full: compute_metrics(&sim.equity_curve, None, None, &[], true),
         benchmark_oos: compute_metrics(
             &sim.equity_curve,
-            Some(&spec.evaluation.out_of_sample[0]),
-            Some(&spec.evaluation.out_of_sample[1]),
+            Some(&ctx.window.out_of_sample[0]),
+            Some(&ctx.window.out_of_sample[1]),
             &[],
             true,
         ),
@@ -325,7 +366,11 @@ pub fn run_backtest(
         run_id: run_id.to_string(),
         strategy_id: spec.id.clone(),
         strategy_name: spec.name.clone(),
-        dataset_id: spec.dataset_id.clone(),
+        universe_id: panel.universe_id.clone(),
+        source_id: panel.source_id.clone(),
+        window: ctx.window.clone(),
+        benchmark: ctx.benchmark.clone(),
+        execution: exec.clone(),
         parent_run_id: spec.parent_run_id.clone(),
         change_note: spec.change_note.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -333,7 +378,7 @@ pub fn run_backtest(
         verdict: Verdict::Unreviewed,
         verdict_reason: String::new(),
         snooping_guard: SnoopingGuard {
-            oos_window: spec.evaluation.out_of_sample.clone(),
+            oos_window: ctx.window.out_of_sample.clone(),
             oos_access_count,
             is_truly_unseen: oos_access_count <= 1,
             compliance_warnings: warnings,
@@ -342,13 +387,14 @@ pub fn run_backtest(
         cost_sensitivity,
         yearly_returns,
         spec: spec.clone(),
+        origin,
     };
 
     Ok(BacktestOutput {
         summary,
         equity_curve: sim.equity_curve,
         trades: sim.trades,
-        composite_signal: composite,
+        composite_signal: Vec::new(),
         realized_weights: exec_weights,
     })
 }
@@ -384,6 +430,95 @@ fn assign_weights(
     }
 }
 
+/// First and last panel index inside the run window.
+pub fn window_range(panel: &MarketPanel, window: &RunWindow) -> Result<(usize, usize)> {
+    let t_start = panel.dates.iter().position(|d| d.as_str() >= window.start()).ok_or_else(|| {
+        anyhow!("no data on or after {} (data ends {})", window.start(), panel.dates.last().cloned().unwrap_or_default())
+    })?;
+    let t_end = panel.dates.iter().rposition(|d| d.as_str() <= window.end()).unwrap_or(0);
+    if t_end <= t_start {
+        return Err(anyhow!("window {}..{} contains no trading days", window.start(), window.end()));
+    }
+    Ok((t_start, t_end))
+}
+
+/// Metrics for a result that exists only as an equity series (no positions, so no trades or cost grid).
+/// `bench_returns` are the benchmark's daily returns aligned to `dates` (0 where missing).
+pub fn run_from_equity(
+    dates: &[String],
+    equity: &[f64],
+    bench_returns: &[f64],
+    spec: &StrategySpec,
+    ctx: &RunContext,
+    universe_id: &str,
+    source_id: &str,
+    run_id: &str,
+    warnings: Vec<String>,
+    origin: RunOrigin,
+) -> Result<BacktestOutput> {
+    if dates.len() != equity.len() || dates.len() != bench_returns.len() || dates.len() < 2 {
+        return Err(anyhow!("equity series needs at least 2 aligned points"));
+    }
+    let base = equity[0];
+    let (mut peak, mut b_eq, mut b_peak) = (1.0_f64, 1.0_f64, 1.0_f64);
+    let mut curve = Vec::with_capacity(dates.len());
+    for i in 0..dates.len() {
+        let e = equity[i] / base;
+        peak = peak.max(e);
+        if i > 0 {
+            b_eq *= 1.0 + bench_returns[i];
+        }
+        b_peak = b_peak.max(b_eq);
+        curve.push(EquityPoint {
+            date: dates[i].clone(),
+            equity: e,
+            drawdown: e / peak - 1.0,
+            benchmark_equity: b_eq,
+            benchmark_drawdown: b_eq / b_peak - 1.0,
+            daily_return: if i > 0 { equity[i] / equity[i - 1] - 1.0 } else { 0.0 },
+            gross_exposure: 0.0,
+        });
+    }
+    let w = &ctx.window;
+    let oos = |bench: bool| compute_metrics(&curve, Some(&w.out_of_sample[0]), Some(&w.out_of_sample[1]), &[], bench);
+    let metrics = RunMetricsBundle {
+        full: compute_metrics(&curve, None, None, &[], false),
+        in_sample: compute_metrics(&curve, Some(&w.in_sample[0]), Some(&w.in_sample[1]), &[], false),
+        out_of_sample: oos(false),
+        benchmark_full: compute_metrics(&curve, None, None, &[], true),
+        benchmark_oos: oos(true),
+    };
+    let yearly_returns = compute_yearly_returns(&curve);
+    let summary = BacktestRunSummary {
+        run_id: run_id.to_string(),
+        strategy_id: spec.id.clone(),
+        strategy_name: spec.name.clone(),
+        universe_id: universe_id.to_string(),
+        source_id: source_id.to_string(),
+        window: w.clone(),
+        benchmark: ctx.benchmark.clone(),
+        execution: ctx.execution.clone(),
+        parent_run_id: spec.parent_run_id.clone(),
+        change_note: spec.change_note.clone(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        created_by: spec.created_by.clone(),
+        verdict: Verdict::Unreviewed,
+        verdict_reason: String::new(),
+        snooping_guard: SnoopingGuard {
+            oos_window: w.out_of_sample.clone(),
+            oos_access_count: 0,
+            is_truly_unseen: false,
+            compliance_warnings: warnings,
+        },
+        metrics,
+        cost_sensitivity: Vec::new(),
+        yearly_returns,
+        spec: spec.clone(),
+        origin: Some(origin),
+    };
+    Ok(BacktestOutput { summary, equity_curve: curve, trades: Vec::new(), composite_signal: Vec::new(), realized_weights: Vec::new() })
+}
+
 struct SimResult {
     equity_curve: Vec<EquityPoint>,
     trades: Vec<TradeRecord>,
@@ -399,6 +534,7 @@ fn simulate_with_cost(
     bench_idx: Option<usize>,
     run_id: &str,
     record_trades: bool,
+    range: (usize, usize),
 ) -> SimResult {
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
@@ -415,7 +551,8 @@ fn simulate_with_cost(
     let mut trades = Vec::new();
     let mut trade_seq = 0usize;
 
-    for t in 0..t_len {
+    let _ = t_len;
+    for t in range.0..=range.1 {
         let mut turnover = 0.0;
         let mut gross = 0.0;
 
@@ -500,7 +637,7 @@ fn simulate_with_cost(
             let mut cnt = 0usize;
             for s in 0..n_len {
                 let r = panel.open_to_next_open_ret[t * n_len + s];
-                if r.is_finite() {
+                if r.is_finite() && panel.is_member(t, s) {
                     s_ret += r;
                     cnt += 1;
                 }
@@ -659,14 +796,14 @@ fn compute_yearly_returns(curve: &[EquityPoint]) -> Vec<YearlyReturnRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qb_schema::{EvaluationConfig, ExecutionConfig, PortfolioConfig, SignalWeight};
+    use qb_schema::{ExecutionConfig, ExecutionOverrides, PortfolioConfig, RunOriginKind, RunWindow, SignalWeight};
     use std::collections::HashMap;
 
     fn synthetic_panel(spike_after: bool) -> MarketPanel {
         let n_dates = 40;
-        let symbols = vec!["AAA".to_string(), "BBB".to_string()];
+        let symbols = vec!["US:AAA".to_string(), "US:BBB".to_string()];
         let dates: Vec<String> = (0..n_dates)
-            .map(|i| format!("2024-01-{:02}", (i % 28) + 1))
+            .map(|i| format!("2024-{:02}-{:02}", 1 + i / 28, (i % 28) + 1))
             .collect();
         let n = 2;
         let total = n_dates * n;
@@ -696,11 +833,15 @@ mod tests {
             }
         }
         MarketPanel {
-            id: "syn".into(),
-            name: "syn".into(),
-            frequency: "1d".into(),
+            source_id: "syn".into(),
+            source_name: "syn".into(),
+            universe_id: "syn".into(),
+            market: "US".into(),
             price_adjusted: true,
             has_dividends: false,
+            has_vwap: true,
+            quality_warnings: 0,
+            member: vec![true; total],
             date_to_idx: dates.iter().enumerate().map(|(i, d)| (d.clone(), i)).collect(),
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
             dates,
@@ -716,6 +857,7 @@ mod tests {
             open_to_next_open_ret: o2o,
             close_to_next_close_ret: c2c,
             adv20: vec![100000.0; total],
+            extra: Default::default(),
         }
     }
 
@@ -735,8 +877,6 @@ mod tests {
             name: "audit".into(),
             parent_run_id: None,
             change_note: String::new(),
-            dataset_id: "syn".into(),
-            symbols: vec![],
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
                 direction: Direction::LongOnly,
@@ -746,24 +886,21 @@ mod tests {
                 max_position_weight: 1.0,
                 allow_leverage: false,
             },
-            execution: ExecutionConfig {
-                signal_lag_bars: 1,
-                fill_price: FillPrice::NextOpen,
-                commission_bps: 0.0,
-                slippage_bps: 5.0,
-                spread_bps: 2.0,
-            },
-            evaluation: EvaluationConfig {
-                in_sample: ["2024-01-01".into(), "2024-01-15".into()],
-                out_of_sample: ["2024-01-16".into(), "2024-01-28".into()],
-                benchmark: "AAA".into(),
-                cost_sensitivity_bps: vec![5.0],
-            },
+            execution_overrides: ExecutionOverrides::default(),
             created_by: "test".into(),
         };
+        let ctx = RunContext {
+            window: RunWindow {
+                in_sample: ["2024-01-01".into(), "2024-01-15".into()],
+                out_of_sample: ["2024-01-16".into(), "2024-02-12".into()],
+            },
+            benchmark: "US:AAA".into(),
+            execution: ExecutionConfig::preset("US"),
+            cost_sensitivity_bps: vec![5.0],
+        };
 
-        let r1 = run_backtest(&p1, &fm1, &spec, "r1", 1).unwrap();
-        let r2 = run_backtest(&p2, &fm2, &spec, "r2", 1).unwrap();
+        let r1 = run_backtest(&p1, &fm1, &spec, &ctx, "r1", 1).unwrap();
+        let r2 = run_backtest(&p2, &fm2, &spec, &ctx, "r2", 1).unwrap();
 
         // Everything strictly before t=24 (since t=24's o2o return uses t=25 open) must be bit-identical
         for t in 0..24 {
@@ -775,5 +912,122 @@ mod tests {
                 r2.equity_curve[t].equity
             );
         }
+    }
+
+    fn spec_top1(id: &str) -> StrategySpec {
+        StrategySpec {
+            id: id.into(),
+            name: id.into(),
+            parent_run_id: None,
+            change_note: String::new(),
+            signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
+            portfolio: PortfolioConfig {
+                direction: Direction::LongOnly,
+                selection: SelectionRule::TopN { n: 1 },
+                weighting: WeightingScheme::Equal,
+                rebalance: RebalanceSchedule::Daily,
+                max_position_weight: 1.0,
+                allow_leverage: false,
+            },
+            execution_overrides: ExecutionOverrides::default(),
+            created_by: "test".into(),
+        }
+    }
+
+    fn ctx_with_costs(bps: Vec<f64>) -> RunContext {
+        RunContext {
+            window: RunWindow {
+                in_sample: ["2024-01-01".into(), "2024-01-15".into()],
+                out_of_sample: ["2024-01-16".into(), "2024-02-12".into()],
+            },
+            benchmark: "US:BBB".into(),
+            execution: ExecutionConfig::preset("US"),
+            cost_sensitivity_bps: bps,
+        }
+    }
+
+    /// Picks AAA on even days and BBB on odd days: a full switch every day.
+    fn flip_factor(p: &MarketPanel) -> HashMap<String, Vec<f64>> {
+        let n = p.n_symbols();
+        let mut f = vec![0.0; p.n_dates() * n];
+        for t in 0..p.n_dates() {
+            f[t * n] = if t % 2 == 0 { 1.0 } else { -1.0 };
+            f[t * n + 1] = -f[t * n];
+        }
+        HashMap::from([("f".to_string(), f)])
+    }
+
+    #[test]
+    fn cost_grid_falls_as_costs_rise() {
+        let p = synthetic_panel(false);
+        let grid = vec![0.0, 10.0, 50.0, 200.0];
+        let r = run_backtest(&p, &flip_factor(&p), &spec_top1("cost"), &ctx_with_costs(grid.clone()), "c", 1).unwrap();
+        let pts = &r.summary.cost_sensitivity;
+        assert_eq!(pts.len(), grid.len());
+        for w in pts.windows(2) {
+            assert!(w[1].full_cagr < w[0].full_cagr, "cagr did not fall from {} to {} bps", w[0].total_bps, w[1].total_bps);
+        }
+        assert!(r.trades.len() > 10, "flip strategy should trade daily");
+    }
+
+    #[test]
+    fn equity_import_reproduces_engine_metrics() {
+        // Replaying an engine run's own equity curve as an imported series gives the same numbers.
+        let p = synthetic_panel(false);
+        let ctx = ctx_with_costs(vec![]);
+        let spec = spec_top1("parity");
+        let r = run_backtest(&p, &flip_factor(&p), &spec, &ctx, "p", 1).unwrap();
+        let dates: Vec<String> = r.equity_curve.iter().map(|e| e.date.clone()).collect();
+        let equity: Vec<f64> = r.equity_curve.iter().map(|e| e.equity).collect();
+        let mut bench = vec![0.0; dates.len()];
+        for i in 1..dates.len() {
+            bench[i] = r.equity_curve[i].benchmark_equity / r.equity_curve[i - 1].benchmark_equity - 1.0;
+        }
+        let origin = RunOrigin { kind: RunOriginKind::Equity, path: "/tmp/x.csv".into(), report: None };
+        let imp = run_from_equity(&dates, &equity, &bench, &spec, &ctx, "u", "s", "i", vec![], origin).unwrap();
+        let (a, b) = (&r.summary.metrics, &imp.summary.metrics);
+        for (name, x, y) in [
+            ("full cagr", a.full.cagr, b.full.cagr),
+            ("full max dd", a.full.max_dd, b.full.max_dd),
+            ("full sharpe", a.full.sharpe, b.full.sharpe),
+            ("oos cagr", a.out_of_sample.cagr, b.out_of_sample.cagr),
+            ("bench oos cagr", a.benchmark_oos.cagr, b.benchmark_oos.cagr),
+        ] {
+            assert!((x - y).abs() < 1e-9, "{}: engine {} vs import {}", name, x, y);
+        }
+    }
+
+    #[test]
+    fn constant_weight_replay_is_buy_and_hold() {
+        // 100% AAA every day, no costs: one entry, never rebalanced, equity tracks AAA's open price.
+        let p = synthetic_panel(false);
+        let mut ctx = ctx_with_costs(vec![]);
+        ctx.execution.commission_bps = 0.0;
+        ctx.execution.slippage_bps = 0.0;
+        ctx.execution.spread_bps = 0.0;
+        let n = p.n_symbols();
+        let (t0, t1) = window_range(&p, &ctx.window).unwrap();
+        let mut w = vec![0.0; p.n_dates() * n];
+        for t in t0..=t1 {
+            w[t * n] = 1.0;
+        }
+        let reasons = vec![vec![String::new(); n]; p.n_dates()];
+        let origin = RunOrigin { kind: RunOriginKind::Weights, path: "/tmp/w.csv".into(), report: None };
+        let r = run_from_weights(&p, &w, &reasons, &spec_top1("bh"), &ctx, "bh", 0, vec![], Some(origin)).unwrap();
+        let buys = r.trades.iter().filter(|t| t.symbol == "US:AAA").count();
+        assert_eq!(buys, 1, "constant weight should trade once, got {:?}", r.trades.len());
+        // Final equity equals AAA's open-to-open growth over the held days.
+        let last = r.equity_curve.last().unwrap().equity;
+        let entry = t0 + ctx.execution.signal_lag_bars;
+        let exit = p.n_dates() - 1;
+        let expected = p.open[exit * n] / p.open[entry * n];
+        let expected_close = p.close[exit * n] / p.open[entry * n];
+        assert!(
+            (last - expected).abs() < 1e-9 || (last - expected_close).abs() < 1e-9,
+            "equity {} vs AAA growth {} (open) / {} (close)",
+            last,
+            expected,
+            expected_close
+        );
     }
 }

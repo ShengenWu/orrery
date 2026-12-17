@@ -2,14 +2,45 @@ import SwiftUI
 
 struct ChartReplayView: View {
     @EnvironmentObject var appState: AppState
+    @State private var range: RangeChoice = .all
+    @State private var brushMode = false
+
+    enum RangeChoice: String, CaseIterable, Identifiable {
+        case oneYear = "1 年"
+        case threeYears = "3 年"
+        case all = "全部"
+        var id: String { rawValue }
+        var years: Int? {
+            switch self {
+            case .oneYear: return 1
+            case .threeYears: return 3
+            case .all: return nil
+            }
+        }
+    }
+
+    private var tradeSelection: Binding<String?> {
+        Binding(
+            get: { appState.selectedTradeId },
+            set: { id in
+                guard let id, let tr = appState.chartBundle?.trades.first(where: { $0.id == id }) else { return }
+                appState.focusTrade(tr)
+            }
+        )
+    }
 
     var body: some View {
         VSplitView {
-            // Full-bleed TradingView K-line canvas with clean borderless Liquid Glass control island
-            ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                controls
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                Divider()
                 TradingViewChartWebView(
                     bundle: appState.chartBundle,
                     focusRange: appState.chartFocusRange,
+                    brushRange: appState.brushedRange,
+                    brushMode: brushMode,
                     onVisibleRangeChanged: { from, to in
                         Task { @MainActor in
                             appState.visibleRange = [from, to]
@@ -21,189 +52,221 @@ struct ChartReplayView: View {
                             appState.selectedTradeId = tradeId
                             await appState.syncUiContext()
                         }
+                    },
+                    onBrush: { r in
+                        Task { @MainActor in
+                            appState.brushedRange = r
+                            await appState.syncUiContext()
+                        }
                     }
                 )
-                .frame(minHeight: 420)
-
-                GlassEffectContainer(spacing: 10) {
-                    HStack(spacing: 10) {
-                        HStack(spacing: 12) {
-                            // Borderless Symbol Menu
-                            Menu {
-                                ForEach(appState.currentDataset?.symbols ?? [], id: \.self) { sym in
-                                    Button(sym) {
-                                        appState.selectedSymbol = sym
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(appState.selectedSymbol)
-                                        .font(.callout.bold().monospaced())
-                                    Image(systemName: "chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .menuStyle(.borderlessButton)
-
-                            Divider().frame(height: 14)
-
-                            // Borderless Strategy Menu
-                            Menu {
-                                Button("不叠加策略") { appState.selectedRunId = nil }
-                                Divider()
-                                ForEach(appState.runs) { run in
-                                    Button(run.strategyName) { appState.selectedRunId = run.runId }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "scope")
-                                        .font(.caption)
-                                        .foregroundStyle(.cyan)
-                                    Text(appState.selectedRun?.strategyName ?? "无策略")
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                    Image(systemName: "chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .menuStyle(.borderlessButton)
-
-                            Divider().frame(height: 14)
-
-                            // Borderless Sub-series Factor Menu
-                            Menu {
-                                Button("关闭副图") { appState.chartFactorId = nil }
-                                Divider()
-                                ForEach(appState.factors) { f in
-                                    Button(f.id) { appState.chartFactorId = f.id }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "function")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text(appState.chartFactorId ?? "副图")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(appState.chartFactorId == nil ? .secondary : .primary)
-                                    Image(systemName: "chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .menuStyle(.borderlessButton)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassEffect(.regular, in: .capsule)
-
-                        HStack(spacing: 4) {
-                            rangeButton("1Y", years: 1)
-                            rangeButton("3Y", years: 3)
-                            rangeButton("ALL", years: nil)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .glassEffect(.regular, in: .capsule)
-                    }
-                }
-                .padding(.top, 12)
-                .onChange(of: appState.selectedSymbol) { _, _ in Task { await appState.loadChart() } }
-                .onChange(of: appState.selectedRunId) { _, _ in Task { await appState.loadChart() } }
-                .onChange(of: appState.chartFactorId) { _, _ in Task { await appState.loadChart() } }
             }
-
-            // Compact trade ledger synchronized with K-line markers
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("TRADES LEDGER · 点击任意行定位 K 线")
-                        .font(.caption2.weight(.semibold))
-                        .tracking(0.6)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if let b = appState.chartBundle {
-                        Text("\(b.symbol) · \(b.candles.count) bars · \(b.trades.count) trades")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-
-                if let trades = appState.chartBundle?.trades, !trades.isEmpty {
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            ForEach(trades) { tr in
-                                let isSel = tr.id == appState.selectedTradeId
-                                HStack(spacing: 12) {
-                                    Text(tr.date).font(.caption.monospacedDigit()).frame(width: 82, alignment: .leading)
-                                    Text(tr.side.uppercased())
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(tr.side == "buy" ? .mint : Color(red: 0.98, green: 0.44, blue: 0.42))
-                                        .frame(width: 40, alignment: .leading)
-                                    Text(String(format: "$%.2f", tr.price))
-                                        .font(.caption.monospacedDigit())
-                                        .frame(width: 72, alignment: .trailing)
-                                    Text(String(format: "%.0f%% → %.0f%%", tr.weightBefore * 100, tr.weightAfter * 100))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 96, alignment: .trailing)
-                                    if let pnl = tr.realizedPnlPct {
-                                        Text(String(format: "%+.2f%%", pnl * 100))
-                                            .font(.caption.monospacedDigit().weight(.semibold))
-                                            .foregroundStyle(pnl >= 0 ? .mint : Color(red: 0.98, green: 0.44, blue: 0.42))
-                                            .frame(width: 68, alignment: .trailing)
-                                    } else {
-                                        Text("—").font(.caption).foregroundStyle(.secondary).frame(width: 68, alignment: .trailing)
-                                    }
-                                    Text(tr.reason)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(isSel ? Color.cyan.opacity(0.18) : .clear)
-                                )
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    appState.focusTrade(tr)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.bottom, 10)
-                    }
-                } else {
-                    Text("当前标的在所选策略下暂无买卖点。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(16)
+            .overlay(alignment: .topTrailing) {
+                if appState.isLoadingChart {
+                    ProgressView().controlSize(.small).padding(10)
                 }
             }
-            .frame(minHeight: 150, idealHeight: 185)
+            .overlay {
+                if let err = appState.chartError {
+                    ContentUnavailableView {
+                        Label("无法加载 \(appState.selectedSymbol)", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(err).textSelection(.enabled)
+                    }
+                    .background(.background)
+                }
+            }
+            .frame(minHeight: 360, idealHeight: 520)
+
+            tradesTable
+                .frame(minHeight: 140, idealHeight: 220)
+        }
+        .onChange(of: appState.selectedSymbol) { _, _ in
+            appState.brushedRange = nil
+            Task { await appState.loadChart() }
+        }
+        .onChange(of: appState.selectedRunId) { _, _ in Task { await appState.loadChart() } }
+        .onChange(of: appState.chartFactorId) { _, _ in Task { await appState.loadChart() } }
+        .onChange(of: range) { _, r in apply(r) }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 14) {
+            Button {
+                appState.showSymbolSearch = true
+            } label: {
+                HStack(spacing: 6) {
+                    Text(appState.selectedSymbol).font(.body.monospaced().weight(.semibold))
+                    Image(systemName: "chevron.down").font(.caption)
+                }
+            }
+            .buttonStyle(.borderless)
+            .help("换一个标的（⌘K）")
+
+            Picker("数据源", selection: Binding(
+                get: { appState.chartSourceId },
+                set: { appState.chartSourceId = $0; Task { await appState.loadChart() } }
+            )) {
+                Text("默认（\(appState.sourceName(defaultSource))）").tag(String?.none)
+                let list = appState.chartSources(forMarket: market)
+                if !list.isEmpty { Divider() }
+                ForEach(list) { s in
+                    Text(s.name).tag(Optional(s.id))
+                }
+            }
+            .fixedSize()
+
+            Picker("叠加策略", selection: Binding(
+                get: { overlayRuns.contains(where: { $0.runId == appState.selectedRunId }) ? appState.selectedRunId : nil },
+                set: { appState.selectedRunId = $0 }
+            )) {
+                Text("不叠加").tag(String?.none)
+                Divider()
+                ForEach(overlayRuns) { run in
+                    Text("\(run.strategyName) · \(appState.universeName(run.universeId))").tag(Optional(run.runId))
+                }
+            }
+            .frame(maxWidth: 300)
+            .disabled(intraday)
+
+            Picker("副图因子", selection: $appState.chartFactorId) {
+                Text("无").tag(String?.none)
+                Divider()
+                ForEach(appState.factors) { f in
+                    Text(f.name).tag(Optional(f.id))
+                }
+            }
+            .frame(maxWidth: 240)
+            .disabled(intraday)
+
+            Spacer()
+
+            if let b = appState.brushedRange, b.count == 2 {
+                HStack(spacing: 6) {
+                    Text("\(b[0]) – \(b[1])").monospacedDigit()
+                    Button {
+                        clearBrush()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .font(.callout)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.accentColor.opacity(0.16), in: Capsule())
+            }
+
+            Toggle(isOn: $brushMode) {
+                Label("框选", systemImage: "rectangle.dashed")
+            }
+            .toggleStyle(.button)
+            .help("框选（或按住 Shift 拖动）")
+
+            if let b = appState.chartBundle, b.isIntraday {
+                FactTag(text: "\(b.frequency) · \(b.candles.count) 根")
+            } else {
+                Picker("区间", selection: $range) {
+                    ForEach(RangeChoice.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
         }
     }
 
-    private func rangeButton(_ title: String, years: Int?) -> some View {
-        Button(title) {
-            guard let candles = appState.chartBundle?.candles,
-                  let lastStr = candles.last?.time,
-                  let firstStr = candles.first?.time else { return }
-            if let years, let lastDate = ISO8601DateFormatter.yyyyMMdd.date(from: lastStr),
-               let fromDate = Calendar.current.date(byAdding: .year, value: -years, to: lastDate) {
-                appState.chartFocusRange = [ISO8601DateFormatter.yyyyMMdd.string(from: fromDate), lastStr]
+    private var market: String? { appState.marketOf(appState.selectedSymbol) }
+
+    private var intraday: Bool { appState.chartBundle?.isIntraday ?? false }
+
+    /// Trades inside the selected range, or all of them.
+    private var visibleTrades: [TradeRecord]? {
+        guard let trades = appState.chartBundle?.trades else { return nil }
+        guard let b = appState.brushedRange, b.count == 2 else { return trades }
+        return trades.filter { $0.date >= b[0] && $0.date <= b[1] }
+    }
+
+    private func clearBrush() {
+        appState.brushedRange = nil
+        Task { await appState.syncUiContext() }
+    }
+
+    /// Run source if overlaying a run, else the market's primary source.
+    private var defaultSource: String? {
+        if let src = appState.selectedRun?.sourceId, !src.isEmpty, appState.selectedRunId != nil { return src }
+        return appState.primarySource(forMarket: market)
+    }
+
+    /// Only runs whose universe is in this instrument's market can have traded it.
+    private var overlayRuns: [BacktestRunSummary] {
+        appState.runs.filter { appState.runCanHold($0, appState.selectedSymbol) }
+    }
+
+    private var tradesTable: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("交易记录").font(.headline)
+                if let b = appState.chartBundle {
+                    Text("\(b.symbol) · \((visibleTrades ?? []).count) 笔")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            if let trades = visibleTrades, !trades.isEmpty {
+                Table(trades, selection: tradeSelection) {
+                    TableColumn("日期") { tr in Text(tr.date).monospacedDigit() }
+                        .width(min: 86, ideal: 90)
+                    TableColumn("方向") { tr in
+                        Text(tr.side == "buy" ? "买入" : "卖出")
+                            .foregroundStyle(tr.side == "buy" ? QB.gain : QB.loss)
+                    }
+                    .width(min: 40, ideal: 46)
+                    TableColumn("成交价") { tr in Text(String(format: "%.2f", tr.price)).monospacedDigit() }
+                        .width(min: 64, ideal: 72)
+                    TableColumn("仓位变化") { tr in
+                        Text(String(format: "%.0f%% → %.0f%%", tr.weightBefore * 100, tr.weightAfter * 100))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .width(min: 90, ideal: 100)
+                    TableColumn("已实现盈亏") { tr in
+                        if let pnl = tr.realizedPnlPct {
+                            Text(QB.signedPct(pnl)).monospacedDigit().foregroundStyle(QB.signColor(pnl))
+                        } else {
+                            Text("—").foregroundStyle(.tertiary)
+                        }
+                    }
+                    .width(min: 72, ideal: 80)
+                    TableColumn("信号依据") { tr in
+                        Text(tr.reason)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.secondary)
+                            .help(tr.reason)
+                    }
+                }
             } else {
-                appState.chartFocusRange = [firstStr, lastStr]
+                Text("—")
+                    .font(.title3)
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .buttonStyle(.borderless)
-        .font(.caption.monospacedDigit().weight(.medium))
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
+    }
+
+    private func apply(_ r: RangeChoice) {
+        guard let candles = appState.chartBundle?.candles,
+              let lastStr = candles.last?.time,
+              let firstStr = candles.first?.time else { return }
+        if let years = r.years, let lastDate = QB.date(lastStr),
+           let fromDate = Calendar.current.date(byAdding: .year, value: -years, to: lastDate) {
+            appState.chartFocusRange = [QB.dateParser.string(from: fromDate), lastStr]
+        } else {
+            appState.chartFocusRange = [firstStr, lastStr]
+        }
     }
 }

@@ -24,177 +24,187 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// Apple Weather-inspired atmospheric backdrop that subtly shifts hue with strategy regime,
-/// giving Liquid Glass navigation and floating controls real color & luminance to refract.
-struct AtmosphericBackground: View {
-    @Environment(\.colorScheme) private var scheme
-    var accentMood: Mood = .neutral
+// MARK: - Design tokens
 
-    enum Mood {
-        case positive
-        case negative
-        case neutral
+/// One small palette used everywhere, so colors carry meaning instead of decoration:
+/// strategy = accent blue, benchmark = gray, gain = green, loss = red, caution = orange.
+enum QB {
+    static let strategy = Color.accentColor
+    static let benchmark = Color.secondary
+    static let gain = Color(red: 0.20, green: 0.70, blue: 0.47)
+    static let loss = Color(red: 0.90, green: 0.33, blue: 0.31)
+    static let caution = Color.orange
+
+    static func signColor(_ v: Double) -> Color { v >= 0 ? gain : loss }
+
+    static func pct(_ v: Double, digits: Int = 2) -> String {
+        String(format: "%.\(digits)f%%", v * 100)
     }
+
+    static func signedPct(_ v: Double, digits: Int = 2) -> String {
+        String(format: "%+.\(digits)f%%", v * 100)
+    }
+
+    static func num(_ v: Double, digits: Int = 2) -> String {
+        String(format: "%.\(digits)f", v)
+    }
+
+    static let dateParser: DateFormatter = ISO8601DateFormatter.yyyyMMdd
+
+    static func date(_ s: String) -> Date? { dateParser.date(from: s) }
+}
+
+// MARK: - Verdict
+
+/// Human-readable verdict, replacing the old uppercase capsule badge.
+struct VerdictLabel: View {
+    let verdict: String
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: baseGradient,
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-            RadialGradient(
-                colors: [topGlow.opacity(scheme == .dark ? 0.34 : 0.24), .clear],
-                center: UnitPoint(x: 0.22, y: 0.08),
-                startRadius: 20,
-                endRadius: 560
-            )
-
-            RadialGradient(
-                colors: [secondaryGlow.opacity(scheme == .dark ? 0.20 : 0.14), .clear],
-                center: UnitPoint(x: 0.85, y: 0.78),
-                startRadius: 30,
-                endRadius: 520
-            )
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(title)
         }
-        .ignoresSafeArea()
+        .font(.callout)
+        .foregroundStyle(.secondary)
     }
 
-    private var baseGradient: [Color] {
-        if scheme == .dark {
-            return [
-                Color(red: 0.055, green: 0.075, blue: 0.125),
-                Color(red: 0.045, green: 0.058, blue: 0.095),
-                Color(red: 0.035, green: 0.042, blue: 0.068)
-            ]
-        } else {
-            return [
-                Color(red: 0.90, green: 0.935, blue: 0.975),
-                Color(red: 0.94, green: 0.955, blue: 0.985),
-                Color(red: 0.96, green: 0.97, blue: 0.99)
-            ]
+    var title: String {
+        switch verdict {
+        case "supported": return "结论成立"
+        case "unsupported": return "结论不成立"
+        case "insufficient_evidence": return "证据不足"
+        case "unreviewed": return "未审核"
+        default: return verdict.replacingOccurrences(of: "_", with: " ")
         }
     }
 
-    private var topGlow: Color {
-        switch accentMood {
-        case .positive: return Color(red: 0.10, green: 0.78, blue: 0.72)
-        case .negative: return Color(red: 0.92, green: 0.38, blue: 0.34)
-        case .neutral: return Color(red: 0.22, green: 0.56, blue: 0.98)
-        }
-    }
-
-    private var secondaryGlow: Color {
-        switch accentMood {
-        case .positive: return Color(red: 0.25, green: 0.45, blue: 0.95)
-        case .negative: return Color(red: 0.45, green: 0.28, blue: 0.78)
-        case .neutral: return Color(red: 0.42, green: 0.35, blue: 0.88)
+    var color: Color {
+        switch verdict {
+        case "supported": return QB.gain
+        case "unsupported": return QB.loss
+        case "insufficient_evidence": return QB.caution
+        default: return .gray
         }
     }
 }
 
-/// Apple Weather-style translucent Bento module: crisp uppercase eyebrow + thin specular rim,
-/// floating gently above the atmospheric canvas without abusing Liquid Glass on content layers.
-struct WeatherBentoCard<Content: View>: View {
-    @Environment(\.colorScheme) private var scheme
+// MARK: - Panel
+
+/// Plain content panel: a sentence-case title, optional trailing detail, and a quiet fill.
+/// No icons, no gradient rims, no uppercase tracking.
+struct Panel<Content: View, Accessory: View>: View {
     let title: String
-    let systemImage: String
-    var trailing: String? = nil
+    var detail: String? = nil
+    @ViewBuilder let accessory: () -> Accessory
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
-                Image(systemName: systemImage)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(title.uppercased())
-                    .font(.caption2.weight(.semibold))
-                    .tracking(0.7)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if let trailing {
-                    Text(trailing)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
+            HStack(alignment: .firstTextBaseline) {
+                Text(title)
+                    .font(.headline)
+                if let detail {
+                    Text(detail)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 8)
+                accessory()
             }
             content()
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(scheme == .dark ? Color.white.opacity(0.055) : Color.white.opacity(0.68))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(scheme == .dark ? 0.16 : 0.85),
-                            Color.white.opacity(scheme == .dark ? 0.04 : 0.25)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1
-                )
-        )
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 
-/// Apple Weather-style horizontal gradient gauge bar with glowing indicator dot.
-struct WeatherRangeGauge: View {
-    let value: Double // normalized 0...1
-    let gradient: [Color]
+extension Panel where Accessory == EmptyView {
+    init(title: String, detail: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.detail = detail
+        self.accessory = { EmptyView() }
+        self.content = content
+    }
+}
+
+/// A labelled number: label above, value below. Used for every metric in the app.
+struct Stat: View {
+    let label: String
+    let value: String
+    var color: Color = .primary
+    var help: String? = nil
 
     var body: some View {
-        GeometryReader { geo in
-            let clamped = min(max(value, 0), 1)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(.primary.opacity(0.10))
-                    .frame(height: 6)
-                Capsule()
-                    .fill(LinearGradient(colors: gradient, startPoint: .leading, endPoint: .trailing))
-                    .frame(height: 6)
-                Circle()
-                    .fill(.white)
-                    .frame(width: 10, height: 10)
-                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-                    .offset(x: max(0, geo.size.width * clamped - 5))
-            }
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.monospacedDigit().weight(.medium))
+                .foregroundStyle(color)
         }
-        .frame(height: 10)
+        .help(help ?? "")
     }
 }
 
-struct SettingsView: View {
-    @AppStorage("appearanceMode") private var appearanceRaw: String = AppearanceMode.dark.rawValue
-    @AppStorage("engineURL") private var engineURL: String = "http://127.0.0.1:17321"
+/// Small legend swatch for charts.
+struct LegendItem: View {
+    let label: String
+    let color: Color
+    var dashed: Bool = false
 
     var body: some View {
-        Form {
-            Section("外观") {
-                Picker("主题模式", selection: $appearanceRaw) {
-                    ForEach(AppearanceMode.allCases) { mode in
-                        Text(mode.label).tag(mode.rawValue)
+        HStack(spacing: 5) {
+            if dashed {
+                HStack(spacing: 2) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Capsule().fill(color).frame(width: 4, height: 2)
                     }
                 }
-                .pickerStyle(.segmented)
-                Text("默认深色金融终端模式；切换后会即时同步更新主画布、图表与 K 线主题。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            } else {
+                Capsule().fill(color).frame(width: 14, height: 2.5)
             }
-
-            Section("Rust 引擎连接") {
-                TextField("Engine URL", text: $engineURL)
-                    .font(.body.monospaced())
-            }
+            Text(label)
         }
-        .formStyle(.grouped)
-        .frame(width: 440, height: 220)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}
+
+/// A number with its label, all tiles the same size: the page shows facts, not prose.
+struct MetricTile: View {
+    let label: String
+    let value: String
+    var color: Color = .primary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+/// A short fact (field, scope, window) in an outlined capsule.
+struct FactTag: View {
+    let text: String
+    var mono = false
+
+    var body: some View {
+        Text(text)
+            .font(mono ? .callout.monospaced() : .callout.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .overlay(Capsule().strokeBorder(.separator))
     }
 }

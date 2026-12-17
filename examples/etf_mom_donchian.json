@@ -1,34 +1,30 @@
 {
-  "id": "etf_mom_donchian_v1",
-  "name": "ETF 20D Vol-Adj Mom + 80D Donchian",
-  "parent_run_id": null,
-  "change_note": "Initial baseline combining 20D volatility-adjusted momentum and 80D Donchian position",
-  "dataset_id": "etf_daily",
-  "symbols": [],
-  "signals": [
-    { "factor_id": "mom_20_vol_adj", "weight": 0.5 },
-    { "factor_id": "donchian_80_pos", "weight": 0.5 }
-  ],
-  "portfolio": {
-    "direction": "long_only",
-    "selection": { "type": "top_n", "n": 5 },
-    "weighting": "inv_vol20d",
-    "rebalance": "weekly_mon",
-    "max_position_weight": 0.30,
-    "allow_leverage": false
+  "strategy": {
+    "id": "etf_mom_donchian_v1",
+    "name": "ETF 20D Vol-Adj Mom + 80D Donchian",
+    "parent_run_id": null,
+    "change_note": "Initial baseline combining 20D volatility-adjusted momentum and 80D Donchian position",
+    "signals": [
+      { "factor_id": "mom_20_vol_adj", "weight": 0.5 },
+      { "factor_id": "donchian_80_pos", "weight": 0.5 }
+    ],
+    "portfolio": {
+      "direction": "long_only",
+      "selection": { "type": "top_n", "n": 5 },
+      "weighting": "inv_vol20d",
+      "rebalance": "weekly_mon",
+      "max_position_weight": 0.30,
+      "allow_leverage": false
+    },
+    "execution_overrides": {},
+    "created_by": "agent:antigravity"
   },
-  "execution": {
-    "signal_lag_bars": 1,
-    "fill_price": "next_open",
-    "commission_bps": 0.0,
-    "slippage_bps": 5.0,
-    "spread_bps": 2.0
-  },
-  "evaluation": {
+  "universe_id": "us_etf_38",
+  "source_id": "alpaca_us_etf_daily",
+  "window": {
     "in_sample": ["2016-01-04", "2022-12-31"],
-    "out_of_sample": ["2023-01-01", "2026-12-11"],
-    "benchmark": "SPY",
-    "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
+    "out_of_sample": ["2023-01-01", "2026-12-11"]
   },
-  "created_by": "agent:antigravity"
+  "benchmark": "US:SPY",
+  "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
 }

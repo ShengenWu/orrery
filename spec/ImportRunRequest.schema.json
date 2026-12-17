@@ -1,0 +1,269 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "EquityValues": {
+      "enum": [
+        "equity",
+        "returns"
+      ],
+      "type": "string"
+    },
+    "ExecutionOverrides": {
+      "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
+      "properties": {
+        "commission_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fill_price": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signal_lag_bars": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "slippage_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spread_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FillPrice": {
+      "enum": [
+        "next_open",
+        "next_close"
+      ],
+      "type": "string"
+    },
+    "ImportEquity": {
+      "description": "A CSV with a `date` column and a column holding equity (any starting level) or daily returns.",
+      "properties": {
+        "column": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "values": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EquityValues"
+            }
+          ],
+          "default": "equity"
+        }
+      },
+      "required": [
+        "column",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ImportWeights": {
+      "description": "A CSV with a `date` column and one column per instrument: the target weight decided at that day's close.",
+      "properties": {
+        "exclude": {
+          "default": [],
+          "description": "Instrument columns to leave out.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "scale": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WeightScale"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Multiply every weight by this. `equal` (= 1 / number of instrument columns) turns per-instrument 0/1 positions into an equal-weight portfolio."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "RunWindow": {
+      "description": "In-sample and out-of-sample date ranges, inclusive.",
+      "properties": {
+        "in_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "out_of_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "in_sample",
+        "out_of_sample"
+      ],
+      "type": "object"
+    },
+    "WeightScale": {
+      "anyOf": [
+        {
+          "format": "double",
+          "type": "number"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "`POST /api/v1/runs/import`: bring an existing result into the run list.",
+  "properties": {
+    "benchmark": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "change_note": {
+      "default": "",
+      "type": "string"
+    },
+    "cost_sensitivity_bps": {
+      "default": [
+        0.0,
+        5.0,
+        10.0,
+        20.0
+      ],
+      "items": {
+        "format": "double",
+        "type": "number"
+      },
+      "type": "array"
+    },
+    "created_by": {
+      "default": "import",
+      "type": "string"
+    },
+    "equity": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ImportEquity"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "execution_overrides": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ExecutionOverrides"
+        }
+      ],
+      "default": {}
+    },
+    "name": {
+      "type": "string"
+    },
+    "parent_run_id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "report": {
+      "default": null,
+      "description": "Research folder or report this result comes from (shown with the run).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source_id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "strategy_id": {
+      "default": null,
+      "description": "Defaults to a slug of `name`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "universe_id": {
+      "default": null,
+      "description": "Market data to replay weights on / take the benchmark from. Defaults like a backtest.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "weights": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ImportWeights"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Exactly one of `weights` / `equity`."
+    },
+    "window": {
+      "$ref": "#/definitions/RunWindow"
+    }
+  },
+  "required": [
+    "name",
+    "window"
+  ],
+  "title": "ImportRunRequest",
+  "type": "object"
+}

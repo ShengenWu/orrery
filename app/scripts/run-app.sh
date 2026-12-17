@@ -16,6 +16,13 @@ if [ -d "$BUILD_DIR/QuantBenchApp_QuantBenchApp.bundle" ]; then
   cp -R "$BUILD_DIR/QuantBenchApp_QuantBenchApp.bundle" "$BUNDLE/Contents/Resources/"
 fi
 
+# App icon: Icon Composer document (layered SVG, Liquid Glass rendered by the system).
+xcrun actool "$APP_DIR/Icon/AppIcon.icon" \
+  --compile "$BUNDLE/Contents/Resources" \
+  --platform macosx --minimum-deployment-target 26.0 \
+  --app-icon AppIcon \
+  --output-partial-info-plist "$APP_DIR/.build/AppIcon-partial.plist" > /dev/null
+
 cat > "$BUNDLE/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -41,6 +48,10 @@ cat > "$BUNDLE/Contents/Info.plist" << 'EOF'
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIconName</key>
+  <string>AppIcon</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

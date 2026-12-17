@@ -61,6 +61,15 @@ impl Store {
                 access_count INTEGER NOT NULL,
                 PRIMARY KEY (dataset_id, oos_start, oos_end)
             );
+            -- Snooping counter keyed by what a run actually binds (docs/06 §3.6).
+            CREATE TABLE IF NOT EXISTS oos_access_v2 (
+                universe_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                oos_start TEXT NOT NULL,
+                oos_end TEXT NOT NULL,
+                access_count INTEGER NOT NULL,
+                PRIMARY KEY (universe_id, source_id, oos_start, oos_end)
+            );
             ",
         )?;
         let store = Self {
@@ -86,6 +95,9 @@ impl Store {
                 tags: vec!["momentum".into(), "daily".into()],
                 description: "20日收益率除以20日波动率后截面标准化".into(),
                 created_by: "system:seed".into(),
+                requires: Vec::new(),
+                scope: None,
+                coverage: None,
             },
             FactorSpec {
                 id: "mom_60".into(),
@@ -98,6 +110,9 @@ impl Store {
                 tags: vec!["momentum".into(), "medium".into()],
                 description: "60日收益率截面标准化".into(),
                 created_by: "system:seed".into(),
+                requires: Vec::new(),
+                scope: None,
+                coverage: None,
             },
             FactorSpec {
                 id: "donchian_80_pos".into(),
@@ -110,6 +125,9 @@ impl Store {
                 tags: vec!["trend".into(), "breakout".into()],
                 description: "收盘价在80日唐奇安通道中的相对位置 [0, 1]".into(),
                 created_by: "system:seed".into(),
+                requires: Vec::new(),
+                scope: None,
+                coverage: None,
             },
             FactorSpec {
                 id: "low_vol_20".into(),
@@ -122,6 +140,9 @@ impl Store {
                 tags: vec!["defensive".into(), "volatility".into()],
                 description: "20日低波动因子（波动越低得分越高）".into(),
                 created_by: "system:seed".into(),
+                requires: Vec::new(),
+                scope: None,
+                coverage: None,
             },
         ];
         for f in defaults {
@@ -165,18 +186,18 @@ impl Store {
         Ok(out)
     }
 
-    pub fn increment_oos_access(&self, dataset_id: &str, oos_start: &str, oos_end: &str) -> Result<u64> {
+    pub fn increment_oos_access(&self, universe_id: &str, source_id: &str, oos_start: &str, oos_end: &str) -> Result<u64> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO oos_access (dataset_id, oos_start, oos_end, access_count)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(dataset_id, oos_start, oos_end)
+            "INSERT INTO oos_access_v2 (universe_id, source_id, oos_start, oos_end, access_count)
+             VALUES (?1, ?2, ?3, ?4, 1)
+             ON CONFLICT(universe_id, source_id, oos_start, oos_end)
              DO UPDATE SET access_count = access_count + 1",
-            params![dataset_id, oos_start, oos_end],
+            params![universe_id, source_id, oos_start, oos_end],
         )?;
         let count: i64 = conn.query_row(
-            "SELECT access_count FROM oos_access WHERE dataset_id=?1 AND oos_start=?2 AND oos_end=?3",
-            params![dataset_id, oos_start, oos_end],
+            "SELECT access_count FROM oos_access_v2 WHERE universe_id=?1 AND source_id=?2 AND oos_start=?3 AND oos_end=?4",
+            params![universe_id, source_id, oos_start, oos_end],
             |r| r.get(0),
         )?;
         Ok(count as u64)
@@ -232,7 +253,10 @@ impl Store {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(serde_json::from_str(&r?)?);
+            match serde_json::from_str(&r?) {
+                Ok(v) => out.push(v),
+                Err(e) => tracing::warn!("skipping a stored run that no longer parses: {}", e),
+            }
         }
         Ok(out)
     }

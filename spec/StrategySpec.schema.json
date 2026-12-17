@@ -8,78 +8,47 @@
       ],
       "type": "string"
     },
-    "EvaluationConfig": {
-      "properties": {
-        "benchmark": {
-          "type": "string"
-        },
-        "cost_sensitivity_bps": {
-          "default": [
-            0.0,
-            5.0,
-            10.0,
-            20.0
-          ],
-          "items": {
-            "format": "double",
-            "type": "number"
-          },
-          "type": "array"
-        },
-        "in_sample": {
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 2,
-          "minItems": 2,
-          "type": "array"
-        },
-        "out_of_sample": {
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 2,
-          "minItems": 2,
-          "type": "array"
-        }
-      },
-      "required": [
-        "benchmark",
-        "in_sample",
-        "out_of_sample"
-      ],
-      "type": "object"
-    },
-    "ExecutionConfig": {
+    "ExecutionOverrides": {
+      "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
       "properties": {
         "commission_bps": {
-          "default": 0.0,
           "format": "double",
-          "type": "number"
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "fill_price": {
-          "allOf": [
+          "anyOf": [
             {
               "$ref": "#/definitions/FillPrice"
+            },
+            {
+              "type": "null"
             }
-          ],
-          "default": "next_open"
+          ]
         },
         "signal_lag_bars": {
-          "default": 1,
           "format": "uint",
           "minimum": 0.0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "slippage_bps": {
-          "default": 5.0,
           "format": "double",
-          "type": "number"
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "spread_bps": {
-          "default": 2.0,
           "format": "double",
-          "type": "number"
+          "type": [
+            "number",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -229,14 +198,14 @@
       "default": "user",
       "type": "string"
     },
-    "dataset_id": {
-      "type": "string"
-    },
-    "evaluation": {
-      "$ref": "#/definitions/EvaluationConfig"
-    },
-    "execution": {
-      "$ref": "#/definitions/ExecutionConfig"
+    "execution_overrides": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ExecutionOverrides"
+        }
+      ],
+      "default": {},
+      "description": "Changes to the market's execution preset; data, universe and window are given per run."
     },
     "id": {
       "type": "string"
@@ -259,19 +228,9 @@
         "$ref": "#/definitions/SignalWeight"
       },
       "type": "array"
-    },
-    "symbols": {
-      "default": [],
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
     }
   },
   "required": [
-    "dataset_id",
-    "evaluation",
-    "execution",
     "id",
     "name",
     "portfolio",

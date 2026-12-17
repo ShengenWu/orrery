@@ -32,34 +32,33 @@
     border-top: 1px solid rgba(255,255,255,0.08);
     display: none;
   }
+  #brush {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 5;
+    display: none;
+    pointer-events: none;
+    background: rgba(120, 160, 255, 0.14);
+    border-left: 1px solid rgba(120, 160, 255, 0.7);
+    border-right: 1px solid rgba(120, 160, 255, 0.7);
+  }
   #legend {
     position: absolute;
-    bottom: 12px;
-    left: 14px;
+    top: 8px;
+    left: 12px;
     z-index: 10;
-    font-size: 11px;
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
-    color: rgba(235, 240, 248, 0.9);
-    background: rgba(18, 22, 30, 0.55);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(255,255,255,0.1);
+    color: rgba(220, 226, 236, 0.75);
     pointer-events: none;
-  }
-  @media (prefers-color-scheme: light) {
-    #legend {
-      color: rgba(24, 28, 36, 0.88);
-      background: rgba(255, 255, 255, 0.72);
-      border: 1px solid rgba(0, 0, 0, 0.08);
-    }
+    white-space: pre;
   }
 </style>
 </head>
 <body>
 <div id="root">
-  <div id="main-chart"><div id="legend">Loading chart...</div></div>
+  <div id="main-chart"><div id="legend"></div><div id="brush"></div></div>
   <div id="sub-chart"></div>
 </div>
 <script>
@@ -73,12 +72,53 @@
   let subChart, subLineSeries;
   let allTrades = [];
   let lastRangeTimer = null;
+  let bundleGen = 0, focusGen = -1;
+  // Intraday bundles carry UTC epoch seconds; the chart shows New York wall-clock time by shifting
+  // each timestamp by its offset (the library itself only knows UTC).
+  let intraday = false;
+  const nyFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const nyOffsetByDay = new Map();
+  function nyWall(sec) {
+    const day = Math.floor(sec / 86400);
+    let off = nyOffsetByDay.get(day);
+    if (off === undefined) {
+      const probe = day * 86400 + 12 * 3600;
+      const p = Object.fromEntries(nyFmt.formatToParts(new Date(probe * 1000)).map(x => [x.type, x.value]));
+      off = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) / 1000 - probe;
+      nyOffsetByDay.set(day, off);
+    }
+    return sec + off;
+  }
+  /// Bundle time -> chart time.
+  function tv(t) {
+    if (!intraday) return t;
+    if (/^\d+$/.test(String(t))) return nyWall(Number(t));
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(t));
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) / 1000 : t;
+  }
+  /// Chart time -> label ("2026-12-15" or "2026-12-15 09:35", New York).
+  function label(t) {
+    if (typeof t === 'number') return new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ');
+    if (t && typeof t === 'object' && 'year' in t) return `${t.year}-${String(t.month).padStart(2, '0')}-${String(t.day).padStart(2, '0')}`;
+    return String(t);
+  }
+  const brushEl = document.getElementById('brush');
+  let brushMode = false;      // toolbar toggle: plain drag selects instead of panning
+  let brush = null;           // { from, to } as 'YYYY-MM-DD'
+  let dragStartX = null;
+
+  window.addEventListener('error', e => postSwift('onLog', 'JS error: ' + e.message + ' @' + e.lineno));
 
   function postSwift(name, payload) {
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[name]) {
       window.webkit.messageHandlers[name].postMessage(payload);
     }
   }
+
+  const UP = '#33b378';
+  const DOWN = '#e6544f';
+  let lastSummary = '';
 
   function chartColors() {
     const isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
@@ -90,7 +130,8 @@
   function init() {
     const colors = chartColors();
     mainChart = LightweightCharts.createChart(mainEl, {
-      layout: {
+      autoSize: true,
+      layout: { attributionLogo: false,
         background: { type: 'solid', color: 'transparent' },
         textColor: colors.text,
         fontSize: 11,
@@ -101,15 +142,15 @@
       },
       crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
       rightPriceScale: { borderColor: colors.border },
-      timeScale: { borderColor: colors.border, timeVisible: false },
+      timeScale: { borderColor: colors.border, timeVisible: false, minBarSpacing: 0.05 },
     });
 
     candleSeries = mainChart.addCandlestickSeries({
-      upColor: '#26a69a',
-      downColor: '#ef5350',
+      upColor: UP,
+      downColor: DOWN,
       borderVisible: false,
-      wickUpColor: '#26a69a',
-      wickDownColor: '#ef5350',
+      wickUpColor: UP,
+      wickDownColor: DOWN,
     });
 
     volumeSeries = mainChart.addHistogramSeries({
@@ -121,10 +162,10 @@
     });
 
     mainChart.subscribeCrosshairMove(param => {
-      if (!param || !param.time) return;
+      if (!param || !param.time) { legendEl.textContent = lastSummary; return; }
       const bar = param.seriesData.get(candleSeries);
       if (bar) {
-        legendEl.textContent = `${param.time}  O ${bar.open.toFixed(2)}  H ${bar.high.toFixed(2)}  L ${bar.low.toFixed(2)}  C ${bar.close.toFixed(2)}`;
+        legendEl.textContent = `${label(param.time)}   开 ${bar.open.toFixed(2)}   高 ${bar.high.toFixed(2)}   低 ${bar.low.toFixed(2)}   收 ${bar.close.toFixed(2)}`;
       }
     });
 
@@ -141,47 +182,134 @@
       if (!range || !range.from || !range.to) return;
       clearTimeout(lastRangeTimer);
       lastRangeTimer = setTimeout(() => {
-        postSwift('onVisibleRangeChanged', { from: String(range.from), to: String(range.to) });
+        postSwift('onVisibleRangeChanged', { from: label(range.from), to: label(range.to) });
       }, 300);
       if (subChart) {
         try { subChart.timeScale().setVisibleRange(range); } catch (e) {}
       }
+      drawBrush();
     });
 
-    window.addEventListener('resize', () => {
-      mainChart.resize(mainEl.clientWidth, mainEl.clientHeight);
-      if (subChart && subEl.style.display !== 'none') {
-        subChart.resize(subEl.clientWidth, subEl.clientHeight);
-      }
+    // Range selection: Shift-drag, or any drag while brush mode is on.
+    mainEl.addEventListener('mousedown', e => {
+      if (!(e.shiftKey || brushMode) || e.button !== 0) return;
+      dragStartX = localX(e);
+      mainChart.applyOptions({ handleScroll: false, handleScale: false });
+      showBand(dragStartX, dragStartX);
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+    window.addEventListener('mousemove', e => {
+      if (dragStartX === null) return;
+      showBand(dragStartX, localX(e));
+    });
+    window.addEventListener('mouseup', e => {
+      if (dragStartX === null) return;
+      const x0 = Math.min(dragStartX, localX(e)), x1 = Math.max(dragStartX, localX(e));
+      dragStartX = null;
+      mainChart.applyOptions({ handleScroll: true, handleScale: true });
+      const t0 = timeAt(x0), t1 = timeAt(x1);
+      if (x1 - x0 < 4 || !t0 || !t1 || t0 === t1) { setBrush(null, true); return; }
+      setBrush({ from: t0, to: t1 }, true);
     });
   }
 
+  function localX(e) {
+    const r = mainEl.getBoundingClientRect();
+    return Math.max(0, Math.min(mainEl.clientWidth, e.clientX - r.left));
+  }
+
+  /// Nearest bar time at an x coordinate (coordinateToTime is null between bars and past the ends).
+  function timeAt(x) {
+    const ts = mainChart.timeScale();
+    let t = ts.coordinateToTime(x);
+    if (t) return t;
+    const logical = ts.coordinateToLogical(x);
+    const data = candleSeries.data();
+    if (logical === null || !data.length) return null;
+    const i = Math.max(0, Math.min(data.length - 1, Math.round(logical)));
+    return data[i].time;
+  }
+
+  function showBand(xa, xb) {
+    brushEl.style.display = 'block';
+    brushEl.style.left = Math.min(xa, xb) + 'px';
+    brushEl.style.width = Math.abs(xb - xa) + 'px';
+  }
+
+  function drawBrush() {
+    if (!brush || !mainChart) { brushEl.style.display = 'none'; return; }
+    const ts = mainChart.timeScale();
+    let x0 = ts.timeToCoordinate(brush.from), x1 = ts.timeToCoordinate(brush.to);
+    const w = mainEl.clientWidth;
+    if (x0 === null && x1 === null) { brushEl.style.display = 'none'; return; }
+    if (x0 === null) x0 = 0;
+    if (x1 === null) x1 = w;
+    showBand(x0, x1);
+  }
+
+  function setBrush(b, notify) {
+    brush = b;
+    drawBrush();
+    if (notify) postSwift('onBrush', b ? { from: label(b.from), to: label(b.to) } : { from: '', to: '' });
+  }
+
+  // WKWebView lays the page out at 0×0 first. A chart created (or fitted) at that size
+  // never paints correctly, so wait for a real size before creating it, and queue
+  // whatever Swift sends until then.
+  let pendingBundle = null;
+  let pendingTheme = null;
+  let pendingFocus = null;
+
+  function hasSize() { return mainEl.clientWidth > 0 && mainEl.clientHeight > 0; }
+
+  function ensureChart() {
+    if (mainChart || !hasSize()) return !!mainChart;
+    init();
+    if (pendingTheme) { window.qbChart.setTheme(pendingTheme); }
+    if (pendingBundle) { const b = pendingBundle; pendingBundle = null; window.qbChart.setBundle(b); }
+    if (pendingFocus) { const f = pendingFocus; pendingFocus = null; window.qbChart.focusRange(f[0], f[1]); }
+    return true;
+  }
+
+  new ResizeObserver(() => { if (!mainChart) ensureChart(); }).observe(mainEl);
+
   window.qbChart = {
+    setBrushMode(on) {
+      brushMode = !!on;
+      mainEl.style.cursor = brushMode ? 'crosshair' : '';
+    },
+    setBrush(from, to) {
+      if (!mainChart) return;
+      setBrush(from && to ? { from: tv(from), to: tv(to) } : null, false);
+    },
     setBundle(bundle) {
-      if (!mainChart) init();
+      if (!ensureChart()) { pendingBundle = bundle; return; }
+      intraday = !!bundle.frequency && bundle.frequency !== '1d';
+      mainChart.applyOptions({ timeScale: { timeVisible: intraday, secondsVisible: false } });
       const candles = (bundle.candles || []).map(c => ({
-        time: c.time, open: c.open, high: c.high, low: c.low, close: c.close
+        time: tv(c.time), open: c.open, high: c.high, low: c.low, close: c.close
       }));
       candleSeries.setData(candles);
       const vols = (bundle.candles || []).map(c => ({
-        time: c.time,
+        time: tv(c.time),
         value: c.volume,
-        color: c.close >= c.open ? 'rgba(38,166,154,0.28)' : 'rgba(239,83,80,0.28)',
+        color: c.close >= c.open ? 'rgba(51,179,120,0.25)' : 'rgba(230,84,79,0.25)',
       }));
       volumeSeries.setData(vols);
 
       // Overlays (SMA 20 / SMA 60)
       overlaySeries.forEach(s => mainChart.removeSeries(s));
       overlaySeries = [];
-      const palette = ['#4fc3f7', '#ffb74d', '#ba68c8'];
+      const palette = ['rgba(120,170,255,0.8)', 'rgba(255,190,100,0.8)', 'rgba(190,140,230,0.8)'];
       (bundle.overlays || []).forEach((ov, idx) => {
         const line = mainChart.addLineSeries({
           color: palette[idx % palette.length],
-          lineWidth: 1.5,
+          lineWidth: 1,
           priceLineVisible: false,
           lastValueVisible: false,
         });
-        line.setData((ov.points || []).map(p => ({ time: p.date, value: p.value })));
+        line.setData((ov.points || []).map(p => ({ time: tv(p.date), value: p.value })));
         overlaySeries.push(line);
       });
 
@@ -190,11 +318,9 @@
       const markers = allTrades.map(tr => ({
         time: tr.date,
         position: tr.side === 'buy' ? 'belowBar' : 'aboveBar',
-        color: tr.side === 'buy' ? '#26a69a' : '#ef5350',
+        color: tr.side === 'buy' ? UP : DOWN,
         shape: tr.side === 'buy' ? 'arrowUp' : 'arrowDown',
-        text: tr.side === 'buy'
-          ? `BUY ${(tr.weight_after * 100).toFixed(0)}%`
-          : (tr.realized_pnl_pct != null ? `SELL ${(tr.realized_pnl_pct * 100).toFixed(1)}%` : 'SELL'),
+        text: '',
       }));
 
       (bundle.annotations || []).forEach(ann => {
@@ -203,7 +329,7 @@
           position: 'aboveBar',
           color: ann.severity === 'critical' || ann.severity === 'warning' ? '#ffb74d' : '#64b5f6',
           shape: 'circle',
-          text: `★ ${ann.title}`,
+          text: ann.title,
         });
       });
 
@@ -215,58 +341,62 @@
         subEl.style.display = 'block';
         if (!subChart) {
           subChart = LightweightCharts.createChart(subEl, {
-            layout: { background: { type: 'solid', color: 'transparent' }, textColor: 'rgba(200,210,225,0.8)', fontSize: 10 },
+            autoSize: true,
+            layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: 'rgba(200,210,225,0.8)', fontSize: 10 },
             grid: { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
             rightPriceScale: { borderColor: 'rgba(255,255,255,0.1)' },
             timeScale: { borderColor: 'rgba(255,255,255,0.1)' },
           });
           subLineSeries = subChart.addAreaSeries({
-            lineColor: '#7c4dff',
-            topColor: 'rgba(124,77,255,0.32)',
-            bottomColor: 'rgba(124,77,255,0.02)',
+            lineColor: 'rgba(120,170,255,0.9)',
+            topColor: 'rgba(120,170,255,0.25)',
+            bottomColor: 'rgba(120,170,255,0.02)',
             lineWidth: 1.5,
           });
         }
         subLineSeries.setData(bundle.sub_series[0].points.map(p => ({ time: p.date, value: p.value })));
-        subChart.resize(subEl.clientWidth, subEl.clientHeight);
       } else {
         subEl.style.display = 'none';
       }
 
-      legendEl.textContent = `${bundle.symbol} · ${candles.length} bars · ${allTrades.length} trades`;
-      mainChart.resize(mainEl.clientWidth, mainEl.clientHeight);
+      lastSummary = bundle.symbol;
+      legendEl.textContent = lastSummary;
+      const gen = ++bundleGen;
       mainChart.timeScale().fitContent();
+      // A focusRange that arrives right after this bundle wins over the deferred fit.
+      requestAnimationFrame(() => { if (focusGen !== gen) mainChart.timeScale().fitContent(); });
+      postSwift('onLog', `rendered ${bundle.symbol}: ${candles.length} bars, canvas ${mainEl.clientWidth}x${mainEl.clientHeight}`);
     },
 
     focusRange(fromDate, toDate) {
-      if (!mainChart || !fromDate || !toDate) return;
+      if (!fromDate || !toDate) return;
+      if (!mainChart) { pendingFocus = [fromDate, toDate]; return; }
+      focusGen = bundleGen;
       try {
-        mainChart.timeScale().setVisibleRange({ from: fromDate, to: toDate });
+        mainChart.timeScale().setVisibleRange({ from: tv(fromDate), to: tv(toDate) });
       } catch (e) {}
     },
 
     setTheme(mode) {
-      if (!mainChart) return;
+      if (!mainChart) { pendingTheme = mode; return; }
       const isLight = mode === 'light';
       const colors = isLight
         ? { text: 'rgba(28, 32, 40, 0.82)', grid: 'rgba(0, 0, 0, 0.06)', border: 'rgba(0, 0, 0, 0.12)' }
         : { text: 'rgba(220, 226, 236, 0.85)', grid: 'rgba(255, 255, 255, 0.05)', border: 'rgba(255, 255, 255, 0.10)' };
       const opts = {
-        layout: { background: { type: 'solid', color: 'transparent' }, textColor: colors.text },
+        layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: colors.text },
         grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
         rightPriceScale: { borderColor: colors.border },
         timeScale: { borderColor: colors.border },
       };
       mainChart.applyOptions(opts);
       if (subChart) subChart.applyOptions(opts);
-      legendEl.style.color = isLight ? 'rgba(24, 28, 36, 0.88)' : 'rgba(235, 240, 248, 0.9)';
-      legendEl.style.background = isLight ? 'rgba(255, 255, 255, 0.72)' : 'rgba(18, 22, 30, 0.55)';
-      legendEl.style.borderColor = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
+      legendEl.style.color = isLight ? 'rgba(24, 28, 36, 0.7)' : 'rgba(220, 226, 236, 0.75)';
     }
   };
 
   window.addEventListener('DOMContentLoaded', () => {
-    init();
+    ensureChart();
     postSwift('onChartReady', {});
   });
 })();

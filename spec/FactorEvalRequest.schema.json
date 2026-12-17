@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Request to evaluate a factor on a universe x source x window.",
+  "properties": {
+    "forward_days": {
+      "default": 5,
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "quantiles": {
+      "default": 5,
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "source_id": {
+      "default": null,
+      "description": "Defaults to the market's primary source.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "universe_id": {
+      "default": null,
+      "description": "Defaults to the workspace's default universe.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "window": {
+      "default": null,
+      "description": "`[start, end]`, inclusive; defaults to everything the source has.",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
+  "title": "FactorEvalRequest",
+  "type": "object"
+}

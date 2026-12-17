@@ -1,7 +1,65 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use qb_data::MarketPanel;
-use qb_schema::{DateValuePoint, FactorEvaluation, FactorSource, FactorSpec, QuantileCurve};
-use std::path::Path;
+use qb_schema::{Coverage, DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+fn artifact_path(path: &str, workspace_root: &Path) -> PathBuf {
+    if Path::new(path).is_absolute() { PathBuf::from(path) } else { workspace_root.join(path) }
+}
+
+/// Fill in what the engine derives for a factor: `requires` + `scope` for DSL, `coverage` for artifacts.
+/// Rejects expressions that do not parse or read unknown fields.
+pub fn enrich_factor(spec: &mut FactorSpec, workspace_root: &Path) -> Result<()> {
+    match &spec.source {
+        FactorSource::Dsl { expression } => {
+            let a = qb_dsl::analyze(expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))?;
+            spec.requires = a.requires;
+            spec.scope = Some(if a.cross_sectional { FactorScope::CrossSectional } else { FactorScope::TimeSeries });
+            spec.coverage = None;
+        }
+        FactorSource::Artifact { path, date_col, symbol_col, .. } => {
+            let full = artifact_path(path, workspace_root);
+            let mut rdr = csv::Reader::from_path(&full).map_err(|e| anyhow!("cannot open artifact {}: {}", full.display(), e))?;
+            let headers = rdr.headers()?.clone();
+            let pos = |c: &str| headers.iter().position(|h| h == c).ok_or_else(|| anyhow!("column '{}' not found in {}", c, full.display()));
+            let (di, si) = (pos(date_col)?, pos(symbol_col)?);
+            let mut symbols = BTreeSet::new();
+            let (mut lo, mut hi) = (String::new(), String::new());
+            for rec in rdr.records() {
+                let rec = rec?;
+                let d = rec.get(di).unwrap_or("").trim().to_string();
+                symbols.insert(rec.get(si).unwrap_or("").trim().to_string());
+                if lo.is_empty() || d < lo {
+                    lo = d.clone();
+                }
+                if d > hi {
+                    hi = d;
+                }
+            }
+            spec.requires = Vec::new();
+            spec.scope = Some(FactorScope::CrossSectional);
+            spec.coverage = Some(Coverage { symbols: symbols.len(), date_range: [lo, hi] });
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to run a factor on a panel that lacks a field it needs (never silently produce NaN).
+pub fn check_requirements(panel: &MarketPanel, spec: &FactorSpec) -> Result<()> {
+    let available = panel.available_fields();
+    let missing: Vec<&String> = spec.requires.iter().filter(|f| !available.contains(*f)).collect();
+    if !missing.is_empty() {
+        bail!(
+            "factor '{}' needs field(s) {} that source '{}' does not provide (it has: {})",
+            spec.id,
+            missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+            panel.source_id,
+            available.join(", ")
+        );
+    }
+    Ok(())
+}
 
 /// Compute a factor matrix [T x N] from a FactorSpec (either DSL or external CSV artifact).
 pub fn compute_factor(
@@ -11,6 +69,9 @@ pub fn compute_factor(
 ) -> Result<Vec<f64>> {
     match &spec.source {
         FactorSource::Dsl { expression } => {
+            let a = qb_dsl::analyze(expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))?;
+            let probe = FactorSpec { requires: a.requires, ..spec.clone() };
+            check_requirements(panel, &probe)?;
             qb_dsl::eval(panel, expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))
         }
         FactorSource::Artifact {
@@ -19,12 +80,18 @@ pub fn compute_factor(
             symbol_col,
             value_col,
         } => {
-            let full_path = if Path::new(path).is_absolute() {
-                Path::new(path).to_path_buf()
-            } else {
-                workspace_root.join(path)
-            };
-            panel.load_artifact_csv(&full_path, date_col, symbol_col, value_col)
+            let full_path = artifact_path(path, workspace_root);
+            let (mat, _outside) = panel.load_artifact_csv(&full_path, date_col, symbol_col, value_col)?;
+            if !mat.iter().any(|v| v.is_finite()) {
+                bail!(
+                    "artifact factor '{}' has no values for source '{}' / universe '{}' in this window: it only covers what it was computed on{}",
+                    spec.id,
+                    panel.source_id,
+                    panel.universe_id,
+                    spec.coverage.as_ref().map(|c| format!(" ({} symbols, {}..{})", c.symbols, c.date_range[0], c.date_range[1])).unwrap_or_default()
+                );
+            }
+            Ok(mat)
         }
     }
 }
@@ -36,6 +103,7 @@ pub fn evaluate_factor(
     factor_id: &str,
     forward_days: usize,
     n_quantiles: usize,
+    window: [&str; 2],
 ) -> Result<FactorEvaluation> {
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
@@ -57,10 +125,15 @@ pub fn evaluate_factor(
         if exit_t >= t_len {
             break;
         }
+        // Only score dates inside the window (the panel may include warm-up history before it).
+        let d = panel.dates[t].as_str();
+        if d < window[0] || panel.dates[exit_t].as_str() > window[1] {
+            continue;
+        }
         let mut pairs: Vec<(usize, f64, f64, f64)> = Vec::new();
         for s in 0..n_len {
             let fval = factor_mat[t * n_len + s];
-            if !fval.is_finite() {
+            if !fval.is_finite() || !panel.is_member(t, s) {
                 continue;
             }
             // Forward h-day total return starting from t+1 open to t+1+h open
@@ -135,6 +208,16 @@ pub fn evaluate_factor(
         has_prev_top = true;
     }
 
+    if ics.is_empty() && rank_ics.is_empty() {
+        bail!(
+            "factor '{}' has no values on universe '{}' ({}) in {}..{}: no date had enough members with a value",
+            factor_id,
+            panel.universe_id,
+            panel.source_id,
+            window[0],
+            window[1]
+        );
+    }
     let mean_ic = mean(&ics);
     let std_ic = std_dev(&ics, mean_ic);
     let icir = if std_ic > 1e-12 { mean_ic / std_ic } else { 0.0 };
@@ -169,7 +252,9 @@ pub fn evaluate_factor(
 
     Ok(FactorEvaluation {
         factor_id: factor_id.to_string(),
-        dataset_id: panel.id.clone(),
+        universe_id: panel.universe_id.clone(),
+        source_id: panel.source_id.clone(),
+        window: [window[0].to_string(), window[1].to_string()],
         forward_days: h,
         mean_ic,
         std_ic,
@@ -182,6 +267,133 @@ pub fn evaluate_factor(
         long_short_cagr,
         ic_series,
         quantile_curves,
+    })
+}
+
+/// Pairwise factor correlation: value rank correlation and Rank IC series correlation.
+/// Samples every `forward_days` dates; each factor is ranked once per date among members.
+pub fn factor_correlation(
+    panel: &MarketPanel,
+    mats: &[(String, Vec<f64>)],
+    forward_days: usize,
+    window: [&str; 2],
+    universe_id: &str,
+) -> Result<FactorCorrelation> {
+    let k = mats.len();
+    if k < 2 {
+        bail!("need at least two factors");
+    }
+    let t_len = panel.n_dates();
+    let n = panel.n_symbols();
+    let h = forward_days.max(1);
+    let mut value_sum = vec![vec![0.0_f64; k]; k];
+    let mut value_cnt = vec![vec![0usize; k]; k];
+    let mut ic_series: Vec<Vec<f64>> = vec![Vec::new(); k];
+    let mut sampled = 0usize;
+
+    let mut t = 0usize;
+    while t + 1 + h < t_len {
+        let d = panel.dates[t].as_str();
+        if d < window[0] || panel.dates[t + 1 + h].as_str() > window[1] {
+            t += 1;
+            continue;
+        }
+        // Forward return t+1 open -> t+1+h open.
+        let fwd: Vec<f64> = (0..n)
+            .map(|s| {
+                if !panel.is_member(t, s) {
+                    return f64::NAN;
+                }
+                let mut cum = 1.0;
+                for kk in (t + 1)..(t + 1 + h) {
+                    let r = panel.open_to_next_open_ret[kk * n + s];
+                    if !r.is_finite() {
+                        return f64::NAN;
+                    }
+                    cum *= 1.0 + r;
+                }
+                cum - 1.0
+            })
+            .collect();
+        // Rank each factor once (members with a value); NaN elsewhere.
+        let ranks: Vec<Vec<f64>> = mats
+            .iter()
+            .map(|(_, m)| {
+                let idx: Vec<usize> = (0..n).filter(|&s| panel.is_member(t, s) && m[t * n + s].is_finite()).collect();
+                let vals: Vec<f64> = idx.iter().map(|&s| m[t * n + s]).collect();
+                let r = rank_vec(&vals);
+                let mut out = vec![f64::NAN; n];
+                for (i, &s) in idx.iter().enumerate() {
+                    out[s] = r[i];
+                }
+                out
+            })
+            .collect();
+        let mut any = false;
+        for i in 0..k {
+            for j in (i + 1)..k {
+                let (xs, ys): (Vec<f64>, Vec<f64>) =
+                    (0..n).filter(|&s| ranks[i][s].is_finite() && ranks[j][s].is_finite()).map(|s| (ranks[i][s], ranks[j][s])).unzip();
+                if xs.len() >= 5 {
+                    if let Some(c) = pearson(&xs, &ys) {
+                        value_sum[i][j] += c;
+                        value_cnt[i][j] += 1;
+                        any = true;
+                    }
+                }
+            }
+        }
+        for i in 0..k {
+            let (xs, ys): (Vec<f64>, Vec<f64>) =
+                (0..n).filter(|&s| ranks[i][s].is_finite() && fwd[s].is_finite()).map(|s| (ranks[i][s], fwd[s])).unzip();
+            let ic = if xs.len() >= 5 { spearman(&xs, &ys).unwrap_or(f64::NAN) } else { f64::NAN };
+            ic_series[i].push(ic);
+        }
+        if any {
+            sampled += 1;
+        }
+        t += h;
+    }
+    if sampled == 0 {
+        bail!("no dates in the window where the factors overlap");
+    }
+
+    let mut value_corr = vec![vec![1.0_f64; k]; k];
+    let mut ic_corr = vec![vec![1.0_f64; k]; k];
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let v = if value_cnt[i][j] > 0 { value_sum[i][j] / value_cnt[i][j] as f64 } else { f64::NAN };
+            value_corr[i][j] = v;
+            value_corr[j][i] = v;
+            let (xs, ys): (Vec<f64>, Vec<f64>) = ic_series[i]
+                .iter()
+                .zip(&ic_series[j])
+                .filter(|(a, b)| a.is_finite() && b.is_finite())
+                .map(|(a, b)| (*a, *b))
+                .unzip();
+            let c = pearson(&xs, &ys).unwrap_or(f64::NAN);
+            ic_corr[i][j] = c;
+            ic_corr[j][i] = c;
+        }
+    }
+    let mean_rank_ic = ic_series
+        .iter()
+        .map(|v| {
+            let f: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+            mean(&f)
+        })
+        .collect();
+
+    Ok(FactorCorrelation {
+        factor_ids: mats.iter().map(|(id, _)| id.clone()).collect(),
+        universe_id: universe_id.to_string(),
+        source_id: panel.source_id.clone(),
+        window: [window[0].to_string(), window[1].to_string()],
+        forward_days: h,
+        sample_dates: sampled,
+        value_corr,
+        ic_corr,
+        mean_rank_ic,
     })
 }
 
@@ -246,4 +458,115 @@ fn spearman(xs: &[f64], ys: &[f64]) -> Option<f64> {
     let rx = rank_vec(xs);
     let ry = rank_vec(ys);
     pearson(&rx, &ry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 12 symbols x 80 days of deterministic, cross-sectionally varied prices.
+    fn panel(member: impl Fn(usize, usize) -> bool) -> MarketPanel {
+        let (t_len, n) = (80usize, 12usize);
+        let dates: Vec<String> = (0..t_len).map(|t| format!("2024-{:02}-{:02}", 1 + t / 28, 1 + t % 28)).collect();
+        let symbols: Vec<String> = (0..n).map(|s| format!("US:S{:02}", s)).collect();
+        let mut open = vec![0.0; t_len * n];
+        for s in 0..n {
+            let mut p = 100.0;
+            for t in 0..t_len {
+                // Pseudo-random daily move per (t, s), different ordering every day.
+                let x = ((t * 7919 + s * 104729) % 997) as f64 / 997.0 - 0.5;
+                p *= 1.0 + 0.04 * x;
+                open[t * n + s] = p;
+            }
+        }
+        let member = (0..t_len * n).map(|i| member(i / n, i % n)).collect();
+        MarketPanel::from_prices(dates, symbols, open.clone(), open, vec![0.0; t_len * n], member)
+    }
+
+    /// Factor at t = the very forward return the evaluation scores against (t+1 open -> t+2 open).
+    fn oracle(p: &MarketPanel) -> Vec<f64> {
+        let (t_len, n) = (p.n_dates(), p.n_symbols());
+        let mut f = vec![f64::NAN; t_len * n];
+        for t in 0..t_len.saturating_sub(1) {
+            for s in 0..n {
+                f[t * n + s] = p.open_to_next_open_ret[(t + 1) * n + s];
+            }
+        }
+        f
+    }
+
+    fn whole(p: &MarketPanel) -> [String; 2] {
+        [p.dates[0].clone(), p.dates.last().unwrap().clone()]
+    }
+
+    #[test]
+    fn oracle_factor_scores_perfect_rank_ic() {
+        let p = panel(|_, _| true);
+        let w = whole(&p);
+        let ev = evaluate_factor(&p, &oracle(&p), "oracle", 1, 4, [&w[0], &w[1]]).unwrap();
+        assert!((ev.mean_rank_ic - 1.0).abs() < 1e-9, "rank ic {}", ev.mean_rank_ic);
+        assert!((ev.ic_positive_ratio - 1.0).abs() < 1e-9);
+        // Top quantile beats bottom every day, so long-short is positive and quantiles are ordered.
+        assert!(ev.long_short_cagr > 0.0);
+        let q = &ev.quantile_cagr;
+        assert!(q.windows(2).all(|w| w[0] <= w[1]), "quantile cagr not ordered: {:?}", q);
+
+        let neg: Vec<f64> = oracle(&p).iter().map(|v| -v).collect();
+        let ev = evaluate_factor(&p, &neg, "neg", 1, 4, [&w[0], &w[1]]).unwrap();
+        assert!((ev.mean_rank_ic + 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evaluation_only_scores_universe_members() {
+        // Symbols 0..3 are outside the universe; give them a factor that is exactly wrong.
+        let p = panel(|_, s| s >= 4);
+        let mut f = oracle(&p);
+        let n = p.n_symbols();
+        for t in 0..p.n_dates() {
+            for s in 0..4 {
+                f[t * n + s] = -f[t * n + s] * 1000.0;
+            }
+        }
+        let w = whole(&p);
+        let ev = evaluate_factor(&p, &f, "masked", 1, 4, [&w[0], &w[1]]).unwrap();
+        assert!((ev.mean_rank_ic - 1.0).abs() < 1e-9, "non-members leaked into IC: {}", ev.mean_rank_ic);
+    }
+
+    #[test]
+    fn factor_without_values_is_an_error() {
+        let p = panel(|_, _| true);
+        let w = whole(&p);
+        let empty = vec![f64::NAN; p.n_dates() * p.n_symbols()];
+        let err = evaluate_factor(&p, &empty, "empty", 1, 4, [&w[0], &w[1]]).unwrap_err().to_string();
+        assert!(err.contains("no values"), "{}", err);
+    }
+
+    #[test]
+    fn evaluation_respects_window() {
+        let p = panel(|_, _| true);
+        let full = whole(&p);
+        let a = evaluate_factor(&p, &oracle(&p), "o", 1, 4, [&full[0], &full[1]]).unwrap();
+        let b = evaluate_factor(&p, &oracle(&p), "o", 1, 4, [&p.dates[40], &full[1]]).unwrap();
+        assert!(b.ic_series.len() < a.ic_series.len());
+        assert!(b.ic_series.iter().all(|pt| pt.date.as_str() >= p.dates[40].as_str()));
+    }
+
+    #[test]
+    fn correlation_of_same_and_opposite_factors() {
+        let p = panel(|_, _| true);
+        let f = oracle(&p);
+        let neg: Vec<f64> = f.iter().map(|v| -v).collect();
+        // A monotone transform has the same ranks.
+        let cubed: Vec<f64> = f.iter().map(|v| v * v * v).collect();
+        let mats = vec![("f".to_string(), f), ("neg".to_string(), neg), ("cubed".to_string(), cubed)];
+        let w = whole(&p);
+        let c = factor_correlation(&p, &mats, 1, [&w[0], &w[1]], "u").unwrap();
+        assert!(c.sample_dates > 10);
+        assert!((c.value_corr[0][1] + 1.0).abs() < 1e-9, "{:?}", c.value_corr);
+        assert!((c.value_corr[0][2] - 1.0).abs() < 1e-9, "{:?}", c.value_corr);
+        assert_eq!(c.value_corr[1][0], c.value_corr[0][1], "matrix is symmetric");
+        assert!((c.mean_rank_ic[0] - 1.0).abs() < 1e-9);
+        assert!((c.mean_rank_ic[1] + 1.0).abs() < 1e-9);
+        assert!(factor_correlation(&p, &mats[..1], 1, [&w[0], &w[1]], "u").is_err(), "one factor is refused");
+    }
 }

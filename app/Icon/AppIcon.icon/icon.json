@@ -1,0 +1,21 @@
+{
+  "fill" : {
+    "automatic-gradient" : "extended-srgb:0.10000,0.32000,0.78000,1.00000"
+  },
+  "groups" : [
+    {
+      "layers" : [
+        { "glass" : true, "image-name" : "candle-3.svg", "name" : "candle-3",
+          "fill" : { "solid" : "extended-srgb:1.00000,1.00000,1.00000,1.00000" } },
+        { "glass" : true, "image-name" : "candle-2.svg", "name" : "candle-2",
+          "fill" : { "solid" : "extended-srgb:1.00000,1.00000,1.00000,0.85000" } },
+        { "glass" : true, "image-name" : "candle-1.svg", "name" : "candle-1",
+          "fill" : { "solid" : "extended-srgb:1.00000,1.00000,1.00000,0.70000" } }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "specular" : true,
+      "translucency" : { "enabled" : true, "value" : 0.4 }
+    }
+  ],
+  "supported-platforms" : { "squares" : [ "macOS" ] }
+}

@@ -1,232 +1,313 @@
 import SwiftUI
 
+/// 策略: every run on the left, the selected run on the right.
 struct StrategiesView: View {
     @EnvironmentObject var appState: AppState
-    @State private var selectedFactorIds: Set<String> = ["mom_20_vol_adj", "donchian_80_pos"]
-    @State private var strategyName = "Interactive Combo"
-    @State private var topN: Int = 5
-    @State private var slippageBps: Double = 5.0
-    @State private var rebalance = "weekly_mon"
-    @State private var isRunning = false
-    @State private var lastRunMs: Double?
-    @State private var expandComposer = false
-    @Namespace private var composerNS
+
+    private var comparing: Bool { appState.compareRunIds.count >= 2 }
+
+    /// One run: its detail. Several (⌘/⇧-click): side by side.
+    private var selection: Binding<Set<String>> {
+        Binding(
+            get: {
+                if comparing { return Set(appState.compareRunIds) }
+                return appState.selectedRunId.map { [$0] } ?? []
+            },
+            set: { ids in
+                let ordered = appState.runs.map(\.runId).filter(ids.contains)
+                if ordered.count >= 2 {
+                    Task { await appState.compareRuns(ordered) }
+                    return
+                }
+                appState.compareRunIds = []
+                guard let id = ordered.first, id != appState.selectedRunId else { return }
+                appState.selectedRunId = id
+                Task {
+                    await appState.loadEquity(runId: id)
+                    await appState.loadChart()
+                }
+            }
+        )
+    }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    WeatherBentoCard(
-                        title: "Backtest Runs",
-                        systemImage: "chart.line.uptrend.xyaxis",
-                        trailing: lastRunMs.map { String(format: "Rust %.1f ms", $0) }
-                    ) {
-                        VStack(spacing: 8) {
-                            ForEach(appState.runs) { run in
-                                let isSel = run.runId == appState.selectedRunId
-                                HStack(spacing: 14) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(run.strategyName).font(.subheadline.weight(.semibold))
-                                        Text("\(run.runId) · \(run.createdBy)")
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    colMetric("Full CAGR", pct(run.metrics.full.cagr))
-                                    colMetric("OOS CAGR", pct(run.metrics.outOfSample.cagr))
-                                    colMetric("OOS SR", String(format: "%.2f", run.metrics.outOfSample.sharpe))
-                                    colMetric("MaxDD", pct(run.metrics.full.maxDd))
-                                    colMetric("Trades", "\(run.metrics.full.tradeCount)")
-                                    Button("K 线") {
-                                        appState.selectedRunId = run.runId
-                                        appState.selectedTab = .chart
-                                        Task {
-                                            await appState.loadEquity(runId: run.runId)
-                                            await appState.loadChart()
-                                        }
-                                    }
-                                    .buttonStyle(.glass)
-                                    .controlSize(.small)
-                                }
-                                .padding(12)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .fill(isSel ? Color.cyan.opacity(0.15) : Color.primary.opacity(0.03))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(isSel ? Color.cyan.opacity(0.4) : .clear, lineWidth: 1)
-                                )
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    appState.selectedRunId = run.runId
-                                    Task {
-                                        await appState.loadEquity(runId: run.runId)
-                                        await appState.loadChart()
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if let run = appState.selectedRun, !run.yearlyReturns.isEmpty {
-                        WeatherBentoCard(title: "Yearly Breakdown", systemImage: "calendar", trailing: run.strategyName) {
-                            VStack(spacing: 8) {
-                                ForEach(run.yearlyReturns) { row in
-                                    HStack {
-                                        Text("\(row.year)").font(.caption.monospacedDigit().bold()).frame(width: 50, alignment: .leading)
-                                        Text("策略 \(pct(row.strategyReturn))").font(.caption.monospacedDigit()).frame(width: 110, alignment: .leading)
-                                        Text("基准 \(pct(row.benchmarkReturn))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
-                                        Text("超额 \(pct(row.excessReturn))")
-                                            .font(.caption.monospacedDigit().weight(.medium))
-                                            .foregroundStyle(row.excessReturn >= 0 ? .mint : Color(red: 0.98, green: 0.44, blue: 0.42))
-                                            .frame(width: 110, alignment: .leading)
-                                        Text("回撤 \(pct(row.maxDd))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                        Spacer()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .padding(22)
-                .padding(.bottom, 120)
-            }
-
-            // Floating Liquid Glass Interactive Backtest Bar
-            GlassEffectContainer(spacing: 12) {
-                VStack(spacing: 10) {
-                    if expandComposer {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 12) {
-                                TextField("策略名", text: $strategyName)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 180)
-                                Stepper("Top \(topN)", value: $topN, in: 1...20)
-                                    .frame(width: 110)
-                                Picker("调仓", selection: $rebalance) {
-                                    Text("Daily").tag("daily")
-                                    Text("Weekly").tag("weekly_mon")
-                                    Text("Monthly").tag("monthly_first")
-                                }
-                                .frame(width: 130)
-                                Stepper("滑点 \(Int(slippageBps))bp", value: $slippageBps, in: 0...30, step: 1)
-                                    .frame(width: 130)
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(appState.factors) { f in
-                                        let on = selectedFactorIds.contains(f.id)
-                                        Button {
-                                            if on { selectedFactorIds.remove(f.id) } else { selectedFactorIds.insert(f.id) }
-                                        } label: {
-                                            Label(f.id, systemImage: on ? "checkmark.circle.fill" : "circle")
-                                                .font(.caption.monospaced())
-                                        }
-                                        .buttonStyle(.glass)
-                                        .tint(on ? .cyan : .secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 20))
-                        .glassEffectID("composerExpanded", in: composerNS)
-                    }
-
-                    HStack(spacing: 12) {
-                        Button {
-                            withAnimation(.bouncy) {
-                                expandComposer.toggle()
-                            }
-                        } label: {
-                            Label(
-                                expandComposer ? "收起参数" : "因子组合 (\(selectedFactorIds.count) 因子 · Top \(topN))",
-                                systemImage: expandComposer ? "chevron.down" : "slider.horizontal.3"
-                            )
-                            .font(.callout.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.glass)
-                        .glassEffectID("composerToggle", in: composerNS)
-
-                        Button {
-                            Task { await runInteractiveBacktest() }
-                        } label: {
-                            Label(isRunning ? "计算中…" : "一键回测", systemImage: "play.fill")
-                                .font(.callout.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .disabled(isRunning || selectedFactorIds.isEmpty)
-                        .glassEffectID("composerRun", in: composerNS)
-                    }
+        HStack(spacing: 0) {
+            List(selection: selection) {
+                ForEach(appState.runs) { run in
+                    RunRow(run: run).tag(run.runId)
                 }
             }
-            .padding(.bottom, 18)
-            .padding(.horizontal, 20)
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .contextMenu(forSelectionType: String.self) { ids in
+                if let id = ids.first {
+                    Button("在 K 线中查看") { openChart(id) }
+                }
+            } primaryAction: { ids in
+                if let id = ids.first { openChart(id) }
+            }
+            .frame(width: 300)
+
+            Divider()
+
+            if comparing {
+                RunCompareView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if appState.selectedRun == nil {
+                ContentUnavailableView {
+                    Label(appState.runs.isEmpty ? "还没有回测" : "选择一次运行", systemImage: "chart.line.uptrend.xyaxis")
+                } description: {
+                    EmptyView()
+                } actions: {
+                    if appState.runs.isEmpty {
+                        Button("新建回测") { appState.showComposer = true }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                OverviewView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .sheet(isPresented: $appState.showComposer) {
+            BacktestComposer(isPresented: $appState.showComposer)
         }
     }
 
-    private func runInteractiveBacktest() async {
-        guard !appState.selectedDatasetId.isEmpty else { return }
+    private func openChart(_ runId: String) {
+        appState.selectedRunId = runId
+        appState.selectedTab = .chart
+        Task {
+            await appState.loadEquity(runId: runId)
+            await appState.loadChart()
+        }
+    }
+}
+
+/// One run: what it is (name, where it came from) and the one number that judges it.
+private struct RunRow: View {
+    let run: BacktestRunSummary
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(run.strategyName)
+                .font(.body.weight(.medium))
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Text(QB.signedPct(run.metrics.outOfSample.cagr, digits: 1))
+                .font(.body.monospacedDigit().weight(.medium))
+                .foregroundStyle(QB.signColor(run.metrics.outOfSample.cagr))
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+private struct BacktestComposer: View {
+    @EnvironmentObject var appState: AppState
+    @Binding var isPresented: Bool
+
+    @State private var selectedFactorIds: Set<String> = []
+    @State private var strategyName = "Interactive Combo"
+    @State private var topN: Int = 5
+    @State private var rebalance = "weekly_mon"
+    @State private var universeId: String?
+    @State private var sourceId: String?
+    @State private var isStart = "2016-01-04"
+    @State private var oosStart = "2023-01-01"
+    @State private var oosEnd = ""
+    @State private var slippageOverride: Double?
+    @State private var isRunning = false
+    @State private var errorMsg: String?
+
+    private var universe: UniverseInfo? { appState.workspace?.universe(universeId) }
+    private var market: MarketInfo? { appState.workspace?.market(universe?.market) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("新建回测").font(.title3.weight(.semibold))
+
+            Form {
+                TextField("策略名称", text: $strategyName)
+
+                LabeledContent("因子（等权合成）") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(appState.factors) { f in
+                            Toggle(isOn: Binding(
+                                get: { selectedFactorIds.contains(f.id) },
+                                set: { on in
+                                    if on { selectedFactorIds.insert(f.id) } else { selectedFactorIds.remove(f.id) }
+                                }
+                            )) {
+                                Text(f.name)
+                            }
+                        }
+                    }
+                }
+
+                Stepper("持仓数量：\(topN)", value: $topN, in: 1...50)
+
+                Picker("调仓频率", selection: $rebalance) {
+                    Text("每日").tag("daily")
+                    Text("每周一").tag("weekly_mon")
+                    Text("每月首日").tag("monthly_first")
+                }
+
+                Divider()
+
+                Picker("标的池", selection: Binding(get: { universeId }, set: { universeId = $0; sourceId = nil })) {
+                    ForEach(appState.workspace?.universes ?? []) { u in
+                        Text("\(u.name)（\(u.kindLabel)）").tag(Optional(u.id))
+                    }
+                }
+
+                Picker("数据源", selection: $sourceId) {
+                    Text("默认（\(appState.sourceName(market?.primarySource))）").tag(String?.none)
+                    ForEach(appState.sources(forMarket: universe?.market)) { s in
+                        Text(s.name).tag(Optional(s.id))
+                    }
+                }
+
+                LabeledContent("样本内") {
+                    HStack {
+                        TextField("", text: $isStart).frame(width: 100).labelsHidden()
+                        Text("至 样本外开始前一天").foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("样本外") {
+                    HStack {
+                        TextField("", text: $oosStart).frame(width: 100).labelsHidden()
+                        Text("至")
+                        TextField("", text: $oosEnd, prompt: Text("数据末尾")).frame(width: 100).labelsHidden()
+                    }
+                }
+
+                LabeledContent("滑点") {
+                    HStack {
+                        Stepper(
+                            "\(Int(slippageOverride ?? market?.execution.slippageBps ?? 5)) bp",
+                            value: Binding(
+                                get: { slippageOverride ?? market?.execution.slippageBps ?? 5 },
+                                set: { slippageOverride = $0 }
+                            ),
+                            in: 0...50, step: 1
+                        )
+                        if slippageOverride != nil {
+                            Button("恢复预设") { slippageOverride = nil }.buttonStyle(.link)
+                        }
+                    }
+                }
+            }
+            .formStyle(.columns)
+
+            Text(executionNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let errorMsg {
+                Text(errorMsg).font(.callout).foregroundStyle(QB.loss).textSelection(.enabled)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
+                Button(isRunning ? "回测中…" : "运行回测") { Task { await run() } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isRunning || selectedFactorIds.isEmpty || strategyName.isEmpty || universeId == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .onAppear(perform: prefill)
+        .task { if appState.sources.isEmpty { await appState.loadSources() } }
+    }
+
+    private var executionNote: String {
+        guard let m = market else { return "" }
+        let e = m.execution
+        return "执行规则取 \(m.market) 市场预设：信号滞后 \(e.signalLagBars) 根 K 线、次日开盘成交、佣金 \(QB.num(e.commissionBps)) bp、点差 \(QB.num(e.spreadBps)) bp；基准 \(m.defaultBenchmark)。"
+    }
+
+    /// Start from the selected run, so 新建回测 reads as "change one thing and rerun".
+    private func prefill() {
+        let run = appState.selectedRun
+        universeId = run?.universeId.flatMap { $0.isEmpty ? nil : $0 }
+            ?? appState.effectiveEvalUniverse?.id
+        sourceId = run?.sourceId.flatMap { $0.isEmpty ? nil : $0 }
+        if let w = run?.window, w.inSample.count == 2, w.outOfSample.count == 2 {
+            isStart = w.inSample[0]
+            oosStart = w.outOfSample[0]
+        }
+        let known = Set(appState.factors.map(\.id))
+        selectedFactorIds = Set(["mom_20_vol_adj", "donchian_80_pos"]).intersection(known)
+        if selectedFactorIds.isEmpty, let first = appState.factors.first { selectedFactorIds = [first.id] }
+    }
+
+    /// Last date of the chosen source (or the market's primary), else today.
+    private var dataEnd: String {
+        let id = sourceId ?? market?.primarySource
+        return appState.sources.first(where: { $0.id == id })?.coverage?.dateRange.last
+            ?? QB.dateParser.string(from: Date())
+    }
+
+    private func dayBefore(_ s: String) -> String? {
+        guard let d = QB.date(s), let prev = Calendar.current.date(byAdding: .day, value: -1, to: d) else { return nil }
+        return QB.dateParser.string(from: prev)
+    }
+
+    private func run() async {
+        guard let universeId else { return }
+        guard QB.date(isStart) != nil, QB.date(oosStart) != nil, let isEnd = dayBefore(oosStart) else {
+            errorMsg = "日期格式应为 YYYY-MM-DD"
+            return
+        }
+        let end = oosEnd.trimmingCharacters(in: .whitespaces).isEmpty ? dataEnd : oosEnd
         isRunning = true
         defer { isRunning = false }
         let t0 = Date()
         let signals = selectedFactorIds.sorted().map { ["factor_id": $0, "weight": 1.0] }
-        let payload: [String: Any] = [
-            "id": strategyName.lowercased().replacingOccurrences(of: " ", with: "_"),
-            "name": strategyName,
-            "parent_run_id": appState.selectedRunId as Any,
-            "change_note": "Interactive UI run",
-            "dataset_id": appState.selectedDatasetId,
-            "symbols": [],
-            "signals": signals,
-            "portfolio": [
-                "direction": "long_only",
-                "selection": ["type": "top_n", "n": topN],
-                "weighting": "inv_vol20d",
-                "rebalance": rebalance,
-                "max_position_weight": 0.35,
-                "allow_leverage": false
+        var overrides: [String: Any] = [:]
+        if let slip = slippageOverride { overrides["slippage_bps"] = slip }
+        var payload: [String: Any] = [
+            "strategy": [
+                "id": strategyName.lowercased().replacingOccurrences(of: " ", with: "_"),
+                "name": strategyName,
+                "parent_run_id": appState.selectedRunId as Any,
+                "change_note": "Interactive UI run",
+                "signals": signals,
+                "portfolio": [
+                    "direction": "long_only",
+                    "selection": ["type": "top_n", "n": topN],
+                    "weighting": "inv_vol20d",
+                    "rebalance": rebalance,
+                    "max_position_weight": 0.35,
+                    "allow_leverage": false
+                ],
+                "execution_overrides": overrides,
+                "created_by": "human:ui"
+            ] as [String: Any],
+            "universe_id": universeId,
+            "window": [
+                "in_sample": [isStart, isEnd],
+                "out_of_sample": [oosStart, end]
             ],
-            "execution": [
-                "signal_lag_bars": 1,
-                "fill_price": "next_open",
-                "commission_bps": 0.0,
-                "slippage_bps": slippageBps,
-                "spread_bps": 2.0
-            ],
-            "evaluation": [
-                "in_sample": ["2016-01-04", "2022-12-31"],
-                "out_of_sample": ["2023-01-01", "2026-12-11"],
-                "benchmark": appState.workspace?.defaultBenchmark ?? "SPY",
-                "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
-            ],
-            "created_by": "human:ui"
+            "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
         ]
-        if let summary = try? await appState.client.runBacktest(payload: payload) {
-            lastRunMs = Date().timeIntervalSince(t0) * 1000.0
+        if let sourceId { payload["source_id"] = sourceId }
+        do {
+            let summary = try await appState.client.runBacktest(payload: payload)
+            let ms = Date().timeIntervalSince(t0) * 1000.0
             appState.selectedRunId = summary.runId
             if let runs = try? await appState.client.fetchRuns() {
                 appState.runs = runs
             }
             await appState.loadEquity(runId: summary.runId)
             await appState.loadChart()
+            appState.statusBanner = String(format: "回测完成，用时 %.0f ms", ms)
+            isPresented = false
+        } catch {
+            errorMsg = error.localizedDescription
         }
-    }
-
-    private func colMetric(_ title: String, _ val: String) -> some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(val).font(.caption.monospacedDigit().weight(.medium))
-        }
-        .frame(width: 72, alignment: .trailing)
-    }
-
-    private func pct(_ v: Double) -> String {
-        String(format: "%.2f%%", v * 100)
     }
 }
