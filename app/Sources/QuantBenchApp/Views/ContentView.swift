@@ -3,6 +3,8 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var appState: AppState
     @State private var showInspector = true
+    @State private var expandAgentPill = false
+    @Namespace private var agentNamespace
 
     var body: some View {
         NavigationSplitView {
@@ -12,29 +14,13 @@ struct ContentView: View {
             }
             .listStyle(.sidebar)
             .safeAreaInset(edge: .bottom) {
-                agentStatusPill
-                    .padding(12)
+                agentStatusMorphingControl
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
             }
-            .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 250)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
         } detail: {
-            VStack(spacing: 0) {
-                if let banner = appState.statusBanner {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(.cyan)
-                        Text(banner)
-                            .font(.callout)
-                            .lineLimit(1)
-                        Spacer()
-                        Button("关闭") { appState.statusBanner = nil }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial)
-                }
-
+            ZStack(alignment: .top) {
                 Group {
                     switch appState.selectedTab {
                     case .overview:
@@ -50,6 +36,31 @@ struct ContentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if let banner = appState.statusBanner {
+                    GlassEffectContainer {
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(.tint)
+                            Text(banner)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Button {
+                                withAnimation(.bouncy) { appState.statusBanner = nil }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.glass)
+                            .buttonBorderShape(.circle)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular, in: .capsule)
+                    }
+                    .padding(.top, 12)
+                    .transition(.scale.combined(with: .opacity))
+                }
             }
             .inspector(isPresented: $showInspector) {
                 InspectorPanel()
@@ -59,14 +70,12 @@ struct ContentView: View {
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 if let ws = appState.workspace {
-                    Text(ws.name)
-                        .font(.headline)
                     Picker("Dataset", selection: $appState.selectedDatasetId) {
                         ForEach(ws.datasets) { ds in
-                            Text("\(ds.id) (\(ds.symbolCount))").tag(ds.id)
+                            Text("\(ws.name) · \(ds.id) (\(ds.symbolCount))").tag(ds.id)
                         }
                     }
-                    .frame(width: 170)
+                    .frame(minWidth: 190)
                 }
             }
             ToolbarItemGroup(placement: .primaryAction) {
@@ -90,38 +99,69 @@ struct ContentView: View {
         }
     }
 
-    private var agentStatusPill: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(appState.isAgentLive ? Color.green : Color.orange)
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(appState.isAgentLive ? "Agent WS Live" : "Engine Offline")
-                    .font(.caption.weight(.semibold))
-                Text(appState.allowAgentControl ? "UI 控制已开启" : "UI 控制已锁定")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+    private var agentStatusMorphingControl: some View {
+        GlassEffectContainer(spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                if expandAgentPill {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("允许 Agent 控制视口", isOn: $appState.allowAgentControl)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .font(.caption)
+                        if let latest = appState.recentAgentLog.first {
+                            Text(latest)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        } else {
+                            Text("等待 MCP / Agent 指令…")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 16))
+                    .glassEffectID("agentDetails", in: agentNamespace)
+                }
+
+                Button {
+                    withAnimation(.bouncy) {
+                        expandAgentPill.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(appState.isAgentLive ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(appState.isAgentLive ? "Agent Live" : "Engine Offline")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Image(systemName: expandAgentPill ? "chevron.down" : "chevron.up")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(
+                    appState.isAgentLive ? .regular.tint(.green.opacity(0.14)) : .regular,
+                    in: .capsule
+                )
+                .glassEffectID("agentPill", in: agentNamespace)
             }
-            Spacer()
-            Toggle("", isOn: $appState.allowAgentControl)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .labelsHidden()
         }
-        .qbGlassCard(cornerRadius: 12)
     }
 
     private func oosGuardBadge(_ guardInfo: SnoopingGuard) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: guardInfo.isTrulyUnseen ? "checkmark.shield" : "exclamationmark.triangle.fill")
-                .foregroundStyle(guardInfo.isTrulyUnseen ? .green : .orange)
-            Text("OOS ×\(guardInfo.oosAccessCount)")
-                .font(.caption.monospacedDigit())
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .help("该样本外窗口已被查询 \(guardInfo.oosAccessCount) 次")
+        Label("OOS ×\(guardInfo.oosAccessCount)", systemImage: guardInfo.isTrulyUnseen ? "checkmark.shield" : "exclamationmark.triangle.fill")
+            .font(.caption.monospacedDigit().weight(.medium))
+            .foregroundStyle(guardInfo.isTrulyUnseen ? .green : .orange)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .help("该样本外窗口已被查询 \(guardInfo.oosAccessCount) 次")
     }
 }
 
@@ -151,7 +191,7 @@ struct InspectorPanel: View {
                         metricRow("OOS Sharpe", String(format: "%.2f", run.metrics.outOfSample.sharpe))
                         metricRow("OOS Trades", "\(run.metrics.outOfSample.tradeCount)")
                     }
-                    .qbGlassCard()
+                    .qbContentCard()
 
                     if !run.costSensitivity.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
@@ -171,7 +211,7 @@ struct InspectorPanel: View {
                                 }
                             }
                         }
-                        .qbGlassCard()
+                        .qbContentCard()
                     }
                 }
 
@@ -188,11 +228,11 @@ struct InspectorPanel: View {
                                 }
                                 Text(ann.body).font(.caption).foregroundStyle(.secondary)
                             }
-                            .padding(8)
-                            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                            .padding(10)
+                            .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                     }
-                    .qbGlassCard()
+                    .qbContentCard()
                 }
 
                 if !appState.recentAgentLog.isEmpty {
@@ -205,10 +245,10 @@ struct InspectorPanel: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .qbGlassCard()
+                    .qbContentCard()
                 }
             }
-            .padding(12)
+            .padding(14)
         }
     }
 

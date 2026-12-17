@@ -11,21 +11,7 @@ struct FactorsView: View {
     @State private var errorMsg: String?
 
     var body: some View {
-        VStack(spacing: 14) {
-            HStack {
-                Text("因子实验室")
-                    .font(.title3.bold())
-                Spacer()
-                Button {
-                    showNewSheet = true
-                } label: {
-                    Label("新建 DSL 因子", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-
+        ZStack(alignment: .bottomTrailing) {
             HSplitView {
                 List(appState.factors, selection: $appState.selectedFactorId) { factor in
                     VStack(alignment: .leading, spacing: 4) {
@@ -36,13 +22,13 @@ struct FactorsView: View {
                                 .font(.caption2)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(.white.opacity(0.08), in: Capsule())
+                                .background(.primary.opacity(0.07), in: Capsule())
                         }
                         Text(factor.id).font(.caption.monospaced()).foregroundStyle(.secondary)
                         if let expr = factor.source.expression {
                             Text(expr)
                                 .font(.caption2.monospaced())
-                                .foregroundStyle(.cyan.opacity(0.9))
+                                .foregroundStyle(.tint)
                                 .lineLimit(2)
                         }
                     }
@@ -86,7 +72,7 @@ struct FactorsView: View {
                                 .chartXAxis(.hidden)
                                 .frame(height: 250)
                             }
-                            .qbGlassCard()
+                            .qbContentCard()
 
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("分位年化收益 (CAGR)")
@@ -102,15 +88,30 @@ struct FactorsView: View {
                                 }
                                 .frame(height: 150)
                             }
-                            .qbGlassCard()
+                            .qbContentCard()
                         }
-                        .padding(16)
+                        .padding(18)
+                        .padding(.bottom, 64)
                     } else {
                         ContentUnavailableView("选择一个因子查看 IC 与分层净值", systemImage: "function")
                             .padding(.top, 60)
                     }
                 }
             }
+
+            // Floating Liquid Glass primary action button over scrollable content
+            GlassEffectContainer {
+                Button {
+                    showNewSheet = true
+                } label: {
+                    Label("新建 DSL 因子", systemImage: "plus")
+                        .font(.callout.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.glassProminent)
+            }
+            .padding(20)
         }
         .sheet(isPresented: $showNewSheet) {
             VStack(alignment: .leading, spacing: 12) {
@@ -126,6 +127,7 @@ struct FactorsView: View {
                 HStack {
                     Spacer()
                     Button("取消") { showNewSheet = false }
+                        .buttonStyle(.glass)
                     Button("注册并评估") {
                         Task {
                             let spec = FactorSpec(
@@ -149,7 +151,7 @@ struct FactorsView: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .disabled(newId.isEmpty || newExpr.isEmpty)
                 }
             }
@@ -164,6 +166,6 @@ struct FactorsView: View {
             Text(val).font(.headline.monospacedDigit())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .qbGlassCard(cornerRadius: 10)
+        .qbContentCard(cornerRadius: 12)
     }
 }

@@ -9,136 +9,165 @@ struct StrategiesView: View {
     @State private var rebalance = "weekly_mon"
     @State private var isRunning = false
     @State private var lastRunMs: Double?
+    @State private var expandComposer = false
+    @Namespace private var composerNS
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                // Interactive Factor Composer
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("交互式因子组合 · Rust 实时回测")
-                            .font(.headline)
-                        Spacer()
-                        if let ms = lastRunMs {
-                            Text(String(format: "上次耗时 %.1f ms", ms))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.green)
-                        }
-                    }
-
-                    HStack(spacing: 12) {
-                        TextField("策略名", text: $strategyName)
-                            .frame(width: 200)
-                        Stepper("Top N: \(topN)", value: $topN, in: 1...20)
-                            .frame(width: 130)
-                        Picker("调仓", selection: $rebalance) {
-                            Text("Daily").tag("daily")
-                            Text("Weekly").tag("weekly_mon")
-                            Text("Monthly").tag("monthly_first")
-                        }
-                        .frame(width: 140)
-                        Stepper("滑点 \(Int(slippageBps)) bps", value: $slippageBps, in: 0...30, step: 1)
-                            .frame(width: 150)
-                        Spacer()
-                        Button {
-                            Task { await runInteractiveBacktest() }
-                        } label: {
-                            Label(isRunning ? "计算中..." : "一键回测", systemImage: "play.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isRunning || selectedFactorIds.isEmpty)
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(appState.factors) { f in
-                                let on = selectedFactorIds.contains(f.id)
-                                Button {
-                                    if on { selectedFactorIds.remove(f.id) } else { selectedFactorIds.insert(f.id) }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: on ? "checkmark.circle.fill" : "circle")
-                                        Text(f.id).font(.caption.monospaced())
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(on ? Color.cyan.opacity(0.25) : Color.white.opacity(0.06), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-                .qbGlassCard()
-
-                // Runs table
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("回测记录（点击选中联动总览与 K 线买卖点）")
-                        .font(.headline)
-                    ForEach(appState.runs) { run in
-                        let isSel = run.runId == appState.selectedRunId
-                        HStack(spacing: 14) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(run.strategyName).font(.subheadline.weight(.semibold))
-                                Text("\(run.runId) · \(run.createdBy)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("回测记录")
+                                .font(.headline)
                             Spacer()
-                            colMetric("Full CAGR", pct(run.metrics.full.cagr))
-                            colMetric("OOS CAGR", pct(run.metrics.outOfSample.cagr))
-                            colMetric("OOS SR", String(format: "%.2f", run.metrics.outOfSample.sharpe))
-                            colMetric("MaxDD", pct(run.metrics.full.maxDd))
-                            colMetric("Trades", "\(run.metrics.full.tradeCount)")
-                            Button("看 K 线") {
+                            if let ms = lastRunMs {
+                                Text(String(format: "Rust 引擎耗时 %.1f ms", ms))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        ForEach(appState.runs) { run in
+                            let isSel = run.runId == appState.selectedRunId
+                            HStack(spacing: 14) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(run.strategyName).font(.subheadline.weight(.semibold))
+                                    Text("\(run.runId) · \(run.createdBy)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                colMetric("Full CAGR", pct(run.metrics.full.cagr))
+                                colMetric("OOS CAGR", pct(run.metrics.outOfSample.cagr))
+                                colMetric("OOS SR", String(format: "%.2f", run.metrics.outOfSample.sharpe))
+                                colMetric("MaxDD", pct(run.metrics.full.maxDd))
+                                colMetric("Trades", "\(run.metrics.full.tradeCount)")
+                                Button("看 K 线") {
+                                    appState.selectedRunId = run.runId
+                                    appState.selectedTab = .chart
+                                    Task {
+                                        await appState.loadEquity(runId: run.runId)
+                                        await appState.loadChart()
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(10)
+                            .background(
+                                isSel ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.03),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .onTapGesture {
                                 appState.selectedRunId = run.runId
-                                appState.selectedTab = .chart
                                 Task {
                                     await appState.loadEquity(runId: run.runId)
                                     await appState.loadChart()
                                 }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
-                        .padding(10)
-                        .background(
-                            isSel ? Color.cyan.opacity(0.16) : Color.white.opacity(0.04),
-                            in: RoundedRectangle(cornerRadius: 10)
-                        )
-                        .onTapGesture {
-                            appState.selectedRunId = run.runId
-                            Task {
-                                await appState.loadEquity(runId: run.runId)
-                                await appState.loadChart()
+                    }
+                    .qbContentCard()
+
+                    if let run = appState.selectedRun, !run.yearlyReturns.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("分年收益对比 (\(run.strategyName))")
+                                .font(.headline)
+                            ForEach(run.yearlyReturns) { row in
+                                HStack {
+                                    Text("\(row.year)").font(.caption.monospacedDigit().bold()).frame(width: 50, alignment: .leading)
+                                    Text("策略 \(pct(row.strategyReturn))").font(.caption.monospacedDigit()).frame(width: 110, alignment: .leading)
+                                    Text("基准 \(pct(row.benchmarkReturn))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
+                                    Text("超额 \(pct(row.excessReturn))")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(row.excessReturn >= 0 ? .green : .red)
+                                        .frame(width: 110, alignment: .leading)
+                                    Text("最大回撤 \(pct(row.maxDd))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    Spacer()
+                                }
                             }
                         }
+                        .qbContentCard()
                     }
                 }
-                .qbGlassCard()
+                .padding(20)
+                .padding(.bottom, 120)
+            }
 
-                if let run = appState.selectedRun, !run.yearlyReturns.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("分年收益对比 (\(run.strategyName))")
-                            .font(.headline)
-                        ForEach(run.yearlyReturns) { row in
-                            HStack {
-                                Text("\(row.year)").font(.caption.monospacedDigit().bold()).frame(width: 50, alignment: .leading)
-                                Text("策略 \(pct(row.strategyReturn))").font(.caption.monospacedDigit()).frame(width: 110, alignment: .leading)
-                                Text("基准 \(pct(row.benchmarkReturn))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
-                                Text("超额 \(pct(row.excessReturn))")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(row.excessReturn >= 0 ? .green : .red)
-                                    .frame(width: 110, alignment: .leading)
-                                Text("最大回撤 \(pct(row.maxDd))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                Spacer()
+            // Floating Liquid Glass Interactive Backtest Bar (morphing via GlassEffectContainer)
+            GlassEffectContainer(spacing: 12) {
+                VStack(spacing: 10) {
+                    if expandComposer {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 12) {
+                                TextField("策略名", text: $strategyName)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 180)
+                                Stepper("Top \(topN)", value: $topN, in: 1...20)
+                                    .frame(width: 110)
+                                Picker("调仓", selection: $rebalance) {
+                                    Text("Daily").tag("daily")
+                                    Text("Weekly").tag("weekly_mon")
+                                    Text("Monthly").tag("monthly_first")
+                                }
+                                .frame(width: 130)
+                                Stepper("滑点 \(Int(slippageBps))bp", value: $slippageBps, in: 0...30, step: 1)
+                                    .frame(width: 130)
+                            }
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(appState.factors) { f in
+                                        let on = selectedFactorIds.contains(f.id)
+                                        Button {
+                                            if on { selectedFactorIds.remove(f.id) } else { selectedFactorIds.insert(f.id) }
+                                        } label: {
+                                            Label(f.id, systemImage: on ? "checkmark.circle.fill" : "circle")
+                                                .font(.caption.monospaced())
+                                        }
+                                        .buttonStyle(.glass)
+                                        .tint(on ? .accentColor : .secondary)
+                                    }
+                                }
                             }
                         }
+                        .padding(14)
+                        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+                        .glassEffectID("composerExpanded", in: composerNS)
                     }
-                    .qbGlassCard()
+
+                    HStack(spacing: 12) {
+                        Button {
+                            withAnimation(.bouncy) {
+                                expandComposer.toggle()
+                            }
+                        } label: {
+                            Label(
+                                expandComposer ? "收起参数" : "因子组合 (\(selectedFactorIds.count) 因子 · Top \(topN))",
+                                systemImage: expandComposer ? "chevron.down" : "slider.horizontal.3"
+                            )
+                            .font(.callout.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.glass)
+                        .glassEffectID("composerToggle", in: composerNS)
+
+                        Button {
+                            Task { await runInteractiveBacktest() }
+                        } label: {
+                            Label(isRunning ? "计算中…" : "一键回测", systemImage: "play.fill")
+                                .font(.callout.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .disabled(isRunning || selectedFactorIds.isEmpty)
+                        .glassEffectID("composerRun", in: composerNS)
+                    }
                 }
             }
-            .padding(18)
+            .padding(.bottom, 18)
+            .padding(.horizontal, 20)
         }
     }
 

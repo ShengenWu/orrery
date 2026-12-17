@@ -250,20 +250,18 @@ extension ISO8601DateFormatter {
 }
 
 extension View {
-    @ViewBuilder
-    func qbGlassCard(cornerRadius: CGFloat = 14) -> some View {
-        if #available(macOS 26.0, *) {
-            self
-                .padding(14)
-                .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-        } else {
-            self
-                .padding(14)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(.white.opacity(0.08), lineWidth: 1)
-                )
-        }
+    /// Content-layer card surface (NOT Liquid Glass — per Apple HIG & LiquidGlassReference,
+    /// Liquid Glass is reserved strictly for navigation and floating control layers).
+    func qbContentCard(cornerRadius: CGFloat = 16) -> some View {
+        self
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.background.secondary)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.06), lineWidth: 1)
+            )
     }
 }

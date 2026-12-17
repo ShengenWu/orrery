@@ -16,7 +16,7 @@ struct LineageView: View {
                                 .fill(verdictColor(run.verdict))
                                 .frame(width: 12, height: 12)
                             Rectangle()
-                                .fill(.white.opacity(0.15))
+                                .fill(.primary.opacity(0.12))
                                 .frame(width: 2, height: 34)
                         }
                         VStack(alignment: .leading, spacing: 6) {
@@ -26,7 +26,7 @@ struct LineageView: View {
                                     .font(.caption2.bold())
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(verdictColor(run.verdict).opacity(0.22), in: Capsule())
+                                    .background(verdictColor(run.verdict).opacity(0.2), in: Capsule())
                                 Spacer()
                                 Text("OOS 查看 ×\(run.snoopingGuard.oosAccessCount)")
                                     .font(.caption.monospacedDigit())
@@ -48,10 +48,10 @@ struct LineageView: View {
                             }
                         }
                     }
-                    .qbGlassCard()
+                    .qbContentCard()
                 }
             }
-            .padding(18)
+            .padding(20)
         }
     }
 

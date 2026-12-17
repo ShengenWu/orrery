@@ -64,9 +64,9 @@
    ```bash
    cargo run --release --manifest-path engine/Cargo.toml --bin qb -- serve --workspace /Users/shengen/code/alpha-usmart --port 17321
    ```
-2. **启动 macOS 原生 Liquid Glass 看板**：
+2. **启动 macOS 26 原生 Liquid Glass 看板**（自动打包为 `.app` Bundle 以启用完整 macOS 26 Tahoe 悬浮玻璃侧栏与工具栏）：
    ```bash
-   swift run --package-path app
+   ./app/scripts/run-app.sh
    ```
 3. **接入 AI Agent（MCP stdio Server）**：
    ```bash

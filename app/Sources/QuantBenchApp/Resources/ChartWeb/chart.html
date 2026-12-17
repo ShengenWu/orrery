@@ -34,19 +34,26 @@
   }
   #legend {
     position: absolute;
-    top: 10px;
+    bottom: 12px;
     left: 14px;
     z-index: 10;
-    font-size: 12px;
+    font-size: 11px;
     font-variant-numeric: tabular-nums;
     color: rgba(235, 240, 248, 0.9);
     background: rgba(18, 22, 30, 0.55);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     padding: 4px 10px;
-    border-radius: 8px;
+    border-radius: 999px;
     border: 1px solid rgba(255,255,255,0.1);
     pointer-events: none;
+  }
+  @media (prefers-color-scheme: light) {
+    #legend {
+      color: rgba(24, 28, 36, 0.88);
+      background: rgba(255, 255, 255, 0.72);
+      border: 1px solid rgba(0, 0, 0, 0.08);
+    }
   }
 </style>
 </head>
@@ -73,20 +80,28 @@
     }
   }
 
+  function chartColors() {
+    const isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+    return isLight
+      ? { text: 'rgba(28, 32, 40, 0.82)', grid: 'rgba(0, 0, 0, 0.06)', border: 'rgba(0, 0, 0, 0.12)' }
+      : { text: 'rgba(220, 226, 236, 0.85)', grid: 'rgba(255, 255, 255, 0.05)', border: 'rgba(255, 255, 255, 0.1)' };
+  }
+
   function init() {
+    const colors = chartColors();
     mainChart = LightweightCharts.createChart(mainEl, {
       layout: {
         background: { type: 'solid', color: 'transparent' },
-        textColor: 'rgba(220, 226, 236, 0.85)',
+        textColor: colors.text,
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: 'rgba(255, 255, 255, 0.05)' },
-        horzLines: { color: 'rgba(255, 255, 255, 0.05)' },
+        vertLines: { color: colors.grid },
+        horzLines: { color: colors.grid },
       },
       crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
-      rightPriceScale: { borderColor: 'rgba(255, 255, 255, 0.1)' },
-      timeScale: { borderColor: 'rgba(255, 255, 255, 0.1)', timeVisible: false },
+      rightPriceScale: { borderColor: colors.border },
+      timeScale: { borderColor: colors.border, timeVisible: false },
     });
 
     candleSeries = mainChart.addCandlestickSeries({

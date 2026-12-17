@@ -53,7 +53,7 @@ struct OverviewView: View {
                         ])
                         .frame(height: 260)
                     }
-                    .qbGlassCard()
+                    .qbContentCard()
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("回撤曲线 (Drawdown)")
@@ -65,7 +65,7 @@ struct OverviewView: View {
                                     x: .value("Date", pt.date),
                                     y: .value("Drawdown", pt.drawdown * 100)
                                 )
-                                .foregroundStyle(Color.red.opacity(0.28))
+                                .foregroundStyle(Color.red.opacity(0.24))
                                 LineMark(
                                     x: .value("Date", pt.date),
                                     y: .value("Drawdown", pt.drawdown * 100)
@@ -74,9 +74,9 @@ struct OverviewView: View {
                             }
                         }
                         .chartXAxis(.hidden)
-                        .frame(height: 150)
+                        .frame(height: 160)
                     }
-                    .qbGlassCard()
+                    .qbContentCard()
                 } else {
                     ContentUnavailableView(
                         "尚无回测记录",
@@ -86,7 +86,7 @@ struct OverviewView: View {
                     .padding(.top, 40)
                 }
             }
-            .padding(18)
+            .padding(20)
         }
     }
 
@@ -97,6 +97,6 @@ struct OverviewView: View {
             Text(sub).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .qbGlassCard()
+        .qbContentCard()
     }
 }
