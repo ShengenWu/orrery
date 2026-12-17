@@ -51,6 +51,7 @@
 | [07-agent-ux-and-interactive-bench.md](docs/07-agent-ux-and-interactive-bench.md) | Agent 灵动光环（Agent Ring）、共享视野共鸣（Shared Gaze）、零小字对比交互与实时调参沙盒 |
 | [08-quant-depth-and-extensibility.md](docs/08-quant-depth-and-extensibility.md) | 精确组合漂移账务、市场微观约束、全市场 `< 400ms` 性能优化、行业中性化与开放策略子进程协议 |
 | [09-agent-native-research-coverage.md](docs/09-agent-native-research-coverage.md) | Agent Native 研究台的覆盖范围、三层架构、分阶段策略、Python 桥与引擎强制的研究纪律 |
+| [10-open-source-landscape.md](docs/10-open-source-landscape.md) | 开源量化框架调研（Qlib、Zipline、vectorbt、LEAN、NautilusTrader、skfolio、RD-Agent 等）与借鉴清单 |
 
 ---
 
