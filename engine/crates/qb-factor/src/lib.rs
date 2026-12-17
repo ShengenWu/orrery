@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow, bail};
 use qb_data::MarketPanel;
-use qb_schema::{Coverage, DateValuePoint, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve};
+use qb_schema::{Coverage, DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -257,6 +257,133 @@ pub fn evaluate_factor(
         long_short_cagr,
         ic_series,
         quantile_curves,
+    })
+}
+
+/// Pairwise factor correlation: value rank correlation and Rank IC series correlation.
+/// Samples every `forward_days` dates; each factor is ranked once per date among members.
+pub fn factor_correlation(
+    panel: &MarketPanel,
+    mats: &[(String, Vec<f64>)],
+    forward_days: usize,
+    window: [&str; 2],
+    universe_id: &str,
+) -> Result<FactorCorrelation> {
+    let k = mats.len();
+    if k < 2 {
+        bail!("need at least two factors");
+    }
+    let t_len = panel.n_dates();
+    let n = panel.n_symbols();
+    let h = forward_days.max(1);
+    let mut value_sum = vec![vec![0.0_f64; k]; k];
+    let mut value_cnt = vec![vec![0usize; k]; k];
+    let mut ic_series: Vec<Vec<f64>> = vec![Vec::new(); k];
+    let mut sampled = 0usize;
+
+    let mut t = 0usize;
+    while t + 1 + h < t_len {
+        let d = panel.dates[t].as_str();
+        if d < window[0] || panel.dates[t + 1 + h].as_str() > window[1] {
+            t += 1;
+            continue;
+        }
+        // Forward return t+1 open -> t+1+h open.
+        let fwd: Vec<f64> = (0..n)
+            .map(|s| {
+                if !panel.is_member(t, s) {
+                    return f64::NAN;
+                }
+                let mut cum = 1.0;
+                for kk in (t + 1)..(t + 1 + h) {
+                    let r = panel.open_to_next_open_ret[kk * n + s];
+                    if !r.is_finite() {
+                        return f64::NAN;
+                    }
+                    cum *= 1.0 + r;
+                }
+                cum - 1.0
+            })
+            .collect();
+        // Rank each factor once (members with a value); NaN elsewhere.
+        let ranks: Vec<Vec<f64>> = mats
+            .iter()
+            .map(|(_, m)| {
+                let idx: Vec<usize> = (0..n).filter(|&s| panel.is_member(t, s) && m[t * n + s].is_finite()).collect();
+                let vals: Vec<f64> = idx.iter().map(|&s| m[t * n + s]).collect();
+                let r = rank_vec(&vals);
+                let mut out = vec![f64::NAN; n];
+                for (i, &s) in idx.iter().enumerate() {
+                    out[s] = r[i];
+                }
+                out
+            })
+            .collect();
+        let mut any = false;
+        for i in 0..k {
+            for j in (i + 1)..k {
+                let (xs, ys): (Vec<f64>, Vec<f64>) =
+                    (0..n).filter(|&s| ranks[i][s].is_finite() && ranks[j][s].is_finite()).map(|s| (ranks[i][s], ranks[j][s])).unzip();
+                if xs.len() >= 5 {
+                    if let Some(c) = pearson(&xs, &ys) {
+                        value_sum[i][j] += c;
+                        value_cnt[i][j] += 1;
+                        any = true;
+                    }
+                }
+            }
+        }
+        for i in 0..k {
+            let (xs, ys): (Vec<f64>, Vec<f64>) =
+                (0..n).filter(|&s| ranks[i][s].is_finite() && fwd[s].is_finite()).map(|s| (ranks[i][s], fwd[s])).unzip();
+            let ic = if xs.len() >= 5 { spearman(&xs, &ys).unwrap_or(f64::NAN) } else { f64::NAN };
+            ic_series[i].push(ic);
+        }
+        if any {
+            sampled += 1;
+        }
+        t += h;
+    }
+    if sampled == 0 {
+        bail!("no dates in the window where the factors overlap");
+    }
+
+    let mut value_corr = vec![vec![1.0_f64; k]; k];
+    let mut ic_corr = vec![vec![1.0_f64; k]; k];
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let v = if value_cnt[i][j] > 0 { value_sum[i][j] / value_cnt[i][j] as f64 } else { f64::NAN };
+            value_corr[i][j] = v;
+            value_corr[j][i] = v;
+            let (xs, ys): (Vec<f64>, Vec<f64>) = ic_series[i]
+                .iter()
+                .zip(&ic_series[j])
+                .filter(|(a, b)| a.is_finite() && b.is_finite())
+                .map(|(a, b)| (*a, *b))
+                .unzip();
+            let c = pearson(&xs, &ys).unwrap_or(f64::NAN);
+            ic_corr[i][j] = c;
+            ic_corr[j][i] = c;
+        }
+    }
+    let mean_rank_ic = ic_series
+        .iter()
+        .map(|v| {
+            let f: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+            mean(&f)
+        })
+        .collect();
+
+    Ok(FactorCorrelation {
+        factor_ids: mats.iter().map(|(id, _)| id.clone()).collect(),
+        universe_id: universe_id.to_string(),
+        source_id: panel.source_id.clone(),
+        window: [window[0].to_string(), window[1].to_string()],
+        forward_days: h,
+        sample_dates: sampled,
+        value_corr,
+        ic_corr,
+        mean_rank_ic,
     })
 }
 

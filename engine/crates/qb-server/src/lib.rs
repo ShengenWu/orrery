@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig};
 use qb_schema::{
     AnnotationSeverity, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
-    EngineEvent, ExecutionConfig, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
+    EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo,
 };
 use qb_store::Store;
@@ -163,6 +163,25 @@ impl EngineState {
             None => [panel.dates.first().cloned().unwrap_or_default(), panel.dates.last().cloned().unwrap_or_default()],
         };
         qb_factor::evaluate_factor(&panel, &mat, factor_id, req.forward_days, req.quantiles, [&window[0], &window[1]])
+    }
+
+    pub fn factor_correlation(&self, req: &FactorCorrelationRequest) -> Result<FactorCorrelation> {
+        let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
+        let (start, end) = match &req.window {
+            Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
+            None => (None, None),
+        };
+        let panel = self.data.panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[])?;
+        let mut mats = Vec::new();
+        for id in &req.factor_ids {
+            let f = self.factor(id)?;
+            mats.push((id.clone(), qb_factor::compute_factor(&panel, &f, &self.workspace_root)?));
+        }
+        let window = match &req.window {
+            Some(w) => w.clone(),
+            None => [panel.dates.first().cloned().unwrap_or_default(), panel.dates.last().cloned().unwrap_or_default()],
+        };
+        qb_factor::factor_correlation(&panel, &mats, req.forward_days, [&window[0], &window[1]], &b.universe_id)
     }
 
     fn factor_matrices(&self, panel: &MarketPanel, ids: impl Iterator<Item = String>) -> Result<HashMap<String, Vec<f64>>> {
@@ -325,6 +344,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/registry/reload", post(reload_registry))
         .route("/api/v1/factors", get(list_factors).post(register_factor))
         .route("/api/v1/factors/{id}/evaluate", post(evaluate_factor_handler))
+        .route("/api/v1/factors/correlation", post(factor_correlation_handler))
         .route("/api/v1/runs", get(list_runs).post(run_backtest_handler))
         .route("/api/v1/runs/import", post(import_run_handler))
         .route("/api/v1/runs/{run_id}", get(get_run_handler))
@@ -527,6 +547,13 @@ async fn list_factors(State(st): State<Arc<EngineState>>) -> Result<impl IntoRes
 async fn register_factor(State(st): State<Arc<EngineState>>, Json(spec): Json<FactorSpec>) -> Result<impl IntoResponse, ApiError> {
     let spec = blocking(&st, move |st| st.register_factor(spec)).await?;
     Ok((StatusCode::CREATED, Json(spec)))
+}
+
+async fn factor_correlation_handler(
+    State(st): State<Arc<EngineState>>,
+    Json(req): Json<FactorCorrelationRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(&st, move |st| st.factor_correlation(&req)).await?))
 }
 
 async fn evaluate_factor_handler(

@@ -83,6 +83,13 @@ final class AppState: ObservableObject {
     @Published var evalUniverseId: String?
     @Published var evalSourceId: String?
     @Published var evalWindow: EvalWindow = .all
+    /// Two or more factors selected: the factor page compares them instead of evaluating one.
+    @Published var compareFactorIds: [String] = []
+    @Published var factorCorr: FactorCorrelation?
+    @Published var factorCorrError: String?
+    @Published var isCorrelating = false
+    /// Two or more runs selected: the strategy page compares them.
+    @Published var compareRunIds: [String] = []
 
     @Published var runs: [BacktestRunSummary] = []
     @Published var selectedRunId: String?
@@ -235,6 +242,34 @@ final class AppState: ObservableObject {
         await syncUiContext()
     }
 
+    func correlateFactors(_ ids: [String]) async {
+        compareFactorIds = ids
+        isCorrelating = true
+        defer { isCorrelating = false }
+        do {
+            let r = try await client.factorCorrelation(
+                ids: ids,
+                universeId: evalUniverseId,
+                sourceId: evalSourceId,
+                window: evalWindow.range(endingAt: workspaceDataEnd)
+            )
+            guard compareFactorIds == ids else { return }
+            factorCorr = r
+            factorCorrError = nil
+        } catch {
+            guard compareFactorIds == ids else { return }
+            factorCorr = nil
+            factorCorrError = error.localizedDescription
+        }
+    }
+
+    func compareRuns(_ ids: [String]) async {
+        compareRunIds = ids
+        for id in ids where equityCurves[id] == nil {
+            await loadEquity(runId: id)
+        }
+    }
+
     /// Latest date any registered source has (for relative windows); falls back to today.
     private var workspaceDataEnd: String {
         let ends = (sources.isEmpty ? workspace?.sources ?? [] : sources).compactMap { $0.coverage?.dateRange.last }
@@ -370,6 +405,14 @@ final class AppState: ObservableObject {
         if let sym = cmd.instrumentId { selectedSymbol = sym }
         if let range = cmd.visibleRange, range.count == 2 { chartFocusRange = range }
         if let tid = cmd.highlightTradeId { selectedTradeId = tid }
+        if let ids = cmd.compareFactorIds, ids.count >= 2 {
+            if cmd.tab == nil { selectedTab = .factors }
+            Task { await correlateFactors(ids) }
+        }
+        if let ids = cmd.compareRunIds, ids.count >= 2 {
+            if cmd.tab == nil { selectedTab = .strategies }
+            Task { await compareRuns(ids) }
+        }
         if let msg = cmd.message {
             statusBanner = "Agent: \(msg)"
             recentAgentLog.insert("Focus: \(msg)", at: 0)

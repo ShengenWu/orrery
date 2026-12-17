@@ -290,6 +290,21 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "factor_correlation",
+            "description": "Correlation between several factors on one universe / source / window: mean daily cross-sectional rank correlation of their values, and correlation of their daily Rank IC series. Dates are sampled every forward_days.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "factor_ids": { "type": "array", "items": { "type": "string" }, "minItems": 2 },
+                    "universe_id": { "type": "string" },
+                    "source_id": { "type": "string" },
+                    "window": { "type": "array", "items": { "type": "string" }, "description": "[start, end] YYYY-MM-DD" },
+                    "forward_days": { "type": "integer" }
+                },
+                "required": ["factor_ids"]
+            }
+        },
+        {
             "name": "evaluate_factor",
             "description": "Single-factor IC, RankIC, ICIR, turnover and quantile CAGR on universe x source x window (defaults: workspace universe, market primary source, all dates).",
             "inputSchema": {
@@ -408,7 +423,9 @@ fn tool_definitions() -> Value {
                     "factor_id": { "type": "string" },
                     "visible_range": { "type": "array", "items": { "type": "string" } },
                     "highlight_trade_id": { "type": "string" },
-                    "message": { "type": "string" }
+                    "message": { "type": "string" },
+                    "compare_factor_ids": { "type": "array", "items": { "type": "string" }, "description": "Two or more factor ids: opens 因子 with their correlation matrices." },
+                    "compare_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Two or more run ids: opens 策略 with the runs side by side." }
                 }
             }
         }
@@ -534,6 +551,7 @@ async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: 
         }
         "list_factors" => client.get(url("/api/v1/factors")).send().await?,
         "register_factor" => client.post(url("/api/v1/factors")).json(&args).send().await?,
+        "factor_correlation" => client.post(url("/api/v1/factors/correlation")).json(&args).send().await?,
         "evaluate_factor" => {
             client
                 .post(url(&format!("/api/v1/factors/{}/evaluate", s("factor_id"))))

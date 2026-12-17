@@ -1,0 +1,79 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "factor_ids": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "forward_days": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "ic_corr": {
+      "description": "[i][j]: correlation of factor i and j daily Rank IC series.",
+      "items": {
+        "items": {
+          "format": "double",
+          "type": "number"
+        },
+        "type": "array"
+      },
+      "type": "array"
+    },
+    "mean_rank_ic": {
+      "description": "Mean Rank IC of each factor on the sampled dates.",
+      "items": {
+        "format": "double",
+        "type": "number"
+      },
+      "type": "array"
+    },
+    "sample_dates": {
+      "description": "Dates sampled (every `forward_days`, so forward returns do not overlap).",
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "source_id": {
+      "type": "string"
+    },
+    "universe_id": {
+      "type": "string"
+    },
+    "value_corr": {
+      "description": "[i][j]: mean over sampled dates of the cross-sectional rank correlation of factor i and j values.",
+      "items": {
+        "items": {
+          "format": "double",
+          "type": "number"
+        },
+        "type": "array"
+      },
+      "type": "array"
+    },
+    "window": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": "array"
+    }
+  },
+  "required": [
+    "factor_ids",
+    "forward_days",
+    "ic_corr",
+    "mean_rank_ic",
+    "sample_dates",
+    "source_id",
+    "universe_id",
+    "value_corr",
+    "window"
+  ],
+  "title": "FactorCorrelation",
+  "type": "object"
+}

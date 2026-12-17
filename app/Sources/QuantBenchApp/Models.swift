@@ -210,6 +210,30 @@ struct QuantileCurve: Codable, Identifiable, Hashable {
     let points: [DateValuePoint]
 }
 
+struct FactorCorrelation: Codable, Hashable {
+    let factorIds: [String]
+    let universeId: String
+    let sourceId: String
+    let window: [String]
+    let forwardDays: Int
+    let sampleDates: Int
+    let valueCorr: [[Double?]]
+    let icCorr: [[Double?]]
+    let meanRankIc: [Double]
+
+    enum CodingKeys: String, CodingKey {
+        case factorIds = "factor_ids"
+        case universeId = "universe_id"
+        case sourceId = "source_id"
+        case window
+        case forwardDays = "forward_days"
+        case sampleDates = "sample_dates"
+        case valueCorr = "value_corr"
+        case icCorr = "ic_corr"
+        case meanRankIc = "mean_rank_ic"
+    }
+}
+
 struct FactorEvaluation: Codable, Hashable {
     let factorId: String
     let universeId: String
@@ -532,9 +556,13 @@ struct UiFocusCommand: Codable, Hashable {
     let visibleRange: [String]?
     let highlightTradeId: String?
     let message: String?
+    let compareFactorIds: [String]?
+    let compareRunIds: [String]?
 
     enum CodingKeys: String, CodingKey {
         case tab, message
+        case compareFactorIds = "compare_factor_ids"
+        case compareRunIds = "compare_run_ids"
         case sourceId = "source_id"
         case instrumentId = "instrument_id"
         case runId = "run_id"

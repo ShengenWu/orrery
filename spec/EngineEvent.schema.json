@@ -906,6 +906,28 @@
     "UiFocusCommand": {
       "description": "Command sent by an Agent (via Engine WS) to control the macOS UI viewport.",
       "properties": {
+        "compare_factor_ids": {
+          "default": null,
+          "description": "Two or more factor ids: the 因子 tab shows their correlation.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "compare_run_ids": {
+          "default": null,
+          "description": "Two or more run ids: the 策略 tab shows them side by side.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "factor_id": {
           "type": [
             "string",

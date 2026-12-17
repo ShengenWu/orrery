@@ -36,6 +36,17 @@ final class EngineClient {
         return try await post("/api/v1/factors/\(id)/evaluate", body: Req(universe_id: universeId, source_id: sourceId, window: window, forward_days: forwardDays, quantiles: quantiles))
     }
 
+    func factorCorrelation(ids: [String], universeId: String?, sourceId: String?, window: [String]?, forwardDays: Int = 5) async throws -> FactorCorrelation {
+        struct Req: Encodable {
+            let factor_ids: [String]
+            let universe_id: String?
+            let source_id: String?
+            let window: [String]?
+            let forward_days: Int
+        }
+        return try await post("/api/v1/factors/correlation", body: Req(factor_ids: ids, universe_id: universeId, source_id: sourceId, window: window, forward_days: forwardDays))
+    }
+
     func fetchSources(probe: Bool = true) async throws -> [SourceInfo] {
         try await getQuery("/api/v1/sources", [URLQueryItem(name: "probe", value: probe ? "true" : "false")])
     }

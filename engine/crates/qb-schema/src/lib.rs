@@ -180,6 +180,37 @@ pub struct FactorEvalRequest {
     pub quantiles: usize,
 }
 
+/// Pairwise correlation of several factors on one universe / source / window.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FactorCorrelationRequest {
+    pub factor_ids: Vec<String>,
+    #[serde(default)]
+    pub universe_id: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub window: Option<[String; 2]>,
+    #[serde(default = "default_forward_days")]
+    pub forward_days: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FactorCorrelation {
+    pub factor_ids: Vec<String>,
+    pub universe_id: String,
+    pub source_id: String,
+    pub window: [String; 2],
+    pub forward_days: usize,
+    /// Dates sampled (every `forward_days`, so forward returns do not overlap).
+    pub sample_dates: usize,
+    /// [i][j]: mean over sampled dates of the cross-sectional rank correlation of factor i and j values.
+    pub value_corr: Vec<Vec<f64>>,
+    /// [i][j]: correlation of factor i and j daily Rank IC series.
+    pub ic_corr: Vec<Vec<f64>>,
+    /// Mean Rank IC of each factor on the sampled dates.
+    pub mean_rank_ic: Vec<f64>,
+}
+
 fn default_forward_days() -> usize {
     5
 }
@@ -739,6 +770,12 @@ pub struct UiFocusCommand {
     pub visible_range: Option<[String; 2]>,
     pub highlight_trade_id: Option<String>,
     pub message: Option<String>,
+    /// Two or more factor ids: the 因子 tab shows their correlation.
+    #[serde(default)]
+    pub compare_factor_ids: Option<Vec<String>>,
+    /// Two or more run ids: the 策略 tab shows them side by side.
+    #[serde(default)]
+    pub compare_run_ids: Option<Vec<String>>,
 }
 
 /// Real-time WebSocket event broadcast from Engine to all connected UIs.
@@ -767,6 +804,8 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("ImportRunRequest".into(), serde_json::to_value(schema_for!(ImportRunRequest)).unwrap());
     map.insert("FactorSpec".into(), serde_json::to_value(schema_for!(FactorSpec)).unwrap());
     map.insert("FactorEvaluation".into(), serde_json::to_value(schema_for!(FactorEvaluation)).unwrap());
+    map.insert("FactorCorrelationRequest".into(), serde_json::to_value(schema_for!(FactorCorrelationRequest)).unwrap());
+    map.insert("FactorCorrelation".into(), serde_json::to_value(schema_for!(FactorCorrelation)).unwrap());
     map.insert("StrategySpec".into(), serde_json::to_value(schema_for!(StrategySpec)).unwrap());
     map.insert("BacktestRunSummary".into(), serde_json::to_value(schema_for!(BacktestRunSummary)).unwrap());
     map.insert("TradeRecord".into(), serde_json::to_value(schema_for!(TradeRecord)).unwrap());

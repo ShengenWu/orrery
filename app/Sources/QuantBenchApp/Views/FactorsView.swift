@@ -13,10 +13,8 @@ struct FactorsView: View {
     var body: some View {
         HStack(spacing: 0) {
             List(selection: Binding(
-                get: { appState.selectedFactorId },
-                set: { id in
-                    if let id { Task { await appState.evaluateSelectedFactor(factorId: id) } }
-                }
+                get: { listSelection },
+                set: { select($0) }
             )) {
                 Section {
                     ForEach(appState.factors) { factor in
@@ -33,7 +31,16 @@ struct FactorsView: View {
             Divider()
 
             ScrollView {
-                if let factor = selectedFactor {
+                if comparing {
+                    VStack(alignment: .leading, spacing: 24) {
+                        scopeControls
+                        FactorCompareView()
+                    }
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 28)
+                    .frame(maxWidth: 1000, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                } else if let factor = selectedFactor {
                     VStack(alignment: .leading, spacing: 24) {
                         FactorDefinition(factor: factor)
                         Divider()
@@ -52,6 +59,26 @@ struct FactorsView: View {
         }
         .sheet(isPresented: $appState.showNewFactor) {
             NewFactorSheet(isPresented: $appState.showNewFactor)
+        }
+    }
+
+    private var comparing: Bool { appState.compareFactorIds.count >= 2 }
+
+    private var listSelection: Set<String> {
+        if comparing { return Set(appState.compareFactorIds) }
+        return appState.selectedFactorId.map { [$0] } ?? []
+    }
+
+    /// One factor: its evaluation. Several (⌘/⇧-click): their correlation.
+    private func select(_ ids: Set<String>) {
+        // Keep list order so matrices read the same as the list.
+        let ordered = appState.factors.map(\.id).filter(ids.contains)
+        if ordered.count >= 2 {
+            Task { await appState.correlateFactors(ordered) }
+        } else if let id = ordered.first {
+            appState.compareFactorIds = []
+            appState.factorCorr = nil
+            Task { await appState.evaluateSelectedFactor(factorId: id) }
         }
     }
 
@@ -114,11 +141,16 @@ struct FactorsView: View {
             .pickerStyle(.segmented)
             .fixedSize()
             Spacer()
-            if appState.isEvaluating { ProgressView().controlSize(.small) }
+            if appState.isEvaluating || appState.isCorrelating { ProgressView().controlSize(.small) }
         }
     }
 
     private func reevaluate() {
+        if comparing {
+            let ids = appState.compareFactorIds
+            Task { await appState.correlateFactors(ids) }
+            return
+        }
         guard let fid = appState.selectedFactorId else { return }
         Task { await appState.evaluateSelectedFactor(factorId: fid) }
     }

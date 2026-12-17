@@ -4,11 +4,23 @@ import SwiftUI
 struct StrategiesView: View {
     @EnvironmentObject var appState: AppState
 
-    private var selection: Binding<String?> {
+    private var comparing: Bool { appState.compareRunIds.count >= 2 }
+
+    /// One run: its detail. Several (⌘/⇧-click): side by side.
+    private var selection: Binding<Set<String>> {
         Binding(
-            get: { appState.selectedRunId },
-            set: { id in
-                guard let id, id != appState.selectedRunId else { return }
+            get: {
+                if comparing { return Set(appState.compareRunIds) }
+                return appState.selectedRunId.map { [$0] } ?? []
+            },
+            set: { ids in
+                let ordered = appState.runs.map(\.runId).filter(ids.contains)
+                if ordered.count >= 2 {
+                    Task { await appState.compareRuns(ordered) }
+                    return
+                }
+                appState.compareRunIds = []
+                guard let id = ordered.first, id != appState.selectedRunId else { return }
                 appState.selectedRunId = id
                 Task {
                     await appState.loadEquity(runId: id)
@@ -46,7 +58,10 @@ struct StrategiesView: View {
 
             Divider()
 
-            if appState.selectedRun == nil {
+            if comparing {
+                RunCompareView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if appState.selectedRun == nil {
                 ContentUnavailableView {
                     Label(appState.runs.isEmpty ? "还没有回测" : "选择一次运行", systemImage: "chart.line.uptrend.xyaxis")
                 } description: {
