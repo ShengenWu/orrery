@@ -44,6 +44,16 @@
 | **QRAFTI**（2026） | 多个专门 Agent 把自然语言研究请求翻译成显式的多步计算 | 面向实证资产定价研究 |
 | **TradingAgents**（Tauric Research） | 分析师、多空研究员、交易员、风控等角色辩论后给出交易决策 | 是决策框架，不是研究工具 |
 
+### 1.7 综合 AI 交易平台：QuantDinger
+- **定位**：开源、自托管、本地优先的「AI 交易操作系统」，覆盖研究、Python 策略、回测、模拟盘到实盘；Apache-2.0；主仓库 OpenByteInc/QuantDinger（约 1.45 万星）。另提供托管 SaaS 与专业服务。
+- **技术栈**：Python 3.12 + Flask + Celery；PostgreSQL、两个 Redis（任务与缓存）、Kafka；Vue 网页端与移动端为独立仓库；Docker Compose 部署，带 Prometheus / Grafana。API、交易、策略调度、审计、回测各为独立进程，回测进程每个任务后回收子进程。
+- **策略**：基于 Strategy API V2 的 Python 代码，在网页编辑器中粘贴；不受信任的代码在沙盒子进程中执行（语法树白名单 + Linux seccomp / Landlock），隔离无法启用时拒绝执行。
+- **因子实验室**：在时点正确的面板上对比最多 40 个因子（技术、基本面、TA-Lib、Qlib）；按时间顺序留出样本、样本外 IC 保留率、**Benjamini-Hochberg 错误发现率控制**、计入成本的打分、因子生命周期标签。
+- **策略进化**：随机 / 网格 / TPE 参数搜索；按 K 线根数滚动前推，最后保留盲测样本；**PBO、Deflated Sharpe、分块 bootstrap 蒙特卡洛、成本压力测试**，综合打分并自动淘汰。
+- **Agent 网关**：`/api/agent/v1` + MCP + `qd` 命令行。令牌哈希存储、按权限分级、限流、审计日志；Agent 默认只能模拟下单，实盘需令牌（`paper_only=false`）与服务器开关同时放行，服务器开关默认开启。MCP 不接触券商凭据。
+- **市场**：加密货币 6 家交易所；IBKR、Alpaca、老虎、Webull 等券商；yfinance、AkShare 数据；只出信号、不连券商的虚拟账户。
+- **未说明**：回测是事件驱动还是向量化、是否支持多标的截面组合回测、MCP 工具清单。
+
 ## 2. 给 Agent 用的接口
 
 | 项目 | 形态 | 特色 |
@@ -70,6 +80,9 @@
 | 6 | OpenBB MCP 工具发现 | MCP 工具按需展开，控制 Agent 初始上下文 | 09 §5 |
 | 7 | RD-Agent、FactorMiner 的研究循环与经验记忆 | 不内置循环；把假设、试验、结论落进对象模型，供任意编程 Agent 运行此类循环 | 09 §6 |
 | 8 | NautilusTrader 的确定性与同构 | 回测可重放；模拟盘与回测共用撮合与账务 | 09 §7 |
+| 9 | QuantDinger 的 Agent 网关 | 令牌按权限分级 + 审计日志，作为「只有人能执行的动作」的落地方式 | 11 §1 第 3 条 |
+| 10 | QuantDinger 的沙盒 | Python 桥执行不受信任代码时采用进程隔离，隔离无法启用即拒绝执行 | 09 §4.3 |
+| 11 | QuantDinger 的回测进程回收与虚拟账户 | 回测进程按任务回收；只出信号的虚拟账户作为模拟盘的最小形态 | 09 §7 |
 
 ## 5. 差异定位
 
@@ -77,9 +90,22 @@
 
 - Qlib、RD-Agent 有研究循环，但没有给人核对的界面，也没有研究纪律约束；
 - QuantConnect 有完整平台与 MCP，但是云端闭源服务，重心在实盘；
-- 各类回测 MCP 只是单个函数调用，没有对象模型与谱系。
+- 各类回测 MCP 只是单个函数调用，没有对象模型与谱系；
+- **QuantDinger 已同时具备 Agent 网关与成套的反过拟合检验**（BH 错误发现率、PBO、Deflated Sharpe、滚动前推与盲测样本）。因此「有研究纪律 + 有 Agent 接口」本身不再构成差异。
 
-调研范围内没有项目同时具备：**面向 Agent 的完整研究对象模型**、**给人核对的原生界面**、**由引擎强制执行的研究纪律**（跨全部 Agent 运行统计试验次数、样本外额度由人批准）。这三者的组合是 `quant-bench` 的定位。
+与 QuantDinger 的区别：
+
+| 维度 | QuantDinger | quant-bench |
+|---|---|---|
+| 重心 | 交易操作系统，研究服务于实盘 | 研究台，交易不是重点 |
+| 研究纪律的形态 | 单次检验工具：在一次因子实验或一次进化内做 FDR / PBO | 跨会话研究账本：统计全部 Agent、全部会话的累计试验，在线 FDR |
+| 人工审批的对象 | 资金风险（实盘开关） | 研究可信度（样本外解锁、结论标为「成立」） |
+| 研究对象 | 策略代码与回测结果 | 假设、运行、扫描、结论，带谱系 |
+| 策略表达 | 沙盒中的 Python 代码 | 分阶段声明式配置 + 子进程逃生通道 |
+| 部署 | 多服务、数据库、SaaS | 单个 Rust 引擎 + macOS 原生 App |
+| 人的界面 | 功能齐全的网页控制台 | 只放事实的核对界面，与 Agent 共享注意力 |
+
+收窄后的定位：**跨会话、跨 Agent 的在线 FDR 研究账本**；**由人审批研究可信度**；**以结论为单位的核对界面**；**选题泄露审计与零假设市场基准**（见 [11](11-agent-native-criteria-and-research-gaps.md) §3）。
 
 ## 6. 参考链接
 
@@ -96,3 +122,4 @@
 - backtester-mcp：<https://lobehub.com/mcp/bcosm-backtester-mcp>
 - manifoldbt-mcp：<https://pypi.org/project/manifoldbt-mcp/>
 - vnpy：<https://github.com/vnpy/vnpy>
+- QuantDinger：<https://github.com/OpenByteInc/QuantDinger>
