@@ -324,6 +324,15 @@ impl FactorCache {
         if let Some(existing) = state.get(&key) {
             return Ok(existing);
         }
+        let mut released = 0;
+        state.entries.retain(|key, entry| {
+            let live = key.build.0.strong_count() != 0;
+            if !live {
+                released += entry.bytes;
+            }
+            live
+        });
+        state.bytes -= released;
         while state.bytes > self.capacity_bytes - bytes {
             let oldest = state.entries.iter().min_by_key(|(_, entry)| entry.used).unwrap().0.clone();
             state.bytes -= state.entries.remove(&oldest).unwrap().bytes;
@@ -350,9 +359,21 @@ pub struct DataManager {
     registry_path: PathBuf,
     registry: RwLock<Registry>,
     handles: Mutex<HashMap<String, Arc<SourceHandle>>>,
+    read_publish: RwLock<()>,
+    // ReadCache uses the same temporary filename for concurrent writes of one key.
+    read_put: Mutex<()>,
     cache: Mutex<PanelCache>,
     factors: FactorCache,
     reads: ReadCache,
+    #[cfg(test)]
+    read_io_hook: Option<Box<dyn Fn(ReadIo) + Send + Sync>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadIo {
+    Put,
+    Clear,
 }
 
 impl DataManager {
@@ -363,9 +384,13 @@ impl DataManager {
             registry_path: registry_path.to_path_buf(),
             registry: RwLock::new(registry),
             handles: Mutex::new(HashMap::new()),
+            read_publish: RwLock::new(()),
+            read_put: Mutex::new(()),
             cache: Mutex::new(PanelCache { capacity_bytes: cap_mb << 20, used_bytes: 0, tick: 0, entries: HashMap::new() }),
             factors: FactorCache::from_env(),
             reads: ReadCache::open(),
+            #[cfg(test)]
+            read_io_hook: None,
         })
     }
 
@@ -523,15 +548,30 @@ impl DataManager {
         }
         let (batches, warnings) = self.read(id, req)?;
         if let Some(k) = &key {
-            // Serialize publication with a cache clear so earlier reads cannot refill it.
-            let _cache = self.cache.lock().unwrap();
-            if Arc::ptr_eq(generation, &self.factors.generation()) {
-                if let Err(e) = self.reads.put(k, &batches, warnings.len()) {
-                    tracing::warn!("source '{}': could not write read cache: {:#}", id, e);
-                }
+            if let Err(e) = self.publish_read(k, &batches, warnings.len(), generation) {
+                tracing::warn!("source '{}': could not write read cache: {:#}", id, e);
             }
         }
         Ok((batches, warnings.len()))
+    }
+
+    fn publish_read(
+        &self,
+        key: &str,
+        batches: &[RecordBatch],
+        warnings: usize,
+        generation: &Arc<()>,
+    ) -> Result<()> {
+        let _put = self.read_put.lock().unwrap();
+        let _publish = self.read_publish.read().unwrap();
+        if Arc::ptr_eq(generation, &self.factors.generation()) {
+            #[cfg(test)]
+            if let Some(hook) = &self.read_io_hook {
+                hook(ReadIo::Put);
+            }
+            self.reads.put(key, batches, warnings)?;
+        }
+        Ok(())
     }
 
     /// The latest bars of one instrument from an intraday source, as chart candles (`time` = UTC epoch
@@ -589,11 +629,18 @@ impl DataManager {
     }
 
     pub fn clear_read_cache(&self) -> Result<CacheStats> {
-        let mut cache = self.cache.lock().unwrap();
-        let stats = self.reads.clear()?;
-        cache.clear();
-        self.factors.clear();
-        Ok(stats)
+        let _publish = self.read_publish.write().unwrap();
+        {
+            // Lock order: read_publish -> cache -> factors.
+            let mut cache = self.cache.lock().unwrap();
+            cache.clear();
+            self.factors.clear();
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.read_io_hook {
+            hook(ReadIo::Clear);
+        }
+        self.reads.clear()
     }
 
     pub fn source_info(&self, id: &str, probe: bool) -> Result<SourceInfo> {
@@ -1221,6 +1268,197 @@ mod factor_cache_tests {
                 .unwrap();
             assert_eq!(stale.as_slice(), &[4.0]);
         });
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn factor_cache_drops_dead_panel_entries_before_evicting_live_lru() {
+        let cache = FactorCache::new(3 * size_of::<f64>());
+        let live = cache.snapshot(panel("live", "2024-01-02", &["US:A"], 1.0));
+        let dead = cache.snapshot(panel("dead", "2024-01-02", &["US:A"], 2.0));
+        let close = dsl("close");
+        let retained = cache
+            .get_or_compute(&live, &close, None, || matrix(1.0))
+            .unwrap();
+        cache
+            .get_or_compute(&dead, &close, None, || matrix(2.0))
+            .unwrap();
+        cache
+            .get_or_compute(&dead, &dsl("high"), None, || matrix(3.0))
+            .unwrap();
+        drop(dead);
+
+        let new = cache.snapshot(panel("new", "2024-01-02", &["US:A"], 4.0));
+        cache
+            .get_or_compute(&new, &close, None, || matrix(4.0))
+            .unwrap();
+        let hit = cache
+            .get_or_compute(&live, &close, None, || panic!("live LRU was evicted"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&retained, &hit));
+        let state = cache.state.lock().unwrap();
+        assert_eq!(state.entries.len(), 2);
+        assert_eq!(state.bytes, 2 * size_of::<f64>());
+        assert!(
+            state
+                .entries
+                .keys()
+                .all(|key| key.build.0.strong_count() != 0)
+        );
+    }
+
+    fn read_cache_fixture(name: &str) -> (PathBuf, DataManager) {
+        let dir = std::env::temp_dir().join(format!("qb-sources-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut dm = DataManager::open(&dir.join("registry.toml")).unwrap();
+        dm.reads = ReadCache::at(dir.join("reads"), 1 << 20);
+        dm.cache.get_mut().unwrap().capacity_bytes = 1 << 20;
+        dm.registry.get_mut().unwrap().sources.insert(
+            "test".into(),
+            SourceEntry {
+                name: "fixture".into(),
+                market: "US".into(),
+                frequency: "1d".into(),
+                timezone: "UTC".into(),
+                currency: "USD".into(),
+                adjustment: "raw".into(),
+                path: dir.display().to_string(),
+                adapter: "standard".into(),
+                adapter_args: Default::default(),
+            },
+        );
+        (dir, dm)
+    }
+
+    fn cache_fixture_panel(dm: &DataManager) -> Arc<MarketPanel> {
+        let result = panel("u", "2024-01-02", &["US:A"], 1.0);
+        dm.cache.lock().unwrap().put(
+            PanelKey {
+                source_id: "test".into(),
+                universe: "[US:A]".into(),
+                start: None,
+                end: None,
+                extra_symbols: vec![],
+                fields: vec![],
+            },
+            result.clone(),
+        );
+        result
+    }
+
+    fn hit_fixture_panel(dm: &DataManager) -> Arc<MarketPanel> {
+        dm.panel(
+            "test",
+            &UniverseSel::Symbols(vec!["US:A".into()]),
+            None,
+            None,
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn cached_bars() -> Vec<RecordBatch> {
+        use arrow_array::{Date32Array, Float64Array, StringArray};
+        vec![
+            RecordBatch::try_new(
+                qb_adapter_sdk::bar_schema(true, &["close".to_string()]),
+                vec![
+                    Arc::new(StringArray::from(vec!["US:A"])),
+                    Arc::new(Date32Array::from(vec![19_724])),
+                    Arc::new(Float64Array::from(vec![1.25])),
+                ],
+            )
+            .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn panel_cache_hits_while_read_cache_is_writing() {
+        use std::time::Duration;
+        let (dir, mut dm) = read_cache_fixture("write");
+        let expected = cache_fixture_panel(&dm);
+        let checkpoint = Duration::from_secs(5);
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let resume_rx = Mutex::new(resume_rx);
+        dm.read_io_hook = Some(Box::new(move |io| {
+            if io == ReadIo::Put {
+                entered_tx.send(()).unwrap();
+                resume_rx.lock().unwrap().recv_timeout(checkpoint).unwrap();
+            }
+        }));
+        std::thread::scope(|scope| {
+            let generation = dm.factors.generation();
+            let dm = &dm;
+            let write =
+                scope.spawn(move || dm.publish_read("write", &cached_bars(), 2, &generation));
+            entered_rx.recv_timeout(checkpoint).unwrap();
+
+            let (hit_tx, hit_rx) = channel();
+            scope.spawn(move || hit_tx.send(hit_fixture_panel(dm)).unwrap());
+            let hit = hit_rx.recv_timeout(checkpoint);
+            resume_tx.send(()).unwrap();
+            assert!(Arc::ptr_eq(
+                &hit.expect("panel cache hit waited for disk"),
+                &expected
+            ));
+            write.join().unwrap().unwrap();
+        });
+        assert_eq!(dm.reads.get("write").unwrap(), (cached_bars(), 2));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_disk_allows_panel_hits_and_rejects_old_read_publication() {
+        use std::time::Duration;
+        let (dir, mut dm) = read_cache_fixture("clear");
+        cache_fixture_panel(&dm);
+        let stale = dm.factors.generation();
+        dm.reads.put("before", &cached_bars(), 1).unwrap();
+        let checkpoint = Duration::from_secs(5);
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let resume_rx = Mutex::new(resume_rx);
+        dm.read_io_hook = Some(Box::new(move |io| {
+            if io == ReadIo::Clear {
+                entered_tx.send(()).unwrap();
+                resume_rx.lock().unwrap().recv_timeout(checkpoint).unwrap();
+            }
+        }));
+        std::thread::scope(|scope| {
+            let clear = scope.spawn(|| dm.clear_read_cache());
+            entered_rx.recv_timeout(checkpoint).unwrap();
+            assert!(!Arc::ptr_eq(&dm.factors.generation(), &stale));
+            assert!(dm.read_publish.try_read().is_err());
+            assert_eq!(dm.read_cache_stats().files, 1);
+
+            let (attempt_tx, attempt_rx) = channel();
+            let (put_tx, put_rx) = channel();
+            let dm = &dm;
+            scope.spawn(move || {
+                attempt_tx.send(()).unwrap();
+                dm.publish_read("old", &cached_bars(), 1, &stale).unwrap();
+                put_tx.send(()).unwrap();
+            });
+            attempt_rx.recv_timeout(checkpoint).unwrap();
+
+            let (hit_tx, hit_rx) = channel();
+            scope.spawn(move || {
+                let fresh = cache_fixture_panel(dm);
+                hit_tx
+                    .send(Arc::ptr_eq(&fresh, &hit_fixture_panel(dm)))
+                    .unwrap();
+            });
+            let hit = hit_rx.recv_timeout(checkpoint);
+            resume_tx.send(()).unwrap();
+            assert!(hit.expect("panel cache hit waited for disk"));
+            assert_eq!(clear.join().unwrap().unwrap().files, 0);
+            put_rx.recv_timeout(checkpoint).unwrap();
+            assert_eq!(dm.read_cache_stats().files, 0);
+            assert!(dm.reads.get("old").is_none());
+        });
+        dm.publish_read("fresh", &cached_bars(), 1, &dm.factors.generation())
+            .unwrap();
+        assert_eq!(dm.reads.get("fresh").unwrap(), (cached_bars(), 1));
         fs::remove_dir_all(dir).unwrap();
     }
 }
