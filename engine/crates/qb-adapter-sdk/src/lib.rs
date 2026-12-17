@@ -1,0 +1,539 @@
+//! quant-bench data adapter SDK.
+//!
+//! An adapter reads one data source's raw files **on demand** and streams them to the engine in the
+//! standard format (see `docs/06-data-model.md`). Raw data stays where it is; nothing is copied.
+//!
+//! An adapter is a small Rust binary:
+//!
+//! ```ignore
+//! use qb_adapter_sdk::*;
+//!
+//! struct MyAdapter { root: std::path::PathBuf }
+//!
+//! impl Adapter for MyAdapter {
+//!     fn describe(&self) -> anyhow::Result<SourceDescription> { /* market, frequency, fields… */ }
+//!     fn instruments(&self) -> anyhow::Result<Vec<InstrumentEntry>> { /* symbols + date ranges */ }
+//!     fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> anyhow::Result<()> {
+//!         // open only the files the request needs, then for each row:
+//!         // sink.push("US:AAPL", Ts::date(2024, 1, 2), &Bar::ohlcv(o, h, l, c, v))?;
+//!     }
+//! }
+//!
+//! fn main() { qb_adapter_sdk::run(|args| Ok(MyAdapter { root: args.path.clone() })) }
+//! ```
+//!
+//! The binary supports two commands:
+//! - `serve --path <raw data>`: used by the engine (JSON requests on stdin, responses on stdout).
+//! - `test --path <raw data> [--symbols A,B]`: sample reads, standard-format validation and timings.
+//!
+//! **Never print to stdout from an adapter** (it carries the data stream); use `eprintln!` for logs.
+
+pub mod client;
+pub mod validate;
+
+use anyhow::{Context, Result, anyhow, bail};
+use arrow_array::builder::{Date32Builder, Float64Builder, StringBuilder, TimestampMillisecondBuilder};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use chrono::{Datelike, NaiveDate};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+
+/// Bar columns every source must provide.
+pub const REQUIRED_FIELDS: [&str; 5] = ["open", "high", "low", "close", "volume"];
+/// Optional standard bar columns.
+pub const OPTIONAL_FIELDS: [&str; 4] = ["vwap", "amount", "dividend", "split_ratio"];
+/// Markets understood by the engine.
+pub const MARKETS: [&str; 4] = ["US", "CN", "HK", "CRYPTO"];
+
+/// How the raw files are organised, so the engine can plan reads and caching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NaturalOrder {
+    /// One file (or block) per symbol: reading one symbol's history is cheap.
+    BySymbol,
+    /// One file (or block) per date: reading one day's cross-section is cheap.
+    ByTime,
+}
+
+/// Static facts about a source, returned by `describe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceDescription {
+    /// `US` / `CN` / `HK` / `CRYPTO`.
+    pub market: String,
+    /// `1d` / `1h` / `5m` / `1m`.
+    pub frequency: String,
+    /// IANA timezone of the exchange, e.g. `America/New_York`.
+    pub timezone: String,
+    pub currency: String,
+    /// `raw` / `split` / `total_return`.
+    pub adjustment: String,
+    /// Bar fields this source can provide (must include the five required fields).
+    pub fields: Vec<String>,
+    pub natural_order: NaturalOrder,
+    /// Names of point-in-time membership tables this adapter can serve (e.g. `sp500`).
+    #[serde(default)]
+    pub memberships: Vec<String>,
+}
+
+impl SourceDescription {
+    pub fn is_daily(&self) -> bool {
+        self.frequency == "1d"
+    }
+}
+
+/// One instrument available in the source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstrumentEntry {
+    /// Global id `MARKET:CODE`, e.g. `US:AAPL`.
+    pub symbol: String,
+    /// First available date, `YYYY-MM-DD`.
+    pub start: String,
+    /// Last available date, `YYYY-MM-DD`.
+    pub end: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `stock` / `etf` / `index` / `crypto` …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// A read request. Adapters **must** honour it (push-down): only open what is needed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReadRequest {
+    /// `None` = every instrument.
+    #[serde(default)]
+    pub symbols: Option<Vec<String>>,
+    /// Inclusive `YYYY-MM-DD`; `None` = from the beginning.
+    #[serde(default)]
+    pub start: Option<String>,
+    /// Inclusive `YYYY-MM-DD`; `None` = to the end.
+    #[serde(default)]
+    pub end: Option<String>,
+    /// Bar fields wanted, e.g. `["open","high","low","close","volume"]`. Empty = all available.
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
+impl ReadRequest {
+    /// Whether `symbol` (global id) is requested.
+    pub fn wants_symbol(&self, symbol: &str) -> bool {
+        match &self.symbols {
+            None => true,
+            Some(list) => list.iter().any(|s| s == symbol),
+        }
+    }
+
+    /// Whether a `YYYY-MM-DD` date falls inside the requested range.
+    pub fn wants_date_str(&self, date: &str) -> bool {
+        if let Some(s) = &self.start {
+            if date < s.as_str() {
+                return false;
+            }
+        }
+        if let Some(e) = &self.end {
+            if date > e.as_str() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn wants_date(&self, date: NaiveDate) -> bool {
+        self.wants_date_str(&date.format("%Y-%m-%d").to_string())
+    }
+
+    pub fn start_date(&self) -> Option<NaiveDate> {
+        self.start.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    }
+
+    pub fn end_date(&self) -> Option<NaiveDate> {
+        self.end.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    }
+}
+
+/// One row of a point-in-time membership table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MembershipRow {
+    pub symbol: String,
+    /// First date the symbol is a member, `YYYY-MM-DD`.
+    pub start: String,
+    /// Last date the symbol is a member (inclusive); `None` = still a member.
+    #[serde(default)]
+    pub end: Option<String>,
+}
+
+/// Timestamp of a bar: a trading date for daily data, or UTC milliseconds (bar open) for intraday.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ts {
+    Date(NaiveDate),
+    Millis(i64),
+}
+
+impl Ts {
+    pub fn date(y: i32, m: u32, d: u32) -> Ts {
+        Ts::Date(NaiveDate::from_ymd_opt(y, m, d).expect("invalid date"))
+    }
+}
+
+/// One bar in standard units. Optional fields are left `None` when the source lacks them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Bar {
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+    pub vwap: Option<f64>,
+    pub amount: Option<f64>,
+    pub dividend: Option<f64>,
+    pub split_ratio: Option<f64>,
+}
+
+impl Bar {
+    pub fn ohlcv(open: f64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
+        Bar { open, high, low, close, volume, ..Default::default() }
+    }
+
+    fn get(&self, field: &str) -> f64 {
+        match field {
+            "open" => self.open,
+            "high" => self.high,
+            "low" => self.low,
+            "close" => self.close,
+            "volume" => self.volume,
+            "vwap" => self.vwap.unwrap_or(f64::NAN),
+            "amount" => self.amount.unwrap_or(f64::NAN),
+            "dividend" => self.dividend.unwrap_or(f64::NAN),
+            "split_ratio" => self.split_ratio.unwrap_or(f64::NAN),
+            _ => f64::NAN,
+        }
+    }
+}
+
+/// Arrow schema of the standard bar stream for the given fields.
+pub fn bar_schema(daily: bool, fields: &[String]) -> SchemaRef {
+    let ts_type = if daily {
+        DataType::Date32
+    } else {
+        DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+    };
+    let mut cols = vec![
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("ts", ts_type, false),
+    ];
+    for f in fields {
+        cols.push(Field::new(f, DataType::Float64, true));
+    }
+    Arc::new(Schema::new(cols))
+}
+
+const FLUSH_ROWS: usize = 65_536;
+
+enum TsBuilder {
+    Date(Date32Builder),
+    Millis(TimestampMillisecondBuilder),
+}
+
+/// Collects bars as Arrow record batches for the engine.
+pub struct BarSink {
+    daily: bool,
+    fields: Vec<String>,
+    schema: SchemaRef,
+    symbols: StringBuilder,
+    ts: TsBuilder,
+    cols: Vec<Float64Builder>,
+    rows: usize,
+    total_rows: usize,
+    batches: Vec<RecordBatch>,
+}
+
+impl BarSink {
+    fn new(daily: bool, fields: Vec<String>) -> Self {
+        let schema = bar_schema(daily, &fields);
+        let cols = fields.iter().map(|_| Float64Builder::new()).collect();
+        BarSink {
+            daily,
+            schema,
+            symbols: StringBuilder::new(),
+            ts: if daily {
+                TsBuilder::Date(Date32Builder::new())
+            } else {
+                TsBuilder::Millis(TimestampMillisecondBuilder::new().with_timezone("UTC"))
+            },
+            cols,
+            fields,
+            rows: 0,
+            total_rows: 0,
+            batches: Vec::new(),
+        }
+    }
+
+    /// Fields the engine asked for, in output order.
+    pub fn fields(&self) -> &[String] {
+        &self.fields
+    }
+
+    /// Append one bar. `symbol` must be the global id (`US:AAPL`).
+    pub fn push(&mut self, symbol: &str, ts: Ts, bar: &Bar) -> Result<()> {
+        match (&mut self.ts, ts) {
+            (TsBuilder::Date(b), Ts::Date(d)) => b.append_value(days_since_epoch(d)),
+            (TsBuilder::Millis(b), Ts::Millis(ms)) => b.append_value(ms),
+            (TsBuilder::Date(_), Ts::Millis(_)) => bail!("daily source must push Ts::Date, got Ts::Millis"),
+            (TsBuilder::Millis(_), Ts::Date(_)) => bail!("intraday source must push Ts::Millis, got Ts::Date"),
+        }
+        self.symbols.append_value(symbol);
+        for (i, f) in self.fields.iter().enumerate() {
+            let v = bar.get(f);
+            if v.is_nan() {
+                self.cols[i].append_null();
+            } else {
+                self.cols[i].append_value(v);
+            }
+        }
+        self.rows += 1;
+        if self.rows >= FLUSH_ROWS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.fields.len() + 2);
+        arrays.push(Arc::new(self.symbols.finish()));
+        arrays.push(match &mut self.ts {
+            TsBuilder::Date(b) => Arc::new(b.finish()),
+            TsBuilder::Millis(b) => Arc::new(b.finish()),
+        });
+        for c in &mut self.cols {
+            arrays.push(Arc::new(c.finish()));
+        }
+        let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
+        self.batches.push(batch);
+        self.total_rows += self.rows;
+        self.rows = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(usize, Vec<RecordBatch>)> {
+        self.flush()?;
+        Ok((self.total_rows, self.batches))
+    }
+
+    pub fn is_daily(&self) -> bool {
+        self.daily
+    }
+}
+
+pub fn days_since_epoch(d: NaiveDate) -> i32 {
+    d.num_days_from_ce() - NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().num_days_from_ce()
+}
+
+pub fn date_from_days(days: i32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(1970, 1, 1).unwrap() + chrono::Duration::days(days as i64)
+}
+
+/// The interface every adapter implements.
+pub trait Adapter {
+    /// Market, frequency, timezone, currency, adjustment, fields, natural order.
+    fn describe(&self) -> Result<SourceDescription>;
+
+    /// Every instrument with its first/last date. Must be fast: build a small index on first call if needed.
+    fn instruments(&self) -> Result<Vec<InstrumentEntry>>;
+
+    /// Stream the requested bars into `sink`. Read only what the request covers.
+    /// Within one symbol, bars must be pushed in strictly increasing `ts` order.
+    fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> Result<()>;
+
+    /// Optional: point-in-time membership table (e.g. historical index constituents).
+    fn membership(&self, name: &str) -> Result<Vec<MembershipRow>> {
+        Err(anyhow!("this adapter does not provide membership '{}'", name))
+    }
+}
+
+/// Command-line arguments passed to an adapter.
+#[derive(Debug, Clone, Default)]
+pub struct AdapterArgs {
+    /// Raw data location (`path` in the registry).
+    pub path: PathBuf,
+    /// Extra `--key value` pairs (`adapter_args` in the registry).
+    pub extra: HashMap<String, String>,
+}
+
+impl AdapterArgs {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.extra.get(key).map(String::as_str)
+    }
+
+    pub fn parse_from(args: &[String]) -> Result<(String, AdapterArgs, HashMap<String, String>)> {
+        let mut it = args.iter();
+        let cmd = it.next().cloned().ok_or_else(|| anyhow!("usage: <adapter> serve|test --path <raw data dir> [--key value]..."))?;
+        let mut extra = HashMap::new();
+        let mut path = None;
+        while let Some(a) = it.next() {
+            let key = a.strip_prefix("--").ok_or_else(|| anyhow!("unexpected argument '{}'", a))?;
+            let val = it.next().ok_or_else(|| anyhow!("missing value for --{}", key))?.clone();
+            if key == "path" {
+                path = Some(PathBuf::from(val));
+            } else {
+                extra.insert(key.to_string(), val);
+            }
+        }
+        let path = path.ok_or_else(|| anyhow!("--path <raw data dir> is required"))?;
+        let test_opts = extra.clone();
+        Ok((cmd, AdapterArgs { path, extra }, test_opts))
+    }
+}
+
+/// Wire request from the engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Describe,
+    Instruments,
+    Read(ReadRequest),
+    Membership { name: String },
+}
+
+/// Entry point for adapter binaries.
+pub fn run<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(make: F) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    run_with_args(&argv, make)
+}
+
+/// Like [`run`], with explicit arguments (`serve|test --path … [--key value]…`).
+pub fn run_with_args<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(argv: &[String], make: F) {
+    let result = (|| -> Result<i32> {
+        let (cmd, args, opts) = AdapterArgs::parse_from(argv)?;
+        let adapter = make(&args).context("failed to construct adapter")?;
+        match cmd.as_str() {
+            "serve" => {
+                serve(&adapter)?;
+                Ok(0)
+            }
+            "test" => Ok(if validate::self_test(&adapter, &opts)? { 0 } else { 1 }),
+            other => bail!("unknown command '{}': expected serve or test", other),
+        }
+    })();
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("adapter error: {:#}", e);
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Resolve which fields to emit for a request.
+pub fn resolve_fields(desc: &SourceDescription, req: &ReadRequest) -> Result<Vec<String>> {
+    if req.fields.is_empty() {
+        return Ok(desc.fields.clone());
+    }
+    for f in &req.fields {
+        if !desc.fields.contains(f) {
+            bail!("field '{}' is not provided by this source (available: {})", f, desc.fields.join(", "));
+        }
+    }
+    Ok(req.fields.clone())
+}
+
+/// Run a read in-process and collect the batches (used by `test`, and by the built-in adapter).
+pub fn read_collect<A: Adapter + ?Sized>(adapter: &A, desc: &SourceDescription, req: &ReadRequest) -> Result<Vec<RecordBatch>> {
+    let fields = resolve_fields(desc, req)?;
+    let mut sink = BarSink::new(desc.is_daily(), fields);
+    adapter.read(req, &mut sink)?;
+    Ok(sink.finish()?.1)
+}
+
+/// Serve requests on stdin/stdout until stdin closes.
+///
+/// Wire format: one JSON request per line on stdin. Each response starts with one JSON line:
+/// `{"ok":true,"result":…}` for JSON answers, `{"ok":true,"stream":true}` followed by an Arrow IPC
+/// stream for `read`, or `{"ok":false,"error":"…"}`.
+pub fn serve<A: Adapter + ?Sized>(adapter: &A) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let desc = adapter.describe()?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Request = match serde_json::from_str(line.trim()) {
+            Ok(r) => r,
+            Err(e) => {
+                write_json(&mut out, &serde_json::json!({"ok": false, "error": format!("bad request: {}", e)}))?;
+                continue;
+            }
+        };
+        match req {
+            Request::Describe => respond(&mut out, Ok(serde_json::to_value(&desc)?))?,
+            Request::Instruments => respond(&mut out, adapter.instruments().and_then(|v| Ok(serde_json::to_value(v)?)))?,
+            Request::Membership { name } => respond(&mut out, adapter.membership(&name).and_then(|v| Ok(serde_json::to_value(v)?)))?,
+            Request::Read(r) => {
+                let fields = match resolve_fields(&desc, &r) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        respond(&mut out, Err(e))?;
+                        continue;
+                    }
+                };
+                // Read fully into memory first so an adapter error can still be reported cleanly
+                // instead of leaving a half-written stream on the pipe.
+                let mut sink = BarSink::new(desc.is_daily(), fields.clone());
+                match adapter.read(&r, &mut sink).and_then(|_| sink.finish()) {
+                    Ok((_, batches)) => {
+                        write_json(&mut out, &serde_json::json!({"ok": true, "stream": true}))?;
+                        let schema = bar_schema(desc.is_daily(), &fields);
+                        let w: &mut dyn Write = &mut out;
+                        let mut writer = StreamWriter::try_new(w, &schema)?;
+                        for b in &batches {
+                            writer.write(b)?;
+                        }
+                        writer.finish()?;
+                        drop(writer);
+                        out.flush()?;
+                    }
+                    Err(e) => respond(&mut out, Err(e))?,
+                }
+            }
+        }
+    }
+}
+
+fn respond(out: &mut impl Write, res: Result<serde_json::Value>) -> Result<()> {
+    match res {
+        Ok(v) => write_json(out, &serde_json::json!({"ok": true, "result": v})),
+        Err(e) => write_json(out, &serde_json::json!({"ok": false, "error": format!("{:#}", e)})),
+    }
+}
+
+fn write_json(out: &mut impl Write, v: &serde_json::Value) -> Result<()> {
+    out.write_all(serde_json::to_string(v)?.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Split a global id into (market, code).
+pub fn split_symbol(symbol: &str) -> Option<(&str, &str)> {
+    let (m, c) = symbol.split_once(':')?;
+    if m.is_empty() || c.is_empty() {
+        return None;
+    }
+    Some((m, c))
+}

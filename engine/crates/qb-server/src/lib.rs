@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use axum::{
     Json, Router,
     extract::{
@@ -10,11 +10,11 @@ use axum::{
     routing::{get, patch, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use qb_data::{MarketPanel, WorkspaceConfig};
+use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig};
 use qb_schema::{
-    AnnotationSeverity, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
-    EngineEvent, FactorEvaluation, FactorSpec, StrategySpec, SubSeries, UiContext, UiFocusCommand,
-    Verdict, WorkspaceInfo,
+    AnnotationSeverity, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
+    EngineEvent, ExecutionConfig, FactorEvalRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
+    SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo,
 };
 use qb_store::Store;
 use serde::Deserialize;
@@ -24,38 +24,51 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 
+/// Calendar days of history loaded before a window so rolling factors (up to ~250 bars) are warm on day one.
+const WARMUP_DAYS: i64 = 400;
+
 pub struct EngineState {
     pub workspace_root: PathBuf,
     pub config: WorkspaceConfig,
-    pub datasets: HashMap<String, Arc<MarketPanel>>,
+    pub data: DataManager,
     pub store: Store,
     pub ui_context: RwLock<UiContext>,
     pub events_tx: broadcast::Sender<EngineEvent>,
 }
 
+/// Universe, source and market a request resolved to.
+#[derive(Debug, Clone)]
+pub struct Binding {
+    pub universe_id: String,
+    pub source_id: String,
+    pub market: String,
+}
+
+fn shift_date(date: &str, days: i64) -> Result<String> {
+    let d = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| anyhow!("'{}' is not a YYYY-MM-DD date", date))?;
+    Ok((d - chrono::Duration::days(days)).format("%Y-%m-%d").to_string())
+}
+
 impl EngineState {
     pub fn load(workspace_root: &Path) -> Result<Arc<Self>> {
+        Self::load_with_registry(workspace_root, &qb_data::default_registry_path())
+    }
+
+    pub fn load_with_registry(workspace_root: &Path, registry_path: &Path) -> Result<Arc<Self>> {
         let config = WorkspaceConfig::load(workspace_root)?;
         let state_dir = config.state_dir_path(workspace_root);
         let store = Store::open(&state_dir)?;
-
-        let mut datasets = HashMap::new();
-        for (id, ds_cfg) in &config.datasets {
-            match qb_data::load_dataset(workspace_root, id, ds_cfg) {
-                Ok(panel) => {
-                    datasets.insert(id.clone(), Arc::new(panel));
-                }
-                Err(e) => {
-                    tracing::warn!("skipping dataset '{}': {}", id, e);
-                }
+        let data = DataManager::open(registry_path)?;
+        if let Some(u) = &config.workspace.default_universe {
+            if data.registry().universes.get(u).is_none() {
+                tracing::warn!("default_universe '{}' is not registered in {}", u, registry_path.display());
             }
         }
-
         let (events_tx, _) = broadcast::channel(256);
         Ok(Arc::new(Self {
             workspace_root: workspace_root.to_path_buf(),
             config,
-            datasets,
+            data,
             store,
             ui_context: RwLock::new(UiContext {
                 active_tab: "overview".into(),
@@ -67,138 +80,212 @@ impl EngineState {
     }
 
     pub fn workspace_info(&self) -> WorkspaceInfo {
-        let mut ds: Vec<_> = self.datasets.values().map(|p| p.info()).collect();
-        ds.sort_by(|a, b| a.id.cmp(&b.id));
+        let reg = self.data.registry();
         WorkspaceInfo {
             name: self.config.workspace.name.clone(),
             root_dir: self.workspace_root.display().to_string(),
             base_currency: self.config.workspace.base_currency.clone(),
-            default_benchmark: self.config.workspace.default_benchmark.clone(),
-            datasets: ds,
+            default_universe: self.config.workspace.default_universe.clone(),
+            registry_path: self.data.registry_path().display().to_string(),
+            sources: reg.sources.keys().filter_map(|id| self.data.source_info(id, false).ok()).collect(),
+            universes: self.universes(&reg),
+            markets: reg.market_infos(),
         }
     }
 
-    pub fn dataset(&self, id: &str) -> Result<Arc<MarketPanel>> {
-        self.datasets
-            .get(id)
-            .cloned()
-            .ok_or_else(|| anyhow!("dataset '{}' not found", id))
+    pub fn sources(&self, probe: bool) -> Vec<SourceInfo> {
+        let reg = self.data.registry();
+        reg.sources.keys().filter_map(|id| self.data.source_info(id, probe).ok()).collect()
     }
 
-    pub fn evaluate_factor(
-        &self,
-        factor_id: &str,
-        dataset_id: &str,
-        forward_days: usize,
-        quantiles: usize,
-    ) -> Result<FactorEvaluation> {
-        let panel = self.dataset(dataset_id)?;
-        let factor = self
-            .store
-            .get_factor(factor_id)?
-            .ok_or_else(|| anyhow!("factor '{}' not found", factor_id))?;
+    pub fn universes(&self, reg: &Registry) -> Vec<UniverseInfo> {
+        reg.universes.iter().map(|(id, u)| reg.universe_info(id, u)).collect()
+    }
+
+    /// Fill in defaults: the workspace's default universe, and the universe market's primary source.
+    pub fn bind(&self, universe_id: Option<&str>, source_id: Option<&str>) -> Result<Binding> {
+        let reg = self.data.registry();
+        let universe_id = match universe_id.or(self.config.workspace.default_universe.as_deref()) {
+            Some(u) => u.to_string(),
+            None => bail!("no universe given and quant-bench.toml has no [workspace] default_universe; registered universes: {}",
+                reg.universes.keys().cloned().collect::<Vec<_>>().join(", ")),
+        };
+        let market = reg.universe(&universe_id)?.market.clone();
+        let source_id = match source_id {
+            Some(s) => s.to_string(),
+            None => reg.primary_source(&market)?,
+        };
+        let src_market = &reg.source(&source_id)?.market;
+        if *src_market != market {
+            bail!("universe '{}' is in market {} but source '{}' is {}", universe_id, market, source_id, src_market);
+        }
+        Ok(Binding { universe_id, source_id, market })
+    }
+
+    fn factor(&self, id: &str) -> Result<FactorSpec> {
+        let mut f = self.store.get_factor(id)?.ok_or_else(|| anyhow!("factor '{}' is not registered", id))?;
+        if f.scope.is_none() {
+            let _ = qb_factor::enrich_factor(&mut f, &self.workspace_root);
+        }
+        Ok(f)
+    }
+
+    pub fn list_factors(&self) -> Result<Vec<FactorSpec>> {
+        let mut list = self.store.list_factors()?;
+        for f in &mut list {
+            if f.scope.is_none() {
+                let _ = qb_factor::enrich_factor(f, &self.workspace_root);
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn register_factor(&self, mut spec: FactorSpec) -> Result<FactorSpec> {
+        qb_factor::enrich_factor(&mut spec, &self.workspace_root)?;
+        self.store.upsert_factor(&spec)?;
+        let _ = self.events_tx.send(EngineEvent::FactorRegistered { factor: spec.clone() });
+        Ok(spec)
+    }
+
+    pub fn evaluate_factor(&self, factor_id: &str, req: &FactorEvalRequest) -> Result<FactorEvaluation> {
+        let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
+        let factor = self.factor(factor_id)?;
+        let (start, end) = match &req.window {
+            Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
+            None => (None, None),
+        };
+        let panel = self.data.panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[])?;
         let mat = qb_factor::compute_factor(&panel, &factor, &self.workspace_root)?;
-        qb_factor::evaluate_factor(&panel, &mat, factor_id, forward_days, quantiles)
+        let window = match &req.window {
+            Some(w) => w.clone(),
+            None => [panel.dates.first().cloned().unwrap_or_default(), panel.dates.last().cloned().unwrap_or_default()],
+        };
+        qb_factor::evaluate_factor(&panel, &mat, factor_id, req.forward_days, req.quantiles, [&window[0], &window[1]])
     }
 
-    pub fn execute_backtest(&self, spec: StrategySpec) -> Result<BacktestRunSummary> {
-        let panel = self.dataset(&spec.dataset_id)?;
-        let mut factor_mats = HashMap::new();
-        for sw in &spec.signals {
-            if factor_mats.contains_key(&sw.factor_id) {
+    fn factor_matrices(&self, panel: &MarketPanel, ids: impl Iterator<Item = String>) -> Result<HashMap<String, Vec<f64>>> {
+        let mut out = HashMap::new();
+        for id in ids {
+            if out.contains_key(&id) {
                 continue;
             }
-            let fspec = self
-                .store
-                .get_factor(&sw.factor_id)?
-                .ok_or_else(|| anyhow!("factor '{}' not registered", sw.factor_id))?;
-            let mat = qb_factor::compute_factor(&panel, &fspec, &self.workspace_root)?;
-            factor_mats.insert(sw.factor_id.clone(), mat);
+            let f = self.factor(&id)?;
+            out.insert(id, qb_factor::compute_factor(panel, &f, &self.workspace_root)?);
         }
+        Ok(out)
+    }
 
+    pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
+        let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
+        let reg = self.data.registry();
+        let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
+        if !benchmark.starts_with(&format!("{}:", b.market)) {
+            bail!("benchmark '{}' must be a global id in market {} (e.g. {})", benchmark, b.market, reg.benchmark(&b.market));
+        }
+        let w = &req.window;
+        if !(w.in_sample[0] <= w.in_sample[1] && w.in_sample[1] < w.out_of_sample[0] && w.out_of_sample[0] <= w.out_of_sample[1]) {
+            bail!("window must satisfy in_sample start <= end < out_of_sample start <= end");
+        }
+        let start = shift_date(w.start(), WARMUP_DAYS)?;
+        let panel = self.data.panel(
+            &b.source_id,
+            &UniverseSel::Registered(b.universe_id.clone()),
+            Some(&start),
+            Some(w.end()),
+            std::slice::from_ref(&benchmark),
+        )?;
+        let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()))?;
+        let ctx = qb_backtest::RunContext {
+            window: req.window.clone(),
+            benchmark,
+            execution: ExecutionConfig::preset(&b.market).with_overrides(&req.strategy.execution_overrides),
+            cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
+        };
         let run_id = format!(
             "run_{}_{}",
             chrono::Utc::now().format("%Y%m%d_%H%M%S"),
             &uuid::Uuid::new_v4().simple().to_string()[..6]
         );
-        let oos_count = self.store.increment_oos_access(
-            &spec.dataset_id,
-            &spec.evaluation.out_of_sample[0],
-            &spec.evaluation.out_of_sample[1],
-        )?;
-        let output = qb_backtest::run_backtest(&panel, &factor_mats, &spec, &run_id, oos_count)?;
-        self.store
-            .save_run(&output.summary, &output.equity_curve, &output.trades)?;
-        let _ = self.events_tx.send(EngineEvent::RunCompleted {
-            run: output.summary.clone(),
-        });
+        let oos_count = self.store.increment_oos_access(&b.universe_id, &b.source_id, &w.out_of_sample[0], &w.out_of_sample[1])?;
+        let output = qb_backtest::run_backtest(&panel, &factor_mats, &req.strategy, &ctx, &run_id, oos_count)?;
+        self.store.save_run(&output.summary, &output.equity_curve, &output.trades)?;
+        let _ = self.events_tx.send(EngineEvent::RunCompleted { run: output.summary.clone() });
         Ok(output.summary)
     }
 
+    /// K-line payload for one instrument. The source defaults to the run's source, else the market's primary source.
     pub fn build_chart_bundle(
         &self,
-        dataset_id: &str,
-        symbol: &str,
+        instrument_id: &str,
+        source_id: Option<&str>,
+        universe_id: Option<&str>,
         run_id: Option<&str>,
         factor_id: Option<&str>,
     ) -> Result<ChartBundle> {
-        let panel = self.dataset(dataset_id)?;
-        let sym = symbol.to_uppercase();
-        let candles = panel.symbol_candles(&sym)?;
-        let trades = if let Some(rid) = run_id {
-            self.store.query_trades(rid, Some(&sym), None, None, 2000)?
-        } else {
-            Vec::new()
+        let sym = instrument_id.to_string();
+        let (market, _) = sym.split_once(':').ok_or_else(|| anyhow!("instrument id '{}' must look like 'US:SPY'", sym))?;
+        let run = match run_id {
+            Some(r) => self.store.get_run(r)?,
+            None => None,
         };
+        let reg = self.data.registry();
+        let source_id = match (source_id, &run) {
+            (Some(s), _) => s.to_string(),
+            (None, Some(r)) if !r.source_id.is_empty() => r.source_id.clone(),
+            _ => reg.primary_source(market)?,
+        };
+        let panel = self.data.panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[])?;
+        let candles = panel.symbol_candles(&sym)?;
+        let trades = if let Some(rid) = run_id { self.store.query_trades(rid, Some(&sym), None, None, 2000)? } else { Vec::new() };
         let annotations = self.store.list_annotations(Some(&sym), run_id)?;
 
         // Overlays: 20d & 60d simple moving averages on close for context
         let mut overlays = Vec::new();
         for win in [20usize, 60usize] {
             let mut pts = Vec::new();
-            for i in (win - 1)..candles.len() {
+            for i in (win.saturating_sub(1))..candles.len() {
+                if i + 1 < win {
+                    continue;
+                }
                 let avg = candles[i + 1 - win..=i].iter().map(|c| c.close).sum::<f64>() / win as f64;
-                pts.push(DateValuePoint {
-                    date: candles[i].time.clone(),
-                    value: avg,
-                });
+                pts.push(DateValuePoint { date: candles[i].time.clone(), value: avg });
             }
-            overlays.push(SubSeries {
-                id: format!("sma_{}", win),
-                name: format!("SMA {}", win),
-                points: pts,
-            });
+            overlays.push(SubSeries { id: format!("sma_{}", win), name: format!("SMA {}", win), points: pts });
         }
 
-        // Optional factor sub-series
+        // Optional factor sub-series: time-series factors run on this instrument alone,
+        // cross-sectional ones on a universe (given, the run's, or the workspace default).
         let mut sub_series = Vec::new();
         if let Some(fid) = factor_id {
-            if let Some(fspec) = self.store.get_factor(fid)? {
-                if let Ok(mat) = qb_factor::compute_factor(&panel, &fspec, &self.workspace_root) {
-                    if let Some(&s_idx) = panel.symbol_to_idx.get(&sym) {
-                        let n = panel.n_symbols();
-                        let mut pts = Vec::new();
-                        for (t, d) in panel.dates.iter().enumerate() {
-                            let v = mat[t * n + s_idx];
-                            if v.is_finite() {
-                                pts.push(DateValuePoint {
-                                    date: d.clone(),
-                                    value: v,
-                                });
-                            }
-                        }
-                        sub_series.push(SubSeries {
-                            id: fspec.id,
-                            name: fspec.name,
-                            points: pts,
-                        });
-                    }
-                }
+            let f = self.factor(fid)?;
+            let fpanel: Arc<MarketPanel> = if f.scope == Some(FactorScope::TimeSeries) {
+                panel.clone()
+            } else {
+                let uid = universe_id
+                    .map(str::to_string)
+                    .or_else(|| run.as_ref().map(|r| r.universe_id.clone()).filter(|u| !u.is_empty()))
+                    .or_else(|| self.config.workspace.default_universe.clone())
+                    .ok_or_else(|| anyhow!("factor '{}' is cross-sectional: pass a universe", fid))?;
+                self.data.panel(&source_id, &UniverseSel::Registered(uid), None, None, std::slice::from_ref(&sym))?
+            };
+            let mat = qb_factor::compute_factor(&fpanel, &f, &self.workspace_root)?;
+            if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {
+                let n = fpanel.n_symbols();
+                let points = fpanel
+                    .dates
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(t, d)| {
+                        let v = mat[t * n + s_idx];
+                        v.is_finite().then(|| DateValuePoint { date: d.clone(), value: v })
+                    })
+                    .collect();
+                sub_series.push(SubSeries { id: f.id, name: f.name, points });
             }
         }
 
         Ok(ChartBundle {
-            dataset_id: dataset_id.to_string(),
+            source_id,
             symbol: sym,
             run_id: run_id.map(str::to_string),
             candles,
@@ -210,11 +297,30 @@ impl EngineState {
     }
 }
 
+/// Run blocking engine work (adapter IO, panel building, backtests) off the async runtime.
+async fn blocking<T: Send + 'static>(
+    st: &Arc<EngineState>,
+    f: impl FnOnce(&EngineState) -> Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    let st = st.clone();
+    tokio::task::spawn_blocking(move || f(&st))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{:#}", e)))
+}
+
 pub fn build_router(state: Arc<EngineState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/workspace", get(get_workspace))
         .route("/api/v1/schemas", get(get_schemas))
+        .route("/api/v1/sources", get(list_sources).post(register_source))
+        .route("/api/v1/sources/{id}", get(get_source).delete(remove_source))
+        .route("/api/v1/sources/{id}/validate", post(validate_source))
+        .route("/api/v1/sources/{id}/instruments", get(list_instruments))
+        .route("/api/v1/universes", get(list_universes).post(register_universe))
+        .route("/api/v1/universes/{id}", axum::routing::delete(remove_universe))
+        .route("/api/v1/registry/reload", post(reload_registry))
         .route("/api/v1/factors", get(list_factors).post(register_factor))
         .route("/api/v1/factors/{id}/evaluate", post(evaluate_factor_handler))
         .route("/api/v1/runs", get(list_runs).post(run_backtest_handler))
@@ -222,7 +328,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/runs/{run_id}/equity", get(get_equity_handler))
         .route("/api/v1/runs/{run_id}/trades", get(get_trades_handler))
         .route("/api/v1/runs/{run_id}/verdict", patch(update_verdict_handler))
-        .route("/api/v1/chart/{dataset_id}/{symbol}", get(get_chart_handler))
+        .route("/api/v1/chart/{instrument_id}", get(get_chart_handler))
         .route("/api/v1/annotations", get(list_annotations_handler).post(add_annotation_handler))
         .route("/api/v1/ui/context", get(get_ui_context).post(set_ui_context))
         .route("/api/v1/ui/focus", post(post_ui_focus))
@@ -238,56 +344,177 @@ fn err_resp(code: StatusCode, msg: impl ToString) -> ApiError {
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "engine": "quant-bench-engine", "version": "0.1.0" }))
+    Json(serde_json::json!({ "status": "ok", "engine": "quant-bench-engine", "version": "0.2.0" }))
 }
 
-async fn get_workspace(State(st): State<Arc<EngineState>>) -> impl IntoResponse {
-    Json(st.workspace_info())
+async fn get_workspace(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(&st, |st| Ok(st.workspace_info())).await?))
 }
 
 async fn get_schemas() -> impl IntoResponse {
     Json(qb_schema::export_all_schemas())
 }
 
-async fn list_factors(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
-    let list = st.store.list_factors().map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(list))
+#[derive(Deserialize)]
+struct ProbeQuery {
+    /// Start adapters that are not running yet to report fields and coverage (default true).
+    probe: Option<bool>,
 }
 
-async fn register_factor(
-    State(st): State<Arc<EngineState>>,
-    Json(spec): Json<FactorSpec>,
-) -> Result<impl IntoResponse, ApiError> {
-    if let qb_schema::FactorSource::Dsl { ref expression } = spec.source {
-        qb_dsl::parse(expression).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-    }
-    st.store
-        .upsert_factor(&spec)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let _ = st.events_tx.send(EngineEvent::FactorRegistered { factor: spec.clone() });
-    Ok((StatusCode::CREATED, Json(spec)))
+async fn list_sources(State(st): State<Arc<EngineState>>, Query(q): Query<ProbeQuery>) -> Result<impl IntoResponse, ApiError> {
+    let probe = q.probe.unwrap_or(true);
+    Ok(Json(blocking(&st, move |st| Ok(st.sources(probe))).await?))
+}
+
+async fn get_source(State(st): State<Arc<EngineState>>, AxPath(id): AxPath<String>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(&st, move |st| st.data.source_info(&id, true)).await?))
 }
 
 #[derive(Deserialize)]
-struct EvalFactorReq {
-    dataset_id: String,
-    #[serde(default = "default_fwd")]
-    forward_days: usize,
-    #[serde(default = "default_q")]
-    quantiles: usize,
+struct RegisterSourceReq {
+    id: String,
+    #[serde(flatten)]
+    entry: SourceEntry,
+    /// Keep the registration even if the sample check fails (default false: roll back).
+    #[serde(default)]
+    force: bool,
 }
-fn default_fwd() -> usize { 5 }
-fn default_q() -> usize { 5 }
+
+async fn register_source(State(st): State<Arc<EngineState>>, Json(req): Json<RegisterSourceReq>) -> Result<impl IntoResponse, ApiError> {
+    let report = blocking(&st, move |st| {
+        let previous = st.data.registry().sources.get(&req.id).cloned();
+        let id = req.id.clone();
+        st.data.update_registry(|r| {
+            r.sources.insert(id.clone(), req.entry.clone());
+            Ok(())
+        })?;
+        let report = st.data.validate_source(&id, None);
+        if !report.ok && !req.force {
+            st.data.update_registry(|r| {
+                match previous {
+                    Some(p) => r.sources.insert(id.clone(), p),
+                    None => r.sources.remove(&id),
+                };
+                Ok(())
+            })?;
+        }
+        Ok(report)
+    })
+    .await?;
+    let code = if report.ok { StatusCode::CREATED } else { StatusCode::UNPROCESSABLE_ENTITY };
+    Ok((code, Json(report)))
+}
+
+async fn remove_source(State(st): State<Arc<EngineState>>, AxPath(id): AxPath<String>) -> Result<impl IntoResponse, ApiError> {
+    blocking(&st, move |st| {
+        st.data.update_registry(|r| {
+            if r.sources.remove(&id).is_none() {
+                bail!("source '{}' is not registered", id);
+            }
+            r.markets.values_mut().for_each(|m| {
+                if m.primary_source.as_deref() == Some(id.as_str()) {
+                    m.primary_source = None;
+                }
+            });
+            Ok(())
+        })
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct ValidateReq {
+    #[serde(default)]
+    symbols: Option<Vec<String>>,
+}
+
+async fn validate_source(
+    State(st): State<Arc<EngineState>>,
+    AxPath(id): AxPath<String>,
+    body: Option<Json<ValidateReq>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let syms = body.map(|b| b.0).unwrap_or_default().symbols;
+    Ok(Json(blocking(&st, move |st| Ok(st.data.validate_source(&id, syms.as_deref()))).await?))
+}
+
+#[derive(Deserialize)]
+struct InstrumentQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_instruments(
+    State(st): State<Arc<EngineState>>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<InstrumentQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(&st, move |st| st.data.list_instruments(&id, q.q.as_deref(), q.limit.unwrap_or(200))).await?))
+}
+
+async fn list_universes(State(st): State<Arc<EngineState>>) -> impl IntoResponse {
+    let reg = st.data.registry();
+    Json(st.universes(&reg))
+}
+
+#[derive(Deserialize)]
+struct RegisterUniverseReq {
+    id: String,
+    #[serde(flatten)]
+    entry: UniverseEntry,
+}
+
+async fn register_universe(State(st): State<Arc<EngineState>>, Json(req): Json<RegisterUniverseReq>) -> Result<impl IntoResponse, ApiError> {
+    let info = blocking(&st, move |st| {
+        let reg = st.data.update_registry(|r| {
+            r.universes.insert(req.id.clone(), req.entry.clone());
+            Ok(())
+        })?;
+        Ok(reg.universe_info(&req.id, &req.entry))
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn remove_universe(State(st): State<Arc<EngineState>>, AxPath(id): AxPath<String>) -> Result<impl IntoResponse, ApiError> {
+    blocking(&st, move |st| {
+        st.data.update_registry(|r| {
+            if r.universes.remove(&id).is_none() {
+                bail!("universe '{}' is not registered", id);
+            }
+            Ok(())
+        })
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn reload_registry(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
+    blocking(&st, |st| st.data.reload()).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_factors(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(&st, |st| st.list_factors()).await?))
+}
+
+async fn register_factor(State(st): State<Arc<EngineState>>, Json(spec): Json<FactorSpec>) -> Result<impl IntoResponse, ApiError> {
+    let spec = blocking(&st, move |st| st.register_factor(spec)).await?;
+    Ok((StatusCode::CREATED, Json(spec)))
+}
 
 async fn evaluate_factor_handler(
     State(st): State<Arc<EngineState>>,
     AxPath(id): AxPath<String>,
-    Json(req): Json<EvalFactorReq>,
+    body: Option<Json<FactorEvalRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let eval = st
-        .evaluate_factor(&id, &req.dataset_id, req.forward_days, req.quantiles)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(eval))
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let req = FactorEvalRequest {
+        forward_days: if req.forward_days == 0 { 5 } else { req.forward_days },
+        quantiles: if req.quantiles == 0 { 5 } else { req.quantiles },
+        ..req
+    };
+    Ok(Json(blocking(&st, move |st| st.evaluate_factor(&id, &req)).await?))
 }
 
 async fn list_runs(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
@@ -295,13 +522,8 @@ async fn list_runs(State(st): State<Arc<EngineState>>) -> Result<impl IntoRespon
     Ok(Json(runs))
 }
 
-async fn run_backtest_handler(
-    State(st): State<Arc<EngineState>>,
-    Json(spec): Json<StrategySpec>,
-) -> Result<impl IntoResponse, ApiError> {
-    let summary = st
-        .execute_backtest(spec)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+async fn run_backtest_handler(State(st): State<Arc<EngineState>>, Json(req): Json<BacktestRequest>) -> Result<impl IntoResponse, ApiError> {
+    let summary = blocking(&st, move |st| st.execute_backtest(req)).await?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -380,18 +602,21 @@ async fn update_verdict_handler(
 
 #[derive(Deserialize)]
 struct ChartQuery {
+    source: Option<String>,
+    universe: Option<String>,
     run_id: Option<String>,
     factor_id: Option<String>,
 }
 
 async fn get_chart_handler(
     State(st): State<Arc<EngineState>>,
-    AxPath((dataset_id, symbol)): AxPath<(String, String)>,
+    AxPath(instrument_id): AxPath<String>,
     Query(q): Query<ChartQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let bundle = st
-        .build_chart_bundle(&dataset_id, &symbol, q.run_id.as_deref(), q.factor_id.as_deref())
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let bundle = blocking(&st, move |st| {
+        st.build_chart_bundle(&instrument_id, q.source.as_deref(), q.universe.as_deref(), q.run_id.as_deref(), q.factor_id.as_deref())
+    })
+    .await?;
     Ok(Json(bundle))
 }
 
@@ -435,7 +660,7 @@ async fn add_annotation_handler(
     let ann = ChartAnnotation {
         id: format!("ann_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         run_id: req.run_id,
-        symbol: req.symbol.to_uppercase(),
+        symbol: req.symbol.clone(),
         time: req.time,
         author: req.author,
         severity: req.severity,

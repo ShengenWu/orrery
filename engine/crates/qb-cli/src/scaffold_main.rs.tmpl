@@ -1,0 +1,111 @@
+//! quant-bench data adapter: reads raw files on demand and streams standard bars to the engine.
+//! Guide: `qb://guides/write-adapter` (docs/guides/write-adapter.md in the quant-bench repo).
+//!
+//! This skeleton reads one CSV per symbol (`<path>/<CODE>.csv` with columns
+//! `date,open,high,low,close,volume`). Replace the parts marked TODO with your raw format.
+//!
+//!   cargo run --release -- test --path /path/to/raw/data
+//!
+//! Never print to stdout (it carries the data stream): log with eprintln!.
+
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use qb_adapter_sdk::{
+    Adapter, AdapterArgs, Bar, BarSink, InstrumentEntry, NaturalOrder, ReadRequest, SourceDescription, Ts,
+};
+use std::path::PathBuf;
+
+struct MyAdapter {
+    root: PathBuf,
+    market: String,
+}
+
+impl MyAdapter {
+    fn new(args: &AdapterArgs) -> Result<Self> {
+        // `market`, `frequency`, `timezone`, `currency`, `adjustment` come from the registry entry;
+        // the defaults below are only used by `cargo run -- test`.
+        Ok(Self { root: args.path.clone(), market: args.get("market").unwrap_or("US").to_string() })
+    }
+
+    /// TODO: map a raw file to a global id (`US:AAPL`).
+    fn files(&self) -> Result<Vec<(String, PathBuf)>> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&self.root).with_context(|| format!("cannot read {}", self.root.display()))? {
+            let p = e?.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("csv") {
+                let code = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_uppercase();
+                out.push((format!("{}:{}", self.market, code), p));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// TODO: parse one raw file into (date, bar) rows, oldest first.
+    fn parse(&self, path: &PathBuf) -> Result<Vec<(NaiveDate, Bar)>> {
+        let mut rdr = csv::Reader::from_path(path)?;
+        let h = rdr.headers()?.clone();
+        let col = |n: &str| h.iter().position(|x| x == n).with_context(|| format!("{}: no column '{}'", path.display(), n));
+        let (d, o, hi, lo, c, v) = (col("date")?, col("open")?, col("high")?, col("low")?, col("close")?, col("volume")?);
+        let mut rows = Vec::new();
+        for rec in rdr.records() {
+            let rec = rec?;
+            let num = |i: usize| rec.get(i).unwrap_or("").trim().parse::<f64>().unwrap_or(f64::NAN);
+            let date = NaiveDate::parse_from_str(rec.get(d).unwrap_or("").trim(), "%Y-%m-%d")?;
+            rows.push((date, Bar::ohlcv(num(o), num(hi), num(lo), num(c), num(v))));
+        }
+        rows.sort_by_key(|r| r.0);
+        Ok(rows)
+    }
+}
+
+impl Adapter for MyAdapter {
+    fn describe(&self) -> Result<SourceDescription> {
+        Ok(SourceDescription {
+            market: self.market.clone(),
+            frequency: "1d".into(),
+            timezone: "America/New_York".into(),
+            currency: "USD".into(),
+            adjustment: "split".into(),
+            fields: vec!["open".into(), "high".into(), "low".into(), "close".into(), "volume".into()],
+            natural_order: NaturalOrder::BySymbol,
+            memberships: vec![],
+        })
+    }
+
+    fn instruments(&self) -> Result<Vec<InstrumentEntry>> {
+        // Must be fast. For large by-time data, build an index once and cache it next to the data.
+        let mut out = Vec::new();
+        for (symbol, path) in self.files()? {
+            let rows = self.parse(&path)?;
+            if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+                out.push(InstrumentEntry {
+                    symbol,
+                    start: first.0.format("%Y-%m-%d").to_string(),
+                    end: last.0.format("%Y-%m-%d").to_string(),
+                    name: None,
+                    kind: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> Result<()> {
+        for (symbol, path) in self.files()? {
+            if !req.wants_symbol(&symbol) {
+                continue; // push-down: never open files that were not requested
+            }
+            for (date, bar) in self.parse(&path)? {
+                if req.wants_date(date) {
+                    sink.push(&symbol, Ts::Date(date), &bar)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn main() {
+    qb_adapter_sdk::run(MyAdapter::new)
+}

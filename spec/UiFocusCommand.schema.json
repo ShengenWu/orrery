@@ -2,12 +2,6 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "description": "Command sent by an Agent (via Engine WS) to control the macOS UI viewport.",
   "properties": {
-    "dataset_id": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "factor_id": {
       "type": [
         "string",
@@ -15,6 +9,14 @@
       ]
     },
     "highlight_trade_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "instrument_id": {
+      "default": null,
+      "description": "Global instrument id to show.",
       "type": [
         "string",
         "null"
@@ -32,7 +34,8 @@
         "null"
       ]
     },
-    "symbol": {
+    "source_id": {
+      "default": null,
       "type": [
         "string",
         "null"

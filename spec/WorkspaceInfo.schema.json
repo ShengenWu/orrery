@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
-    "DatasetInfo": {
-      "description": "Summary of an available market dataset.",
+    "Coverage": {
+      "description": "What a data source covers.",
       "properties": {
         "date_range": {
           "items": {
@@ -12,27 +12,207 @@
           "minItems": 2,
           "type": "array"
         },
-        "frequency": {
-          "type": "string"
+        "symbols": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "date_range",
+        "symbols"
+      ],
+      "type": "object"
+    },
+    "ExecutionConfig": {
+      "description": "Resolved execution rules: the market preset with the strategy's overrides applied.",
+      "properties": {
+        "commission_bps": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
         },
-        "has_dividends": {
-          "type": "boolean"
+        "fill_price": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            }
+          ],
+          "default": "next_open"
         },
-        "id": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "price_adjusted": {
-          "type": "boolean"
-        },
-        "symbol_count": {
+        "signal_lag_bars": {
+          "default": 1,
           "format": "uint",
           "minimum": 0.0,
           "type": "integer"
         },
+        "slippage_bps": {
+          "default": 5.0,
+          "format": "double",
+          "type": "number"
+        },
+        "spread_bps": {
+          "default": 2.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "FillPrice": {
+      "enum": [
+        "next_open",
+        "next_close"
+      ],
+      "type": "string"
+    },
+    "MarketInfo": {
+      "description": "Per-market defaults.",
+      "properties": {
+        "default_benchmark": {
+          "type": "string"
+        },
+        "execution": {
+          "$ref": "#/definitions/ExecutionConfig"
+        },
+        "market": {
+          "type": "string"
+        },
+        "primary_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "default_benchmark",
+        "execution",
+        "market"
+      ],
+      "type": "object"
+    },
+    "SourceInfo": {
+      "description": "A registered data source (raw data read in place through an adapter).",
+      "properties": {
+        "adapter": {
+          "description": "`standard` or the path of a custom adapter executable.",
+          "type": "string"
+        },
+        "adjustment": {
+          "description": "`raw` / `split` / `total_return`.",
+          "type": "string"
+        },
+        "coverage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Coverage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "currency": {
+          "type": "string"
+        },
+        "error": {
+          "description": "Last adapter error, if the source could not be started or read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "description": "Bar fields the adapter provides (empty until the adapter has been started).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "frequency": {
+          "description": "`1d` / `1h` / `5m` / `1m`.",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "market": {
+          "description": "`US` / `CN` / `HK` / `CRYPTO`.",
+          "type": "string"
+        },
+        "memberships": {
+          "description": "Point-in-time membership tables the adapter can serve.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "natural_order": {
+          "description": "`by_symbol` / `by_time`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Raw data location.",
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "adapter",
+        "adjustment",
+        "currency",
+        "fields",
+        "frequency",
+        "id",
+        "market",
+        "memberships",
+        "name",
+        "path",
+        "timezone"
+      ],
+      "type": "object"
+    },
+    "UniverseInfo": {
+      "description": "A named set of instruments inside one market.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "`static` / `membership` / `all`.",
+          "type": "string"
+        },
+        "market": {
+          "type": "string"
+        },
+        "membership": {
+          "description": "For `membership`: the membership table name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "description": "For `membership` / `all`: the source that defines membership.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "symbols": {
+          "description": "For `static`: the fixed list.",
           "items": {
             "type": "string"
           },
@@ -40,13 +220,10 @@
         }
       },
       "required": [
-        "date_range",
-        "frequency",
-        "has_dividends",
         "id",
+        "kind",
+        "market",
         "name",
-        "price_adjusted",
-        "symbol_count",
         "symbols"
       ],
       "type": "object"
@@ -57,28 +234,50 @@
     "base_currency": {
       "type": "string"
     },
-    "datasets": {
+    "default_universe": {
+      "description": "Universe used when a request does not name one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "markets": {
       "items": {
-        "$ref": "#/definitions/DatasetInfo"
+        "$ref": "#/definitions/MarketInfo"
       },
       "type": "array"
-    },
-    "default_benchmark": {
-      "type": "string"
     },
     "name": {
       "type": "string"
     },
+    "registry_path": {
+      "description": "Path of the global data registry shared by all research projects.",
+      "type": "string"
+    },
     "root_dir": {
       "type": "string"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/definitions/SourceInfo"
+      },
+      "type": "array"
+    },
+    "universes": {
+      "items": {
+        "$ref": "#/definitions/UniverseInfo"
+      },
+      "type": "array"
     }
   },
   "required": [
     "base_currency",
-    "datasets",
-    "default_benchmark",
+    "markets",
     "name",
-    "root_dir"
+    "registry_path",
+    "root_dir",
+    "sources",
+    "universes"
   ],
   "title": "WorkspaceInfo",
   "type": "object"

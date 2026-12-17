@@ -19,3 +19,7 @@ tracing-subscriber.workspace = true
 qb-schema.workspace = true
 qb-server.workspace = true
 qb-mcp.workspace = true
+toml.workspace = true
+qb-data.workspace = true
+qb-adapter-sdk.workspace = true
+qb-adapter-standard.workspace = true

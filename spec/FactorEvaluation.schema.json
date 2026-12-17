@@ -42,14 +42,11 @@
       "type": "object"
     }
   },
-  "description": "Evaluation summary for a single factor on a dataset.",
+  "description": "Evaluation summary for a single factor on a universe x source x window.",
   "properties": {
     "avg_daily_turnover": {
       "format": "double",
       "type": "number"
-    },
-    "dataset_id": {
-      "type": "string"
     },
     "factor_id": {
       "type": "string"
@@ -102,14 +99,27 @@
       "format": "double",
       "type": "number"
     },
+    "source_id": {
+      "type": "string"
+    },
     "std_ic": {
       "format": "double",
       "type": "number"
+    },
+    "universe_id": {
+      "type": "string"
+    },
+    "window": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": "array"
     }
   },
   "required": [
     "avg_daily_turnover",
-    "dataset_id",
     "factor_id",
     "forward_days",
     "ic_positive_ratio",
@@ -121,7 +131,10 @@
     "quantile_cagr",
     "quantile_curves",
     "rank_icir",
-    "std_ic"
+    "source_id",
+    "std_ic",
+    "universe_id",
+    "window"
   ],
   "title": "FactorEvaluation",
   "type": "object"

@@ -1,0 +1,15 @@
+[package]
+name = "qb-adapter-standard"
+description = "Built-in quant-bench adapter for data already in the standard Parquet / CSV format."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+csv.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
+qb-adapter-sdk.workspace = true

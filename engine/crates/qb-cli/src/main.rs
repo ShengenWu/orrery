@@ -1,9 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
+use qb_data::{DataManager, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
 use qb_server::EngineState;
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "qb", about = "quant-bench: Agent-native quantitative research engine CLI")]
@@ -31,57 +34,131 @@ enum Commands {
         #[arg(long, default_value = "spec")]
         out: PathBuf,
     },
-    /// Run a quick local smoke backtest directly against a workspace without starting a server.
+    /// Run a backtest directly against a workspace without starting a server.
+    /// The spec file is a BacktestRequest: { strategy, universe_id?, source_id?, window, benchmark? }.
     Backtest {
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
         #[arg(long)]
         spec: PathBuf,
     },
+    /// Manage registered data sources (global registry).
+    #[command(subcommand)]
+    Source(SourceCmd),
+    /// Manage registered universes (global registry).
+    #[command(subcommand)]
+    Universe(UniverseCmd),
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[derive(Subcommand)]
+enum SourceCmd {
+    /// List registered sources with fields, coverage and errors (starts their adapters).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a registered source end to end: describe, instruments, sample reads, format rules.
+    Test {
+        id: String,
+        /// Comma-separated global ids to sample (default: first, middle and last instrument).
+        #[arg(long)]
+        symbols: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register (or replace) a source. Raw data is read in place; nothing is copied.
+    Register {
+        id: String,
+        #[arg(long)]
+        name: String,
+        /// US / CN / HK / CRYPTO
+        #[arg(long)]
+        market: String,
+        /// 1d / 1h / 5m / 1m
+        #[arg(long, default_value = "1d")]
+        frequency: String,
+        #[arg(long)]
+        timezone: String,
+        #[arg(long)]
+        currency: String,
+        /// raw / split / total_return
+        #[arg(long)]
+        adjustment: String,
+        /// Raw data directory.
+        #[arg(long)]
+        path: PathBuf,
+        /// `standard`, an adapter executable, or an adapter cargo project directory.
+        #[arg(long)]
+        adapter: String,
+        /// Extra adapter arguments `key=value` (e.g. `layout=long` for the standard adapter). Repeatable.
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// Make this the market's primary source.
+        #[arg(long)]
+        primary: bool,
+        /// Keep the registration even if the sample check fails.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove a source from the registry (raw data is untouched).
+    Remove { id: String },
+    /// Create a cargo project for a custom Rust adapter.
+    Scaffold {
+        dir: PathBuf,
+        /// Package name (default: the directory name).
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UniverseCmd {
+    /// List registered universes.
+    List,
+    /// Register (or replace) a universe.
+    Register {
+        id: String,
+        #[arg(long)]
+        market: String,
+        /// static / membership / all
+        #[arg(long = "type")]
+        kind: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// For `static`: comma-separated global ids.
+        #[arg(long)]
+        symbols: Option<String>,
+        /// For `membership` / `all`: the source that defines membership.
+        #[arg(long)]
+        source: Option<String>,
+        /// For `membership`: table name served by the source's adapter (default: the universe id).
+        #[arg(long)]
+        membership: Option<String>,
+    },
+    /// Remove a universe from the registry.
+    Remove { id: String },
+}
+
+fn main() -> Result<()> {
+    // The built-in `standard` adapter runs as `qb adapter-standard serve|test …` (a separate process, like any adapter).
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("adapter-standard") {
+        qb_adapter_sdk::run_with_args(&argv[2..], qb_adapter_standard::StandardAdapter::new);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "qb_server=info,qb_cli=info".into()),
+                .unwrap_or_else(|_| "qb_server=info,qb_cli=info,qb_data=info".into()),
         )
         .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Serve { workspace, port } => {
-            let ws_abs = fs::canonicalize(&workspace)
-                .with_context(|| format!("workspace not found: {}", workspace.display()))?;
-            let state = EngineState::load(&ws_abs)?;
-            let info = state.workspace_info();
-            tracing::info!(
-                "Loaded workspace '{}' with {} dataset(s)",
-                info.name,
-                info.datasets.len()
-            );
-
-            let daemon_meta = ws_abs.join(&state.config.storage.state_dir).join("daemon.json");
-            let _ = fs::write(
-                &daemon_meta,
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "port": port,
-                    "url": format!("http://127.0.0.1:{}", port),
-                    "workspace": ws_abs.display().to_string(),
-                    "pid": std::process::id(),
-                }))?,
-            );
-
-            let app = qb_server::build_router(state);
-            let addr = SocketAddr::from(([127, 0, 0, 1], port));
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            tracing::info!("quant-bench-engine listening on http://{}", addr);
-            axum::serve(listener, app).await?;
-        }
+        Commands::Serve { workspace, port } => serve(workspace, port),
         Commands::Mcp { engine_url } => {
-            qb_mcp::run_stdio_mcp(engine_url).await?;
+            tokio::runtime::Runtime::new()?.block_on(qb_mcp::run_stdio_mcp(engine_url))
         }
         Commands::ExportSchemas { out } => {
             fs::create_dir_all(&out)?;
@@ -91,19 +168,22 @@ async fn main() -> Result<()> {
                 fs::write(&path, serde_json::to_string_pretty(val)?)?;
             }
             println!("Exported {} JSON Schemas to {}", schemas.len(), out.display());
+            Ok(())
         }
         Commands::Backtest { workspace, spec } => {
             let ws_abs = fs::canonicalize(&workspace)?;
             let state = EngineState::load(&ws_abs)?;
             let raw = fs::read_to_string(&spec)?;
-            let strategy: qb_schema::StrategySpec = serde_json::from_str(&raw)?;
+            let req: qb_schema::BacktestRequest = serde_json::from_str(&raw)
+                .with_context(|| format!("{} is not a BacktestRequest {{ strategy, universe_id?, source_id?, window }}", spec.display()))?;
             let t0 = std::time::Instant::now();
-            let summary = state.execute_backtest(strategy)?;
-            let elapsed = t0.elapsed();
+            let summary = state.execute_backtest(req)?;
             println!(
-                "Run {} completed in {:.1}ms | Full CAGR: {:.2}% Sharpe: {:.2} MaxDD: {:.2}% | OOS CAGR: {:.2}% Sharpe: {:.2} (Bench OOS CAGR: {:.2}%)",
+                "Run {} on {}/{} completed in {:.1}ms | Full CAGR: {:.2}% Sharpe: {:.2} MaxDD: {:.2}% | OOS CAGR: {:.2}% Sharpe: {:.2} (Bench OOS CAGR: {:.2}%)",
                 summary.run_id,
-                elapsed.as_secs_f64() * 1000.0,
+                summary.universe_id,
+                summary.source_id,
+                t0.elapsed().as_secs_f64() * 1000.0,
                 summary.metrics.full.cagr * 100.0,
                 summary.metrics.full.sharpe,
                 summary.metrics.full.max_dd * 100.0,
@@ -111,7 +191,257 @@ async fn main() -> Result<()> {
                 summary.metrics.out_of_sample.sharpe,
                 summary.metrics.benchmark_oos.cagr * 100.0,
             );
+            Ok(())
+        }
+        Commands::Source(cmd) => source_cmd(cmd),
+        Commands::Universe(cmd) => universe_cmd(cmd),
+    }
+}
+
+fn serve(workspace: PathBuf, port: u16) -> Result<()> {
+    let ws_abs = fs::canonicalize(&workspace).with_context(|| format!("workspace not found: {}", workspace.display()))?;
+    let state = EngineState::load(&ws_abs)?;
+    let info = state.workspace_info();
+    tracing::info!(
+        "Loaded workspace '{}': {} source(s), {} universe(s) from {}",
+        info.name,
+        info.sources.len(),
+        info.universes.len(),
+        info.registry_path
+    );
+    let daemon_meta = ws_abs.join(&state.config.storage.state_dir).join("daemon.json");
+    let _ = fs::write(
+        &daemon_meta,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "port": port,
+            "url": format!("http://127.0.0.1:{}", port),
+            "workspace": ws_abs.display().to_string(),
+            "pid": std::process::id(),
+        }))?,
+    );
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let app = qb_server::build_router(state);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!("quant-bench-engine listening on http://{}", addr);
+        axum::serve(listener, app).await?;
+        Ok(())
+    })
+}
+
+/// Tell a running daemon (if any) to re-read the registry.
+fn notify_daemon() {
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&"127.0.0.1:17321".parse().unwrap(), std::time::Duration::from_millis(300)) else {
+        return;
+    };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = s.write_all(b"POST /api/v1/registry/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    if buf.starts_with("HTTP/1.1 200") {
+        eprintln!("(the running engine reloaded the registry)");
+    }
+}
+
+fn print_report(r: &qb_data::sources::ValidationReport) {
+    if let Some(d) = &r.description {
+        println!(
+            "{}: {} {} {} {} adjustment={} order={:?} fields=[{}]{}",
+            r.source_id,
+            d.market,
+            d.frequency,
+            d.timezone,
+            d.currency,
+            d.adjustment,
+            d.natural_order,
+            d.fields.join(", "),
+            if d.memberships.is_empty() { String::new() } else { format!(" memberships=[{}]", d.memberships.join(", ")) }
+        );
+    }
+    println!("instruments: {}", r.instruments);
+    for s in &r.samples {
+        println!("read {}: {} rows in {} ms", s.what, s.rows, s.millis);
+    }
+    for w in &r.warnings {
+        println!("  WARN  {}", w);
+    }
+    for e in &r.errors {
+        println!("  ERROR {}", e);
+    }
+    println!("{}", if r.ok { "RESULT: PASS" } else { "RESULT: FAIL" });
+}
+
+fn source_cmd(cmd: SourceCmd) -> Result<()> {
+    let reg_path = default_registry_path();
+    match cmd {
+        SourceCmd::List { json } => {
+            let dm = DataManager::open(&reg_path)?;
+            let reg = dm.registry();
+            let infos: Vec<_> = reg.sources.keys().map(|id| dm.source_info(id, true)).collect::<Result<_>>()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&infos)?);
+                return Ok(());
+            }
+            println!("registry: {}", reg_path.display());
+            if infos.is_empty() {
+                println!("no sources registered (see `qb source register --help`)");
+            }
+            for i in infos {
+                let cov = i.coverage.as_ref().map(|c| format!("{} instruments {}..{}", c.symbols, c.date_range[0], c.date_range[1])).unwrap_or_else(|| "-".into());
+                println!("{:<24} {:<7} {:<3} {:<13} {}  [{}]", i.id, i.market, i.frequency, i.adjustment, cov, i.fields.join(","));
+                println!("{:<24} {} ← {}", "", i.path, i.adapter);
+                if let Some(e) = i.error {
+                    println!("{:<24} ERROR {}", "", e);
+                }
+            }
+            Ok(())
+        }
+        SourceCmd::Test { id, symbols, json } => {
+            let dm = DataManager::open(&reg_path)?;
+            let syms: Option<Vec<String>> = symbols.map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+            let r = dm.validate_source(&id, syms.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print_report(&r);
+            }
+            if !r.ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        SourceCmd::Register { id, name, market, frequency, timezone, currency, adjustment, path, adapter, args, primary, force } => {
+            // Absolute, but symlinks kept as written (the registry should survive a re-pointed link).
+            if !path.exists() {
+                bail!("data path not found: {}", path.display());
+            }
+            let path = std::path::absolute(&path)?;
+            let adapter = if adapter == "standard" {
+                adapter
+            } else {
+                if !Path::new(&adapter).exists() {
+                    bail!("adapter not found: {}", adapter);
+                }
+                std::path::absolute(&adapter)?.display().to_string()
+            };
+            let mut adapter_args = BTreeMap::new();
+            for a in args {
+                let (k, v) = a.split_once('=').ok_or_else(|| anyhow!("--arg expects key=value, got '{}'", a))?;
+                adapter_args.insert(k.to_string(), toml::Value::String(v.to_string()));
+            }
+            let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter, adapter_args };
+            let dm = DataManager::open(&reg_path)?;
+            let previous = dm.registry();
+            dm.update_registry(|r| {
+                r.sources.insert(id.clone(), entry);
+                if primary {
+                    r.markets.entry(market.clone()).or_default().primary_source = Some(id.clone());
+                }
+                Ok(())
+            })?;
+            let report = dm.validate_source(&id, None);
+            print_report(&report);
+            if !report.ok && !force {
+                dm.update_registry(|r| {
+                    *r = previous;
+                    Ok(())
+                })?;
+                bail!("sample check failed; '{}' was not registered (fix the problems above, or pass --force)", id);
+            }
+            println!("registered '{}' in {}", id, reg_path.display());
+            notify_daemon();
+            Ok(())
+        }
+        SourceCmd::Remove { id } => {
+            let dm = DataManager::open(&reg_path)?;
+            dm.update_registry(|r| {
+                r.sources.remove(&id).ok_or_else(|| anyhow!("source '{}' is not registered", id))?;
+                for m in r.markets.values_mut() {
+                    if m.primary_source.as_deref() == Some(id.as_str()) {
+                        m.primary_source = None;
+                    }
+                }
+                Ok(())
+            })?;
+            println!("removed '{}' (raw data untouched)", id);
+            notify_daemon();
+            Ok(())
+        }
+        SourceCmd::Scaffold { dir, name } => scaffold(&dir, name),
+    }
+}
+
+fn universe_cmd(cmd: UniverseCmd) -> Result<()> {
+    let reg_path = default_registry_path();
+    match cmd {
+        UniverseCmd::List => {
+            let reg = Registry::load(&reg_path)?;
+            for (id, u) in &reg.universes {
+                let what = match u.kind {
+                    UniverseKind::Static => format!("{} symbols", u.symbols.len()),
+                    UniverseKind::Membership => format!("membership '{}' from {}", u.membership.clone().unwrap_or_else(|| id.clone()), u.source.clone().unwrap_or_default()),
+                    UniverseKind::All => format!("all instruments of {}", u.source.clone().unwrap_or_default()),
+                };
+                println!("{:<20} {:<7} {:<11} {}", id, u.market, u.kind.as_str(), what);
+            }
+            Ok(())
+        }
+        UniverseCmd::Register { id, market, kind, name, symbols, source, membership } => {
+            let kind = match kind.as_str() {
+                "static" => UniverseKind::Static,
+                "membership" => UniverseKind::Membership,
+                "all" => UniverseKind::All,
+                other => bail!("--type must be static / membership / all, got '{}'", other),
+            };
+            let symbols: Vec<String> = symbols.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+            let entry = UniverseEntry { name, market, kind, symbols, source, membership };
+            let dm = DataManager::open(&reg_path)?;
+            dm.update_registry(|r| {
+                r.universes.insert(id.clone(), entry);
+                Ok(())
+            })?;
+            println!("registered universe '{}' in {}", id, reg_path.display());
+            notify_daemon();
+            Ok(())
+        }
+        UniverseCmd::Remove { id } => {
+            let dm = DataManager::open(&reg_path)?;
+            dm.update_registry(|r| {
+                r.universes.remove(&id).ok_or_else(|| anyhow!("universe '{}' is not registered", id))?;
+                Ok(())
+            })?;
+            println!("removed universe '{}'", id);
+            notify_daemon();
+            Ok(())
         }
     }
+}
+
+const SCAFFOLD_MAIN: &str = include_str!("scaffold_main.rs.tmpl");
+const GUIDE_WRITE_ADAPTER: &str = include_str!("../../../../docs/guides/write-adapter.md");
+const GUIDE_DATA_FORMAT: &str = include_str!("../../../../docs/guides/data-format.md");
+
+fn scaffold(dir: &Path, name: Option<String>) -> Result<()> {
+    if dir.exists() && fs::read_dir(dir)?.next().is_some() {
+        bail!("{} already exists and is not empty", dir.display());
+    }
+    let name = name.unwrap_or_else(|| dir.file_name().and_then(|s| s.to_str()).unwrap_or("qb_adapter").to_string());
+    let pkg: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../qb-adapter-sdk");
+    let sdk = fs::canonicalize(&sdk).unwrap_or(sdk);
+    fs::create_dir_all(dir.join("src"))?;
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nqb-adapter-sdk = {{ path = \"{sdk}\" }}\nanyhow = \"1\"\nchrono = \"0.4\"\ncsv = \"1\"\n\n[profile.release]\nopt-level = 3\n",
+            pkg = pkg,
+            sdk = sdk.display()
+        ),
+    )?;
+    fs::write(dir.join("src/main.rs"), SCAFFOLD_MAIN)?;
+    fs::write(dir.join("ADAPTER_GUIDE.md"), format!("{}\n\n---\n\n{}", GUIDE_WRITE_ADAPTER, GUIDE_DATA_FORMAT))?;
+    fs::write(dir.join(".gitignore"), "/target\n")?;
+    println!("created adapter project '{}' in {}", pkg, dir.display());
+    println!("next: edit src/main.rs, then `cargo run --release -- test --path <raw data>` (see ADAPTER_GUIDE.md)");
     Ok(())
 }

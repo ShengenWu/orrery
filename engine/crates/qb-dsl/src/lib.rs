@@ -358,6 +358,64 @@ fn validate_no_lookahead(expr: &Expr) -> Result<(), DslError> {
     }
 }
 
+/// What an expression needs from the data, derived from its AST.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Analysis {
+    /// Panel fields the expression reads, sorted (e.g. `["close", "volume"]`).
+    pub fields: Vec<String>,
+    /// Raw source fields those need (`ret` needs `close`, `adv20` needs `close` and `volume`).
+    pub requires: Vec<String>,
+    /// True when the expression uses a `cs_*` operator and therefore needs a universe.
+    pub cross_sectional: bool,
+}
+
+/// Parse an expression and derive `requires` and `scope` without touching any data.
+pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
+    let ast = parse(expression)?;
+    let mut fields = Vec::new();
+    let mut cs = false;
+    walk(&ast, &mut fields, &mut cs)?;
+    fields.sort();
+    fields.dedup();
+    let mut requires: Vec<String> = fields
+        .iter()
+        .flat_map(|f| qb_data::field_requirements(f).unwrap_or(&[]).iter().map(|s| s.to_string()))
+        .collect();
+    requires.sort();
+    requires.dedup();
+    Ok(Analysis { fields, requires, cross_sectional: cs })
+}
+
+fn walk(e: &Expr, fields: &mut Vec<String>, cs: &mut bool) -> Result<(), DslError> {
+    match e {
+        Expr::Number(_) => Ok(()),
+        Expr::Field(name) => {
+            if qb_data::field_requirements(name).is_none() {
+                return Err(DslError::UnknownSymbol(format!(
+                    "{} (fields: open, high, low, close, volume, vwap, dividend, ret, adv20)",
+                    name
+                )));
+            }
+            fields.push(name.clone());
+            Ok(())
+        }
+        Expr::UnaryNeg(inner) => walk(inner, fields, cs),
+        Expr::Binary { lhs, rhs, .. } => {
+            walk(lhs, fields, cs)?;
+            walk(rhs, fields, cs)
+        }
+        Expr::Call { name, args } => {
+            if name.starts_with("cs_") {
+                *cs = true;
+            }
+            for a in args {
+                walk(a, fields, cs)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Evaluate a DSL expression against a MarketPanel, producing a [T x N] row-major Vec<f64>.
 pub fn eval(panel: &MarketPanel, expression: &str) -> Result<Vec<f64>, DslError> {
     let ast = parse(expression)?;
@@ -698,11 +756,12 @@ fn eval_call(panel: &MarketPanel, name: &str, args: &[Expr]) -> Result<Vec<f64>,
                 .map(|t| {
                     let slice = &x[t * n_len..(t + 1) * n_len];
                     let mut row = vec![f64::NAN; n_len];
+                    // Cross-sections only include instruments that are in the universe on date t.
                     let valid: Vec<(usize, f64)> = slice
                         .iter()
                         .copied()
                         .enumerate()
-                        .filter(|(_, v)| v.is_finite())
+                        .filter(|(s, v)| v.is_finite() && panel.is_member(t, *s))
                         .collect();
                     if valid.len() < 2 {
                         return row;
@@ -774,6 +833,18 @@ mod tests {
             parse("ts_mean(close, 0)"),
             Err(DslError::LookaheadForbidden(_))
         ));
+    }
+
+    #[test]
+    fn analyze_derives_requires_and_scope() {
+        let a = analyze("cs_zscore(ts_ret(close, 20) / (ts_std(ret, 20) + 1e-6))").unwrap();
+        assert_eq!(a.fields, vec!["close".to_string(), "ret".to_string()]);
+        assert_eq!(a.requires, vec!["close".to_string()]);
+        assert!(a.cross_sectional);
+        let b = analyze("(close - ts_min(low, 80)) / (ts_max(high, 80) - ts_min(low, 80) + 0.0001) * adv20").unwrap();
+        assert_eq!(b.requires, vec!["close", "high", "low", "volume"]);
+        assert!(!b.cross_sectional);
+        assert!(analyze("close / turnover").is_err());
     }
 
     #[test]

@@ -6,7 +6,14 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 csv.workspace = true
+dirs.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
+tracing.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
 qb-schema.workspace = true
+qb-adapter-sdk.workspace = true

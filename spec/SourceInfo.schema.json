@@ -1,0 +1,116 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Coverage": {
+      "description": "What a data source covers.",
+      "properties": {
+        "date_range": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "symbols": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "date_range",
+        "symbols"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "A registered data source (raw data read in place through an adapter).",
+  "properties": {
+    "adapter": {
+      "description": "`standard` or the path of a custom adapter executable.",
+      "type": "string"
+    },
+    "adjustment": {
+      "description": "`raw` / `split` / `total_return`.",
+      "type": "string"
+    },
+    "coverage": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Coverage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "currency": {
+      "type": "string"
+    },
+    "error": {
+      "description": "Last adapter error, if the source could not be started or read.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fields": {
+      "description": "Bar fields the adapter provides (empty until the adapter has been started).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "frequency": {
+      "description": "`1d` / `1h` / `5m` / `1m`.",
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "market": {
+      "description": "`US` / `CN` / `HK` / `CRYPTO`.",
+      "type": "string"
+    },
+    "memberships": {
+      "description": "Point-in-time membership tables the adapter can serve.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "name": {
+      "type": "string"
+    },
+    "natural_order": {
+      "description": "`by_symbol` / `by_time`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path": {
+      "description": "Raw data location.",
+      "type": "string"
+    },
+    "timezone": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "adapter",
+    "adjustment",
+    "currency",
+    "fields",
+    "frequency",
+    "id",
+    "market",
+    "memberships",
+    "name",
+    "path",
+    "timezone"
+  ],
+  "title": "SourceInfo",
+  "type": "object"
+}

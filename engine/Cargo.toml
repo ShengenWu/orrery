@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/qb-adapter-sdk",
+    "crates/qb-adapter-standard",
     "crates/qb-schema",
     "crates/qb-data",
     "crates/qb-dsl",
@@ -37,7 +39,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+arrow-array = { version = "60", default-features = false }
+arrow-ipc = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
+dirs = "6"
 
+qb-adapter-sdk = { path = "crates/qb-adapter-sdk" }
+qb-adapter-standard = { path = "crates/qb-adapter-standard" }
 qb-schema = { path = "crates/qb-schema" }
 qb-data = { path = "crates/qb-data" }
 qb-dsl = { path = "crates/qb-dsl" }

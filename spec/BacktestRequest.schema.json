@@ -1,0 +1,320 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Direction": {
+      "enum": [
+        "long_only",
+        "long_short"
+      ],
+      "type": "string"
+    },
+    "ExecutionOverrides": {
+      "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
+      "properties": {
+        "commission_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fill_price": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signal_lag_bars": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "slippage_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spread_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FillPrice": {
+      "enum": [
+        "next_open",
+        "next_close"
+      ],
+      "type": "string"
+    },
+    "PortfolioConfig": {
+      "properties": {
+        "allow_leverage": {
+          "default": false,
+          "type": "boolean"
+        },
+        "direction": {
+          "$ref": "#/definitions/Direction"
+        },
+        "max_position_weight": {
+          "default": 1.0,
+          "format": "double",
+          "type": "number"
+        },
+        "rebalance": {
+          "$ref": "#/definitions/RebalanceSchedule"
+        },
+        "selection": {
+          "$ref": "#/definitions/SelectionRule"
+        },
+        "weighting": {
+          "$ref": "#/definitions/WeightingScheme"
+        }
+      },
+      "required": [
+        "direction",
+        "rebalance",
+        "selection",
+        "weighting"
+      ],
+      "type": "object"
+    },
+    "RebalanceSchedule": {
+      "enum": [
+        "daily",
+        "weekly_mon",
+        "monthly_first"
+      ],
+      "type": "string"
+    },
+    "RunWindow": {
+      "description": "In-sample and out-of-sample date ranges, inclusive.",
+      "properties": {
+        "in_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "out_of_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "in_sample",
+        "out_of_sample"
+      ],
+      "type": "object"
+    },
+    "SelectionRule": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "pct": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "top_pct"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pct",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "min_score": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "threshold"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "min_score",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SignalWeight": {
+      "description": "Weighted factor input inside a strategy.",
+      "properties": {
+        "factor_id": {
+          "type": "string"
+        },
+        "weight": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "factor_id",
+        "weight"
+      ],
+      "type": "object"
+    },
+    "StrategySpec": {
+      "description": "Complete declarative specification of a factor-combination strategy.",
+      "properties": {
+        "change_note": {
+          "default": "",
+          "type": "string"
+        },
+        "created_by": {
+          "default": "user",
+          "type": "string"
+        },
+        "execution_overrides": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionOverrides"
+            }
+          ],
+          "default": {},
+          "description": "Changes to the market's execution preset; data, universe and window are given per run."
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent_run_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "portfolio": {
+          "$ref": "#/definitions/PortfolioConfig"
+        },
+        "signals": {
+          "items": {
+            "$ref": "#/definitions/SignalWeight"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "portfolio",
+        "signals"
+      ],
+      "type": "object"
+    },
+    "WeightingScheme": {
+      "enum": [
+        "equal",
+        "inv_vol20d",
+        "signal_proportional"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Request to run a strategy: this is where data gets bound.",
+  "properties": {
+    "benchmark": {
+      "default": null,
+      "description": "Global instrument id; defaults to the market's benchmark (e.g. `US:SPY`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "cost_sensitivity_bps": {
+      "default": [
+        0.0,
+        5.0,
+        10.0,
+        20.0
+      ],
+      "items": {
+        "format": "double",
+        "type": "number"
+      },
+      "type": "array"
+    },
+    "source_id": {
+      "default": null,
+      "description": "Defaults to the market's primary source.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "strategy": {
+      "$ref": "#/definitions/StrategySpec"
+    },
+    "universe_id": {
+      "default": null,
+      "description": "Defaults to the workspace's default universe.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "window": {
+      "$ref": "#/definitions/RunWindow"
+    }
+  },
+  "required": [
+    "strategy",
+    "window"
+  ],
+  "title": "BacktestRequest",
+  "type": "object"
+}

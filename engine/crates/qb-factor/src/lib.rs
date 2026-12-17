@@ -1,7 +1,65 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use qb_data::MarketPanel;
-use qb_schema::{DateValuePoint, FactorEvaluation, FactorSource, FactorSpec, QuantileCurve};
-use std::path::Path;
+use qb_schema::{Coverage, DateValuePoint, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+fn artifact_path(path: &str, workspace_root: &Path) -> PathBuf {
+    if Path::new(path).is_absolute() { PathBuf::from(path) } else { workspace_root.join(path) }
+}
+
+/// Fill in what the engine derives for a factor: `requires` + `scope` for DSL, `coverage` for artifacts.
+/// Rejects expressions that do not parse or read unknown fields.
+pub fn enrich_factor(spec: &mut FactorSpec, workspace_root: &Path) -> Result<()> {
+    match &spec.source {
+        FactorSource::Dsl { expression } => {
+            let a = qb_dsl::analyze(expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))?;
+            spec.requires = a.requires;
+            spec.scope = Some(if a.cross_sectional { FactorScope::CrossSectional } else { FactorScope::TimeSeries });
+            spec.coverage = None;
+        }
+        FactorSource::Artifact { path, date_col, symbol_col, .. } => {
+            let full = artifact_path(path, workspace_root);
+            let mut rdr = csv::Reader::from_path(&full).map_err(|e| anyhow!("cannot open artifact {}: {}", full.display(), e))?;
+            let headers = rdr.headers()?.clone();
+            let pos = |c: &str| headers.iter().position(|h| h == c).ok_or_else(|| anyhow!("column '{}' not found in {}", c, full.display()));
+            let (di, si) = (pos(date_col)?, pos(symbol_col)?);
+            let mut symbols = BTreeSet::new();
+            let (mut lo, mut hi) = (String::new(), String::new());
+            for rec in rdr.records() {
+                let rec = rec?;
+                let d = rec.get(di).unwrap_or("").trim().to_string();
+                symbols.insert(rec.get(si).unwrap_or("").trim().to_string());
+                if lo.is_empty() || d < lo {
+                    lo = d.clone();
+                }
+                if d > hi {
+                    hi = d;
+                }
+            }
+            spec.requires = Vec::new();
+            spec.scope = Some(FactorScope::CrossSectional);
+            spec.coverage = Some(Coverage { symbols: symbols.len(), date_range: [lo, hi] });
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to run a factor on a panel that lacks a field it needs (never silently produce NaN).
+pub fn check_requirements(panel: &MarketPanel, spec: &FactorSpec) -> Result<()> {
+    let available = panel.available_fields();
+    let missing: Vec<&String> = spec.requires.iter().filter(|f| !available.contains(&f.as_str())).collect();
+    if !missing.is_empty() {
+        bail!(
+            "factor '{}' needs field(s) {} that source '{}' does not provide (it has: {})",
+            spec.id,
+            missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+            panel.source_id,
+            available.join(", ")
+        );
+    }
+    Ok(())
+}
 
 /// Compute a factor matrix [T x N] from a FactorSpec (either DSL or external CSV artifact).
 pub fn compute_factor(
@@ -11,6 +69,9 @@ pub fn compute_factor(
 ) -> Result<Vec<f64>> {
     match &spec.source {
         FactorSource::Dsl { expression } => {
+            let a = qb_dsl::analyze(expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))?;
+            let probe = FactorSpec { requires: a.requires, ..spec.clone() };
+            check_requirements(panel, &probe)?;
             qb_dsl::eval(panel, expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))
         }
         FactorSource::Artifact {
@@ -19,12 +80,18 @@ pub fn compute_factor(
             symbol_col,
             value_col,
         } => {
-            let full_path = if Path::new(path).is_absolute() {
-                Path::new(path).to_path_buf()
-            } else {
-                workspace_root.join(path)
-            };
-            panel.load_artifact_csv(&full_path, date_col, symbol_col, value_col)
+            let full_path = artifact_path(path, workspace_root);
+            let (mat, _outside) = panel.load_artifact_csv(&full_path, date_col, symbol_col, value_col)?;
+            if !mat.iter().any(|v| v.is_finite()) {
+                bail!(
+                    "artifact factor '{}' has no values for source '{}' / universe '{}' in this window: it only covers what it was computed on{}",
+                    spec.id,
+                    panel.source_id,
+                    panel.universe_id,
+                    spec.coverage.as_ref().map(|c| format!(" ({} symbols, {}..{})", c.symbols, c.date_range[0], c.date_range[1])).unwrap_or_default()
+                );
+            }
+            Ok(mat)
         }
     }
 }
@@ -36,6 +103,7 @@ pub fn evaluate_factor(
     factor_id: &str,
     forward_days: usize,
     n_quantiles: usize,
+    window: [&str; 2],
 ) -> Result<FactorEvaluation> {
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
@@ -57,10 +125,15 @@ pub fn evaluate_factor(
         if exit_t >= t_len {
             break;
         }
+        // Only score dates inside the window (the panel may include warm-up history before it).
+        let d = panel.dates[t].as_str();
+        if d < window[0] || panel.dates[exit_t].as_str() > window[1] {
+            continue;
+        }
         let mut pairs: Vec<(usize, f64, f64, f64)> = Vec::new();
         for s in 0..n_len {
             let fval = factor_mat[t * n_len + s];
-            if !fval.is_finite() {
+            if !fval.is_finite() || !panel.is_member(t, s) {
                 continue;
             }
             // Forward h-day total return starting from t+1 open to t+1+h open
@@ -169,7 +242,9 @@ pub fn evaluate_factor(
 
     Ok(FactorEvaluation {
         factor_id: factor_id.to_string(),
-        dataset_id: panel.id.clone(),
+        universe_id: panel.universe_id.clone(),
+        source_id: panel.source_id.clone(),
+        window: [window[0].to_string(), window[1].to_string()],
         forward_days: h,
         mean_ic,
         std_ic,

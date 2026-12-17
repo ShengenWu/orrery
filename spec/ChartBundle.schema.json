@@ -222,9 +222,6 @@
       },
       "type": "array"
     },
-    "dataset_id": {
-      "type": "string"
-    },
     "overlays": {
       "items": {
         "$ref": "#/definitions/SubSeries"
@@ -237,6 +234,9 @@
         "null"
       ]
     },
+    "source_id": {
+      "type": "string"
+    },
     "sub_series": {
       "items": {
         "$ref": "#/definitions/SubSeries"
@@ -244,6 +244,7 @@
       "type": "array"
     },
     "symbol": {
+      "description": "Global instrument id.",
       "type": "string"
     },
     "trades": {
@@ -256,8 +257,8 @@
   "required": [
     "annotations",
     "candles",
-    "dataset_id",
     "overlays",
+    "source_id",
     "sub_series",
     "symbol",
     "trades"

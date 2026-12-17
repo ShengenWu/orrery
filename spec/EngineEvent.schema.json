@@ -13,6 +13,10 @@
     "BacktestRunSummary": {
       "description": "Immutable record of one backtest execution.",
       "properties": {
+        "benchmark": {
+          "default": "",
+          "type": "string"
+        },
         "change_note": {
           "type": "string"
         },
@@ -28,8 +32,20 @@
         "created_by": {
           "type": "string"
         },
-        "dataset_id": {
-          "type": "string"
+        "execution": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionConfig"
+            }
+          ],
+          "default": {
+            "commission_bps": 0.0,
+            "fill_price": "next_open",
+            "signal_lag_bars": 1,
+            "slippage_bps": 5.0,
+            "spread_bps": 2.0
+          },
+          "description": "Execution rules actually used (preset + overrides)."
         },
         "metrics": {
           "$ref": "#/definitions/RunMetricsBundle"
@@ -46,6 +62,10 @@
         "snooping_guard": {
           "$ref": "#/definitions/SnoopingGuard"
         },
+        "source_id": {
+          "default": "",
+          "type": "string"
+        },
         "spec": {
           "$ref": "#/definitions/StrategySpec"
         },
@@ -55,11 +75,32 @@
         "strategy_name": {
           "type": "string"
         },
+        "universe_id": {
+          "default": "",
+          "type": "string"
+        },
         "verdict": {
           "$ref": "#/definitions/Verdict"
         },
         "verdict_reason": {
           "type": "string"
+        },
+        "window": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RunWindow"
+            }
+          ],
+          "default": {
+            "in_sample": [
+              "",
+              ""
+            ],
+            "out_of_sample": [
+              "",
+              ""
+            ]
+          }
         },
         "yearly_returns": {
           "items": {
@@ -73,7 +114,6 @@
         "cost_sensitivity",
         "created_at",
         "created_by",
-        "dataset_id",
         "metrics",
         "run_id",
         "snooping_guard",
@@ -163,6 +203,29 @@
       ],
       "type": "object"
     },
+    "Coverage": {
+      "description": "What a data source covers.",
+      "properties": {
+        "date_range": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "symbols": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "date_range",
+        "symbols"
+      ],
+      "type": "object"
+    },
     "Direction": {
       "enum": [
         "long_only",
@@ -170,49 +233,8 @@
       ],
       "type": "string"
     },
-    "EvaluationConfig": {
-      "properties": {
-        "benchmark": {
-          "type": "string"
-        },
-        "cost_sensitivity_bps": {
-          "default": [
-            0.0,
-            5.0,
-            10.0,
-            20.0
-          ],
-          "items": {
-            "format": "double",
-            "type": "number"
-          },
-          "type": "array"
-        },
-        "in_sample": {
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 2,
-          "minItems": 2,
-          "type": "array"
-        },
-        "out_of_sample": {
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 2,
-          "minItems": 2,
-          "type": "array"
-        }
-      },
-      "required": [
-        "benchmark",
-        "in_sample",
-        "out_of_sample"
-      ],
-      "type": "object"
-    },
     "ExecutionConfig": {
+      "description": "Resolved execution rules: the market preset with the strategy's overrides applied.",
       "properties": {
         "commission_bps": {
           "default": 0.0,
@@ -245,6 +267,59 @@
         }
       },
       "type": "object"
+    },
+    "ExecutionOverrides": {
+      "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
+      "properties": {
+        "commission_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fill_price": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signal_lag_bars": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "slippage_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spread_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FactorScope": {
+      "description": "Whether a factor needs a universe (`cross_sectional`) or works on any single instrument.",
+      "enum": [
+        "time_series",
+        "cross_sectional"
+      ],
+      "type": "string"
     },
     "FactorSource": {
       "description": "Source definition for a factor: either an engine-native DSL expression or an external artifact.",
@@ -306,6 +381,18 @@
           "default": "custom",
           "type": "string"
         },
+        "coverage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Coverage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Recorded by the engine for artifact factors: what the file covers."
+        },
         "created_by": {
           "default": "user",
           "type": "string"
@@ -319,6 +406,26 @@
         },
         "name": {
           "type": "string"
+        },
+        "requires": {
+          "default": [],
+          "description": "Derived by the engine for DSL factors: standard fields the expression reads.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FactorScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Derived by the engine for DSL factors."
         },
         "source": {
           "$ref": "#/definitions/FactorSource"
@@ -474,6 +581,32 @@
       ],
       "type": "object"
     },
+    "RunWindow": {
+      "description": "In-sample and out-of-sample date ranges, inclusive.",
+      "properties": {
+        "in_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "out_of_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "in_sample",
+        "out_of_sample"
+      ],
+      "type": "object"
+    },
     "SelectionRule": {
       "oneOf": [
         {
@@ -598,14 +731,14 @@
           "default": "user",
           "type": "string"
         },
-        "dataset_id": {
-          "type": "string"
-        },
-        "evaluation": {
-          "$ref": "#/definitions/EvaluationConfig"
-        },
-        "execution": {
-          "$ref": "#/definitions/ExecutionConfig"
+        "execution_overrides": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionOverrides"
+            }
+          ],
+          "default": {},
+          "description": "Changes to the market's execution preset; data, universe and window are given per run."
         },
         "id": {
           "type": "string"
@@ -628,19 +761,9 @@
             "$ref": "#/definitions/SignalWeight"
           },
           "type": "array"
-        },
-        "symbols": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
-        "dataset_id",
-        "evaluation",
-        "execution",
         "id",
         "name",
         "portfolio",
@@ -651,12 +774,6 @@
     "UiContext": {
       "description": "Shared Viewport Context reported by the macOS UI so Agents know what the human sees.",
       "properties": {
-        "active_dataset_id": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "active_factor_id": {
           "type": [
             "string",
@@ -683,13 +800,29 @@
             "null"
           ]
         },
+        "instrument_id": {
+          "default": null,
+          "description": "Global instrument id on screen.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "selected_trade_id": {
           "type": [
             "string",
             "null"
           ]
         },
-        "symbol": {
+        "source_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "universe_id": {
+          "default": null,
           "type": [
             "string",
             "null"
@@ -719,12 +852,6 @@
     "UiFocusCommand": {
       "description": "Command sent by an Agent (via Engine WS) to control the macOS UI viewport.",
       "properties": {
-        "dataset_id": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "factor_id": {
           "type": [
             "string",
@@ -732,6 +859,14 @@
           ]
         },
         "highlight_trade_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instrument_id": {
+          "default": null,
+          "description": "Global instrument id to show.",
           "type": [
             "string",
             "null"
@@ -749,7 +884,8 @@
             "null"
           ]
         },
-        "symbol": {
+        "source_id": {
+          "default": null,
           "type": [
             "string",
             "null"
