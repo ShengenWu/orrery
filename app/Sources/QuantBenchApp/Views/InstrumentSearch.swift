@@ -41,7 +41,7 @@ struct InstrumentSearchSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .help("可用的数据源，第一个为默认\n\(hit.range)")
+                        .help(hit.range)
                 }
                 .tag(hit.id)
                 .contentShape(Rectangle())
@@ -53,14 +53,13 @@ struct InstrumentSearchSheet: View {
                     if isSearching {
                         ProgressView("搜索中…").controlSize(.small)
                     } else {
-                        Text(query.isEmpty ? "输入代码或名称搜索已注册数据源里的标的" : "没有匹配的标的")
+                        Text(query.isEmpty ? "" : "无结果")
                             .foregroundStyle(.secondary)
                     }
                 }
             }
             Divider()
             HStack {
-                Text("回车打开 K 线 · Esc 关闭").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("打开") { open(selection ?? results.first?.id) }

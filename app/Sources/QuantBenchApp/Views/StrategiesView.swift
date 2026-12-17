@@ -1,5 +1,6 @@
 import SwiftUI
 
+/// 策略: every run on the left, the selected run on the right.
 struct StrategiesView: View {
     @EnvironmentObject var appState: AppState
     @State private var showComposer = false
@@ -19,69 +20,48 @@ struct StrategiesView: View {
     }
 
     var body: some View {
-        VSplitView {
-            VStack(alignment: .leading, spacing: 0) {
-                sectionHeader("全部回测", detail: "\(appState.runs.count) 次")
-                Table(appState.runs, selection: selection) {
-                    TableColumn("策略") { run in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(run.strategyName)
-                            Text(run.originLabel).font(.caption).foregroundStyle(.secondary)
-                        }
+        HStack(spacing: 0) {
+            List(selection: selection) {
+                Section {
+                    ForEach(appState.runs) { run in
+                        RunRow(run: run, scope: scope(run)).tag(run.runId)
                     }
-                    .width(min: 200, ideal: 260)
-                    TableColumn("标的池 · 数据源") { run in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(appState.universeName(run.universeId))
-                            Text(appState.sourceName(run.sourceId)).font(.caption).foregroundStyle(.secondary)
-                        }
+                } header: {
+                    HStack {
+                        Text("\(appState.runs.count) 次运行")
+                        Spacer()
+                        Text("样本外年化")
                     }
-                    .width(min: 140, ideal: 180)
-                    TableColumn("结论") { run in VerdictLabel(verdict: run.verdict) }
-                        .width(min: 80, ideal: 100)
-                    TableColumn("全区间年化") { run in pctCell(run.metrics.full.cagr) }
-                        .width(min: 80, ideal: 90)
-                    TableColumn("样本外年化") { run in pctCell(run.metrics.outOfSample.cagr) }
-                        .width(min: 80, ideal: 90)
-                    TableColumn("样本外夏普") { run in
-                        Text(QB.num(run.metrics.outOfSample.sharpe)).monospacedDigit()
-                    }
-                    .width(min: 70, ideal: 80)
-                    TableColumn("最大回撤") { run in
-                        Text(QB.pct(run.metrics.full.maxDd)).monospacedDigit().foregroundStyle(QB.loss)
-                    }
-                    .width(min: 70, ideal: 80)
-                    TableColumn("交易次数") { run in
-                        Text(run.origin?.kind == "equity" ? "—" : "\(run.metrics.full.tradeCount)").monospacedDigit()
-                    }
-                    .width(min: 60, ideal: 70)
-                }
-                .contextMenu(forSelectionType: String.self) { ids in
-                    if let id = ids.first {
-                        Button("在 K 线中查看") { openChart(id) }
-                    }
-                } primaryAction: { ids in
-                    if let id = ids.first { openChart(id) }
                 }
             }
-            .frame(minHeight: 160, idealHeight: 240)
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .contextMenu(forSelectionType: String.self) { ids in
+                if let id = ids.first {
+                    Button("在 K 线中查看") { openChart(id) }
+                }
+            } primaryAction: { ids in
+                if let id = ids.first { openChart(id) }
+            }
+            .frame(width: 300)
 
-            VStack(alignment: .leading, spacing: 0) {
-                sectionHeader("逐年表现", detail: appState.selectedRun?.strategyName)
-                Table(appState.selectedRun?.yearlyReturns ?? []) {
-                    TableColumn("年份") { row in Text(String(row.year)).monospacedDigit() }
-                        .width(min: 50, ideal: 60)
-                    TableColumn("策略收益") { row in pctCell(row.strategyReturn) }
-                    TableColumn("基准收益") { row in
-                        Text(QB.signedPct(row.benchmarkReturn)).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                    TableColumn("超额收益") { row in pctCell(row.excessReturn) }
-                    TableColumn("年内最大回撤") { row in
-                        Text(QB.pct(row.maxDd)).monospacedDigit().foregroundStyle(.secondary)
+            Divider()
+
+            if appState.selectedRun == nil {
+                ContentUnavailableView {
+                    Label(appState.runs.isEmpty ? "还没有回测" : "选择一次运行", systemImage: "chart.line.uptrend.xyaxis")
+                } description: {
+                    EmptyView()
+                } actions: {
+                    if appState.runs.isEmpty {
+                        Button("新建回测") { showComposer = true }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                OverviewView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(minHeight: 200)
         }
         .toolbar {
             ToolbarItem {
@@ -90,7 +70,6 @@ struct StrategiesView: View {
                 } label: {
                     Label("新建回测", systemImage: "plus")
                 }
-                .help("组合因子运行一次新回测")
             }
         }
         .sheet(isPresented: $showComposer) {
@@ -98,20 +77,10 @@ struct StrategiesView: View {
         }
     }
 
-    private func sectionHeader(_ title: String, detail: String?) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(title).font(.headline)
-            if let detail {
-                Text(detail).font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-    }
-
-    private func pctCell(_ v: Double) -> some View {
-        Text(QB.signedPct(v)).monospacedDigit().foregroundStyle(QB.signColor(v))
+    private func scope(_ run: BacktestRunSummary) -> String {
+        if run.origin != nil { return run.originLabel }
+        guard run.universeId != nil else { return run.originLabel }
+        return appState.universeName(run.universeId)
     }
 
     private func openChart(_ runId: String) {
@@ -121,6 +90,34 @@ struct StrategiesView: View {
             await appState.loadEquity(runId: runId)
             await appState.loadChart()
         }
+    }
+}
+
+/// One run: what it is (name, where it came from) and the one number that judges it.
+private struct RunRow: View {
+    let run: BacktestRunSummary
+    let scope: String
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(run.strategyName)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                Text(scope)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(QB.signedPct(run.metrics.outOfSample.cagr, digits: 1))
+                    .font(.body.monospacedDigit().weight(.medium))
+                    .foregroundStyle(QB.signColor(run.metrics.outOfSample.cagr))
+
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 

@@ -1,3 +1,4 @@
+import SwiftUI
 import Foundation
 
 struct WorkspaceInfo: Codable, Hashable {
@@ -543,36 +544,43 @@ struct UiFocusCommand: Codable, Hashable {
     }
 }
 
+/// The three objects the app is about. Data, connection and Agent settings live in the Settings window.
 enum SidebarTab: String, CaseIterable, Identifiable {
-    case overview = "overview"
-    case data = "data"
     case factors = "factors"
     case strategies = "strategies"
     case chart = "chart"
-    case lineage = "lineage"
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .overview: return "概览"
-        case .data: return "数据"
-        case .factors: return "因子"
-        case .strategies: return "回测"
-        case .chart: return "K 线复盘"
-        case .lineage: return "实验记录"
+    /// Accepts the names older Agents and app versions used ("overview" / "lineage" were run views).
+    init?(agentName: String) {
+        switch agentName {
+        case "overview", "lineage", "runs", "backtests": self = .strategies
+        default: self.init(rawValue: agentName)
         }
     }
 
-    /// Plain, literal symbols: each one depicts what the page shows.
+    var title: String {
+        switch self {
+        case .factors: return "因子"
+        case .strategies: return "策略"
+        case .chart: return "K 线"
+        }
+    }
+
     var systemImage: String {
         switch self {
-        case .overview: return "square.grid.2x2"
-        case .data: return "cylinder.split.1x2"
         case .factors: return "function"
-        case .strategies: return "play.rectangle"
+        case .strategies: return "chart.line.uptrend.xyaxis"
         case .chart: return "chart.bar.xaxis"
-        case .lineage: return "clock.arrow.circlepath"
+        }
+    }
+
+    var shortcut: KeyEquivalent {
+        switch self {
+        case .factors: return "1"
+        case .strategies: return "2"
+        case .chart: return "3"
         }
     }
 }

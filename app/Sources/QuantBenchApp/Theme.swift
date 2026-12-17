@@ -67,7 +67,6 @@ struct VerdictLabel: View {
         }
         .font(.callout)
         .foregroundStyle(.secondary)
-        .help("研究结论：\(title)")
     }
 
     var title: String {
@@ -174,27 +173,38 @@ struct LegendItem: View {
     }
 }
 
-struct SettingsView: View {
-    @AppStorage("appearanceMode") private var appearanceRaw: String = AppearanceMode.dark.rawValue
-    @AppStorage("engineURL") private var engineURL: String = "http://127.0.0.1:17321"
+/// A number with its label, all tiles the same size: the page shows facts, not prose.
+struct MetricTile: View {
+    let label: String
+    let value: String
+    var color: Color = .primary
 
     var body: some View {
-        Form {
-            Section("外观") {
-                Picker("主题", selection: $appearanceRaw) {
-                    ForEach(AppearanceMode.allCases) { mode in
-                        Text(mode.label).tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-
-            Section("引擎") {
-                TextField("引擎地址", text: $engineURL)
-                    .font(.body.monospaced())
-            }
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
-        .formStyle(.grouped)
-        .frame(width: 440, height: 200)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+/// A short fact (field, scope, window) in an outlined capsule.
+struct FactTag: View {
+    let text: String
+    var mono = false
+
+    var body: some View {
+        Text(text)
+            .font(mono ? .callout.monospaced() : .callout.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .overlay(Capsule().strokeBorder(.separator))
     }
 }

@@ -99,6 +99,20 @@ pub struct MarketEntry {
     pub default_benchmark: Option<String>,
 }
 
+pub fn builtin_all_id(market: &str) -> String {
+    format!("{}_all", market.to_lowercase())
+}
+
+fn market_label(market: &str) -> &str {
+    match market {
+        "US" => "美股",
+        "CN" => "A 股",
+        "HK" => "港股",
+        "CRYPTO" => "加密货币",
+        other => other,
+    }
+}
+
 /// Where the registry lives: `$QB_REGISTRY`, else `~/Library/Application Support/quant-bench/registry.toml`.
 pub fn default_registry_path() -> PathBuf {
     if let Ok(p) = std::env::var("QB_REGISTRY") {
@@ -116,9 +130,30 @@ impl Registry {
             return Ok(Registry::default());
         }
         let raw = fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-        let reg: Registry = toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
+        let mut reg: Registry = toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
+        reg.add_builtin_universes();
         reg.validate()?;
         Ok(reg)
+    }
+
+    /// Every market with a registered source gets a 全市场 universe (`us_all`, …) without registering it:
+    /// all instruments of whichever source a request reads. Never written back to registry.toml.
+    pub fn add_builtin_universes(&mut self) {
+        let markets: std::collections::BTreeSet<String> = self.sources.values().map(|s| s.market.clone()).collect();
+        for m in markets {
+            self.universes.entry(builtin_all_id(&m)).or_insert_with(|| UniverseEntry {
+                name: Some(format!("{}全市场", market_label(&m))),
+                market: m.clone(),
+                kind: UniverseKind::All,
+                symbols: Vec::new(),
+                source: None,
+                membership: None,
+            });
+        }
+    }
+
+    pub fn is_builtin_universe(id: &str, u: &UniverseEntry) -> bool {
+        u.kind == UniverseKind::All && u.source.is_none() && id == builtin_all_id(&u.market)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -126,7 +161,9 @@ impl Registry {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let body = toml::to_string_pretty(self)?;
+        let mut stored = self.clone();
+        stored.universes.retain(|id, u| !Registry::is_builtin_universe(id, u));
+        let body = toml::to_string_pretty(&stored)?;
         let header = "# quant-bench data registry: shared by every research project on this machine.\n\
                       # Edit by hand or with `qb source register` / `qb universe register`. See docs/06-data-model.md.\n\n";
         let tmp = path.with_extension("toml.tmp");
@@ -168,6 +205,8 @@ impl Registry {
                         }
                     }
                 }
+                // `all` without a source: every instrument of whichever source the request reads.
+                UniverseKind::All if u.source.is_none() => {}
                 UniverseKind::Membership | UniverseKind::All => {
                     let src = u.source.as_deref().ok_or_else(|| anyhow!("universe '{}': type '{}' needs 'source'", id, u.kind.as_str()))?;
                     let s = self.sources.get(src).ok_or_else(|| anyhow!("universe '{}': source '{}' is not registered", id, src))?;

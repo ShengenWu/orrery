@@ -401,7 +401,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tab": { "type": "string" },
+                    "tab": { "type": "string", "enum": ["factors", "strategies", "chart"], "description": "factors = 因子, strategies = 策略 (run list and run detail), chart = K 线. Data sources live in the app's Settings window, not a tab." },
                     "instrument_id": { "type": "string", "description": "Global id, e.g. US:QQQ" },
                     "source_id": { "type": "string" },
                     "run_id": { "type": "string" },

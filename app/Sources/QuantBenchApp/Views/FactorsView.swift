@@ -1,6 +1,7 @@
 import Charts
 import SwiftUI
 
+/// 因子: what the factor is (定义, independent of data) above how it did on one dataset (表现).
 struct FactorsView: View {
     @EnvironmentObject var appState: AppState
     @State private var showNewSheet = false
@@ -18,38 +19,34 @@ struct FactorsView: View {
                     if let id { Task { await appState.evaluateSelectedFactor(factorId: id) } }
                 }
             )) {
-                ForEach(appState.factors) { factor in
-                    FactorRow(factor: factor).tag(factor.id)
+                Section {
+                    ForEach(appState.factors) { factor in
+                        FactorRow(factor: factor).tag(factor.id)
+                    }
+                } header: {
+                    Text("\(appState.factors.count) 个因子")
                 }
             }
-            .listStyle(.inset)
-            .frame(width: 300)
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .frame(width: 280)
 
             Divider()
 
-            VStack(spacing: 0) {
-                scopeBar
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 10)
-                Divider()
-                ScrollView {
-                    if let err = appState.factorEvalError {
-                        ContentUnavailableView {
-                            Label("无法评估", systemImage: "exclamationmark.triangle")
-                        } description: {
-                            Text(err).textSelection(.enabled)
-                        }
-                        .padding(.top, 80)
-                    } else if let ev = appState.factorEval {
-                        detail(ev)
-                            .padding(24)
-                            .opacity(appState.isEvaluating ? 0.5 : 1)
-                    } else if appState.isEvaluating {
-                        ProgressView("评估中…").padding(.top, 120)
-                    } else {
-                        ContentUnavailableView("选择左侧因子查看评估结果", systemImage: "function")
-                            .padding(.top, 120)
+            ScrollView {
+                if let factor = selectedFactor {
+                    VStack(alignment: .leading, spacing: 24) {
+                        FactorDefinition(factor: factor)
+                        Divider()
+                        performance(factor)
                     }
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 28)
+                    .frame(maxWidth: 1000, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                } else {
+                    ContentUnavailableView("选择一个因子", systemImage: "function")
+                        .padding(.top, 120)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -61,7 +58,6 @@ struct FactorsView: View {
                 } label: {
                     Label("新建因子", systemImage: "plus")
                 }
-                .help("用 DSL 表达式注册新因子")
             }
         }
         .sheet(isPresented: $showNewSheet) {
@@ -69,36 +65,56 @@ struct FactorsView: View {
         }
     }
 
-    /// 标的池 · 数据源 · 时间窗: where the factor is scored. Changing any of them re-evaluates.
-    private var scopeBar: some View {
+    private var selectedFactor: FactorSpec? {
+        guard let id = appState.selectedFactorId else { return nil }
+        return appState.factors.first(where: { $0.id == id })
+    }
+
+    // MARK: 表现
+
+    private func performance(_ factor: FactorSpec) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            scopeControls
+
+            if let err = appState.factorEvalError {
+                Label(err, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(QB.loss)
+                    .textSelection(.enabled)
+            } else if let ev = appState.factorEval, ev.factorId == factor.id {
+                Group {
+                    keyNumbers(ev)
+                    charts(ev)
+                }
+                .opacity(appState.isEvaluating ? 0.5 : 1)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 60)
+            }
+        }
+    }
+
+    /// 标的池 · 数据源 · 时间窗. Changing any of them re-evaluates.
+    private var scopeControls: some View {
         let universe = appState.effectiveEvalUniverse
         let sources = appState.sources(forMarket: universe?.market)
         let primary = appState.primarySource(forMarket: universe?.market)
-        return HStack(spacing: 14) {
+        return HStack(spacing: 16) {
             Picker("标的池", selection: Binding(
                 get: { universe?.id },
                 set: { appState.evalUniverseId = $0; appState.evalSourceId = nil; reevaluate() }
             )) {
-                ForEach(appState.workspace?.universes ?? []) { u in
-                    Text(u.name).tag(Optional(u.id))
-                }
+                ForEach(appState.workspace?.universes ?? []) { u in Text(u.name).tag(Optional(u.id)) }
             }
             .fixedSize()
-            .help("因子在这个标的池内做截面打分；时点成分池按当日成分计算")
-
             Picker("数据源", selection: Binding(
                 get: { appState.evalSourceId },
                 set: { appState.evalSourceId = $0; reevaluate() }
             )) {
-                Text("默认（\(appState.sourceName(primary))）").tag(String?.none)
-                if !sources.isEmpty { Divider() }
-                ForEach(sources) { s in
-                    Text(s.name).tag(Optional(s.id))
-                }
+                Text(appState.sourceName(primary)).tag(String?.none)
+                ForEach(sources.filter { $0.id != primary }) { s in Text(s.name).tag(Optional(s.id)) }
             }
             .fixedSize()
-            .help("同一个因子可以换一份数据重新评估，用来检查结果是否依赖某个数据源")
-
             Picker("时间窗", selection: Binding(
                 get: { appState.evalWindow },
                 set: { appState.evalWindow = $0; reevaluate() }
@@ -107,12 +123,8 @@ struct FactorsView: View {
             }
             .pickerStyle(.segmented)
             .fixedSize()
-
             Spacer()
-
-            if appState.isEvaluating {
-                ProgressView().controlSize(.small)
-            }
+            if appState.isEvaluating { ProgressView().controlSize(.small) }
         }
     }
 
@@ -121,34 +133,20 @@ struct FactorsView: View {
         Task { await appState.evaluateSelectedFactor(factorId: fid) }
     }
 
-    private func detail(_ ev: FactorEvaluation) -> some View {
-        let factor = appState.factors.first(where: { $0.id == ev.factorId })
-        return VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(factor?.name ?? ev.factorId)
-                    .font(.title2.weight(.semibold))
-                if let expr = factor?.source.expression {
-                    Text(expr)
-                        .font(.callout.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-                Text(scopeLine(ev, factor: factor))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+    private func keyNumbers(_ ev: FactorEvaluation) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
+            MetricTile(label: "Rank IC", value: String(format: "%+.3f", ev.meanRankIc), color: QB.signColor(ev.meanRankIc))
+            MetricTile(label: "Rank ICIR", value: String(format: "%.2f", ev.rankIcir))
+            MetricTile(label: "IC > 0", value: QB.pct(ev.icPositiveRatio, digits: 0))
+            MetricTile(label: "多空年化", value: QB.signedPct(ev.longShortCagr, digits: 1), color: QB.signColor(ev.longShortCagr))
+            MetricTile(label: "日均换手", value: QB.pct(ev.avgDailyTurnover, digits: 1))
+            MetricTile(label: "预测期", value: "\(ev.forwardDays) 日")
+        }
+    }
 
-            HStack(alignment: .top, spacing: 32) {
-                Stat(label: "Rank IC 均值", value: String(format: "%+.4f", ev.meanRankIc), color: QB.signColor(ev.meanRankIc),
-                     help: "因子值与未来 \(ev.forwardDays) 日收益的秩相关系数均值")
-                Stat(label: "Rank ICIR", value: QB.num(ev.rankIcir), help: "IC 均值 ÷ IC 标准差，衡量稳定性")
-                Stat(label: "IC 为正占比", value: QB.pct(ev.icPositiveRatio, digits: 1))
-                Stat(label: "多空年化", value: QB.signedPct(ev.longShortCagr), color: QB.signColor(ev.longShortCagr),
-                     help: "做多最高分组、做空最低分组的年化收益")
-                Stat(label: "日均换手", value: QB.pct(ev.avgDailyTurnover, digits: 1))
-            }
-
-            Panel(title: "分组净值", detail: "按因子值从低到高分为 5 组，预测期 \(ev.forwardDays) 日") {
+    private func charts(_ ev: FactorEvaluation) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ChartCard(title: "分组净值") {
                 HStack(spacing: 12) {
                     ForEach(0..<5, id: \.self) { i in
                         LegendItem(label: "Q\(i + 1)", color: Self.quantileColors[i])
@@ -158,37 +156,87 @@ struct FactorsView: View {
                 quantileChart(ev)
             }
 
-            Panel(title: "各组年化收益", detail: "理想情况应从 Q1 到 Q5 单调递增") {
-                Chart(Array(ev.quantileCagr.enumerated()), id: \.offset) { idx, cagr in
-                    BarMark(x: .value("分组", "Q\(idx + 1)"), y: .value("年化", cagr))
-                        .foregroundStyle(Self.quantileColors[min(idx, 4)])
-                        .cornerRadius(3)
-                        .annotation(position: cagr >= 0 ? .top : .bottom) {
-                            Text(QB.pct(cagr, digits: 1))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+            HStack(alignment: .top, spacing: 14) {
+                ChartCard(title: "月度 Rank IC") {
+                    EmptyView()
+                } content: {
+                    icChart(ev)
                 }
-                .chartYAxis {
-                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
-                        AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                        AxisValueLabel {
-                            if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)) }
-                        }
-                    }
+                ChartCard(title: "分组年化") {
+                    EmptyView()
+                } content: {
+                    quantileBars(ev)
                 }
-                .frame(height: 170)
             }
         }
-        .frame(maxWidth: 1000, alignment: .leading)
     }
 
-    private func scopeLine(_ ev: FactorEvaluation, factor: FactorSpec?) -> String {
-        var parts = [appState.universeName(ev.universeId), appState.sourceName(ev.sourceId)]
-        if ev.window.count == 2 { parts.append("\(ev.window[0]) 至 \(ev.window[1])") }
-        if let req = factor?.requires, !req.isEmpty { parts.append("用到 " + req.joined(separator: ", ")) }
-        if let scope = factor?.scope { parts.append(scope == "time_series" ? "时序因子" : "截面因子") }
-        return parts.joined(separator: " · ")
+    private func quantileBars(_ ev: FactorEvaluation) -> some View {
+        Chart(Array(ev.quantileCagr.enumerated()), id: \.offset) { idx, cagr in
+            BarMark(x: .value("分组", "Q\(idx + 1)"), y: .value("年化", cagr))
+                .foregroundStyle(Self.quantileColors[min(idx, 4)])
+                .cornerRadius(3)
+                .annotation(position: cagr >= 0 ? .top : .bottom) {
+                    Text(QB.pct(cagr, digits: 1))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+        }
+        .chartYAxis {
+            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
+                AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                AxisValueLabel {
+                    if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)) }
+                }
+            }
+        }
+        .frame(height: 180)
+    }
+
+    private struct MonthIc: Identifiable {
+        let id: String
+        let date: Date
+        let value: Double
+    }
+
+    private func monthlyIc(_ ev: FactorEvaluation) -> [MonthIc] {
+        var groups: [String: (Double, Int)] = [:]
+        for p in ev.icSeries where p.value.isFinite {
+            let key = String(p.date.prefix(7))
+            let g = groups[key] ?? (0, 0)
+            groups[key] = (g.0 + p.value, g.1 + 1)
+        }
+        return groups.keys.sorted().compactMap { k in
+            guard let d = QB.date(k + "-01"), let g = groups[k], g.1 > 0 else { return nil }
+            return MonthIc(id: k, date: d, value: g.0 / Double(g.1))
+        }
+    }
+
+    private func icChart(_ ev: FactorEvaluation) -> some View {
+        Chart {
+            ForEach(monthlyIc(ev)) { m in
+                BarMark(x: .value("月份", m.date, unit: .month), y: .value("IC", m.value))
+                    .foregroundStyle(m.value >= 0 ? QB.gain : QB.loss)
+            }
+            RuleMark(y: .value("均值", ev.meanRankIc))
+                .foregroundStyle(.secondary)
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        }
+        .chartXAxis {
+            AxisMarks(values: .stride(by: .year, count: 2)) { _ in
+                AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                AxisValueLabel(format: .dateTime.year())
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
+                AxisGridLine().foregroundStyle(.primary.opacity(0.06))
+                AxisValueLabel {
+                    if let d = v.as(Double.self) { Text(String(format: "%.2f", d)) }
+                }
+            }
+        }
+        .frame(height: 180)
     }
 
     private func quantileChart(_ ev: FactorEvaluation) -> some View {
@@ -244,9 +292,9 @@ private struct FactorRow: View {
             Text(factor.id)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
         .padding(.vertical, 4)
-        .help(factor.source.expression ?? factor.description)
     }
 
     static func categoryName(_ c: String) -> String {
@@ -312,7 +360,7 @@ private struct NewFactorSheet: View {
             category: newCategory,
             source: FactorSource(type: "dsl", expression: newExpr, path: nil),
             tags: ["ui"],
-            description: "Created in quant-bench UI",
+            description: "",
             createdBy: "human:ui"
         )
         do {
@@ -324,5 +372,79 @@ private struct NewFactorSheet: View {
         } catch {
             errorMsg = error.localizedDescription
         }
+    }
+}
+
+// MARK: - 定义
+
+/// What the factor is, as facts: name, formula, fields it reads, type.
+private struct FactorDefinition: View {
+    let factor: FactorSpec
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(factor.name)
+                    .font(.largeTitle.weight(.semibold))
+                    .textSelection(.enabled)
+                Text(FactorRow.categoryName(factor.category))
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                Spacer()
+                Text(factor.id)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            if let expr = factor.source.expression {
+                Text(expr)
+                    .font(.system(.title3, design: .monospaced))
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if let path = factor.source.path {
+                Text(path)
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            HStack(spacing: 8) {
+                FactTag(text: factor.isCrossSectional ? "截面" : "时序")
+                ForEach(factor.requires ?? [], id: \.self) { field in
+                    FactTag(text: field, mono: true)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Building blocks
+
+private struct ChartCard<Accessory: View, Content: View>: View {
+    let title: String
+    @ViewBuilder let accessory: () -> Accessory
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).font(.headline)
+                Spacer(minLength: 8)
+                accessory()
+            }
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }

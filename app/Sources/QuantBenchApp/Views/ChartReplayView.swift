@@ -103,7 +103,6 @@ struct ChartReplayView: View {
                 }
             }
             .fixedSize()
-            .help("同一个标的可以切换不同数据源对照")
 
             Picker("叠加策略", selection: $appState.selectedRunId) {
                 Text("不叠加").tag(String?.none)
@@ -113,7 +112,6 @@ struct ChartReplayView: View {
                 }
             }
             .frame(maxWidth: 300)
-            .help("在 K 线上标出该策略对当前标的的买卖点")
 
             Picker("副图因子", selection: $appState.chartFactorId) {
                 Text("无").tag(String?.none)
@@ -123,7 +121,6 @@ struct ChartReplayView: View {
                 }
             }
             .frame(maxWidth: 240)
-            .help("在 K 线下方显示该因子在当前标的上的取值")
 
             Spacer()
 
@@ -154,7 +151,7 @@ struct ChartReplayView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("交易记录").font(.headline)
                 if let b = appState.chartBundle {
-                    Text("\(b.symbol) · \(b.trades.count) 笔 · 点选一行可在 K 线中定位")
+                    Text("\(b.symbol) · \(b.trades.count) 笔")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -196,9 +193,9 @@ struct ChartReplayView: View {
                     }
                 }
             } else {
-                Text(appState.selectedRunId == nil ? "选择一个策略后，这里会列出它在该标的上的交易。" : "该策略在当前标的上没有交易。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                Text("—")
+                    .font(.title3)
+                    .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }

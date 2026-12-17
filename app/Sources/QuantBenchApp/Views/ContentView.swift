@@ -1,52 +1,74 @@
 import SwiftUI
 
+/// Rail item ids: the three pages plus the settings button, so one tooltip mechanism serves all.
+enum RailItem: Hashable {
+    case tab(SidebarTab)
+    case settings
+}
+
+struct RailAnchorKey: PreferenceKey {
+    static let defaultValue: [RailItem: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [RailItem: Anchor<CGRect>], nextValue: () -> [RailItem: Anchor<CGRect>]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var appState: AppState
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @Environment(\.openSettings) private var openSettings
+    @AppStorage("settingsTab") private var settingsTab: String = SettingsTab.general.rawValue
+    @State private var hovered: RailItem?
     @State private var showInspector = false
 
-    var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(SidebarTab.allCases, selection: $appState.selectedTab) { tab in
-                Label(tab.title, systemImage: tab.systemImage)
-                    .tag(tab)
-            }
-            .listStyle(.sidebar)
-            .safeAreaInset(edge: .bottom) {
-                AgentStatusFooter()
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 12)
-            }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
-        } detail: {
-            ZStack(alignment: .top) {
-                Group {
-                    switch appState.selectedTab {
-                    case .overview: OverviewView()
-                    case .data: DataView()
-                    case .factors: FactorsView()
-                    case .strategies: StrategiesView()
-                    case .chart: ChartReplayView()
-                    case .lineage: LineageView()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+    /// Rail is 64 wide, inset 12: content starts after it and never changes width.
+    static let railWidth: CGFloat = 64
+    static let railInset: CGFloat = 12
+    static let contentLeading: CGFloat = railWidth + railInset * 2
 
-                if let banner = appState.statusBanner {
-                    StatusBanner(text: banner) {
-                        withAnimation(.snappy) { appState.statusBanner = nil }
-                    }
-                    .padding(.top, 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            page
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.leading, Self.contentLeading)
+
+            rail
+                .padding(.leading, Self.railInset)
+                .padding(.top, Self.railInset)
+
+            if let banner = appState.statusBanner {
+                StatusBanner(text: banner) {
+                    withAnimation(.snappy) { appState.statusBanner = nil }
                 }
-            }
-            .navigationTitle(appState.selectedTab.title)
-            .inspector(isPresented: $showInspector) {
-                InspectorPanel()
-                    .inspectorColumnWidth(min: 260, ideal: 300, max: 360)
+                .padding(.top, 10)
+                .frame(maxWidth: .infinity)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .navigationSplitViewStyle(.balanced)
+        .overlayPreferenceValue(RailAnchorKey.self) { anchors in
+            GeometryReader { proxy in
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                    if let item = hovered, let anchor = anchors[item] {
+                        let rect = proxy[anchor]
+                        // Vertically centered on the hovered button, starting just right of the rail.
+                        RailTooltip(title: title(of: item), shortcut: shortcut(of: item))
+                            .fixedSize()
+                            .alignmentGuide(.top) { d in d.height / 2 - rect.midY }
+                            .alignmentGuide(.leading) { _ in -(rect.maxX + Self.railInset + 6) }
+                            .transition(.opacity)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .navigationTitle(appState.selectedTab.title)
+        .inspector(isPresented: Binding(
+            get: { showInspector && appState.selectedTab == .chart },
+            set: { showInspector = $0 }
+        )) {
+            InspectorPanel()
+                .inspectorColumnWidth(min: 260, ideal: 300, max: 360)
+        }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button {
@@ -61,64 +83,173 @@ struct ContentView: View {
                 .help("搜索标的并打开 K 线（⌘K）")
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    Task { await appState.refreshAll() }
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+                if !appState.isConnected {
+                    Button {
+                        openSettings(at: .engine)
+                    } label: {
+                        Label("引擎未连接", systemImage: "exclamationmark.triangle.fill")
+                            .labelStyle(.titleAndIcon)
+                            .foregroundStyle(QB.loss)
+                    }
+                    .help("打开设置查看引擎连接")
                 }
-                .help("重新从引擎加载数据")
-
-                Button {
-                    withAnimation(.snappy) { showInspector.toggle() }
-                } label: {
-                    Label("检查器", systemImage: "sidebar.right")
+                if appState.selectedTab == .chart {
+                    Button {
+                        withAnimation(.snappy) { showInspector.toggle() }
+                    } label: {
+                        Label("Agent 批注", systemImage: "sidebar.right")
+                    }
+                    .help(showInspector ? "隐藏 Agent 批注" : "显示 Agent 批注与动态")
                 }
-                .help(showInspector ? "隐藏检查器" : "显示检查器：策略摘要、Agent 批注与动态")
             }
         }
         .onChange(of: appState.selectedTab) { _, _ in
+            hovered = nil
             Task { await appState.syncUiContext() }
         }
         .sheet(isPresented: $appState.showSymbolSearch) {
             InstrumentSearchSheet()
         }
     }
-}
 
-/// Sidebar footer: connection state in words, plus the one Agent setting people actually change.
-struct AgentStatusFooter: View {
-    @EnvironmentObject var appState: AppState
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Divider()
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 7, height: 7)
-                Text(statusText)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .help(appState.recentAgentLog.first ?? "暂无 Agent 动态")
-
-            Toggle("允许 Agent 操控界面", isOn: $appState.allowAgentControl)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .help("开启后，Agent 可通过 MCP 切换页面、选择标的并定位 K 线区间")
+    @ViewBuilder private var page: some View {
+        switch appState.selectedTab {
+        case .factors: FactorsView()
+        case .strategies: StrategiesView()
+        case .chart: ChartReplayView()
         }
     }
 
-    private var statusText: String {
-        if !appState.isConnected { return "引擎未连接" }
-        return appState.isAgentLive ? "Agent 通道已连接" : "Agent 通道未连接"
+    // MARK: Rail
+
+    /// A short glass pill sized to its items, like a Dock: three pages, a hairline, settings.
+    private var rail: some View {
+        GlassEffectContainer(spacing: 8) {
+            VStack(spacing: 12) {
+                ForEach(SidebarTab.allCases) { tab in
+                    RailButton(
+                        systemImage: tab.systemImage,
+                        isSelected: appState.selectedTab == tab,
+                        isHovered: hovered == .tab(tab)
+                    ) {
+                        withAnimation(.snappy(duration: 0.25)) { appState.selectedTab = tab }
+                    }
+                    .keyboardShortcut(tab.shortcut, modifiers: .command)
+                    .accessibilityLabel(tab.title)
+                    .onHover { inside in hover(.tab(tab), inside) }
+                    .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.tab(tab): $0] }
+                }
+
+                Capsule()
+                    .fill(.white.opacity(0.12))
+                    .frame(width: 26, height: 1)
+                    .padding(.vertical, 2)
+
+                RailButton(systemImage: "gearshape", isSelected: false, isHovered: hovered == .settings) {
+                    openSettings(at: appState.isConnected ? nil : .engine)
+                }
+                .overlay(alignment: .topTrailing) {
+                    if !appState.isConnected {
+                        Circle().fill(QB.loss).frame(width: 8, height: 8).offset(x: -8, y: 8)
+                    }
+                }
+                .accessibilityLabel("设置")
+                .onHover { inside in hover(.settings, inside) }
+                .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.settings: $0] }
+            }
+            .padding(.vertical, 12)
+            .padding(.horizontal, 8)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            // Thickness: a bright rim on top fading down, like the edge of a glass slab catching light.
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.08), .white.opacity(0.16)],
+                                       startPoint: .top, endPoint: .bottom),
+                        lineWidth: 1
+                    )
+                    .allowsHitTesting(false)
+            }
+            // Lift: it floats above the page.
+            .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+        }
+        .frame(width: Self.railWidth)
     }
 
-    private var statusColor: Color {
-        if !appState.isConnected { return QB.loss }
-        return appState.isAgentLive ? QB.gain : QB.caution
+    private func hover(_ item: RailItem, _ inside: Bool) {
+        withAnimation(.easeOut(duration: 0.12)) {
+            if inside { hovered = item } else if hovered == item { hovered = nil }
+        }
+    }
+
+    private func title(of item: RailItem) -> String {
+        switch item {
+        case .tab(let t): return t.title
+        case .settings: return appState.isConnected ? "设置" : "设置 · 引擎未连接"
+        }
+    }
+
+    private func shortcut(of item: RailItem) -> String {
+        switch item {
+        case .tab(let t): return "⌘\(t.shortcut.character)"
+        case .settings: return "⌘,"
+        }
+    }
+
+    private func openSettings(at tab: SettingsTab?) {
+        if let tab { settingsTab = tab.rawValue }
+        openSettings()
+    }
+}
+
+private struct RailButton: View {
+    let systemImage: String
+    let isSelected: Bool
+    let isHovered: Bool
+    let action: () -> Void
+
+    /// Soft tint of the accent: a calm solid disc, not a saturated system-blue button.
+    static let selectedFill = Color.accentColor.mix(with: .white, by: 0.55)
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 18, weight: .medium))
+                .frame(width: 48, height: 48)
+                .foregroundStyle(isSelected ? Color.black.opacity(0.82) : Color.primary.opacity(isHovered ? 1 : 0.7))
+                .background {
+                    Circle()
+                        .fill(isSelected ? AnyShapeStyle(Self.selectedFill) : AnyShapeStyle(.white.opacity(0.08)))
+                        .opacity(isSelected || isHovered ? 1 : 0)
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct RailTooltip: View {
+    let title: String
+    let shortcut: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title).font(.body.weight(.medium))
+            Text(shortcut)
+                .font(.callout.monospaced())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
+        .padding(.vertical, 8)
+        .glassEffect(.regular, in: .capsule)
+        .overlay {
+            Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1)
+        }
+        .shadow(color: .black.opacity(0.3), radius: 12, y: 6)
     }
 }
 
@@ -150,21 +281,6 @@ struct InspectorPanel: View {
 
     var body: some View {
         Form {
-            if let run = appState.selectedRun {
-                Section("当前策略") {
-                    LabeledContent("名称", value: run.strategyName)
-                    LabeledContent("结论") { VerdictLabel(verdict: run.verdict) }
-                    LabeledContent("全区间年化", value: QB.pct(run.metrics.full.cagr))
-                    LabeledContent("全区间夏普", value: QB.num(run.metrics.full.sharpe))
-                    LabeledContent("最大回撤", value: QB.pct(run.metrics.full.maxDd))
-                    LabeledContent("年化波动", value: QB.pct(run.metrics.full.annualVol))
-                    LabeledContent("年换手", value: String(format: "%.2f 倍", run.metrics.full.turnoverAnnual))
-                    LabeledContent("运行 ID") {
-                        Text(run.runId).font(.caption.monospaced()).textSelection(.enabled)
-                    }
-                }
-            }
-
             if let bundle = appState.chartBundle, !bundle.annotations.isEmpty {
                 Section("Agent 批注 · \(bundle.symbol)") {
                     ForEach(bundle.annotations) { ann in

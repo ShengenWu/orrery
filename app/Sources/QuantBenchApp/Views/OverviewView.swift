@@ -37,11 +37,6 @@ struct OverviewView: View {
             } else {
                 ContentUnavailableView {
                     Label("还没有回测结果", systemImage: "play.rectangle")
-                } description: {
-                    Text("在“回测”页组合因子运行一次回测，或让 Agent 通过 MCP 提交策略。")
-                } actions: {
-                    Button("前往回测") { appState.selectedTab = .strategies }
-                        .buttonStyle(.borderedProminent)
                 }
                 .padding(.top, 120)
             }
@@ -51,103 +46,66 @@ struct OverviewView: View {
     // MARK: Header
 
     private func header(_ run: BacktestRunSummary) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            Menu {
-                ForEach(appState.runs) { r in
-                    Button("\(r.strategyName)（样本外年化 \(QB.signedPct(r.metrics.outOfSample.cagr))）") {
-                        appState.selectedRunId = r.runId
-                        Task {
-                            await appState.loadEquity(runId: r.runId)
-                            await appState.loadChart()
-                        }
-                    }
-                }
-            } label: {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(run.strategyName)
-                    .font(.title2.weight(.semibold))
+                    .font(.largeTitle.weight(.semibold))
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+                Spacer()
+                Button {
+                    appState.selectedTab = .chart
+                } label: {
+                    Label("K 线", systemImage: "chart.bar.xaxis")
+                }
             }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("切换策略")
-
-            VerdictLabel(verdict: run.verdict)
-
-            Text(runScope(run))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-
-            if let origin = run.origin {
-                Text(run.originLabel)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .help(origin.explanation + "\n来源：" + (origin.report ?? origin.path))
-            }
-
-            Spacer()
-
-            Button {
-                appState.selectedTab = .chart
-            } label: {
-                Label("在 K 线中查看", systemImage: "chart.bar.xaxis")
+            HStack(spacing: 8) {
+                if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
+                if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
+                if let w = run.window {
+                    FactTag(text: "样本内 \(span(w.inSample))")
+                    FactTag(text: "样本外 \(span(w.outOfSample))")
+                } else if run.snoopingGuard.oosWindow.count == 2 {
+                    FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow))")
+                }
+                if let origin = run.origin {
+                    FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
+                        .help(origin.report ?? origin.path)
+                }
+                Spacer()
+                Text(run.runId)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
             }
         }
     }
 
-    /// 「标的池 · 数据源」: what this run was bound to.
-    private func runScope(_ run: BacktestRunSummary) -> String {
-        guard run.universeId != nil || run.sourceId != nil else { return "" }
-        return "\(appState.universeName(run.universeId)) · \(appState.sourceName(run.sourceId))"
+    private func span(_ w: [String]) -> String {
+        w.count == 2 ? "\(w[0]) – \(w[1])" : w.joined(separator: " – ")
     }
 
     private func keyNumbers(_ run: BacktestRunSummary) -> some View {
         let oos = run.metrics.outOfSample
         let benchOos = run.metrics.benchmarkOos
         let excess = oos.cagr - benchOos.cagr
-        let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 } ?? "基准"
-        let guardInfo = run.snoopingGuard
+        let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 }.map { $0.split(separator: ":").last.map(String.init) ?? $0 } ?? "基准"
         let equityOnly = run.origin?.kind == "equity"
+        let views: String = run.origin != nil ? "—" : "\(run.snoopingGuard.oosAccessCount)"
 
-        return VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("样本外年化收益")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    Text(QB.signedPct(oos.cagr))
-                        .font(.system(size: 44, weight: .semibold))
-                        .monospacedDigit()
-                    Text("\(bench) 同期 \(QB.signedPct(benchOos.cagr))，超额 ")
-                        .foregroundStyle(.secondary)
-                    + Text(QB.signedPct(excess))
-                        .foregroundStyle(QB.signColor(excess))
-                        .fontWeight(.semibold)
-                }
-                .font(.title3.monospacedDigit())
-            }
-
-            HStack(alignment: .top, spacing: 32) {
-                Stat(label: "全区间年化", value: QB.signedPct(run.metrics.full.cagr))
-                Stat(label: "样本外夏普", value: QB.num(oos.sharpe))
-                Stat(label: "最大回撤", value: QB.pct(run.metrics.full.maxDd), color: QB.loss)
-                Stat(label: "胜率", value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
-                Stat(label: "交易次数", value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)",
-                     help: equityOnly ? "只导入了净值，没有交易记录" : nil)
-                if run.origin != nil {
-                    Stat(label: "样本外已查看", value: "未知", color: QB.caution,
-                         help: "这是外部导入的结果，导入前样本外窗口被看过多少次无从得知，结论需要更保守")
-                } else {
-                    Stat(
-                        label: "样本外已查看",
-                        value: "\(guardInfo.oosAccessCount) 次",
-                        color: guardInfo.isTrulyUnseen ? .primary : QB.caution,
-                        help: guardInfo.isTrulyUnseen
-                            ? "样本外窗口尚未被反复查看，结果可信度较高"
-                            : "样本外窗口已被查看 \(guardInfo.oosAccessCount) 次，多次查看后再调参有过拟合风险"
-                    )
-                }
-            }
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+            MetricTile(label: "样本外年化", value: QB.signedPct(oos.cagr), color: QB.signColor(oos.cagr))
+            MetricTile(label: "\(bench) 同期", value: QB.signedPct(benchOos.cagr))
+            MetricTile(label: "超额", value: QB.signedPct(excess), color: QB.signColor(excess))
+            MetricTile(label: "全区间年化", value: QB.signedPct(run.metrics.full.cagr))
+            MetricTile(label: "样本外夏普", value: QB.num(oos.sharpe))
+            MetricTile(label: "样本外索提诺", value: QB.num(oos.sortino))
+            MetricTile(label: "样本外卡玛", value: QB.num(oos.calmar))
+            MetricTile(label: "样本外年化波动", value: QB.pct(oos.annualVol, digits: 1))
+            MetricTile(label: "最大回撤", value: QB.pct(run.metrics.full.maxDd), color: QB.loss)
+            MetricTile(label: "胜率", value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
+            MetricTile(label: "交易次数", value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)")
+            MetricTile(label: "样本外查看次数", value: views)
         }
     }
 
@@ -236,20 +194,9 @@ struct OverviewView: View {
     // MARK: Detail grid
 
     private func detailGrid(run: BacktestRunSummary, points: [DatedEquity]) -> some View {
-        let oos = run.metrics.outOfSample
-        return Grid(horizontalSpacing: 14, verticalSpacing: 14) {
+        Grid(horizontalSpacing: 14, verticalSpacing: 14) {
             GridRow {
-                Panel(title: "风险调整收益", detail: "样本外") {
-                    HStack(spacing: 28) {
-                        Stat(label: "夏普", value: QB.num(oos.sharpe), help: "每单位总波动的超额收益")
-                        Stat(label: "索提诺", value: QB.num(oos.sortino), help: "只计下行波动的夏普")
-                        Stat(label: "卡玛", value: QB.num(oos.calmar), help: "年化收益 ÷ 最大回撤")
-                        Stat(label: "年化波动", value: QB.pct(oos.annualVol, digits: 1))
-                    }
-                    .frame(maxHeight: .infinity, alignment: .topLeading)
-                }
-
-                Panel(title: "回撤", detail: "全区间最深 \(QB.pct(run.metrics.full.maxDd))，样本外 \(QB.pct(oos.maxDd))") {
+                Panel(title: "回撤") {
                     Chart(points) { p in
                         AreaMark(x: .value("日期", p.date), y: .value("回撤", p.drawdown))
                             .foregroundStyle(QB.loss.opacity(0.25))
@@ -266,15 +213,16 @@ struct OverviewView: View {
                             }
                         }
                     }
-                    .frame(height: 90)
+                    .frame(height: 120)
                 }
+                .gridCellColumns(2)
             }
 
             GridRow {
-                Panel(title: "交易成本敏感性", detail: "每单边成本对应的样本外年化") {
+                Panel(title: "成本 → 样本外年化") {
                     if run.costSensitivity.isEmpty {
-                        Text("只导入了净值，没有持仓，无法按不同成本重算。")
-                            .font(.callout)
+                        Text("—")
+                            .font(.title3)
                             .foregroundStyle(.secondary)
                     } else {
                         costTable(run)
@@ -282,7 +230,7 @@ struct OverviewView: View {
                 }
                 .frame(maxHeight: .infinity, alignment: .top)
 
-                Panel(title: "逐年超额收益", detail: "相对基准") {
+                Panel(title: "逐年超额") {
                     let rows = Array(run.yearlyReturns.suffix(8))
                     Chart(rows) { row in
                         BarMark(x: .value("年份", String(row.year)), y: .value("超额", row.excessReturn))

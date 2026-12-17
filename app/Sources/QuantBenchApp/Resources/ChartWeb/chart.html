@@ -85,7 +85,7 @@
     const colors = chartColors();
     mainChart = LightweightCharts.createChart(mainEl, {
       autoSize: true,
-      layout: {
+      layout: { attributionLogo: false,
         background: { type: 'solid', color: 'transparent' },
         textColor: colors.text,
         fontSize: 11,
@@ -223,7 +223,7 @@
         if (!subChart) {
           subChart = LightweightCharts.createChart(subEl, {
             autoSize: true,
-            layout: { background: { type: 'solid', color: 'transparent' }, textColor: 'rgba(200,210,225,0.8)', fontSize: 10 },
+            layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: 'rgba(200,210,225,0.8)', fontSize: 10 },
             grid: { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
             rightPriceScale: { borderColor: 'rgba(255,255,255,0.1)' },
             timeScale: { borderColor: 'rgba(255,255,255,0.1)' },
@@ -262,7 +262,7 @@
         ? { text: 'rgba(28, 32, 40, 0.82)', grid: 'rgba(0, 0, 0, 0.06)', border: 'rgba(0, 0, 0, 0.12)' }
         : { text: 'rgba(220, 226, 236, 0.85)', grid: 'rgba(255, 255, 255, 0.05)', border: 'rgba(255, 255, 255, 0.10)' };
       const opts = {
-        layout: { background: { type: 'solid', color: 'transparent' }, textColor: colors.text },
+        layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: colors.text },
         grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
         rightPriceScale: { borderColor: colors.border },
         timeScale: { borderColor: colors.border },

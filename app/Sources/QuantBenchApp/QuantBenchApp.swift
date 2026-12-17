@@ -45,6 +45,7 @@ struct QuantBenchApp: App {
 
         Settings {
             SettingsView()
+                .environmentObject(appState)
                 .preferredColorScheme(currentAppearance.preferredColorScheme)
         }
     }
@@ -60,7 +61,7 @@ final class AppState: ObservableObject {
     @Published var statusBanner: String?
 
     @Published var workspace: WorkspaceInfo?
-    @Published var selectedTab: SidebarTab = .overview
+    @Published var selectedTab: SidebarTab = .factors
 
     /// Sources with fields and coverage (probing starts adapters, so this loads with the 数据 page).
     @Published var sources: [SourceInfo] = []
@@ -96,7 +97,13 @@ final class AppState: ObservableObject {
     @Published var recentAgentLog: [String] = []
 
     init() {
-        let url = ProcessInfo.processInfo.environment["QB_ENGINE_URL"] ?? "http://127.0.0.1:17321"
+        let url = ProcessInfo.processInfo.environment["QB_ENGINE_URL"]
+            ?? UserDefaults.standard.string(forKey: "engineURL").flatMap { s in
+                let t = s.trimmingCharacters(in: .whitespaces)
+                guard let u = URL(string: t), u.scheme?.hasPrefix("http") == true, u.host != nil else { return nil }
+                return t
+            }
+            ?? "http://127.0.0.1:17321"
         self.client = EngineClient(baseURLString: url)
     }
 
@@ -320,7 +327,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyFocusCommand(_ cmd: UiFocusCommand) {
-        if let tabStr = cmd.tab, let tab = SidebarTab(rawValue: tabStr) {
+        if let tabStr = cmd.tab, let tab = SidebarTab(agentName: tabStr) {
             selectedTab = tab
         }
         if let src = cmd.sourceId { chartSourceId = src }

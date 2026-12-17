@@ -1,12 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// 数据: what is registered (sources, universes), whether it reads correctly, and how to add more.
+/// Settings → 数据源 / 标的池: what is registered, whether it reads correctly, and how to add more.
 struct DataView: View {
+    enum Part { case sources, universes }
+    var section: Part = .sources
     @EnvironmentObject var appState: AppState
-    @State private var selectedSourceId: String?
     @State private var report: ValidationReport?
-    @State private var isValidating = false
+    @State private var validatingId: String?
     @State private var showRegister = false
 
     private var sources: [SourceInfo] {
@@ -14,144 +15,103 @@ struct DataView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                header("数据源", detail: "原始数据原地读取，由适配器实时转换为标准格式")
-                Table(sources, selection: $selectedSourceId) {
-                    TableColumn("名称") { s in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(s.name)
-                                if appState.primarySource(forMarket: s.market) == s.id {
-                                    Text("主数据源").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            Text(s.id).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }
-                    }
-                    .width(min: 200, ideal: 260)
-                    TableColumn("市场") { s in Text(s.market) }.width(min: 50, ideal: 60)
-                    TableColumn("频率") { s in Text(s.frequency) }.width(min: 40, ideal: 50)
-                    TableColumn("复权") { s in Text(s.adjustmentLabel) }.width(min: 60, ideal: 70)
-                    TableColumn("标的数") { s in
-                        Text(s.coverage.map { "\($0.symbols)" } ?? "—").monospacedDigit()
-                    }
-                    .width(min: 50, ideal: 70)
-                    TableColumn("日期范围") { s in
-                        Text(s.coverage.map { $0.dateRange.joined(separator: " 至 ") } ?? "—")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                    .width(min: 160, ideal: 190)
-                    TableColumn("状态") { s in statusCell(s) }
-                        .width(min: 80, ideal: 120)
-                }
-            }
-            // Fit the table to its rows (a few sources is the norm), leave the rest to the details.
-            .frame(height: min(CGFloat(max(sources.count, 1)) * 46 + 96, 340))
-
-            Divider()
-
-            HSplitView {
-                sourceDetail
-                    .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-                universeList
-                    .frame(minWidth: 280, idealWidth: 360, maxWidth: 480, maxHeight: .infinity)
-            }
-            .frame(maxHeight: .infinity)
-        }
-        .toolbar {
-            ToolbarItem {
-                Button {
-                    showRegister = true
-                } label: {
-                    Label("注册数据源", systemImage: "plus")
-                }
-                .help("声明一份已有数据的位置；格式不符时生成适配器模板")
+        Form {
+            if section == .universes {
+                universeRows
+            } else {
+                sourceSections
             }
         }
+        .formStyle(.grouped)
         .sheet(isPresented: $showRegister) {
             RegisterSourceSheet(isPresented: $showRegister)
         }
         .task {
-            if appState.sources.isEmpty { await appState.loadSources() }
-            if selectedSourceId == nil { selectedSourceId = sources.first?.id }
+            if section == .sources, appState.sources.isEmpty { await appState.loadSources() }
         }
-        .onChange(of: selectedSourceId) { _, _ in report = nil }
         .overlay {
-            if appState.isLoadingSources && appState.sources.isEmpty {
-                ProgressView("正在读取数据源…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            if section == .sources, appState.isLoadingSources, appState.sources.isEmpty {
+                ProgressView()
             }
         }
+    }
+
+    // MARK: 数据源 — one section per source, same grouped form as every other settings page
+
+    @ViewBuilder
+    private var sourceSections: some View {
+        ForEach(sources) { s in
+            Section {
+                LabeledContent("状态") { statusCell(s) }
+                LabeledContent("市场 · 频率 · 复权", value: "\(s.market) · \(s.frequency) · \(s.adjustmentLabel)")
+                if let c = s.coverage {
+                    LabeledContent("标的数", value: c.symbols.formatted())
+                    LabeledContent("日期范围", value: c.dateRange.joined(separator: " – "))
+                }
+                LabeledContent("字段", value: s.fields.isEmpty ? "—" : s.fields.joined(separator: ", "))
+                if !s.memberships.isEmpty {
+                    LabeledContent("成分数据", value: s.memberships.joined(separator: ", "))
+                }
+                LabeledContent("时区 · 币种", value: "\(s.timezone) · \(s.currency)")
+                LabeledContent("数据位置") { pathText(s.path) }
+                LabeledContent("适配器") { pathText(s.adapter == "standard" ? "内置标准格式" : s.adapter) }
+                if let err = s.error {
+                    Text(err).foregroundStyle(QB.loss).textSelection(.enabled)
+                }
+                if let r = report, r.sourceId == s.id {
+                    ForEach(r.samples, id: \.self) { sample in
+                        LabeledContent(sample.what, value: "\(sample.rows) 行 · \(sample.millis) ms")
+                    }
+                    ForEach(r.errors, id: \.self) { e in
+                        Label(e, systemImage: "xmark.circle").foregroundStyle(QB.loss)
+                    }
+                    ForEach(r.warnings.prefix(10), id: \.self) { w in
+                        Label(w, systemImage: "exclamationmark.triangle").foregroundStyle(QB.caution)
+                    }
+                }
+            } header: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(s.name)
+                    if appState.primarySource(forMarket: s.market) == s.id {
+                        Text("主数据源").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(s.id).font(.callout.monospaced()).foregroundStyle(.secondary)
+                    Button(validatingId == s.id ? "校验中…" : "重新校验") { Task { await validate(s.id) } }
+                        .disabled(validatingId != nil)
+                }
+            }
+        }
+        Section {
+            HStack {
+                Spacer()
+                Button("注册数据源…") { showRegister = true }
+            }
+        }
+    }
+
+    private func pathText(_ p: String) -> some View {
+        Text(p)
+            .font(.callout.monospaced())
+            .textSelection(.enabled)
+            .lineLimit(1)
+            .truncationMode(.middle)
     }
 
     @ViewBuilder
     private func statusCell(_ s: SourceInfo) -> some View {
-        if let err = s.error {
-            Text("无法读取").foregroundStyle(QB.loss).help(err)
+        if s.error != nil {
+            Text("无法读取").foregroundStyle(QB.loss)
         } else if s.coverage != nil {
-            Text("可用").foregroundStyle(.secondary)
+            Text("可用").foregroundStyle(QB.gain)
         } else {
-            Text("未检查").foregroundStyle(.tertiary)
-        }
-    }
-
-    // MARK: Source detail
-
-    @ViewBuilder
-    private var sourceDetail: some View {
-        if let s = sources.first(where: { $0.id == selectedSourceId }) {
-            Form {
-                Section {
-                    LabeledContent("数据位置") {
-                        Text(s.path).font(.callout.monospaced()).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
-                    }
-                    LabeledContent("适配器") {
-                        Text(s.adapter == "standard" ? "内置标准格式" : s.adapter)
-                            .font(.callout.monospaced()).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
-                    }
-                    LabeledContent("时区 / 币种", value: "\(s.timezone) · \(s.currency)")
-                    LabeledContent("可用字段", value: s.fields.isEmpty ? "—" : s.fields.joined(separator: ", "))
-                    if !s.memberships.isEmpty {
-                        LabeledContent("成分数据", value: s.memberships.joined(separator: ", "))
-                    }
-                    if let err = s.error {
-                        Text(err).font(.callout).foregroundStyle(QB.loss).textSelection(.enabled)
-                    }
-                } header: {
-                    HStack {
-                        Text(s.name)
-                        Spacer()
-                        Button(isValidating ? "校验中…" : "重新校验") { Task { await validate(s.id) } }
-                            .disabled(isValidating)
-                            .help("重启适配器，抽样读取并按标准格式逐批检查")
-                    }
-                }
-
-                if let r = report, r.sourceId == s.id {
-                    Section(r.ok ? "校验通过 · \(r.instruments) 个标的" : "校验未通过") {
-                        ForEach(r.samples, id: \.self) { sample in
-                            LabeledContent(sample.what, value: "\(sample.rows) 行 · \(sample.millis) ms")
-                        }
-                        ForEach(r.errors, id: \.self) { e in
-                            Label(e, systemImage: "xmark.circle").foregroundStyle(QB.loss).font(.callout)
-                        }
-                        ForEach(r.warnings.prefix(10), id: \.self) { w in
-                            Label(w, systemImage: "exclamationmark.triangle").foregroundStyle(QB.caution).font(.callout)
-                        }
-                    }
-                }
-            }
-            .formStyle(.grouped)
-        } else {
-            ContentUnavailableView("没有数据源", systemImage: "cylinder.split.1x2",
-                                   description: Text("点右上角「注册数据源」，或让 Agent 调用 register_data_source 提示词。"))
+            Text("未检查").foregroundStyle(.secondary)
         }
     }
 
     private func validate(_ id: String) async {
-        isValidating = true
-        defer { isValidating = false }
+        validatingId = id
+        defer { validatingId = nil }
         do {
             report = try await appState.client.validateSource(id: id)
             await appState.loadSources()
@@ -160,45 +120,31 @@ struct DataView: View {
         }
     }
 
-    // MARK: Universes
+    // MARK: 标的池
 
-    private var universeList: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header("标的池", detail: "回测和截面因子在标的池内选股")
-            List(appState.workspace?.universes ?? []) { u in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(u.name).font(.body.weight(.medium))
+    private var universeRows: some View {
+        Section {
+            ForEach(appState.workspace?.universes ?? []) { u in
+                LabeledContent {
+                    Text(universeFacts(u)).foregroundStyle(.secondary)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(u.name)
                         if appState.workspace?.defaultUniverse == u.id {
-                            Text("默认").font(.caption).foregroundStyle(.secondary)
+                            Text("默认").foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        Text("\(u.market) · \(u.kindLabel)").font(.caption).foregroundStyle(.secondary)
                     }
-                    Text(universeDetail(u)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
-                .padding(.vertical, 3)
             }
-            .listStyle(.inset)
         }
     }
 
-    private func universeDetail(_ u: UniverseInfo) -> String {
+    private func universeFacts(_ u: UniverseInfo) -> String {
         switch u.kind {
-        case "static": return "\(u.symbols.count) 只：" + u.symbols.prefix(8).map { $0.split(separator: ":").last.map(String.init) ?? $0 }.joined(separator: " ") + (u.symbols.count > 8 ? " …" : "")
-        case "membership": return "按历史时点成分（\(u.membership ?? "")，来自 \(appState.sourceName(u.source))），避免幸存者偏差"
-        default: return "数据源中该市场的全部标的"
+        case "static": return "\(u.market) · \(u.symbols.count) 只"
+        case "membership": return "\(u.market) · 时点成分 · \(appState.sourceName(u.source))"
+        default: return "\(u.market) · 全部标的"
         }
-    }
-
-    private func header(_ title: String, detail: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(title).font(.headline)
-            Text(detail).font(.callout).foregroundStyle(.secondary)
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
     }
 }
 
@@ -237,8 +183,6 @@ private struct RegisterSourceSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("注册数据源").font(.title3.weight(.semibold))
-            Text("只记录数据的位置和口径，不复制数据。注册前会抽样读取并检查格式。")
-                .font(.callout).foregroundStyle(.secondary)
 
             Form {
                 TextField("ID", text: $id, prompt: Text("例如 tushare_cn_daily"))
