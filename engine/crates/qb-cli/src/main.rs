@@ -1,12 +1,18 @@
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, Subcommand};
-use qb_data::{DataManager, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
+use clap::{Parser, Subcommand, ValueEnum};
+use qb_backtest::{BacktestOutput, RunContext, run_backtest};
+use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
+use qb_schema::{
+    Direction, ExecutionConfig, FactorSource, FactorSpec, PortfolioConfig, RebalanceSchedule,
+    RunWindow, SelectionRule, SignalWeight, StrategySpec, WeightingScheme,
+};
 use qb_server::EngineState;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "qb", about = "quant-bench: Agent-native quantitative research engine CLI")]
@@ -42,6 +48,19 @@ enum Commands {
         #[arg(long)]
         spec: PathBuf,
     },
+    /// Benchmark full, in-memory factor calculations and backtests against synthetic daily bars.
+    Bench {
+        #[arg(long, default_value_t = 5000)]
+        symbols: usize,
+        #[arg(long, default_value_t = 2500)]
+        dates: usize,
+        #[arg(long, default_value_t = 5)]
+        runs: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, value_enum, default_value = "monthly_first")]
+        rebalance: BenchRebalance,
+    },
     /// Import a result computed elsewhere: daily target weights (replayed by the engine)
     /// or an equity / return series (metrics only).
     ImportRun(ImportRunArgs),
@@ -51,6 +70,14 @@ enum Commands {
     /// Manage registered universes (global registry).
     #[command(subcommand)]
     Universe(UniverseCmd),
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum BenchRebalance {
+    Daily,
+    WeeklyMon,
+    MonthlyFirst,
 }
 
 #[derive(Subcommand)]
@@ -196,10 +223,290 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::Bench { symbols, dates, runs, seed, rebalance } => {
+            bench(symbols, dates, runs, seed, rebalance)
+        }
         Commands::ImportRun(args) => import_run(args),
         Commands::Source(cmd) => source_cmd(cmd),
         Commands::Universe(cmd) => universe_cmd(cmd),
     }
+}
+
+const BENCH_FORMULAS: [(&str, &str); 3] = [
+    ("mean", "close / ts_mean(close, 20) - 1"),
+    ("volatility_rank", "cs_rank(ts_std(ret, 20))"),
+    (
+        "range_rank",
+        "(close - ts_min(low, 60)) / (ts_max(high, 60) - ts_min(low, 60) + 1e-6) + cs_rank((close - ts_min(low, 60)) / (ts_max(high, 60) - ts_min(low, 60) + 1e-6))",
+    ),
+];
+const BENCHMARK_SYMBOL: &str = "US:SPY";
+
+fn bench(
+    symbols: usize,
+    dates: usize,
+    runs: usize,
+    seed: u64,
+    rebalance: BenchRebalance,
+) -> Result<()> {
+    // Include two eligible securities, the benchmark column, and enough dates for
+    // a 60-bar lookback followed by a monthly decision and a next-day fill.
+    if symbols < 3 || dates < 84 || runs == 0 {
+        bail!("bench requires at least 3 symbols, 84 dates and 1 run");
+    }
+    let panel = bench_panel(symbols, dates, seed)?;
+    let split = dates * 7 / 10;
+    let context = RunContext {
+        window: RunWindow {
+            in_sample: [panel.dates[0].clone(), panel.dates[split - 1].clone()],
+            out_of_sample: [panel.dates[split].clone(), panel.dates[dates - 1].clone()],
+        },
+        benchmark: BENCHMARK_SYMBOL.into(),
+        execution: ExecutionConfig::preset("US"),
+        cost_sensitivity_bps: vec![0.0, 5.0, 10.0, 20.0],
+    };
+    let schedule = match rebalance {
+        BenchRebalance::Daily => RebalanceSchedule::Daily,
+        BenchRebalance::WeeklyMon => RebalanceSchedule::WeeklyMon,
+        BenchRebalance::MonthlyFirst => RebalanceSchedule::MonthlyFirst,
+    };
+    println!(
+        "symbols={symbols} dates={dates} runs={runs} seed={seed} rebalance={} build={} range={}..{} oos={} benchmark={BENCHMARK_SYMBOL}",
+        rebalance.to_possible_value().unwrap().get_name(),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        context.window.start(),
+        context.window.end(),
+        context.window.out_of_sample[0],
+    );
+    println!(
+        "strategy=long_only_top50_equal cap=0.05 leverage=false fill=next_open lag=1 baseline_cost_bps=7 cost_grid_bps=0,5,10,20 close_nan={} members={}",
+        panel.close.iter().filter(|v| v.is_nan()).count(),
+        panel.member.iter().filter(|&&m| m).count(),
+    );
+
+    for (id, expression) in BENCH_FORMULAS {
+        let factor = FactorSpec {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0.0".into(),
+            category: "benchmark".into(),
+            source: FactorSource::Dsl {
+                expression: expression.into(),
+            },
+            tags: vec![],
+            description: String::new(),
+            created_by: "qb bench".into(),
+            requires: vec![],
+            scope: None,
+            coverage: None,
+        };
+        let strategy = StrategySpec {
+            id: id.into(),
+            name: id.into(),
+            parent_run_id: None,
+            change_note: String::new(),
+            signals: vec![SignalWeight {
+                factor_id: id.into(),
+                weight: 1.0,
+            }],
+            portfolio: PortfolioConfig {
+                direction: Direction::LongOnly,
+                selection: SelectionRule::TopN { n: 50 },
+                weighting: WeightingScheme::Equal,
+                rebalance: schedule.clone(),
+                max_position_weight: 0.05,
+                allow_leverage: false,
+            },
+            execution_overrides: Default::default(),
+            created_by: "qb bench".into(),
+        };
+        println!("formula={id} expression={expression}");
+        let mut timings = Vec::with_capacity(runs);
+        let mut expected = None;
+        for run in 1..=runs {
+            let start = Instant::now();
+            let matrix = qb_factor::compute_factor(&panel, &factor, Path::new("."))?;
+            let factor_time = start.elapsed();
+            let matrices = [(id.to_owned(), matrix)].into();
+            let output = run_backtest(&panel, &matrices, &strategy, &context, id, 0)?;
+            let total = start.elapsed();
+            let (factor_ms, backtest_ms, total_ms) = (
+                factor_time.as_secs_f64() * 1000.0,
+                (total - factor_time).as_secs_f64() * 1000.0,
+                total.as_secs_f64() * 1000.0,
+            );
+            let output_check = bench_output_check(&output, dates)?;
+            if expected.get_or_insert(output_check.clone()) != &output_check {
+                bail!("{id} produced inconsistent output on run {run}");
+            }
+            println!(
+                "run={run} factor_ms={factor_ms:.3} backtest_ms={backtest_ms:.3} total_ms={total_ms:.3} {output_check}"
+            );
+            timings.push((factor_ms, backtest_ms, total_ms));
+        }
+        println!(
+            "median formula={id} factor_ms={:.3} backtest_ms={:.3} total_ms={:.3}",
+            median_ms(timings.iter().map(|x| x.0).collect()),
+            median_ms(timings.iter().map(|x| x.1).collect()),
+            median_ms(timings.iter().map(|x| x.2).collect()),
+        );
+    }
+    println!("factor_cache_hits=not_applicable (baseline has no factor cache)");
+    Ok(())
+}
+
+fn bench_output_check(output: &BacktestOutput, dates: usize) -> Result<String> {
+    if output.trades.is_empty()
+        || output.equity_curve.len() != dates
+        || output.summary.cost_sensitivity.len() != 4
+    {
+        bail!(
+            "expected a full {dates}-bar equity curve, four cost scenarios, and at least one trade"
+        );
+    }
+    let end = output.equity_curve.last().unwrap();
+    let (finite, sum) = output
+        .composite_signal
+        .iter()
+        .filter(|v| v.is_finite())
+        .fold((0, 0.0), |(count, sum), &v| (count + 1, sum + v));
+    if finite == 0 || !sum.is_finite() || !end.equity.is_finite() {
+        bail!("invalid benchmark output");
+    }
+    Ok(format!(
+        "finite_signals={finite} signal_sum={sum:.9} equity_bars={dates} trades={} end_equity={:.12} benchmark_equity={:.12}",
+        output.trades.len(),
+        end.equity,
+        end.benchmark_equity,
+    ))
+}
+
+fn median_ms(mut values: Vec<f64>) -> f64 {
+    values.sort_unstable_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    (values[(values.len() - 1) / 2] + values[middle]) / 2.0
+}
+
+fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<MarketPanel> {
+    let total = symbol_count
+        .checked_mul(date_count)
+        .context("bench dimensions overflow")?;
+    let dates: Vec<_> = (16_072..)
+        .filter(|day| (day + 3) % 7 < 5)
+        .take(date_count)
+        .map(|day| qb_adapter_sdk::date_from_days(day).to_string())
+        .collect();
+    let symbols: Vec<_> = std::iter::once(BENCHMARK_SYMBOL.to_owned())
+        .chain((1..symbol_count).map(|s| format!("US:QB{s:06}")))
+        .collect();
+    let mut panel = MarketPanel {
+        source_id: "bench".into(),
+        source_name: "Synthetic US daily bars".into(),
+        universe_id: "bench".into(),
+        market: "US".into(),
+        price_adjusted: true,
+        has_dividends: false,
+        has_vwap: false,
+        quality_warnings: 0,
+        date_to_idx: dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.clone(), i))
+            .collect(),
+        symbol_to_idx: symbols
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i))
+            .collect(),
+        dates,
+        symbols,
+        member: vec![false; total],
+        open: vec![f64::NAN; total],
+        high: vec![f64::NAN; total],
+        low: vec![f64::NAN; total],
+        close: vec![f64::NAN; total],
+        volume: vec![f64::NAN; total],
+        vwap: vec![f64::NAN; total],
+        dividend: vec![0.0; total],
+        ret: vec![f64::NAN; total],
+        open_to_next_open_ret: vec![f64::NAN; total],
+        close_to_next_close_ret: vec![f64::NAN; total],
+        adv20: vec![f64::NAN; total],
+        extra: BTreeMap::new(),
+    };
+
+    // SplitMix64 keeps the panel reproducible across builds without a dependency.
+    let mut state = seed;
+    let mut uniform = || {
+        state = state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut x = state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((x ^ (x >> 31)) >> 11) as f64 * (1.0 / (1_u64 << 53) as f64)
+    };
+    let mut last_close: Vec<_> = (0..symbol_count)
+        .map(|_| 20.0 + 160.0 * uniform())
+        .collect();
+    let listings: Vec<_> = (0..symbol_count)
+        .map(|s| if s > 2 && s % 47 == 0 { 5 + s % 29 } else { 0 })
+        .collect();
+    let mut adv = vec![(0.0, 0_usize); symbol_count];
+    for t in 0..date_count {
+        let market = 0.0003 + (uniform() - 0.5) * 0.025;
+        for s in 0..symbol_count {
+            let i = t * symbol_count + s;
+            let suspended = uniform() < 0.001 && s > 2;
+            let listed = t >= listings[s];
+            panel.member[i] = s != 0 && listed && (s <= 2 || (t + s * 17) % 307 < 285);
+            let overnight = if s == 0 {
+                market * 0.4
+            } else {
+                market * 0.4 + (uniform() - 0.5) * 0.018
+            };
+            let intraday = if s == 0 {
+                market * 0.6
+            } else {
+                market * 0.6 + (uniform() - 0.5) * 0.042
+            };
+            let open = last_close[s] * (1.0 + overnight);
+            let close = open * (1.0 + intraday);
+            last_close[s] = close;
+            let (sum, count) = &mut adv[s];
+            if t >= 20 {
+                let old = i - 20 * symbol_count;
+                if panel.close[old].is_finite() {
+                    *sum -= panel.close[old] * panel.volume[old];
+                    *count -= 1;
+                }
+            }
+            if listed && !suspended {
+                let volume = (120_000.0 + uniform() * 3_000_000.0).round();
+                panel.open[i] = open;
+                panel.close[i] = close;
+                panel.high[i] = open.max(close) * (1.0 + uniform() * 0.015);
+                panel.low[i] = open.min(close) * (1.0 - uniform() * 0.015);
+                panel.volume[i] = volume;
+                *sum += close * volume;
+                *count += 1;
+                if t > 0 {
+                    let prev = i - symbol_count;
+                    if panel.close[prev].is_finite() {
+                        panel.ret[i] = close / panel.close[prev] - 1.0;
+                        panel.close_to_next_close_ret[prev] = panel.ret[i];
+                        panel.open_to_next_open_ret[prev] = open / panel.open[prev] - 1.0;
+                    }
+                }
+            }
+            if t >= 19 && *count >= 10 {
+                panel.adv20[i] = *sum / *count as f64;
+            }
+        }
+    }
+    Ok(panel)
 }
 
 fn serve(workspace: PathBuf, port: u16) -> Result<()> {
