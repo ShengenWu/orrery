@@ -16,85 +16,84 @@ struct StrategiesView: View {
         ZStack(alignment: .bottom) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("回测记录")
-                                .font(.headline)
-                            Spacer()
-                            if let ms = lastRunMs {
-                                Text(String(format: "Rust 引擎耗时 %.1f ms", ms))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                        ForEach(appState.runs) { run in
-                            let isSel = run.runId == appState.selectedRunId
-                            HStack(spacing: 14) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(run.strategyName).font(.subheadline.weight(.semibold))
-                                    Text("\(run.runId) · \(run.createdBy)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                    WeatherBentoCard(
+                        title: "Backtest Runs",
+                        systemImage: "chart.line.uptrend.xyaxis",
+                        trailing: lastRunMs.map { String(format: "Rust %.1f ms", $0) }
+                    ) {
+                        VStack(spacing: 8) {
+                            ForEach(appState.runs) { run in
+                                let isSel = run.runId == appState.selectedRunId
+                                HStack(spacing: 14) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(run.strategyName).font(.subheadline.weight(.semibold))
+                                        Text("\(run.runId) · \(run.createdBy)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    colMetric("Full CAGR", pct(run.metrics.full.cagr))
+                                    colMetric("OOS CAGR", pct(run.metrics.outOfSample.cagr))
+                                    colMetric("OOS SR", String(format: "%.2f", run.metrics.outOfSample.sharpe))
+                                    colMetric("MaxDD", pct(run.metrics.full.maxDd))
+                                    colMetric("Trades", "\(run.metrics.full.tradeCount)")
+                                    Button("K 线") {
+                                        appState.selectedRunId = run.runId
+                                        appState.selectedTab = .chart
+                                        Task {
+                                            await appState.loadEquity(runId: run.runId)
+                                            await appState.loadChart()
+                                        }
+                                    }
+                                    .buttonStyle(.glass)
+                                    .controlSize(.small)
                                 }
-                                Spacer()
-                                colMetric("Full CAGR", pct(run.metrics.full.cagr))
-                                colMetric("OOS CAGR", pct(run.metrics.outOfSample.cagr))
-                                colMetric("OOS SR", String(format: "%.2f", run.metrics.outOfSample.sharpe))
-                                colMetric("MaxDD", pct(run.metrics.full.maxDd))
-                                colMetric("Trades", "\(run.metrics.full.tradeCount)")
-                                Button("看 K 线") {
+                                .padding(12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(isSel ? Color.cyan.opacity(0.15) : Color.primary.opacity(0.03))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(isSel ? Color.cyan.opacity(0.4) : .clear, lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture {
                                     appState.selectedRunId = run.runId
-                                    appState.selectedTab = .chart
                                     Task {
                                         await appState.loadEquity(runId: run.runId)
                                         await appState.loadChart()
                                     }
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            .padding(10)
-                            .background(
-                                isSel ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.03),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                            .onTapGesture {
-                                appState.selectedRunId = run.runId
-                                Task {
-                                    await appState.loadEquity(runId: run.runId)
-                                    await appState.loadChart()
-                                }
                             }
                         }
                     }
-                    .qbContentCard()
 
                     if let run = appState.selectedRun, !run.yearlyReturns.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("分年收益对比 (\(run.strategyName))")
-                                .font(.headline)
-                            ForEach(run.yearlyReturns) { row in
-                                HStack {
-                                    Text("\(row.year)").font(.caption.monospacedDigit().bold()).frame(width: 50, alignment: .leading)
-                                    Text("策略 \(pct(row.strategyReturn))").font(.caption.monospacedDigit()).frame(width: 110, alignment: .leading)
-                                    Text("基准 \(pct(row.benchmarkReturn))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
-                                    Text("超额 \(pct(row.excessReturn))")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(row.excessReturn >= 0 ? .green : .red)
-                                        .frame(width: 110, alignment: .leading)
-                                    Text("最大回撤 \(pct(row.maxDd))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                    Spacer()
+                        WeatherBentoCard(title: "Yearly Breakdown", systemImage: "calendar", trailing: run.strategyName) {
+                            VStack(spacing: 8) {
+                                ForEach(run.yearlyReturns) { row in
+                                    HStack {
+                                        Text("\(row.year)").font(.caption.monospacedDigit().bold()).frame(width: 50, alignment: .leading)
+                                        Text("策略 \(pct(row.strategyReturn))").font(.caption.monospacedDigit()).frame(width: 110, alignment: .leading)
+                                        Text("基准 \(pct(row.benchmarkReturn))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
+                                        Text("超额 \(pct(row.excessReturn))")
+                                            .font(.caption.monospacedDigit().weight(.medium))
+                                            .foregroundStyle(row.excessReturn >= 0 ? .mint : Color(red: 0.98, green: 0.44, blue: 0.42))
+                                            .frame(width: 110, alignment: .leading)
+                                        Text("回撤 \(pct(row.maxDd))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                        Spacer()
+                                    }
                                 }
                             }
                         }
-                        .qbContentCard()
                     }
                 }
-                .padding(20)
+                .padding(22)
                 .padding(.bottom, 120)
             }
 
-            // Floating Liquid Glass Interactive Backtest Bar (morphing via GlassEffectContainer)
+            // Floating Liquid Glass Interactive Backtest Bar
             GlassEffectContainer(spacing: 12) {
                 VStack(spacing: 10) {
                     if expandComposer {
@@ -125,7 +124,7 @@ struct StrategiesView: View {
                                                 .font(.caption.monospaced())
                                         }
                                         .buttonStyle(.glass)
-                                        .tint(on ? .accentColor : .secondary)
+                                        .tint(on ? .cyan : .secondary)
                                     }
                                 }
                             }
@@ -211,7 +210,11 @@ struct StrategiesView: View {
         if let summary = try? await appState.client.runBacktest(payload: payload) {
             lastRunMs = Date().timeIntervalSince(t0) * 1000.0
             appState.selectedRunId = summary.runId
-            await appState.refreshAll()
+            if let runs = try? await appState.client.fetchRuns() {
+                appState.runs = runs
+            }
+            await appState.loadEquity(runId: summary.runId)
+            await appState.loadChart()
         }
     }
 

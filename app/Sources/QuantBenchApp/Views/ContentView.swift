@@ -2,15 +2,35 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var appState: AppState
-    @State private var showInspector = true
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var showInspector = false
     @State private var expandAgentPill = false
     @Namespace private var agentNamespace
 
+    private var atmosphericMood: AtmosphericBackground.Mood {
+        guard let run = appState.selectedRun else { return .neutral }
+        let excess = run.metrics.outOfSample.cagr - run.metrics.benchmarkOos.cagr
+        if excess >= 0.0 { return .positive }
+        if run.metrics.outOfSample.cagr < 0 { return .negative }
+        return .neutral
+    }
+
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             List(SidebarTab.allCases, selection: $appState.selectedTab) { tab in
-                Label(tab.title, systemImage: tab.systemImage)
-                    .tag(tab)
+                HStack {
+                    Label(tab.title, systemImage: tab.systemImage)
+                    Spacer()
+                    if let badge = sidebarBadge(for: tab) {
+                        Text(badge)
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.primary.opacity(0.08), in: Capsule())
+                    }
+                }
+                .tag(tab)
             }
             .listStyle(.sidebar)
             .safeAreaInset(edge: .bottom) {
@@ -18,9 +38,11 @@ struct ContentView: View {
                     .padding(.horizontal, 12)
                     .padding(.bottom, 12)
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
+            .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
         } detail: {
             ZStack(alignment: .top) {
+                AtmosphericBackground(accentMood: atmosphericMood)
+
                 Group {
                     switch appState.selectedTab {
                     case .overview:
@@ -64,18 +86,34 @@ struct ContentView: View {
             }
             .inspector(isPresented: $showInspector) {
                 InspectorPanel()
-                    .inspectorColumnWidth(min: 260, ideal: 300, max: 360)
+                    .inspectorColumnWidth(min: 270, ideal: 310, max: 360)
             }
         }
+        .navigationSplitViewStyle(.balanced)
         .toolbar {
-            ToolbarItemGroup(placement: .navigation) {
+            ToolbarItem(placement: .navigation) {
                 if let ws = appState.workspace {
-                    Picker("Dataset", selection: $appState.selectedDatasetId) {
+                    Menu {
                         ForEach(ws.datasets) { ds in
-                            Text("\(ws.name) · \(ds.id) (\(ds.symbolCount))").tag(ds.id)
+                            Button {
+                                appState.selectedDatasetId = ds.id
+                                Task { await appState.refreshAll() }
+                            } label: {
+                                Text("\(ds.id) · \(ds.symbolCount) symbols")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(ws.name)
+                                .font(.headline)
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+                            Text(appState.selectedDatasetId)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(minWidth: 190)
+                    .menuStyle(.borderlessButton)
                 }
             }
             ToolbarItemGroup(placement: .primaryAction) {
@@ -88,14 +126,30 @@ struct ContentView: View {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 Button {
-                    showInspector.toggle()
+                    withAnimation(.snappy) { showInspector.toggle() }
                 } label: {
-                    Label("Inspector", systemImage: "sidebar.right")
+                    Label("详情", systemImage: showInspector ? "info.circle.fill" : "info.circle")
+                }
+                SettingsLink {
+                    Label("设置", systemImage: "gearshape")
                 }
             }
         }
         .onChange(of: appState.selectedTab) { _, _ in
             Task { await appState.syncUiContext() }
+        }
+    }
+
+    private func sidebarBadge(for tab: SidebarTab) -> String? {
+        switch tab {
+        case .factors:
+            return appState.factors.isEmpty ? nil : "\(appState.factors.count)"
+        case .strategies, .lineage:
+            return appState.runs.isEmpty ? nil : "\(appState.runs.count)"
+        case .chart:
+            return appState.currentDataset.map { "\($0.symbolCount)" }
+        case .overview:
+            return nil
         }
     }
 
@@ -159,8 +213,7 @@ struct ContentView: View {
         Label("OOS ×\(guardInfo.oosAccessCount)", systemImage: guardInfo.isTrulyUnseen ? "checkmark.shield" : "exclamationmark.triangle.fill")
             .font(.caption.monospacedDigit().weight(.medium))
             .foregroundStyle(guardInfo.isTrulyUnseen ? .green : .orange)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 8)
             .help("该样本外窗口已被查询 \(guardInfo.oosAccessCount) 次")
     }
 }
@@ -172,80 +225,49 @@ struct InspectorPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if let run = appState.selectedRun {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("当前策略摘要")
-                            .font(.headline)
-                        Text(run.strategyName)
-                            .font(.subheadline.weight(.medium))
-                        Text(run.runId)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-
-                        Divider()
-                        metricRow("Full CAGR", pct(run.metrics.full.cagr))
-                        metricRow("Full Sharpe", String(format: "%.2f", run.metrics.full.sharpe))
-                        metricRow("Full MaxDD", pct(run.metrics.full.maxDd))
-                        Divider()
-                        metricRow("OOS CAGR", pct(run.metrics.outOfSample.cagr))
-                        metricRow("Bench OOS", pct(run.metrics.benchmarkOos.cagr))
-                        metricRow("OOS Sharpe", String(format: "%.2f", run.metrics.outOfSample.sharpe))
-                        metricRow("OOS Trades", "\(run.metrics.outOfSample.tradeCount)")
-                    }
-                    .qbContentCard()
-
-                    if !run.costSensitivity.isEmpty {
+                    WeatherBentoCard(title: "Strategy Summary", systemImage: "doc.text") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("成本敏感性 (OOS)")
-                                .font(.headline)
-                            ForEach(run.costSensitivity) { pt in
-                                HStack {
-                                    Text("\(Int(pt.totalBps)) bps")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text(pct(pt.oosCagr))
-                                        .font(.caption.monospacedDigit())
-                                    Text("SR \(String(format: "%.2f", pt.oosSharpe))")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                            Text(run.strategyName).font(.subheadline.weight(.semibold))
+                            Text(run.runId).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            Divider().padding(.vertical, 4)
+                            metricRow("Full CAGR", pct(run.metrics.full.cagr))
+                            metricRow("Full Sharpe", String(format: "%.2f", run.metrics.full.sharpe))
+                            metricRow("Full MaxDD", pct(run.metrics.full.maxDd))
+                            metricRow("Annual Vol", pct(run.metrics.full.annualVol))
+                            metricRow("Turnover", String(format: "%.2f×", run.metrics.full.turnoverAnnual))
                         }
-                        .qbContentCard()
                     }
                 }
 
                 if let bundle = appState.chartBundle, !bundle.annotations.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Agent 批注 (\(bundle.symbol))")
-                            .font(.headline)
-                        ForEach(bundle.annotations) { ann in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(ann.title).font(.caption.weight(.semibold))
-                                    Spacer()
-                                    Text(ann.time).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    WeatherBentoCard(title: "Agent Annotations", systemImage: "sparkles", trailing: bundle.symbol) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(bundle.annotations) { ann in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text(ann.title).font(.caption.weight(.semibold))
+                                        Spacer()
+                                        Text(ann.time).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                    }
+                                    Text(ann.body).font(.caption).foregroundStyle(.secondary)
                                 }
-                                Text(ann.body).font(.caption).foregroundStyle(.secondary)
+                                .padding(10)
+                                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
-                            .padding(10)
-                            .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                     }
-                    .qbContentCard()
                 }
 
                 if !appState.recentAgentLog.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Agent 实时事件")
-                            .font(.headline)
-                        ForEach(appState.recentAgentLog.prefix(6), id: \.self) { line in
-                            Text("• \(line)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    WeatherBentoCard(title: "Agent Activity", systemImage: "bolt.horizontal") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(appState.recentAgentLog.prefix(6), id: \.self) { line in
+                                Text("• \(line)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
-                    .qbContentCard()
                 }
             }
             .padding(14)

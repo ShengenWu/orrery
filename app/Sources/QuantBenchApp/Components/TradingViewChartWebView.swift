@@ -2,6 +2,7 @@ import SwiftUI
 import WebKit
 
 struct TradingViewChartWebView: NSViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
     let bundle: ChartBundle?
     let focusRange: [String]?
     let onVisibleRangeChanged: (String, String) -> Void
@@ -37,6 +38,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {
         context.coordinator.pendingBundle = bundle
         context.coordinator.pendingFocusRange = focusRange
+        context.coordinator.pendingTheme = colorScheme == .dark ? "dark" : "light"
         if context.coordinator.isReady {
             context.coordinator.flushPending()
         }
@@ -47,8 +49,10 @@ struct TradingViewChartWebView: NSViewRepresentable {
         var isReady = false
         var pendingBundle: ChartBundle?
         var pendingFocusRange: [String]?
+        var pendingTheme: String = "dark"
         private var lastRenderedKey: String = ""
         private var lastFocusKey: String = ""
+        private var lastTheme: String = ""
 
         let onVisibleRangeChanged: (String, String) -> Void
         let onMarkerSelected: (String, String) -> Void
@@ -83,6 +87,10 @@ struct TradingViewChartWebView: NSViewRepresentable {
 
         func flushPending() {
             guard let webView else { return }
+            if pendingTheme != lastTheme {
+                lastTheme = pendingTheme
+                webView.evaluateJavaScript("window.qbChart && window.qbChart.setTheme('\(pendingTheme)');", completionHandler: nil)
+            }
             if let bundle = pendingBundle {
                 let key = "\(bundle.datasetId)|\(bundle.symbol)|\(bundle.runId ?? "")|\(bundle.trades.count)|\(bundle.annotations.count)|\(bundle.subSeries.first?.id ?? "")"
                 if key != lastRenderedKey {

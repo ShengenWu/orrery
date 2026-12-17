@@ -20,22 +20,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct QuantBenchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var appState = AppState()
+    @AppStorage("appearanceMode") private var appearanceRaw: String = AppearanceMode.dark.rawValue
 
     init() {
         NSApplication.shared.setActivationPolicy(.regular)
+    }
+
+    private var currentAppearance: AppearanceMode {
+        AppearanceMode(rawValue: appearanceRaw) ?? .dark
     }
 
     var body: some Scene {
         WindowGroup("quant-bench") {
             ContentView()
                 .environmentObject(appState)
+                .preferredColorScheme(currentAppearance.preferredColorScheme)
                 .frame(minWidth: 1180, minHeight: 740)
                 .task {
                     await appState.bootstrap()
                 }
         }
         .windowStyle(.titleBar)
-        .windowToolbarStyle(.unified(showsTitle: true))
+        .windowToolbarStyle(.unified(showsTitle: false))
+
+        Settings {
+            SettingsView()
+                .preferredColorScheme(currentAppearance.preferredColorScheme)
+        }
     }
 }
 

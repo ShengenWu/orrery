@@ -243,6 +243,25 @@
       try {
         mainChart.timeScale().setVisibleRange({ from: fromDate, to: toDate });
       } catch (e) {}
+    },
+
+    setTheme(mode) {
+      if (!mainChart) return;
+      const isLight = mode === 'light';
+      const colors = isLight
+        ? { text: 'rgba(28, 32, 40, 0.82)', grid: 'rgba(0, 0, 0, 0.06)', border: 'rgba(0, 0, 0, 0.12)' }
+        : { text: 'rgba(220, 226, 236, 0.85)', grid: 'rgba(255, 255, 255, 0.05)', border: 'rgba(255, 255, 255, 0.10)' };
+      const opts = {
+        layout: { background: { type: 'solid', color: 'transparent' }, textColor: colors.text },
+        grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
+        rightPriceScale: { borderColor: colors.border },
+        timeScale: { borderColor: colors.border },
+      };
+      mainChart.applyOptions(opts);
+      if (subChart) subChart.applyOptions(opts);
+      legendEl.style.color = isLight ? 'rgba(24, 28, 36, 0.88)' : 'rgba(235, 240, 248, 0.9)';
+      legendEl.style.background = isLight ? 'rgba(255, 255, 255, 0.72)' : 'rgba(18, 22, 30, 0.55)';
+      legendEl.style.borderColor = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
     }
   };
 

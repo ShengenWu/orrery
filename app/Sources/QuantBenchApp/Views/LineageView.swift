@@ -6,38 +6,38 @@ struct LineageView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("实验谱系与防过拟合护栏 (Lineage & Snooping Guard)")
-                    .font(.title3.bold())
+                Text("Experiment Lineage")
+                    .font(.title2.weight(.semibold))
+                Text("记录每一次策略演化、父子节点关系与样本外窗口查看次数")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 4)
 
                 ForEach(appState.runs) { run in
-                    HStack(alignment: .top, spacing: 14) {
-                        VStack(spacing: 4) {
-                            Circle()
-                                .fill(verdictColor(run.verdict))
-                                .frame(width: 12, height: 12)
-                            Rectangle()
-                                .fill(.primary.opacity(0.12))
-                                .frame(width: 2, height: 34)
-                        }
+                    WeatherBentoCard(
+                        title: run.strategyName,
+                        systemImage: "point.3.connected.trianglepath.dotted",
+                        trailing: "OOS ×\(run.snoopingGuard.oosAccessCount)"
+                    ) {
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(run.strategyName).font(.headline)
-                                Text(run.verdict.uppercased())
+                            HStack(spacing: 8) {
+                                Text(run.verdict.replacingOccurrences(of: "_", with: " ").uppercased())
                                     .font(.caption2.bold())
-                                    .padding(.horizontal, 7)
+                                    .padding(.horizontal, 8)
                                     .padding(.vertical, 2)
-                                    .background(verdictColor(run.verdict).opacity(0.2), in: Capsule())
+                                    .background(verdictColor(run.verdict).opacity(0.20), in: Capsule())
+                                    .foregroundStyle(verdictColor(run.verdict))
+                                Text("Run: \(run.runId)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
                                 Spacer()
-                                Text("OOS 查看 ×\(run.snoopingGuard.oosAccessCount)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(run.snoopingGuard.isTrulyUnseen ? .green : .orange)
+                                Text("Parent: \(run.parentRunId ?? "root")")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
                             }
-                            Text("Run: \(run.runId)   Parent: \(run.parentRunId ?? "root")   By: \(run.createdBy)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
                             if !run.changeNote.isEmpty {
-                                Text("改动说明：\(run.changeNote)")
-                                    .font(.caption)
+                                Text(run.changeNote)
+                                    .font(.callout)
                             }
                             if !run.snoopingGuard.complianceWarnings.isEmpty {
                                 ForEach(run.snoopingGuard.complianceWarnings, id: \.self) { warn in
@@ -48,17 +48,16 @@ struct LineageView: View {
                             }
                         }
                     }
-                    .qbContentCard()
                 }
             }
-            .padding(20)
+            .padding(24)
         }
     }
 
     private func verdictColor(_ verdict: String) -> Color {
         switch verdict {
-        case "supported": return .green
-        case "unsupported": return .red
+        case "supported": return .mint
+        case "unsupported": return Color(red: 0.98, green: 0.44, blue: 0.42)
         case "insufficient_evidence": return .orange
         default: return .cyan
         }
