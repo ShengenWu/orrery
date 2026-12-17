@@ -1,5 +1,8 @@
 use qb_data::MarketPanel;
 use rayon::prelude::*;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -151,7 +154,44 @@ pub enum Expr {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a.to_bits() == b.to_bits(),
+            (Self::Field(a), Self::Field(b)) => a == b,
+            (Self::UnaryNeg(a), Self::UnaryNeg(b)) => a == b,
+            (Self::Binary { op, lhs, rhs }, Self::Binary { op: b, lhs: bl, rhs: br }) => {
+                op == b && lhs == bl && rhs == br
+            }
+            (Self::Call { name, args }, Self::Call { name: b, args: ba }) => name == b && args == ba,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Expr {}
+
+impl Hash for Expr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Number(v) => v.to_bits().hash(state),
+            Self::Field(name) => name.hash(state),
+            Self::UnaryNeg(inner) => inner.hash(state),
+            Self::Binary { op, lhs, rhs } => {
+                op.hash(state);
+                lhs.hash(state);
+                rhs.hash(state);
+            }
+            Self::Call { name, args } => {
+                name.hash(state);
+                args.hash(state);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -425,412 +465,735 @@ fn walk(e: &Expr, fields: &mut Vec<String>, cs: &mut bool) -> Result<(), DslErro
 /// Evaluate a DSL expression against a MarketPanel, producing a [T x N] row-major Vec<f64>.
 pub fn eval(panel: &MarketPanel, expression: &str) -> Result<Vec<f64>, DslError> {
     let ast = parse(expression)?;
-    eval_ast(panel, &ast)
+    let mut evaluator = Evaluator {
+        panel,
+        nodes: HashMap::new(),
+    };
+    evaluator.visit(&ast);
+    Ok(evaluator
+        .eval(&ast)?
+        .into_vec(panel.n_dates() * panel.n_symbols()))
 }
 
-fn eval_ast(panel: &MarketPanel, expr: &Expr) -> Result<Vec<f64>, DslError> {
-    let t_len = panel.n_dates();
-    let n_len = panel.n_symbols();
-    let total = t_len * n_len;
+#[derive(Clone)]
+enum Value<'a> {
+    Scalar(f64),
+    Field(&'a [f64]),
+    Computed(Arc<Vec<f64>>),
+}
 
-    match expr {
-        Expr::Number(v) => Ok(vec![*v; total]),
-        Expr::Field(name) => panel
-            .field(name)
-            .map(|s| s.to_vec())
-            .ok_or_else(|| DslError::UnknownSymbol(name.clone())),
-        Expr::UnaryNeg(inner) => {
-            let mut v = eval_ast(panel, inner)?;
-            for x in &mut v {
-                *x = -*x;
-            }
-            Ok(v)
+impl Value<'_> {
+    fn as_slice(&self) -> Option<&[f64]> {
+        match self {
+            Self::Scalar(_) => None,
+            Self::Field(v) => Some(v),
+            Self::Computed(v) => Some(v),
         }
-        Expr::Binary { op, lhs, rhs } => {
-            let a = eval_ast(panel, lhs)?;
-            let b = eval_ast(panel, rhs)?;
-            let out: Vec<f64> = a
-                .iter()
-                .zip(b.iter())
-                .map(|(&x, &y)| match op {
-                    BinOp::Add => x + y,
-                    BinOp::Sub => x - y,
-                    BinOp::Mul => x * y,
-                    BinOp::Div => if y == 0.0 { f64::NAN } else { x / y },
-                    BinOp::Gt => if x.is_finite() && y.is_finite() { if x > y { 1.0 } else { 0.0 } } else { f64::NAN },
-                    BinOp::Ge => if x.is_finite() && y.is_finite() { if x >= y { 1.0 } else { 0.0 } } else { f64::NAN },
-                    BinOp::Lt => if x.is_finite() && y.is_finite() { if x < y { 1.0 } else { 0.0 } } else { f64::NAN },
-                    BinOp::Le => if x.is_finite() && y.is_finite() { if x <= y { 1.0 } else { 0.0 } } else { f64::NAN },
-                    BinOp::Eq => if x.is_finite() && y.is_finite() { if (x - y).abs() < 1e-12 { 1.0 } else { 0.0 } } else { f64::NAN },
-                    BinOp::Ne => if x.is_finite() && y.is_finite() { if (x - y).abs() >= 1e-12 { 1.0 } else { 0.0 } } else { f64::NAN },
-                })
-                .collect();
-            Ok(out)
+    }
+
+    #[inline]
+    fn at(&self, i: usize) -> f64 {
+        match self {
+            Self::Scalar(v) => *v,
+            Self::Field(v) => v[i],
+            Self::Computed(v) => v[i],
         }
-        Expr::Call { name, args } => eval_call(panel, name, args),
+    }
+
+    fn into_vec(self, total: usize) -> Vec<f64> {
+        match self {
+            Self::Scalar(v) => vec![v; total],
+            Self::Field(v) => v.to_vec(),
+            Self::Computed(v) => Arc::unwrap_or_clone(v),
+        }
     }
 }
 
-fn eval_call(panel: &MarketPanel, name: &str, args: &[Expr]) -> Result<Vec<f64>, DslError> {
-    let t_len = panel.n_dates();
-    let n_len = panel.n_symbols();
-    let total = t_len * n_len;
+impl From<Vec<f64>> for Value<'_> {
+    fn from(values: Vec<f64>) -> Self {
+        Self::Computed(Arc::new(values))
+    }
+}
 
-    match name {
-        "abs" => {
-            check_arity(name, args, 1)?;
-            Ok(eval_ast(panel, &args[0])?.into_iter().map(f64::abs).collect())
+fn unary<'a>(x: &Value<'a>, f: impl Fn(f64) -> f64 + Sync) -> Value<'a> {
+    match x.as_slice() {
+        Some(values) => values.par_iter().map(|&v| f(v)).collect::<Vec<_>>().into(),
+        None => Value::Scalar(f(x.at(0))),
+    }
+}
+
+fn binary<'a>(a: &Value<'a>, b: &Value<'a>, f: impl Fn(f64, f64) -> f64 + Sync) -> Value<'a> {
+    match (a.as_slice(), b.as_slice()) {
+        (Some(a), Some(b)) => a
+            .par_iter()
+            .zip(b)
+            .map(|(&x, &y)| f(x, y))
+            .collect::<Vec<_>>()
+            .into(),
+        (Some(a), None) => {
+            let y = b.at(0);
+            a.par_iter().map(|&x| f(x, y)).collect::<Vec<_>>().into()
         }
-        "log" => {
-            check_arity(name, args, 1)?;
-            Ok(eval_ast(panel, &args[0])?
-                .into_iter()
-                .map(|x| if x > 0.0 { x.ln() } else { f64::NAN })
-                .collect())
+        (None, Some(b)) => {
+            let x = a.at(0);
+            b.par_iter().map(|&y| f(x, y)).collect::<Vec<_>>().into()
         }
-        "sign" => {
-            check_arity(name, args, 1)?;
-            Ok(eval_ast(panel, &args[0])?
-                .into_iter()
-                .map(|x| {
-                    if !x.is_finite() {
-                        f64::NAN
-                    } else if x > 0.0 {
-                        1.0
-                    } else if x < 0.0 {
-                        -1.0
-                    } else {
-                        0.0
-                    }
+        (None, None) => Value::Scalar(f(a.at(0), b.at(0))),
+    }
+}
+
+fn ternary<'a>(
+    a: &Value<'a>,
+    b: &Value<'a>,
+    c: &Value<'a>,
+    total: usize,
+    f: impl Fn(f64, f64, f64) -> f64 + Sync,
+) -> Value<'a> {
+    if matches!(
+        (a, b, c),
+        (Value::Scalar(_), Value::Scalar(_), Value::Scalar(_))
+    ) {
+        Value::Scalar(f(a.at(0), b.at(0), c.at(0)))
+    } else {
+        (0..total)
+            .into_par_iter()
+            .map(|i| f(a.at(i), b.at(i), c.at(i)))
+            .collect::<Vec<_>>()
+            .into()
+    }
+}
+
+struct Node<'a> {
+    remaining: usize,
+    value: Option<Value<'a>>,
+}
+
+struct Evaluator<'a, 'e> {
+    panel: &'a MarketPanel,
+    nodes: HashMap<&'e Expr, Node<'a>>,
+}
+
+impl<'a, 'e> Evaluator<'a, 'e> {
+    // Parsing already normalizes grouping, unary plus, identifier case and literal spelling.
+    // Structural keys preserve evaluation order and the exact bits of numeric literals.
+    fn visit(&mut self, expr: &'e Expr) {
+        if let Some(node) = self.nodes.get_mut(expr) {
+            node.remaining += 1;
+            return;
+        }
+        self.nodes.insert(
+            expr,
+            Node {
+                remaining: 1,
+                value: None,
+            },
+        );
+        match expr {
+            Expr::Number(_) | Expr::Field(_) => {}
+            Expr::UnaryNeg(inner) => self.visit(inner),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.visit(lhs);
+                self.visit(rhs);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    self.visit(arg);
+                }
+            }
+        }
+    }
+
+    fn eval(&mut self, expr: &'e Expr) -> Result<Value<'a>, DslError> {
+        let node = self.nodes.get_mut(expr).unwrap();
+        node.remaining -= 1;
+        let reused = node.remaining != 0;
+        if let Some(value) = if reused {
+            node.value.clone()
+        } else {
+            node.value.take()
+        } {
+            return Ok(value);
+        }
+
+        let value = match expr {
+            Expr::Number(v) => Value::Scalar(*v),
+            Expr::Field(name) => Value::Field(
+                self.panel
+                    .field(name)
+                    .ok_or_else(|| DslError::UnknownSymbol(name.clone()))?,
+            ),
+            Expr::UnaryNeg(inner) => unary(&self.eval(inner)?, |v| -v),
+            Expr::Binary { op, lhs, rhs } => {
+                let a = self.eval(lhs)?;
+                let b = self.eval(rhs)?;
+                match op {
+                    BinOp::Add => binary(&a, &b, |x, y| x + y),
+                    BinOp::Sub => binary(&a, &b, |x, y| x - y),
+                    BinOp::Mul => binary(&a, &b, |x, y| x * y),
+                    BinOp::Div => binary(&a, &b, |x, y| if y == 0.0 { f64::NAN } else { x / y }),
+                    BinOp::Gt => compare(&a, &b, |x, y| x > y),
+                    BinOp::Ge => compare(&a, &b, |x, y| x >= y),
+                    BinOp::Lt => compare(&a, &b, |x, y| x < y),
+                    BinOp::Le => compare(&a, &b, |x, y| x <= y),
+                    BinOp::Eq => compare(&a, &b, |x, y| (x - y).abs() < 1e-12),
+                    BinOp::Ne => compare(&a, &b, |x, y| (x - y).abs() >= 1e-12),
+                }
+            }
+            Expr::Call { name, args } => self.call(name, args)?,
+        };
+        if reused {
+            self.nodes.get_mut(expr).unwrap().value = Some(value.clone());
+        }
+        Ok(value)
+    }
+
+    fn call(&mut self, name: &str, args: &'e [Expr]) -> Result<Value<'a>, DslError> {
+        let panel = self.panel;
+        let t_len = panel.n_dates();
+        let n_len = panel.n_symbols();
+        let total = t_len * n_len;
+
+        match name {
+            "abs" | "log" | "sign" => {
+                check_arity(name, args, 1)?;
+                let x = self.eval(&args[0])?;
+                Ok(match name {
+                    "abs" => unary(&x, f64::abs),
+                    "log" => unary(&x, |x| if x > 0.0 { x.ln() } else { f64::NAN }),
+                    _ => unary(&x, |x| {
+                        if !x.is_finite() {
+                            f64::NAN
+                        } else if x > 0.0 {
+                            1.0
+                        } else if x < 0.0 {
+                            -1.0
+                        } else {
+                            0.0
+                        }
+                    }),
                 })
-                .collect())
-        }
-        "min" => {
-            check_arity(name, args, 2)?;
-            let a = eval_ast(panel, &args[0])?;
-            let b = eval_ast(panel, &args[1])?;
-            Ok(a.into_iter().zip(b).map(|(x, y)| x.min(y)).collect())
-        }
-        "max" => {
-            check_arity(name, args, 2)?;
-            let a = eval_ast(panel, &args[0])?;
-            let b = eval_ast(panel, &args[1])?;
-            Ok(a.into_iter().zip(b).map(|(x, y)| x.max(y)).collect())
-        }
-        "clip" => {
-            check_arity(name, args, 3)?;
-            let x = eval_ast(panel, &args[0])?;
-            let lo = eval_ast(panel, &args[1])?;
-            let hi = eval_ast(panel, &args[2])?;
-            Ok(x.into_iter()
-                .zip(lo)
-                .zip(hi)
-                .map(|((v, l), h)| if v.is_finite() { v.max(l).min(h) } else { f64::NAN })
-                .collect())
-        }
-        "where" => {
-            check_arity(name, args, 3)?;
-            let cond = eval_ast(panel, &args[0])?;
-            let a = eval_ast(panel, &args[1])?;
-            let b = eval_ast(panel, &args[2])?;
-            Ok(cond
-                .into_iter()
-                .zip(a)
-                .zip(b)
-                .map(|((c, x), y)| if !c.is_finite() { f64::NAN } else if c > 0.0 { x } else { y })
-                .collect())
-        }
-        "ts_delay" => {
-            let w = extract_positive_window(name, &args[1])?;
-            let x = eval_ast(panel, &args[0])?;
-            let mut out = vec![f64::NAN; total];
-            for t in w..t_len {
-                let dst = t * n_len;
-                let src = (t - w) * n_len;
-                out[dst..dst + n_len].copy_from_slice(&x[src..src + n_len]);
             }
-            Ok(out)
-        }
-        "ts_delta" => {
-            let w = extract_positive_window(name, &args[1])?;
-            let x = eval_ast(panel, &args[0])?;
-            let mut out = vec![f64::NAN; total];
-            for t in w..t_len {
-                for s in 0..n_len {
-                    out[t * n_len + s] = x[t * n_len + s] - x[(t - w) * n_len + s];
-                }
-            }
-            Ok(out)
-        }
-        "ts_ret" => {
-            let w = extract_positive_window(name, &args[1])?;
-            let x = eval_ast(panel, &args[0])?;
-            let mut out = vec![f64::NAN; total];
-            for t in w..t_len {
-                for s in 0..n_len {
-                    let prev = x[(t - w) * n_len + s];
-                    let cur = x[t * n_len + s];
-                    if prev.is_finite() && prev.abs() > 1e-12 && cur.is_finite() {
-                        out[t * n_len + s] = cur / prev - 1.0;
-                    }
-                }
-            }
-            Ok(out)
-        }
-        "ts_mean" | "ts_sum" | "ts_std" | "ts_min" | "ts_max" | "ts_rank" | "ts_ema" => {
-            let w = extract_positive_window(name, &args[1])?;
-            let x = eval_ast(panel, &args[0])?;
-            let cols: Vec<Vec<f64>> = (0..n_len)
-                .into_par_iter()
-                .map(|s| {
-                    let mut col = vec![f64::NAN; t_len];
-                    if name == "ts_ema" {
-                        let alpha = 2.0 / (w as f64 + 1.0);
-                        let mut ema = f64::NAN;
-                        for t in 0..t_len {
-                            let v = x[t * n_len + s];
-                            if v.is_finite() {
-                                ema = if ema.is_finite() { alpha * v + (1.0 - alpha) * ema } else { v };
-                                col[t] = ema;
-                            }
-                        }
-                        return col;
-                    }
-                    for t in (w - 1)..t_len {
-                        let start = t + 1 - w;
-                        match name {
-                            "ts_mean" | "ts_sum" => {
-                                let mut sum = 0.0;
-                                let mut cnt = 0usize;
-                                for k in start..=t {
-                                    let v = x[k * n_len + s];
-                                    if v.is_finite() {
-                                        sum += v;
-                                        cnt += 1;
-                                    }
-                                }
-                                if cnt >= (w + 1) / 2 {
-                                    col[t] = if name == "ts_mean" { sum / cnt as f64 } else { sum };
-                                }
-                            }
-                            "ts_std" => {
-                                let mut sum = 0.0;
-                                let mut cnt = 0usize;
-                                for k in start..=t {
-                                    let v = x[k * n_len + s];
-                                    if v.is_finite() {
-                                        sum += v;
-                                        cnt += 1;
-                                    }
-                                }
-                                if cnt >= 2 && cnt >= (w + 1) / 2 {
-                                    let mean = sum / cnt as f64;
-                                    let mut var = 0.0;
-                                    for k in start..=t {
-                                        let v = x[k * n_len + s];
-                                        if v.is_finite() {
-                                            let d = v - mean;
-                                            var += d * d;
-                                        }
-                                    }
-                                    col[t] = (var / (cnt as f64 - 1.0)).sqrt();
-                                }
-                            }
-                            "ts_min" => {
-                                let mut best = f64::INFINITY;
-                                let mut cnt = 0usize;
-                                for k in start..=t {
-                                    let v = x[k * n_len + s];
-                                    if v.is_finite() {
-                                        best = best.min(v);
-                                        cnt += 1;
-                                    }
-                                }
-                                if cnt >= (w + 1) / 2 {
-                                    col[t] = best;
-                                }
-                            }
-                            "ts_max" => {
-                                let mut best = f64::NEG_INFINITY;
-                                let mut cnt = 0usize;
-                                for k in start..=t {
-                                    let v = x[k * n_len + s];
-                                    if v.is_finite() {
-                                        best = best.max(v);
-                                        cnt += 1;
-                                    }
-                                }
-                                if cnt >= (w + 1) / 2 {
-                                    col[t] = best;
-                                }
-                            }
-                            "ts_rank" => {
-                                let cur = x[t * n_len + s];
-                                if cur.is_finite() {
-                                    let mut less = 0usize;
-                                    let mut eq = 0usize;
-                                    let mut cnt = 0usize;
-                                    for k in start..=t {
-                                        let v = x[k * n_len + s];
-                                        if v.is_finite() {
-                                            cnt += 1;
-                                            if v < cur {
-                                                less += 1;
-                                            } else if (v - cur).abs() < 1e-12 {
-                                                eq += 1;
-                                            }
-                                        }
-                                    }
-                                    if cnt >= 2 {
-                                        col[t] = (less as f64 + 0.5 * eq as f64) / cnt as f64;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    col
+            "min" | "max" => {
+                check_arity(name, args, 2)?;
+                let a = self.eval(&args[0])?;
+                let b = self.eval(&args[1])?;
+                Ok(if name == "min" {
+                    binary(&a, &b, f64::min)
+                } else {
+                    binary(&a, &b, f64::max)
                 })
-                .collect();
-            let mut out = vec![f64::NAN; total];
-            for (s, col) in cols.into_iter().enumerate() {
-                for t in 0..t_len {
-                    out[t * n_len + s] = col[t];
-                }
             }
-            Ok(out)
-        }
-        "ts_corr" => {
-            let w = extract_positive_window(name, &args[2])?;
-            let x = eval_ast(panel, &args[0])?;
-            let y = eval_ast(panel, &args[1])?;
-            let cols: Vec<Vec<f64>> = (0..n_len)
-                .into_par_iter()
-                .map(|s| {
-                    let mut col = vec![f64::NAN; t_len];
-                    for t in (w - 1)..t_len {
-                        let start = t + 1 - w;
-                        let mut sx = 0.0;
-                        let mut sy = 0.0;
-                        let mut cnt = 0usize;
-                        for k in start..=t {
-                            let vx = x[k * n_len + s];
-                            let vy = y[k * n_len + s];
-                            if vx.is_finite() && vy.is_finite() {
-                                sx += vx;
-                                sy += vy;
-                                cnt += 1;
-                            }
+            "clip" | "where" => {
+                check_arity(name, args, 3)?;
+                let a = self.eval(&args[0])?;
+                let b = self.eval(&args[1])?;
+                let c = self.eval(&args[2])?;
+                Ok(if name == "clip" {
+                    ternary(&a, &b, &c, total, |v, lo, hi| {
+                        if v.is_finite() {
+                            v.max(lo).min(hi)
+                        } else {
+                            f64::NAN
                         }
-                        if cnt >= 3 {
-                            let mx = sx / cnt as f64;
-                            let my = sy / cnt as f64;
-                            let (mut cov, mut vx2, mut vy2) = (0.0, 0.0, 0.0);
-                            for k in start..=t {
-                                let vx = x[k * n_len + s];
-                                let vy = y[k * n_len + s];
-                                if vx.is_finite() && vy.is_finite() {
-                                    let dx = vx - mx;
-                                    let dy = vy - my;
-                                    cov += dx * dy;
-                                    vx2 += dx * dx;
-                                    vy2 += dy * dy;
-                                }
-                            }
-                            let denom = (vx2 * vy2).sqrt();
-                            if denom > 1e-12 {
-                                col[t] = cov / denom;
-                            }
+                    })
+                } else {
+                    ternary(&a, &b, &c, total, |c, x, y| {
+                        if !c.is_finite() {
+                            f64::NAN
+                        } else if c > 0.0 {
+                            x
+                        } else {
+                            y
                         }
-                    }
-                    col
+                    })
                 })
-                .collect();
-            let mut out = vec![f64::NAN; total];
-            for (s, col) in cols.into_iter().enumerate() {
-                for t in 0..t_len {
-                    out[t * n_len + s] = col[t];
-                }
             }
-            Ok(out)
-        }
-        "cs_rank" | "cs_zscore" | "cs_demean" => {
-            check_arity(name, args, 1)?;
-            let x = eval_ast(panel, &args[0])?;
-            let rows: Vec<Vec<f64>> = (0..t_len)
-                .into_par_iter()
-                .map(|t| {
-                    let slice = &x[t * n_len..(t + 1) * n_len];
-                    let mut row = vec![f64::NAN; n_len];
-                    // Cross-sections only include instruments that are in the universe on date t.
-                    let valid: Vec<(usize, f64)> = slice
-                        .iter()
-                        .copied()
-                        .enumerate()
-                        .filter(|(s, v)| v.is_finite() && panel.is_member(t, *s))
-                        .collect();
-                    if valid.len() < 2 {
-                        return row;
-                    }
-                    match name {
-                        "cs_rank" => {
-                            let mut sorted = valid.clone();
-                            sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
-                            let m = sorted.len() as f64;
-                            for (rank, (idx, _)) in sorted.into_iter().enumerate() {
-                                row[idx] = (rank as f64 + 0.5) / m;
-                            }
-                        }
-                        "cs_demean" => {
-                            let mean = valid.iter().map(|(_, v)| *v).sum::<f64>() / valid.len() as f64;
-                            for (idx, v) in valid {
-                                row[idx] = v - mean;
-                            }
-                        }
-                        "cs_zscore" => {
-                            let winsorized: Vec<(usize, f64)> = if valid.len() >= 4 {
-                                let mut vals: Vec<f64> = valid.iter().map(|(_, v)| *v).collect();
-                                vals.sort_by(|a, b| a.total_cmp(b));
-                                let med = median_sorted(&vals);
-                                let mut devs: Vec<f64> = vals.iter().map(|v| (v - med).abs()).collect();
-                                devs.sort_by(|a, b| a.total_cmp(b));
-                                let sigma_mad = 1.4826 * median_sorted(&devs);
-                                if sigma_mad > 1e-12 {
-                                    let lo = med - 3.0 * sigma_mad;
-                                    let hi = med + 3.0 * sigma_mad;
-                                    valid.into_iter().map(|(i, v)| (i, v.clamp(lo, hi))).collect()
-                                } else {
-                                    valid
-                                }
+            "ts_delay" | "ts_delta" | "ts_ret" => {
+                let w = extract_positive_window(name, &args[1])?;
+                let x = self.eval(&args[0])?;
+                let mut out = vec![f64::NAN; total];
+                for i in (w.min(t_len) * n_len)..total {
+                    let prev = x.at(i - w * n_len);
+                    out[i] = match name {
+                        "ts_delay" => prev,
+                        "ts_delta" => x.at(i) - prev,
+                        _ => {
+                            let cur = x.at(i);
+                            if prev.is_finite() && prev.abs() > 1e-12 && cur.is_finite() {
+                                cur / prev - 1.0
                             } else {
-                                valid
-                            };
-                            let m = winsorized.len() as f64;
-                            let mean = winsorized.iter().map(|(_, v)| *v).sum::<f64>() / m;
-                            let var = winsorized
-                                .iter()
-                                .map(|(_, v)| {
-                                    let d = v - mean;
-                                    d * d
-                                })
-                                .sum::<f64>()
-                                / (m - 1.0);
-                            let std = var.sqrt();
-                            if std > 1e-12 {
-                                for (idx, v) in winsorized {
-                                    row[idx] = ((v - mean) / std).clamp(-3.0, 3.0);
+                                f64::NAN
+                            }
+                        }
+                    };
+                }
+                Ok(out.into())
+            }
+            "ts_mean" | "ts_sum" | "ts_std" | "ts_min" | "ts_max" | "ts_ema" => {
+                let w = extract_positive_window(name, &args[1])?;
+                let x = self.eval(&args[0])?;
+                Ok(rolling(name, &x, t_len, n_len, w).into())
+            }
+            "ts_rank" => {
+                let w = extract_positive_window(name, &args[1])?;
+                let x = self.eval(&args[0])?;
+                let cols: Vec<Vec<f64>> = (0..n_len)
+                    .into_par_iter()
+                    .map(|s| {
+                        let mut col = vec![f64::NAN; t_len];
+                        for t in (w - 1)..t_len {
+                            let start = t + 1 - w;
+                            let cur = x.at(t * n_len + s);
+                            if cur.is_finite() {
+                                let mut less = 0usize;
+                                let mut eq = 0usize;
+                                let mut cnt = 0usize;
+                                for k in start..=t {
+                                    let v = x.at(k * n_len + s);
+                                    if v.is_finite() {
+                                        cnt += 1;
+                                        if v < cur {
+                                            less += 1;
+                                        } else if (v - cur).abs() < 1e-12 {
+                                            eq += 1;
+                                        }
+                                    }
+                                }
+                                if cnt >= 2 {
+                                    col[t] = (less as f64 + 0.5 * eq as f64) / cnt as f64;
                                 }
                             }
                         }
-                        _ => {}
+                        col
+                    })
+                    .collect();
+                let mut out = vec![f64::NAN; total];
+                for (s, col) in cols.into_iter().enumerate() {
+                    for t in 0..t_len {
+                        out[t * n_len + s] = col[t];
                     }
-                    row
-                })
-                .collect();
-            Ok(rows.into_iter().flatten().collect())
+                }
+                Ok(out.into())
+            }
+            "ts_corr" => {
+                let w = extract_positive_window(name, &args[2])?;
+                let x = self.eval(&args[0])?;
+                let y = self.eval(&args[1])?;
+                let cols: Vec<Vec<f64>> = (0..n_len)
+                    .into_par_iter()
+                    .map(|s| {
+                        let mut col = vec![f64::NAN; t_len];
+                        for t in (w - 1)..t_len {
+                            let start = t + 1 - w;
+                            let mut sx = 0.0;
+                            let mut sy = 0.0;
+                            let mut cnt = 0usize;
+                            for k in start..=t {
+                                let vx = x.at(k * n_len + s);
+                                let vy = y.at(k * n_len + s);
+                                if vx.is_finite() && vy.is_finite() {
+                                    sx += vx;
+                                    sy += vy;
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt >= 3 {
+                                let mx = sx / cnt as f64;
+                                let my = sy / cnt as f64;
+                                let (mut cov, mut vx2, mut vy2) = (0.0, 0.0, 0.0);
+                                for k in start..=t {
+                                    let vx = x.at(k * n_len + s);
+                                    let vy = y.at(k * n_len + s);
+                                    if vx.is_finite() && vy.is_finite() {
+                                        let dx = vx - mx;
+                                        let dy = vy - my;
+                                        cov += dx * dy;
+                                        vx2 += dx * dx;
+                                        vy2 += dy * dy;
+                                    }
+                                }
+                                let denom = (vx2 * vy2).sqrt();
+                                if denom > 1e-12 {
+                                    col[t] = cov / denom;
+                                }
+                            }
+                        }
+                        col
+                    })
+                    .collect();
+                let mut out = vec![f64::NAN; total];
+                for (s, col) in cols.into_iter().enumerate() {
+                    for t in 0..t_len {
+                        out[t * n_len + s] = col[t];
+                    }
+                }
+                Ok(out.into())
+            }
+            "cs_rank" | "cs_zscore" | "cs_demean" => {
+                check_arity(name, args, 1)?;
+                let x = self.eval(&args[0])?;
+                Ok(cross_section(name, panel, &x).into())
+            }
+            _ => Err(DslError::UnknownSymbol(name.to_string())),
         }
-        _ => Err(DslError::UnknownSymbol(name.to_string())),
     }
+}
+
+fn compare<'a>(
+    a: &Value<'a>,
+    b: &Value<'a>,
+    predicate: impl Fn(f64, f64) -> bool + Sync,
+) -> Value<'a> {
+    binary(a, b, |x, y| {
+        if x.is_finite() && y.is_finite() {
+            f64::from(predicate(x, y))
+        } else {
+            f64::NAN
+        }
+    })
+}
+
+fn rolling(name: &str, x: &Value<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
+    let mut out = vec![f64::NAN; dates * symbols];
+    if out.is_empty() {
+        return out;
+    }
+    if name == "ts_ema" {
+        let alpha = 2.0 / (window as f64 + 1.0);
+        let mut state = vec![f64::NAN; symbols];
+        for (t, row) in out.chunks_exact_mut(symbols).enumerate() {
+            for (s, (dst, ema)) in row.iter_mut().zip(&mut state).enumerate() {
+                let v = x.at(t * symbols + s);
+                if v.is_finite() {
+                    *ema = if ema.is_finite() {
+                        alpha * v + (1.0 - alpha) * *ema
+                    } else {
+                        v
+                    };
+                    *dst = *ema;
+                }
+            }
+        }
+        return out;
+    }
+    if window > dates {
+        return out;
+    }
+    let Some(input) = x.as_slice() else {
+        let v = x.at(0);
+        if v.is_finite() && (name != "ts_std" || window >= 2) {
+            let result = match name {
+                "ts_sum" => (0..window).fold(0.0, |sum, _| sum + v),
+                "ts_mean" => (0..window).fold(0.0, |sum, _| sum + v) / window as f64,
+                "ts_std" => 0.0,
+                _ => v,
+            };
+            out[(window - 1) * symbols..].fill(result);
+        }
+        return out;
+    };
+
+    if name == "ts_std" {
+        rolling_std(input, &mut out, symbols, window);
+        return out;
+    }
+
+    // Each parallel block reads at most one block of preceding history. Output rows are disjoint.
+    let block = dates.div_ceil(rayon::current_num_threads()).max(window);
+    out.par_chunks_mut(block * symbols)
+        .enumerate()
+        .for_each(|(idx, rows)| {
+            let first = idx * block;
+            let history = first.saturating_sub(window - 1);
+            match name {
+                "ts_min" => rolling_extreme(input, rows, symbols, window, first, history, f64::min),
+                "ts_max" => rolling_extreme(input, rows, symbols, window, first, history, f64::max),
+                _ => rolling_sum(
+                    input,
+                    rows,
+                    symbols,
+                    window,
+                    first,
+                    history,
+                    name == "ts_mean",
+                ),
+            }
+        });
+    out
+}
+
+#[derive(Clone, Default)]
+struct RollingSum {
+    count: usize,
+    sum: f64,
+    correction: f64,
+}
+
+impl RollingSum {
+    #[inline]
+    fn add(&mut self, value: f64) {
+        let next = self.sum + value;
+        // Neumaier compensation also retains small values when a large value leaves the window.
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        self.sum = next;
+    }
+}
+
+fn rolling_sum(
+    input: &[f64],
+    out: &mut [f64],
+    symbols: usize,
+    window: usize,
+    first: usize,
+    history: usize,
+    mean: bool,
+) {
+    let min_samples = window.div_ceil(2);
+    let mut state = vec![RollingSum::default(); symbols];
+    for t in history..first + out.len() / symbols {
+        let row = &input[t * symbols..(t + 1) * symbols];
+        if t - history >= window {
+            let old = (t - window) * symbols;
+            for (m, &v) in state.iter_mut().zip(&input[old..old + symbols]) {
+                if v.is_finite() {
+                    m.count -= 1;
+                    if m.count == 0 {
+                        *m = RollingSum::default();
+                    } else {
+                        m.add(-v);
+                    }
+                }
+            }
+        }
+        for (m, &v) in state.iter_mut().zip(row) {
+            if v.is_finite() {
+                m.count += 1;
+                m.add(v);
+            }
+        }
+        if t >= first && t + 1 >= window {
+            let offset = (t - first) * symbols;
+            for (dest, m) in out[offset..offset + symbols].iter_mut().zip(&state) {
+                if m.count >= min_samples {
+                    let sum = m.sum + m.correction;
+                    *dest = if mean { sum / m.count as f64 } else { sum };
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Variance {
+    count: usize,
+    anchor: f64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Variance {
+    #[inline]
+    fn push(&mut self, value: f64) {
+        if self.count == 0 {
+            self.anchor = value;
+        }
+        self.count += 1;
+        let shifted = value - self.anchor;
+        let delta = shifted - self.mean;
+        self.mean += delta / self.count as f64;
+        self.m2 += delta * (shifted - self.mean);
+    }
+
+    #[inline]
+    fn std_with(self, other: Self, min_samples: usize) -> f64 {
+        let count = self.count + other.count;
+        if count < min_samples {
+            return f64::NAN;
+        }
+        let mut m2 = self.m2 + other.m2;
+        if self.count != 0 && other.count != 0 {
+            let delta = (self.anchor - other.anchor) + (self.mean - other.mean);
+            m2 += delta * delta * (self.count as f64 * other.count as f64 / count as f64);
+        }
+        (m2 / (count - 1) as f64).sqrt()
+    }
+}
+
+fn rolling_std(input: &[f64], out: &mut [f64], symbols: usize, window: usize) {
+    if window < 2 {
+        return;
+    }
+    let min_samples = window.div_ceil(2).max(2);
+    let block_size = symbols * window;
+    let empty = Variance::default();
+    // Each full window is a suffix of the preceding block and a prefix of the current block.
+    // Merge centered Welford states without subtracting a departing outlier from the variance.
+    out.par_chunks_mut(block_size).enumerate().for_each_init(
+        || (vec![empty; symbols], Vec::new()),
+        |(state, suffix), (block, rows)| {
+            let start = block * block_size;
+            if block > 0 {
+                suffix.resize(block_size - symbols, empty);
+                state.fill(empty);
+                let previous = &input[start - block_size + symbols..start];
+                for (src, dst) in previous
+                    .chunks_exact(symbols)
+                    .zip(suffix.chunks_exact_mut(symbols))
+                    .rev()
+                {
+                    for ((m, &v), slot) in state.iter_mut().zip(src).zip(dst) {
+                        if v.is_finite() {
+                            m.push(v);
+                        }
+                        *slot = *m;
+                    }
+                }
+            }
+            state.fill(empty);
+            for (t, row) in rows.chunks_exact_mut(symbols).enumerate() {
+                let offset = t * symbols;
+                let current = &input[start + offset..start + offset + symbols];
+                for (s, ((m, &v), dst)) in state.iter_mut().zip(current).zip(row).enumerate() {
+                    if v.is_finite() {
+                        m.push(v);
+                    }
+                    if t + 1 == window {
+                        *dst = m.std_with(empty, min_samples);
+                    } else if block > 0 {
+                        *dst = m.std_with(suffix[offset + s], min_samples);
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn rolling_extreme(
+    input: &[f64],
+    out: &mut [f64],
+    symbols: usize,
+    window: usize,
+    first: usize,
+    history: usize,
+    extreme: impl Fn(f64, f64) -> f64,
+) {
+    let min_samples = window.div_ceil(2);
+    let mut queues = vec![VecDeque::<(usize, f64)>::new(); symbols];
+    let mut counts = vec![0; symbols];
+    let mut rows = out.chunks_exact_mut(symbols);
+    for t in history..first + rows.len() {
+        let row = &input[t * symbols..(t + 1) * symbols];
+        let expired = (t - history >= window).then(|| t - window);
+        let old_row = expired.map(|old| &input[old * symbols..(old + 1) * symbols]);
+        let mut output = (t >= first).then(|| rows.next().unwrap());
+        for (s, (&v, (queue, count))) in row
+            .iter()
+            .zip(queues.iter_mut().zip(&mut counts))
+            .enumerate()
+        {
+            if let Some(old) = old_row {
+                *count -= usize::from(old[s].is_finite());
+                if queue.front().is_some_and(|&(k, _)| Some(k) == expired) {
+                    queue.pop_front();
+                }
+            }
+            if v.is_finite() {
+                *count += 1;
+                // Reuse the operator's tie behavior, including the sign of a zero.
+                while queue
+                    .back()
+                    .is_some_and(|&(_, old)| extreme(old, v).to_bits() == v.to_bits())
+                {
+                    queue.pop_back();
+                }
+                queue.push_back((t, v));
+            }
+            if t + 1 >= window && *count >= min_samples {
+                if let Some(row) = &mut output {
+                    row[s] = queue.front().unwrap().1;
+                }
+            }
+        }
+    }
+}
+
+fn cross_section(name: &str, panel: &MarketPanel, x: &Value<'_>) -> Vec<f64> {
+    let n = panel.n_symbols();
+    let mut out = vec![f64::NAN; panel.n_dates() * n];
+    if n == 0 {
+        return out;
+    }
+    out.par_chunks_mut(n)
+        .enumerate()
+        .for_each_init(Vec::new, |valid, (t, row)| {
+            let start = t * n;
+            valid.clear();
+            valid.extend(
+                panel.member[start..start + n]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(s, &member)| {
+                        let v = x.at(start + s);
+                        (member && v.is_finite()).then_some((s, v))
+                    }),
+            );
+            if valid.len() < 2 {
+                return;
+            }
+            match name {
+                "cs_rank" => {
+                    valid.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    let m = valid.len() as f64;
+                    for (rank, &(idx, _)) in valid.iter().enumerate() {
+                        row[idx] = (rank as f64 + 0.5) / m;
+                    }
+                }
+                "cs_demean" => {
+                    let mean = valid.iter().map(|(_, v)| *v).sum::<f64>() / valid.len() as f64;
+                    for &(idx, v) in valid.iter() {
+                        row[idx] = v - mean;
+                    }
+                }
+                _ => {
+                    if valid.len() >= 4 {
+                        let mut vals: Vec<f64> = valid.iter().map(|(_, v)| *v).collect();
+                        vals.sort_unstable_by(f64::total_cmp);
+                        let med = median_sorted(&vals);
+                        let mut devs: Vec<f64> = vals.iter().map(|v| (v - med).abs()).collect();
+                        devs.sort_unstable_by(f64::total_cmp);
+                        let sigma_mad = 1.4826 * median_sorted(&devs);
+                        if sigma_mad > 1e-12 {
+                            let lo = med - 3.0 * sigma_mad;
+                            let hi = med + 3.0 * sigma_mad;
+                            for (_, v) in valid.iter_mut() {
+                                *v = v.clamp(lo, hi);
+                            }
+                        }
+                    }
+                    let m = valid.len() as f64;
+                    let mean = valid.iter().map(|(_, v)| *v).sum::<f64>() / m;
+                    let var = valid
+                        .iter()
+                        .map(|(_, v)| {
+                            let d = v - mean;
+                            d * d
+                        })
+                        .sum::<f64>()
+                        / (m - 1.0);
+                    let std = var.sqrt();
+                    if std > 1e-12 {
+                        for &(idx, v) in valid.iter() {
+                            row[idx] = ((v - mean) / std).clamp(-3.0, 3.0);
+                        }
+                    }
+                }
+            }
+        });
+    out
 }
 
 fn median_sorted(sorted: &[f64]) -> f64 {
@@ -889,6 +1252,266 @@ mod tests {
     fn parses_complex_expression() {
         let ast = parse("cs_zscore(ts_ret(close, 20) / (ts_std(ret, 20) + 1e-6))");
         assert!(ast.is_ok());
+    }
+
+    fn reference_panel(n: usize, close: Vec<f64>, member: Vec<bool>) -> MarketPanel {
+        MarketPanel::from_prices(
+            (0..close.len() / n)
+                .map(|t| format!("day-{t:04}"))
+                .collect(),
+            (0..n).map(|s| format!("US:S{s}")).collect(),
+            close.clone(),
+            close.clone(),
+            vec![0.0; close.len()],
+            member,
+        )
+    }
+
+    fn assert_cells(actual: &[f64], expected: &[f64], context: &str) {
+        assert_eq!(actual.len(), expected.len(), "{context}");
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                a == e || (a.is_nan() && e.is_nan()) || ((a - e).abs() <= 2e-12 * e.abs().max(1.0)),
+                "{context} cell {i}: actual {a}, expected {e}",
+            );
+            if e == 0.0 {
+                assert_eq!(a.to_bits(), e.to_bits(), "{context} zero at cell {i}");
+            }
+        }
+    }
+
+    fn reference_rolling(panel: &MarketPanel, operator: &str, w: usize) -> Vec<f64> {
+        let n = panel.n_symbols();
+        let mut out = vec![f64::NAN; panel.close.len()];
+        for s in 0..n {
+            let mut ema = f64::NAN;
+            for t in 0..panel.n_dates() {
+                let i = t * n + s;
+                if operator == "ts_ema" {
+                    let v = panel.close[i];
+                    if v.is_finite() {
+                        let alpha = 2.0 / (w as f64 + 1.0);
+                        ema = if ema.is_finite() {
+                            alpha * v + (1.0 - alpha) * ema
+                        } else {
+                            v
+                        };
+                        out[i] = ema;
+                    }
+                    continue;
+                }
+                if t + 1 < w {
+                    continue;
+                }
+                let vals: Vec<_> = (t + 1 - w..=t)
+                    .map(|k| panel.close[k * n + s])
+                    .filter(|v| v.is_finite())
+                    .collect();
+                let c = vals.len();
+                if c < w.div_ceil(2) {
+                    continue;
+                }
+                out[i] = match operator {
+                    "ts_sum" => vals.iter().fold(0.0, |sum, v| sum + v),
+                    "ts_mean" => vals.iter().fold(0.0, |sum, v| sum + v) / c as f64,
+                    "ts_min" => vals.into_iter().fold(f64::INFINITY, f64::min),
+                    "ts_max" => vals.into_iter().fold(f64::NEG_INFINITY, f64::max),
+                    "ts_std" if c >= 2 => {
+                        let base = vals[0];
+                        let mean = vals.iter().map(|v| v - base).sum::<f64>() / c as f64;
+                        let squares = vals
+                            .iter()
+                            .map(|v| ((v - base) - mean).powi(2))
+                            .sum::<f64>();
+                        (squares / (c - 1) as f64).sqrt()
+                    }
+                    _ => f64::NAN,
+                };
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sliding_operators_match_window_reference() {
+        let n = 6;
+        let values: Vec<_> = (0..37)
+            .flat_map(|t| {
+                [
+                    match t % 6 {
+                        0 => f64::NAN,
+                        1 => f64::INFINITY,
+                        2 => t as f64,
+                        _ => f64::NEG_INFINITY,
+                    },
+                    (t * 17 % 23) as f64 - 7.0,
+                    1e8 + (t * 11 % 5) as f64 / 1000.0,
+                    if t % 2 == 0 { -0.0 } else { 0.0 },
+                    if t < 5 { t as f64 } else { 3.25 },
+                    if t == 7 { 1e20 } else { 1.0 },
+                ]
+            })
+            .collect();
+        let p = reference_panel(n, values, vec![true; n * 37]);
+        for operator in ["ts_sum", "ts_mean", "ts_std", "ts_min", "ts_max", "ts_ema"] {
+            for w in [1, 2, 4, 5, 13, 37, 38] {
+                let expr = format!("{operator}(close, {w})");
+                assert_cells(
+                    &eval(&p, &expr).unwrap(),
+                    &reference_rolling(&p, operator, w),
+                    &expr,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cross_sections_match_row_reference() {
+        let n = 8;
+        let values = vec![
+            3.0,
+            1.0,
+            1.0,
+            -1.0,
+            3.0,
+            499.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            20.0,
+            100.0,
+            3.0,
+            -0.0,
+            0.0,
+            2.0,
+            5000.0,
+            1.0,
+            f64::NAN,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            f64::NEG_INFINITY,
+            8.0,
+            2.5,
+            2.5,
+            2.5,
+            2.5,
+            2.5,
+            2.5,
+            2.5,
+            2.5,
+        ];
+        let membership = vec![
+            true, true, true, true, true, true, true, true, true, true, false, true, true, true,
+            false, false, false, true, false, false, false, false, true, true, true, true, true,
+            true, true, true, true, true,
+        ];
+        let p = reference_panel(n, values, membership);
+        for operator in ["cs_rank", "cs_demean", "cs_zscore"] {
+            let mut expected = vec![f64::NAN; p.close.len()];
+            for t in 0..p.n_dates() {
+                let eligible: Vec<_> = (t * n..(t + 1) * n)
+                    .filter(|&i| p.member[i] && p.close[i].is_finite())
+                    .collect();
+                let count = eligible.len();
+                if count < 2 {
+                    continue;
+                }
+                if operator == "cs_rank" {
+                    for &i in &eligible {
+                        let rank = eligible
+                            .iter()
+                            .filter(|&&j| p.close[j].total_cmp(&p.close[i]).then(j.cmp(&i)).is_lt())
+                            .count();
+                        expected[i] = (rank as f64 + 0.5) / count as f64;
+                    }
+                    continue;
+                }
+                let mut vals: Vec<_> = eligible.iter().map(|&i| p.close[i]).collect();
+                if operator == "cs_zscore" && count >= 4 {
+                    let median = |mut v: Vec<f64>| {
+                        v.sort_by(f64::total_cmp);
+                        (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+                    };
+                    let center = median(vals.clone());
+                    let sigma = 1.4826 * median(vals.iter().map(|v| (v - center).abs()).collect());
+                    if sigma > 1e-12 {
+                        for v in &mut vals {
+                            *v = v.clamp(center - 3.0 * sigma, center + 3.0 * sigma);
+                        }
+                    }
+                }
+                let avg = vals.iter().sum::<f64>() / count as f64;
+                let sd = (vals.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / (count - 1) as f64)
+                    .sqrt();
+                for (i, v) in eligible.into_iter().zip(vals) {
+                    expected[i] = if operator == "cs_demean" {
+                        v - avg
+                    } else if sd > 1e-12 {
+                        ((v - avg) / sd).clamp(-3.0, 3.0)
+                    } else {
+                        f64::NAN
+                    };
+                }
+            }
+            let expr = format!("{operator}(close)");
+            assert_cells(&eval(&p, &expr).unwrap(), &expected, &expr);
+        }
+    }
+
+    #[test]
+    fn scalars_broadcast_and_cse_reuses_the_same_allocation() {
+        let p = reference_panel(
+            2,
+            vec![2.0, -0.0, f64::INFINITY, f64::NAN, 3.0, -4.0],
+            vec![true; 6],
+        );
+        let ast = parse("ts_mean(CLOSE, 2.0) + (ts_mean(+close, 2))").unwrap();
+        let Expr::Binary { lhs, rhs, .. } = &ast else {
+            unreachable!()
+        };
+        let mut evaluator = Evaluator {
+            panel: &p,
+            nodes: HashMap::new(),
+        };
+        evaluator.visit(&ast);
+        let (Value::Computed(a), Value::Computed(b)) =
+            (evaluator.eval(lhs).unwrap(), evaluator.eval(rhs).unwrap())
+        else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(&a, &b));
+        let expression = "ts_mean(CLOSE, 2.0) + (ts_mean(+close, 2))";
+        let expected: Vec<_> = reference_rolling(&p, "ts_mean", 2)
+            .into_iter()
+            .map(|v| v + v)
+            .collect();
+        assert_cells(&eval(&p, expression).unwrap(), &expected, expression);
+        let expected = [3.0, 0.0, f64::INFINITY, f64::NAN, 4.5, -6.0];
+        assert_cells(
+            &eval(&p, "close * (3 / 2) + 0").unwrap(),
+            &expected,
+            "matrix and scalar",
+        );
+        let expected = [f64::NAN, f64::NAN, 4.0, 4.0, 4.0, 4.0];
+        assert_cells(
+            &eval(&p, "ts_sum(2, 2)").unwrap(),
+            &expected,
+            "scalar into window",
+        );
+        assert_cells(&eval(&p, "-0").unwrap(), &[-0.0; 6], "scalar signed zero");
+        assert_cells(
+            &eval(&p, "-0 + 0").unwrap(),
+            &[0.0; 6],
+            "distinct zero values",
+        );
+        assert_cells(
+            &eval(&p, "where(close > 0, -0, 0)").unwrap(),
+            &[-0.0, 0.0, f64::NAN, f64::NAN, -0.0, 0.0],
+            "mixed zero broadcast",
+        );
+        assert!(eval(&p, "close / -0").unwrap().iter().all(|x| x.is_nan()));
     }
 
     #[test]
