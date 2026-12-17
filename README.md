@@ -47,6 +47,7 @@
 | [03-engine-and-dsl.md](docs/03-engine-and-dsl.md) | Rust Core Engine 设计、因子 DSL 语法与算子、外部信号注册与强制纪律回测器 |
 | [04-macos-ui-design.md](docs/04-macos-ui-design.md) | macOS 26 Liquid Glass UI 信息架构、五大视图与 TradingView K 线桥接协议 |
 | [05-roadmap.md](docs/05-roadmap.md) | 分阶段里程碑（M0–M4）、目录规划与首个工作区（`alpha-usmart`）对接计划 |
+| [06-data-model.md](docs/06-data-model.md) | 数据层：数据源注册制、标准数据格式、Rust 适配器（读取时实时转换）、标的与标的池，因子与策略和数据解耦 |
 
 ---
 

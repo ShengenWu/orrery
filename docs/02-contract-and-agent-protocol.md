@@ -8,23 +8,26 @@
 
 ## 1. 核心领域对象（Core Schemas）
 
-### 1.1 `Dataset`（数据集）
-描述可回测的标的池与行情来源。
+### 1.1 数据源、标的与标的池
+
+旧的 `Dataset` 已拆分为 `Source`（数据源）、`Instrument`（标的，全局 ID 如 `US:AAPL`）和 `Universe`（标的池），定义、标准数据格式与注册流程见 [06-data-model.md](06-data-model.md)。
 
 ```json
 {
-  "id": "etf_daily",
-  "name": "US ETF 25 Daily (Alpaca SIP)",
+  "id": "alpaca_us_etf_daily",
+  "name": "Alpaca 美股 ETF 日线",
+  "market": "US",
   "frequency": "1d",
-  "symbols": ["SPY", "QQQ", "IWM", "TLT", "GLD"],
-  "date_range": ["2016-01-04", "2026-12-11"],
-  "price_adjusted": true,
-  "has_corporate_actions": true
+  "timezone": "America/New_York",
+  "currency": "USD",
+  "adjustment": "split",
+  "fields": ["open", "high", "low", "close", "volume", "vwap", "dividend", "split_ratio"],
+  "coverage": { "symbols": 38, "date_range": ["2016-01-04", "2026-12-11"] }
 }
 ```
 
 ### 1.2 `FactorSpec`（因子定义）
-统一抽象“引擎内 DSL 因子”和“外部物化因子”。
+统一抽象“引擎内 DSL 因子”和“外部物化因子”。因子**不绑定任何数据源**：DSL 因子只引用标准字段，引擎从表达式自动推导 `requires`（所需字段）与 `scope`（`time_series` / `cross_sectional`）；外部因子注册时记录 `coverage`（覆盖的市场、标的与日期），只能在覆盖范围内使用。
 
 ```json
 {
@@ -55,15 +58,12 @@
 ```
 
 ### 1.3 `StrategySpec`（策略组合规格）
-描述如何把一个或多个因子组合成可执行的组合策略，并显式声明**交易纪律与成本口径**。
+描述如何把一个或多个因子组合成可执行的组合策略。策略**不含数据源、标的池和时间窗**，这些在提交运行时给出（见 1.4）；执行规则默认取市场预设（见 06 文档 3.5），策略可覆盖。
 
 ```json
 {
   "id": "etf_mom_quality_v1",
   "name": "ETF 动量+趋势组合 v1",
-  "parent_run_id": null,
-  "dataset_id": "etf_daily",
-  "universe": { "mode": "all" },
   "signals": [
     { "factor_id": "mom_20_vol_adj", "weight": 0.6 },
     { "factor_id": "donchian_80_pos", "weight": 0.4 }
@@ -76,29 +76,35 @@
     "max_position_weight": 0.30,
     "allow_leverage": false
   },
-  "execution": {
-    "signal_lag_bars": 1,
-    "fill_price": "next_open",
-    "commission_bps": 0.0,
-    "slippage_bps": 5.0,
-    "spread_bps": 2.0
-  },
-  "evaluation": {
-    "in_sample": ["2016-01-04", "2022-12-31"],
-    "out_of_sample": ["2023-01-01", "2026-12-11"],
-    "benchmark": "SPY",
-    "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
+  "execution_overrides": {
+    "slippage_bps": 5.0
   }
 }
 ```
 
 ### 1.4 `BacktestRun`（回测结果）
-一次不可变的回测运行记录（Immutable Run Artifact）。
+一次不可变的回测运行记录（Immutable Run Artifact）。**数据在这里绑定**：提交运行时指定策略、标的池、数据源、样本内外窗口与成本敏感性档位：
+
+```json
+{
+  "strategy_id": "etf_mom_quality_v1",
+  "parent_run_id": null,
+  "universe_id": "us_etf_38",
+  "source_id": "alpaca_us_etf_daily",
+  "window": { "in_sample": ["2016-01-04", "2022-12-31"], "out_of_sample": ["2023-01-01", "2026-12-11"] },
+  "benchmark": "US:SPY",
+  "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
+}
+```
+
+运行结果：
 
 ```json
 {
   "run_id": "run_20261216_083012_a1b2",
   "strategy_id": "etf_mom_quality_v1",
+  "universe_id": "us_etf_38",
+  "source_id": "alpaca_us_etf_daily",
   "parent_run_id": null,
   "status": "completed",
   "created_at": "2026-12-16T08:30:12Z",
@@ -138,7 +144,7 @@
     {
       "id": "tr_0042_in",
       "time": "2022-03-15",
-      "symbol": "QQQ",
+      "symbol": "US:QQQ",
       "side": "buy",
       "price": 326.40,
       "weight_after": 0.20,
@@ -147,7 +153,7 @@
     {
       "id": "tr_0042_out",
       "time": "2022-04-22",
-      "symbol": "QQQ",
+      "symbol": "US:QQQ",
       "side": "sell",
       "price": 318.10,
       "pnl_pct": -0.0254,
@@ -159,7 +165,7 @@
       "id": "ann_01",
       "author": "agent:antigravity",
       "time": "2022-04-22",
-      "symbol": "QQQ",
+      "symbol": "US:QQQ",
       "severity": "warning",
       "title": "加息预期引发假突破回撤",
       "body": "该笔在 80 日通道边缘入场后遭遇连续跳空低开，占 2022 年总回撤的 18%。"
@@ -176,16 +182,19 @@
 
 | 分类 | MCP Tool 名 | 作用 |
 |---|---|---|
-| **数据与因子** | `list_datasets` | 列出工作区数据集、标的数与日期范围 |
+| **数据** | `list_sources` / `list_universes` / `list_instruments` | 列出已注册的数据源、标的池，按关键字搜索标的 |
+| | `validate_source` | 按标准格式校验一份数据，逐条返回可操作的错误 |
+| | `scaffold_adapter` / `test_adapter` | 生成 Rust 适配器工程模板（读取原始数据并实时输出标准格式）；抽样读取、校验并报告耗时 |
+| | `register_source` / `register_universe` | 注册数据源（原始数据路径 + 适配器）与标的池 |
+| **因子** | `list_factors` | 按类别、所需字段、作用范围筛选因子库 |
 | | `register_factor` | 注册 DSL 因子或外部 Parquet 因子 |
-| | `evaluate_factor` | 计算单因子 IC / RankIC / ICIR / 分层收益 / 换手率 |
-| | `list_factors` | 按类别、ICIR、标签筛选因子库 |
-| **策略与回测** | `run_backtest` | 提交 `StrategySpec` 执行回测并返回 `BacktestRun` |
+| | `evaluate_factor` | 在指定标的池、数据源与窗口上计算 IC / RankIC / ICIR / 分层收益 / 换手率 |
+| **策略与回测** | `run_backtest` | 提交策略 + 标的池 + 数据源 + 窗口执行回测，返回 `BacktestRun` |
 | | `get_run` | 查询指定回测的完整指标、成本敏感性与谱系 |
 | | `compare_runs` | 横向对比多个 `run_id`（收益、回撤、相关性、分年表现） |
 | | `query_trades` | 按标的、日期、盈亏排序筛选某次运行的逐笔交易 |
 | | `set_verdict` | 为某次运行标记结论（`supported` / `unsupported` / `insufficient_evidence`）及理由 |
-| **K 线与诊断** | `get_chart_bundle` | 获取某标的的 OHLCV + 指定运行的买卖点 + 因子副图序列 |
+| **K 线与诊断** | `get_chart_bundle` | 获取某标的（可指定数据源）的 OHLCV + 指定运行的买卖点 + 因子副图序列 |
 | | `add_annotation` | 在指定标的与日期上添加文字批注，实时渲染在 K 线上 |
 | **UI 双向控制** | `ui_get_context` | 读取人类当前在 macOS 窗口中正在看什么（视图、run、标的、时间窗、选中交易） |
 | | `ui_focus` | 控制 macOS 窗口切换到指定视图 / 标的 / 日期区间 / 叠加指标并高亮指定交易 |
@@ -194,7 +203,7 @@
 
 1. **Agent 主动引导人类复盘（Agent → UI）**
    - 人类问：*“帮我找出 `etf_mom_quality_v1` 在 2022 年回撤最大的两笔交易，在图上指给我看。”*
-   - Agent 调用 `query_trades(run_id=..., year=2022, sort_by="pnl_pct_asc", limit=2)` → 调用 `add_annotation(...)` 写下归因 → 调用 `ui_focus(tab="chart", symbol="QQQ", range=["2022-02-01", "2022-06-01"], run_id=..., highlight_trade_id="tr_0042_out")`。
+   - Agent 调用 `query_trades(run_id=..., year=2022, sort_by="pnl_pct_asc", limit=2)` → 调用 `add_annotation(...)` 写下归因 → 调用 `ui_focus(tab="chart", instrument_id="US:QQQ", range=["2022-02-01", "2022-06-01"], run_id=..., highlight_trade_id="tr_0042_out")`。
    - macOS 窗口通过 WebSocket 收到 `ui.command`，立刻平滑跳转到 `QQQ` 2022 年春季的 K 线，高亮该笔买卖点并展开右侧批注卡。
 
 2. **人类在图上点选，Agent 接手深挖（UI → Agent）**
@@ -204,7 +213,8 @@
      {
        "active_tab": "chart",
        "active_run_id": "run_20261216_083012_a1b2",
-       "symbol": "QQQ",
+       "instrument_id": "US:QQQ",
+       "source_id": "alpaca_us_etf_daily",
        "visible_range": ["2022-02-01", "2022-06-01"],
        "selected_trade_id": "tr_0042_out",
        "brushed_range": ["2022-03-10", "2022-04-28"]
@@ -214,5 +224,5 @@
 
 ### 2.3 防过拟合与研究谱系护栏（Guardrails）
 - **谱系树（Lineage）**：每次 `run_backtest` 推荐带上 `parent_run_id` 和变更说明，SQLite 自动维护演化树，防止“跑了一百次却忘了怎么改出来的”。
-- **样本外访问计数（Snooping Counter）**：Engine 按 `(dataset_id, oos_window)` 统计该样本外窗口被查询/回测了多少次。一旦超过 1 次，`snooping_guard.is_truly_unseen` 自动标为 `false`，UI 顶部以醒目徽章提示“该样本外窗口已被查看 N 次（对研究者不再是纯样本外）”。
+- **样本外访问计数（Snooping Counter）**：Engine 按 `(universe_id, source_id, oos_window)` 统计该样本外窗口被查询/回测了多少次。一旦超过 1 次，`snooping_guard.is_truly_unseen` 自动标为 `false`，UI 以文字提示“样本外已查看 N 次”（对研究者不再是纯样本外）。
 - **强制审计字段**：`signal_lag_bars < 1` 或 `slippage_bps + spread_bps == 0` 时，Engine 拒绝标记为“合规回测”，并在 UI 中打上红色告警标签。
