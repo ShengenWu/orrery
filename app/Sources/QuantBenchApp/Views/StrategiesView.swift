@@ -33,16 +33,8 @@ struct StrategiesView: View {
     var body: some View {
         HStack(spacing: 0) {
             List(selection: selection) {
-                Section {
-                    ForEach(appState.runs) { run in
-                        RunRow(run: run, scope: scope(run)).tag(run.runId)
-                    }
-                } header: {
-                    HStack {
-                        Text("\(appState.runs.count) 次运行")
-                        Spacer()
-                        Text("样本外年化")
-                    }
+                ForEach(appState.runs) { run in
+                    RunRow(run: run).tag(run.runId)
                 }
             }
             .listStyle(.sidebar)
@@ -82,12 +74,6 @@ struct StrategiesView: View {
         }
     }
 
-    private func scope(_ run: BacktestRunSummary) -> String {
-        if run.origin != nil { return run.originLabel }
-        guard run.universeId != nil else { return run.originLabel }
-        return appState.universeName(run.universeId)
-    }
-
     private func openChart(_ runId: String) {
         appState.selectedRunId = runId
         appState.selectedTab = .chart
@@ -101,28 +87,18 @@ struct StrategiesView: View {
 /// One run: what it is (name, where it came from) and the one number that judges it.
 private struct RunRow: View {
     let run: BacktestRunSummary
-    let scope: String
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(run.strategyName)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Text(scope)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            Text(run.strategyName)
+                .font(.body.weight(.medium))
+                .lineLimit(1)
             Spacer(minLength: 6)
-            VStack(alignment: .trailing, spacing: 3) {
-                Text(QB.signedPct(run.metrics.outOfSample.cagr, digits: 1))
-                    .font(.body.monospacedDigit().weight(.medium))
-                    .foregroundStyle(QB.signColor(run.metrics.outOfSample.cagr))
-
-            }
+            Text(QB.signedPct(run.metrics.outOfSample.cagr, digits: 1))
+                .font(.body.monospacedDigit().weight(.medium))
+                .foregroundStyle(QB.signColor(run.metrics.outOfSample.cagr))
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
     }
 }
 

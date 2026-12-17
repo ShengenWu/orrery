@@ -395,15 +395,6 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
     /// Set for runs imported from outside the engine.
     let origin: RunOrigin?
 
-    /// Second line under a run's name: where it came from.
-    var originLabel: String {
-        switch origin?.kind {
-        case "weights": return "导入 · 引擎回放权重"
-        case "equity": return "导入 · 仅净值"
-        default: return createdBy
-        }
-    }
-
     enum CodingKeys: String, CodingKey {
         case runId = "run_id"
         case strategyId = "strategy_id"

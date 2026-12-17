@@ -16,12 +16,8 @@ struct FactorsView: View {
                 get: { listSelection },
                 set: { select($0) }
             )) {
-                Section {
-                    ForEach(appState.factors) { factor in
-                        FactorRow(factor: factor).tag(factor.id)
-                    }
-                } header: {
-                    Text("\(appState.factors.count) 个因子")
+                ForEach(appState.factors) { factor in
+                    FactorRow(factor: factor).tag(factor.id)
                 }
             }
             .listStyle(.sidebar)
