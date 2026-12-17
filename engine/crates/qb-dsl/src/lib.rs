@@ -379,7 +379,11 @@ pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
     fields.dedup();
     let mut requires: Vec<String> = fields
         .iter()
-        .flat_map(|f| qb_data::field_requirements(f).unwrap_or(&[]).iter().map(|s| s.to_string()))
+        .flat_map(|f| match qb_data::field_requirements(f) {
+            Some(raw) => raw.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            // A source field (fundamentals, …): the source must declare it.
+            None => vec![f.clone()],
+        })
         .collect();
     requires.sort();
     requires.dedup();
@@ -390,9 +394,11 @@ fn walk(e: &Expr, fields: &mut Vec<String>, cs: &mut bool) -> Result<(), DslErro
     match e {
         Expr::Number(_) => Ok(()),
         Expr::Field(name) => {
-            if qb_data::field_requirements(name).is_none() {
+            let ident = name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if qb_data::field_requirements(name).is_none() && !ident {
                 return Err(DslError::UnknownSymbol(format!(
-                    "{} (fields: open, high, low, close, volume, vwap, dividend, ret, adv20)",
+                    "{} (bar fields: open, high, low, close, volume, vwap, dividend, ret, adv20; or a field the source declares)",
                     name
                 )));
             }
@@ -844,7 +850,10 @@ mod tests {
         let b = analyze("(close - ts_min(low, 80)) / (ts_max(high, 80) - ts_min(low, 80) + 0.0001) * adv20").unwrap();
         assert_eq!(b.requires, vec!["close", "high", "low", "volume"]);
         assert!(!b.cross_sectional);
-        assert!(analyze("close / turnover").is_err());
+        // Names beyond bar fields are source fields: required as-is, checked against the source later.
+        let c = analyze("cs_rank(net_inc / equity)").unwrap();
+        assert_eq!(c.requires, vec!["equity", "net_inc"]);
+        assert!(c.cross_sectional);
     }
 
     #[test]

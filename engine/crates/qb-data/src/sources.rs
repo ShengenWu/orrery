@@ -83,6 +83,7 @@ pub struct PanelKey {
     pub start: Option<String>,
     pub end: Option<String>,
     pub extra_symbols: Vec<String>,
+    pub fields: Vec<String>,
 }
 
 struct PanelCache {
@@ -422,6 +423,22 @@ impl DataManager {
     /// Build (or fetch from cache) the daily panel for source x universe x [start, end].
     /// `extra_symbols` (e.g. the benchmark) are loaded but are never members of the universe.
     pub fn panel(&self, source_id: &str, universe: &UniverseSel, start: Option<&str>, end: Option<&str>, extra_symbols: &[String]) -> Result<Arc<MarketPanel>> {
+        self.panel_with(source_id, universe, start, end, extra_symbols, &[])
+    }
+
+    /// `panel`, also reading source fields beyond bars (`fields` may list bar fields too; those are ignored).
+    pub fn panel_with(
+        &self,
+        source_id: &str,
+        universe: &UniverseSel,
+        start: Option<&str>,
+        end: Option<&str>,
+        extra_symbols: &[String],
+        fields: &[String],
+    ) -> Result<Arc<MarketPanel>> {
+        let mut source_fields: Vec<String> = fields.iter().filter(|f| !crate::panel::is_bar_field(f)).cloned().collect();
+        source_fields.sort();
+        source_fields.dedup();
         let reg = self.registry();
         let entry = reg.source(source_id)?.clone();
         if entry.frequency != "1d" {
@@ -443,6 +460,7 @@ impl DataManager {
             start: start.map(str::to_string),
             end: end.map(str::to_string),
             extra_symbols: extras.clone(),
+            fields: source_fields.clone(),
         };
         if let Some(p) = self.cache.lock().unwrap().get(&key) {
             return Ok(p);
@@ -523,6 +541,17 @@ impl DataManager {
                 fields.push(opt.to_string());
             }
         }
+        let missing: Vec<&String> = source_fields.iter().filter(|f| !desc.fields.contains(f)).collect();
+        if !missing.is_empty() {
+            let declared: Vec<&String> = desc.fields.iter().filter(|f| !crate::panel::is_bar_field(f)).collect();
+            bail!(
+                "source '{}' has no field {} (source fields: {})",
+                source_id,
+                missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                if declared.is_empty() { "none".to_string() } else { declared.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ") }
+            );
+        }
+        fields.extend(source_fields.iter().cloned());
         let req = ReadRequest { symbols: read_symbols, start: start.map(str::to_string), end: end.map(str::to_string), fields };
         let (batches, warning_count) = self.read_cached(source_id, &entry, &req)?;
 

@@ -48,7 +48,7 @@ pub fn enrich_factor(spec: &mut FactorSpec, workspace_root: &Path) -> Result<()>
 /// Refuse to run a factor on a panel that lacks a field it needs (never silently produce NaN).
 pub fn check_requirements(panel: &MarketPanel, spec: &FactorSpec) -> Result<()> {
     let available = panel.available_fields();
-    let missing: Vec<&String> = spec.requires.iter().filter(|f| !available.contains(&f.as_str())).collect();
+    let missing: Vec<&String> = spec.requires.iter().filter(|f| !available.contains(*f)).collect();
     if !missing.is_empty() {
         bail!(
             "factor '{}' needs field(s) {} that source '{}' does not provide (it has: {})",
@@ -208,6 +208,16 @@ pub fn evaluate_factor(
         has_prev_top = true;
     }
 
+    if ics.is_empty() && rank_ics.is_empty() {
+        bail!(
+            "factor '{}' has no values on universe '{}' ({}) in {}..{}: no date had enough members with a value",
+            factor_id,
+            panel.universe_id,
+            panel.source_id,
+            window[0],
+            window[1]
+        );
+    }
     let mean_ic = mean(&ics);
     let std_ic = std_dev(&ics, mean_ic);
     let icir = if std_ic > 1e-12 { mean_ic / std_ic } else { 0.0 };
@@ -520,6 +530,15 @@ mod tests {
         let w = whole(&p);
         let ev = evaluate_factor(&p, &f, "masked", 1, 4, [&w[0], &w[1]]).unwrap();
         assert!((ev.mean_rank_ic - 1.0).abs() < 1e-9, "non-members leaked into IC: {}", ev.mean_rank_ic);
+    }
+
+    #[test]
+    fn factor_without_values_is_an_error() {
+        let p = panel(|_, _| true);
+        let w = whole(&p);
+        let empty = vec![f64::NAN; p.n_dates() * p.n_symbols()];
+        let err = evaluate_factor(&p, &empty, "empty", 1, 4, [&w[0], &w[1]]).unwrap_err().to_string();
+        assert!(err.contains("no values"), "{}", err);
     }
 
     #[test]

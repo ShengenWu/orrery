@@ -156,7 +156,7 @@ impl EngineState {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
-        let panel = self.data.panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[])?;
+        let panel = self.data.panel_with(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[], &factor.requires)?;
         let mat = qb_factor::compute_factor(&panel, &factor, &self.workspace_root)?;
         let window = match &req.window {
             Some(w) => w.clone(),
@@ -171,11 +171,12 @@ impl EngineState {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
-        let panel = self.data.panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[])?;
+        let factors: Vec<FactorSpec> = req.factor_ids.iter().map(|id| self.factor(id)).collect::<Result<_>>()?;
+        let fields: Vec<String> = factors.iter().flat_map(|f| f.requires.iter().cloned()).collect();
+        let panel = self.data.panel_with(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[], &fields)?;
         let mut mats = Vec::new();
-        for id in &req.factor_ids {
-            let f = self.factor(id)?;
-            mats.push((id.clone(), qb_factor::compute_factor(&panel, &f, &self.workspace_root)?));
+        for f in &factors {
+            mats.push((f.id.clone(), qb_factor::compute_factor(&panel, f, &self.workspace_root)?));
         }
         let window = match &req.window {
             Some(w) => w.clone(),
@@ -208,12 +209,17 @@ impl EngineState {
             bail!("window must satisfy in_sample start <= end < out_of_sample start <= end");
         }
         let start = shift_date(w.start(), WARMUP_DAYS)?;
-        let panel = self.data.panel(
+        let mut fields: Vec<String> = Vec::new();
+        for sig in &req.strategy.signals {
+            fields.extend(self.factor(&sig.factor_id)?.requires);
+        }
+        let panel = self.data.panel_with(
             &b.source_id,
             &UniverseSel::Registered(b.universe_id.clone()),
             Some(&start),
             Some(w.end()),
             std::slice::from_ref(&benchmark),
+            &fields,
         )?;
         let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()))?;
         let ctx = qb_backtest::RunContext {
@@ -280,14 +286,18 @@ impl EngineState {
         if let Some(fid) = factor_id {
             let f = self.factor(fid)?;
             let fpanel: Arc<MarketPanel> = if f.scope == Some(FactorScope::TimeSeries) {
-                panel.clone()
+                if f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
+                    panel.clone()
+                } else {
+                    self.data.panel_with(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &f.requires)?
+                }
             } else {
                 let uid = universe_id
                     .map(str::to_string)
                     .or_else(|| run.as_ref().map(|r| r.universe_id.clone()).filter(|u| !u.is_empty()))
                     .or_else(|| self.config.workspace.default_universe.clone())
                     .ok_or_else(|| anyhow!("factor '{}' is cross-sectional: pass a universe", fid))?;
-                self.data.panel(&source_id, &UniverseSel::Registered(uid), None, None, std::slice::from_ref(&sym))?
+                self.data.panel_with(&source_id, &UniverseSel::Registered(uid), None, None, std::slice::from_ref(&sym), &f.requires)?
             };
             let mat = qb_factor::compute_factor(&fpanel, &f, &self.workspace_root)?;
             if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {

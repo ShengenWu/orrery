@@ -95,6 +95,8 @@
 
 运行前检查：因子的 `requires` 必须是数据源 `fields` 的子集，否则拒绝运行并明确列出缺失字段，**不允许静默产生 NaN**。
 
+DSL 里除行情字段（`open high low close volume vwap dividend ret adv20`）以外的小写标识符都是**数据源字段**（如 `net_inc`、`equity`）：`requires` 原样记录它，评估、回测、K 线副图时引擎只向数据源多请求这些列。数据源没有声明该字段时报错并列出它有的附加字段；因子在所选标的池和时间窗里一个值都没有时也报错，不返回全零结果。
+
 ### 3.5 策略 `Strategy`
 
 - 只描述逻辑：使用哪些因子及权重、选股方式（Top N / 分位）、加权方式、调仓频率、仓位上限。
@@ -163,7 +165,7 @@
 | 子目录 | 列 | 用途 |
 |---|---|---|
 | `instruments/` | `symbol, name, type, exchange, list_date, delist_date` | 标的元信息、退市处理 |
-| `fields/<name>/` | `symbol, ts, available_at, value` | 扩展字段（基本面、另类数据）。**必须带 `available_at`**（该值对市场公开的时间），引擎按它做时点对齐，杜绝前视偏差 |
+| `fields/<name>/` | `symbol, ts, value` | 扩展字段（基本面、另类数据）。**`ts` 当天的值只能是那天已公开的信息**（按公告日 / 申报日前向填充），时点对齐由数据源负责 |
 | `membership/<universe>/` | `symbol, start, end` | 时点成分，可直接注册为 `membership` 类型标的池 |
 
 ### 4.5 校验规则
@@ -262,7 +264,8 @@ state_dir = ".quant-bench"   # 本项目的因子、策略、运行记录
 | `instruments()` | 列出标的及每个标的的起止日期 | 必须快（秒级）；可以在首次调用时建立小索引并缓存（`massive_daily` 缓存在 `~/Library/Caches/quant-bench/adapters/`） |
 | `read(request)` | 按 `symbols`、时间范围、`fields` 读取，以 Arrow 记录批次流式输出 | **必须做下推**：只读请求范围内的标的、时间和列，不允许每次全量扫描 |
 | `membership(name)` | 可选：提供时点成分区间 | — |
-| `fields(name, request)` | 可选：提供带 `available_at` 的扩展字段 | 同 `read` |
+
+**附加字段**：`describe().fields` 可以声明行情以外的任意字段（基本面等）。被请求时它们作为 Float64 列和行情走同一个 `read` 流，适配器用 `BarSink::push_with(symbol, ts, &bar, |field| …)` 写入，缺值写 null。每个值必须是**时点值**：`ts` 当天收盘前已经公开的数据（按申报日前向填充）。引擎在 t 日收盘用信号、t+1 开盘成交，因此不会用到未来信息。
 
 适配器还要声明自己的**自然读取顺序**：`by_symbol`（原始数据按标的分文件，取单个标的快）或 `by_time`（按日期分文件，取单日全市场快）。引擎据此规划读取顺序和缓存。
 
@@ -329,5 +332,5 @@ state_dir = ".quant-bench"   # 本项目的因子、策略、运行记录
 | `data/massive_archive/daily_grouped/*.npz` | 每个交易日一个 npz（全市场截面，float32） | `massive_grouped`：自然顺序 `by_time`，首次读取时建立「标的 → 出现日期」索引 | 数据源 `massive_us_daily` + 标的池 `all` |
 | `data/massive_archive/bars_1m/*.npz`、`bars_5m/` | 一标的一 npz，`t_ms` 毫秒时间戳 | `massive_npz`：自然顺序 `by_symbol`，按时间范围切片 | 数据源 `massive_us_1m`、`massive_us_5m` |
 | `data/sp500_pit/sp500_historical_components.csv` | 历史成分区间 | 由 `massive_grouped` 的 `membership("sp500")` 提供 | 标的池 `sp500_pit` |
-| `data/sp500_pit/sec_fundamentals_pit.npz` | 时点基本面 | 由 `massive_grouped` 的 `fields(...)` 提供，带 `available_at` | 因子可引用 `pe_ttm` 等字段 |
+| `data/sp500_pit/sec_fundamentals_pit.npz`、`data/massive/sp500_fundamentals_pit.npz` | 时点基本面，已按 SEC `filed` / Massive `filing_date` 前向填充为 [日 × 标的] | `massive_daily` 的 `--fundamentals a.npz,b.npz`：每个数组成为一个附加字段（重名时前一个文件优先），用到时才加载 | 因子可引用 `net_inc`、`equity`、`shares`、`revenue`、`ebitda`、`sue` 等 |
 | `research/*` 历史实验结果 | `report.md` + csv | `qb import-run` | 只读运行，标注为「导入」 |

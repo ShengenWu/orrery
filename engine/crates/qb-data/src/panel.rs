@@ -46,6 +46,13 @@ pub struct MarketPanel {
     pub close_to_next_close_ret: Vec<f64>,
     /// 20-day rolling average dollar volume
     pub adv20: Vec<f64>,
+    /// Source-specific [T x N] fields beyond bars (fundamentals, …), by name.
+    pub extra: BTreeMap<String, Vec<f64>>,
+}
+
+/// Fields every panel derives from bars; any other name is a source field (see `MarketPanel::extra`).
+pub fn is_bar_field(name: &str) -> bool {
+    field_requirements(name).is_some()
 }
 
 /// Fields a DSL expression may read, and the raw fields each one needs.
@@ -83,18 +90,19 @@ impl MarketPanel {
     /// Approximate memory footprint, for the panel cache.
     pub fn approx_bytes(&self) -> usize {
         let cells = self.dates.len() * self.symbols.len();
-        cells * (11 * 8 + 1) + (self.dates.len() + self.symbols.len()) * 48
+        cells * ((11 + self.extra.len()) * 8 + 1) + (self.dates.len() + self.symbols.len()) * 48
     }
 
     /// Raw fields the source provides in this panel.
-    pub fn available_fields(&self) -> Vec<&'static str> {
-        let mut v = vec!["open", "high", "low", "close", "volume", "ret", "adv20"];
+    pub fn available_fields(&self) -> Vec<String> {
+        let mut v: Vec<String> = ["open", "high", "low", "close", "volume", "ret", "adv20"].iter().map(|s| s.to_string()).collect();
         if self.has_vwap {
-            v.push("vwap");
+            v.push("vwap".into());
         }
         if self.has_dividends {
-            v.push("dividend");
+            v.push("dividend".into());
         }
+        v.extend(self.extra.keys().cloned());
         v
     }
 
@@ -109,7 +117,7 @@ impl MarketPanel {
             "dividend" => Some(&self.dividend),
             "ret" => Some(&self.ret),
             "adv20" => Some(&self.adv20),
-            _ => None,
+            other => self.extra.get(other).map(|v| v.as_slice()),
         }
     }
 
@@ -226,6 +234,7 @@ impl MarketPanel {
             open_to_next_open_ret,
             close_to_next_close_ret,
             adv20,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -239,6 +248,9 @@ pub fn in_membership(ranges: &[(String, Option<String>)], date: &str) -> bool {
 #[derive(Default)]
 pub struct PanelBuilder {
     rows: BTreeMap<String, Vec<(i32, Row)>>,
+    /// Source fields beyond bars, in first-seen order; `extra_rows` holds their values per row.
+    extra_names: Vec<String>,
+    extra_rows: BTreeMap<String, Vec<Vec<f64>>>,
     has_vwap: bool,
     has_dividend_col: bool,
 }
@@ -258,6 +270,25 @@ impl PanelBuilder {
         let ts = ts.as_primitive::<Date32Type>();
         let col = |n: &str| b.column_by_name(n).map(|c| c.as_primitive::<Float64Type>().clone());
         let (o, h, l, c, v, vw, dv) = (col("open"), col("high"), col("low"), col("close"), col("volume"), col("vwap"), col("dividend"));
+        // Any other numeric column is a source field.
+        let mut extras: Vec<(usize, arrow_array::PrimitiveArray<Float64Type>)> = Vec::new();
+        for f in b.schema().fields().iter() {
+            let name = f.name();
+            if matches!(name.as_str(), "symbol" | "ts" | "open" | "high" | "low" | "close" | "volume" | "vwap" | "dividend" | "amount" | "split_ratio")
+                || f.data_type() != &DataType::Float64
+            {
+                continue;
+            }
+            let slot = match self.extra_names.iter().position(|n| n == name) {
+                Some(i) => i,
+                None => {
+                    self.extra_names.push(name.clone());
+                    self.extra_names.len() - 1
+                }
+            };
+            extras.push((slot, b.column_by_name(name).unwrap().as_primitive::<Float64Type>().clone()));
+        }
+        let n_extra = self.extra_names.len();
         self.has_vwap |= vw.is_some();
         self.has_dividend_col |= dv.is_some();
         let get = |a: &Option<arrow_array::PrimitiveArray<Float64Type>>, i: usize| -> f64 {
@@ -277,6 +308,21 @@ impl PanelBuilder {
                 dividend: get(&dv, i),
             };
             self.rows.entry(sym.value(i).to_string()).or_default().push((ts.value(i), row));
+            if !extras.is_empty() {
+                let mut vals = vec![f64::NAN; n_extra];
+                for (slot, a) in &extras {
+                    if !a.is_null(i) {
+                        vals[*slot] = a.value(i);
+                    }
+                }
+                let list = self.extra_rows.entry(sym.value(i).to_string()).or_default();
+                // Rows of this symbol without extras so far stay aligned with NaN.
+                let have = self.rows[sym.value(i)].len() - 1;
+                while list.len() < have {
+                    list.push(Vec::new());
+                }
+                list.push(vals);
+            }
         }
         Ok(())
     }
@@ -334,6 +380,22 @@ impl PanelBuilder {
             }
         }
 
+        let mut extra: BTreeMap<String, Vec<f64>> = self.extra_names.iter().map(|n| (n.clone(), vec![f64::NAN; total])).collect();
+        for (s, (sym, rows)) in self.rows.iter().enumerate() {
+            let Some(vals) = self.extra_rows.get(sym) else { continue };
+            for ((d, r), v) in rows.iter().zip(vals.iter()) {
+                if !r.close.is_finite() {
+                    continue;
+                }
+                let Some(&t) = day_idx.get(d) else { continue };
+                for (k, name) in self.extra_names.iter().enumerate() {
+                    if let Some(x) = v.get(k) {
+                        extra.get_mut(name).unwrap()[t * n_len + s] = *x;
+                    }
+                }
+            }
+        }
+
         let mut member = vec![false; total];
         for (s, sym) in symbols.iter().enumerate() {
             for (t, date) in dates.iter().enumerate() {
@@ -367,6 +429,7 @@ impl PanelBuilder {
             open_to_next_open_ret,
             close_to_next_close_ret,
             adv20,
+            extra,
         })
     }
 }
@@ -463,7 +526,7 @@ mod tests {
                 timezone: "America/New_York".into(),
                 currency: "USD".into(),
                 adjustment: "split".into(),
-                fields: ["open", "high", "low", "close", "volume", "vwap", "dividend"].iter().map(|s| s.to_string()).collect(),
+                fields: ["open", "high", "low", "close", "volume", "vwap", "dividend", "book"].iter().map(|s| s.to_string()).collect(),
                 natural_order: NaturalOrder::BySymbol,
                 memberships: vec![],
             })
@@ -487,7 +550,9 @@ mod tests {
                         bar.vwap = Some(px);
                         bar.dividend = Some(if d == 4 { 1.0 } else { 0.0 });
                     }
-                    sink.push(sym, ts, &bar)?;
+                    // `book` is a source field: AAA reports it from day 2 on, BBB never.
+                    let book = if sym == "US:AAA" && d >= 2 { Some(px * 2.0) } else { None };
+                    sink.push_with(sym, ts, &bar, |f| if f == "book" { book } else { None })?;
                 }
             }
             Ok(())
@@ -523,6 +588,25 @@ mod tests {
         assert!(!p.is_member(0, bbb) && !p.is_member(t4, bbb));
         assert!(p.is_member(t5, bbb));
         assert!(p.is_member(0, aaa));
+    }
+
+    #[test]
+    fn source_fields_reach_the_panel() {
+        let a = ToyAdapter;
+        let desc = a.describe().unwrap();
+        let req = ReadRequest { fields: vec!["open".into(), "high".into(), "low".into(), "close".into(), "volume".into(), "book".into()], ..Default::default() };
+        let mut b = PanelBuilder::new();
+        for batch in &read_collect(&a, &desc, &req).unwrap() {
+            b.add_batch(batch).unwrap();
+        }
+        let p = b.finish("toy", "Toy", "u", "US", true, |_, _| true, 0).unwrap();
+        assert!(p.available_fields().contains(&"book".to_string()));
+        let book = p.field("book").unwrap();
+        let t = p.date_to_idx["2024-01-04"];
+        assert_eq!(book[p.idx(t, 0)], 2.0 * 103.0);
+        assert!(book[p.idx(0, 0)].is_nan(), "not yet reported");
+        assert!(book[p.idx(t, 1)].is_nan(), "BBB never reports");
+        assert!(p.field("eps").is_none());
     }
 
     #[test]

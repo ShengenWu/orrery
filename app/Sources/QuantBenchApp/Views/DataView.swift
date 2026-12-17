@@ -5,6 +5,8 @@ import SwiftUI
 struct DataView: View {
     enum Part { case sources, universes }
     var section: Part = .sources
+
+    static let barFields: Set<String> = ["open", "high", "low", "close", "volume", "vwap", "dividend", "amount", "split_ratio"]
     @EnvironmentObject var appState: AppState
     @State private var report: ValidationReport?
     @State private var validatingId: String?
@@ -48,7 +50,18 @@ struct DataView: View {
                     LabeledContent("标的数", value: c.symbols.formatted())
                     LabeledContent("日期范围", value: c.dateRange.joined(separator: " – "))
                 }
-                LabeledContent("字段", value: s.fields.isEmpty ? "—" : s.fields.joined(separator: ", "))
+                let bar = s.fields.filter { Self.barFields.contains($0) }
+                let extra = s.fields.filter { !Self.barFields.contains($0) }
+                LabeledContent("行情字段", value: bar.isEmpty ? "—" : bar.joined(separator: ", "))
+                if !extra.isEmpty {
+                    LabeledContent("附加字段 · \(extra.count)") {
+                        Text(extra.joined(separator: ", "))
+                            .font(.callout.monospaced())
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
                 if !s.memberships.isEmpty {
                     LabeledContent("成分数据", value: s.memberships.joined(separator: ", "))
                 }

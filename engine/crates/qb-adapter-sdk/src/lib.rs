@@ -200,6 +200,11 @@ impl Bar {
         Bar { open, high, low, close, volume, ..Default::default() }
     }
 
+    /// Fields a `Bar` carries; anything else a source declares comes through `BarSink::push_with`.
+    pub fn is_standard(field: &str) -> bool {
+        matches!(field, "open" | "high" | "low" | "close" | "volume" | "vwap" | "amount" | "dividend" | "split_ratio")
+    }
+
     fn get(&self, field: &str) -> f64 {
         match field {
             "open" => self.open,
@@ -281,6 +286,12 @@ impl BarSink {
 
     /// Append one bar. `symbol` must be the global id (`US:AAPL`).
     pub fn push(&mut self, symbol: &str, ts: Ts, bar: &Bar) -> Result<()> {
+        self.push_with(symbol, ts, bar, |_| None)
+    }
+
+    /// Append one bar plus source-specific fields (fundamentals, …): `extra(name)` gives the value of
+    /// any requested field that is not a standard bar field; `None` is written as null.
+    pub fn push_with(&mut self, symbol: &str, ts: Ts, bar: &Bar, extra: impl Fn(&str) -> Option<f64>) -> Result<()> {
         match (&mut self.ts, ts) {
             (TsBuilder::Date(b), Ts::Date(d)) => b.append_value(days_since_epoch(d)),
             (TsBuilder::Millis(b), Ts::Millis(ms)) => b.append_value(ms),
@@ -289,7 +300,7 @@ impl BarSink {
         }
         self.symbols.append_value(symbol);
         for (i, f) in self.fields.iter().enumerate() {
-            let v = bar.get(f);
+            let v = if Bar::is_standard(f) { bar.get(f) } else { extra(f).unwrap_or(f64::NAN) };
             if v.is_nan() {
                 self.cols[i].append_null();
             } else {

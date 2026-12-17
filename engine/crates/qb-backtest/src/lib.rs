@@ -857,6 +857,7 @@ mod tests {
             open_to_next_open_ret: o2o,
             close_to_next_close_ret: c2c,
             adv20: vec![100000.0; total],
+            extra: Default::default(),
         }
     }
 
