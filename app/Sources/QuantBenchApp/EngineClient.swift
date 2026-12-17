@@ -24,13 +24,46 @@ final class EngineClient {
         try await post("/api/v1/factors", body: spec)
     }
 
-    func evaluateFactor(id: String, datasetId: String, forwardDays: Int = 5, quantiles: Int = 5) async throws -> FactorEvaluation {
+    /// nil universe / source / window mean: workspace default universe, the market's primary source, all dates.
+    func evaluateFactor(id: String, universeId: String?, sourceId: String?, window: [String]?, forwardDays: Int = 5, quantiles: Int = 5) async throws -> FactorEvaluation {
         struct Req: Encodable {
-            let dataset_id: String
+            let universe_id: String?
+            let source_id: String?
+            let window: [String]?
             let forward_days: Int
             let quantiles: Int
         }
-        return try await post("/api/v1/factors/\(id)/evaluate", body: Req(dataset_id: datasetId, forward_days: forwardDays, quantiles: quantiles))
+        return try await post("/api/v1/factors/\(id)/evaluate", body: Req(universe_id: universeId, source_id: sourceId, window: window, forward_days: forwardDays, quantiles: quantiles))
+    }
+
+    func fetchSources(probe: Bool = true) async throws -> [SourceInfo] {
+        try await getQuery("/api/v1/sources", [URLQueryItem(name: "probe", value: probe ? "true" : "false")])
+    }
+
+    func searchInstruments(sourceId: String, query: String, limit: Int = 20) async throws -> [InstrumentInfo] {
+        try await getQuery("/api/v1/sources/\(sourceId)/instruments", [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: String(limit))
+        ])
+    }
+
+    func validateSource(id: String) async throws -> ValidationReport {
+        struct Empty: Encodable {}
+        return try await post("/api/v1/sources/\(id)/validate", body: Empty())
+    }
+
+    /// Registers a source; the engine runs a sample check and rolls back on failure (the report says why).
+    func registerSource(_ body: [String: Any]) async throws -> ValidationReport {
+        var req = URLRequest(url: baseURL.appendingPathComponent("/api/v1/sources"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode == 422 || (200..<300).contains(http.statusCode) {
+            return try JSONDecoder().decode(ValidationReport.self, from: data)
+        }
+        try validate(resp: resp, data: data)
+        return try JSONDecoder().decode(ValidationReport.self, from: data)
     }
 
     func fetchRuns() async throws -> [BacktestRunSummary] {
@@ -55,14 +88,13 @@ final class EngineClient {
         return try JSONDecoder().decode([TradeRecord].self, from: data)
     }
 
-    func fetchChartBundle(datasetId: String, symbol: String, runId: String?, factorId: String?) async throws -> ChartBundle {
-        var comps = URLComponents(url: baseURL.appendingPathComponent("/api/v1/chart/\(datasetId)/\(symbol)"), resolvingAgainstBaseURL: false)!
+    func fetchChartBundle(instrumentId: String, sourceId: String?, universeId: String?, runId: String?, factorId: String?) async throws -> ChartBundle {
         var items: [URLQueryItem] = []
+        if let sourceId { items.append(URLQueryItem(name: "source", value: sourceId)) }
+        if let universeId { items.append(URLQueryItem(name: "universe", value: universeId)) }
         if let runId { items.append(URLQueryItem(name: "run_id", value: runId)) }
         if let factorId { items.append(URLQueryItem(name: "factor_id", value: factorId)) }
-        if !items.isEmpty { comps.queryItems = items }
-        let (data, _) = try await session.data(from: comps.url!)
-        return try JSONDecoder().decode(ChartBundle.self, from: data)
+        return try await getQuery("/api/v1/chart/\(instrumentId)", items)
     }
 
     func pushUiContext(_ ctx: UiContext) async {
@@ -105,6 +137,14 @@ final class EngineClient {
         }
     }
 
+    private func getQuery<T: Decodable>(_ path: String, _ items: [URLQueryItem]) async throws -> T {
+        var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        if !items.isEmpty { comps.queryItems = items }
+        let (data, resp) = try await session.data(from: comps.url!)
+        try validate(resp: resp, data: data)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
     private func get<T: Decodable>(_ path: String) async throws -> T {
         let url = baseURL.appendingPathComponent(path)
         let (data, resp) = try await session.data(from: url)
@@ -129,8 +169,10 @@ final class EngineClient {
 
     private func validate(resp: URLResponse, data: Data) throws {
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw NSError(domain: "QuantBenchEngine", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode): \(body)"])
+            // The engine answers {"error": "..."}: show that sentence, not the raw JSON.
+            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+                ?? String(data: data, encoding: .utf8) ?? ""
+            throw NSError(domain: "QuantBenchEngine", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: message])
         }
     }
 }

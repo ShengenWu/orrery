@@ -23,6 +23,7 @@ struct ContentView: View {
                 Group {
                     switch appState.selectedTab {
                     case .overview: OverviewView()
+                    case .data: DataView()
                     case .factors: FactorsView()
                     case .strategies: StrategiesView()
                     case .chart: ChartReplayView()
@@ -47,8 +48,17 @@ struct ContentView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                datasetMenu
+            ToolbarItem(placement: .principal) {
+                Button {
+                    appState.showSymbolSearch = true
+                } label: {
+                    Label("搜索标的", systemImage: "magnifyingglass")
+                        .labelStyle(.titleAndIcon)
+                        .frame(minWidth: 180, alignment: .leading)
+                        .foregroundStyle(.secondary)
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                .help("搜索标的并打开 K 线（⌘K）")
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
@@ -69,37 +79,9 @@ struct ContentView: View {
         .onChange(of: appState.selectedTab) { _, _ in
             Task { await appState.syncUiContext() }
         }
-    }
-
-    @ViewBuilder
-    private var datasetMenu: some View {
-        if let ws = appState.workspace, ws.datasets.count <= 1 {
-            // Nothing to switch to: show where the data comes from, not a one-item menu.
-            Text("\(ws.name) / \(appState.currentDataset?.name ?? appState.selectedDatasetId)")
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .help(datasetHelp(appState.currentDataset))
-        } else if let ws = appState.workspace {
-            Menu {
-                ForEach(ws.datasets) { ds in
-                    Button {
-                        appState.selectedDatasetId = ds.id
-                        Task { await appState.refreshAll() }
-                    } label: {
-                        Text("\(ds.name)（\(ds.symbolCount) 个标的）")
-                    }
-                }
-            } label: {
-                Text("\(ws.name) / \(appState.currentDataset?.name ?? appState.selectedDatasetId)")
-            }
-            .help("切换行情数据集：因子评估、回测和 K 线都基于所选数据集")
+        .sheet(isPresented: $appState.showSymbolSearch) {
+            InstrumentSearchSheet()
         }
-    }
-
-    private func datasetHelp(_ ds: DatasetInfo?) -> String {
-        guard let ds else { return "行情数据集" }
-        let range = ds.dateRange.count == 2 ? "\(ds.dateRange[0]) 至 \(ds.dateRange[1])" : ""
-        return "行情数据集：\(ds.symbolCount) 个标的，\(ds.frequency) 频率 \(range)\n因子评估、回测和 K 线都基于这份数据"
     }
 }
 

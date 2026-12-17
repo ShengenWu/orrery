@@ -52,6 +52,21 @@ struct ChartReplayView: View {
                     }
                 )
             }
+            .overlay(alignment: .topTrailing) {
+                if appState.isLoadingChart {
+                    ProgressView().controlSize(.small).padding(10)
+                }
+            }
+            .overlay {
+                if let err = appState.chartError {
+                    ContentUnavailableView {
+                        Label("无法加载 \(appState.selectedSymbol)", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(err).textSelection(.enabled)
+                    }
+                    .background(.background)
+                }
+            }
             .frame(minHeight: 360, idealHeight: 520)
 
             tradesTable
@@ -65,18 +80,36 @@ struct ChartReplayView: View {
 
     private var controls: some View {
         HStack(spacing: 14) {
-            Picker("标的", selection: $appState.selectedSymbol) {
-                ForEach(appState.currentDataset?.symbols ?? [], id: \.self) { sym in
-                    Text(sym).tag(sym)
+            Button {
+                appState.showSymbolSearch = true
+            } label: {
+                HStack(spacing: 6) {
+                    Text(appState.selectedSymbol).font(.body.monospaced().weight(.semibold))
+                    Image(systemName: "chevron.down").font(.caption)
+                }
+            }
+            .buttonStyle(.borderless)
+            .help("换一个标的（⌘K）")
+
+            Picker("数据源", selection: Binding(
+                get: { appState.chartSourceId },
+                set: { appState.chartSourceId = $0; Task { await appState.loadChart() } }
+            )) {
+                Text("默认（\(appState.sourceName(defaultSource))）").tag(String?.none)
+                let list = appState.sources(forMarket: market)
+                if !list.isEmpty { Divider() }
+                ForEach(list) { s in
+                    Text(s.name).tag(Optional(s.id))
                 }
             }
             .fixedSize()
+            .help("同一个标的可以切换不同数据源对照")
 
             Picker("叠加策略", selection: $appState.selectedRunId) {
                 Text("不叠加").tag(String?.none)
                 Divider()
-                ForEach(appState.runs) { run in
-                    Text(run.strategyName).tag(Optional(run.runId))
+                ForEach(overlayRuns) { run in
+                    Text("\(run.strategyName) · \(appState.universeName(run.universeId))").tag(Optional(run.runId))
                 }
             }
             .frame(maxWidth: 300)
@@ -101,6 +134,19 @@ struct ChartReplayView: View {
             .labelsHidden()
             .fixedSize()
         }
+    }
+
+    private var market: String? { appState.marketOf(appState.selectedSymbol) }
+
+    /// Run source if overlaying a run, else the market's primary source.
+    private var defaultSource: String? {
+        if let src = appState.selectedRun?.sourceId, !src.isEmpty, appState.selectedRunId != nil { return src }
+        return appState.primarySource(forMarket: market)
+    }
+
+    /// Only runs whose universe is in this instrument's market can have traded it.
+    private var overlayRuns: [BacktestRunSummary] {
+        appState.runs.filter { appState.runCanHold($0, appState.selectedSymbol) }
     }
 
     private var tradesTable: some View {

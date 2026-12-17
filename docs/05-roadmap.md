@@ -31,7 +31,7 @@
 - [x] 标的全局 ID（`市场:代码`），K 线接口 `/api/v1/chart/{instrument_id}?source=&universe=&run_id=&factor_id=`。
 - [x] 市场执行预设（US / CN / HK / CRYPTO 的成交方式、成本与默认基准）。**尚未实现** A 股 T+1 卖出限制、涨跌停不可成交、整手约束。
 - [x] MCP：数据相关工具 + `qb://guides/*` 资源（数据格式、写适配器、注册数据源）+ `register_data_source` / `write_adapter` 两个入口提示词。
-- [ ] macOS：新增「数据」页；工具栏改为 ⌘K 标的搜索；因子评估与新建回测加标的池 / 数据源 / 时间窗选择。
+- [x] macOS：新增「数据」页（数据源、校验、标的池、注册表单）；工具栏改为 ⌘K 标的搜索；因子评估与新建回测加标的池 / 数据源 / 时间窗选择；K 线可切换数据源。
 - [ ] 迁移 `alpha-usmart`（全部原地读取）：
   - [x] alpaca ETF 日线（`alpaca_csv` 适配器）、massive 全市场日线（`massive_daily` 适配器：读取时做拆股复权、挂分红，提供 `sp500` 时点成分）；标的池 `us_etf_38`、`sp500_pit`。
   - [ ] massive 1/5 分钟线（引擎面板目前只支持日线）、SP500 时点基本面字段（`fields` 接口）、`qb import-run`。

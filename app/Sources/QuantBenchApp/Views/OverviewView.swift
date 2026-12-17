@@ -73,6 +73,11 @@ struct OverviewView: View {
 
             VerdictLabel(verdict: run.verdict)
 
+            Text(runScope(run))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
             Spacer()
 
             Button {
@@ -83,11 +88,17 @@ struct OverviewView: View {
         }
     }
 
+    /// 「标的池 · 数据源」: what this run was bound to.
+    private func runScope(_ run: BacktestRunSummary) -> String {
+        guard run.universeId != nil || run.sourceId != nil else { return "" }
+        return "\(appState.universeName(run.universeId)) · \(appState.sourceName(run.sourceId))"
+    }
+
     private func keyNumbers(_ run: BacktestRunSummary) -> some View {
         let oos = run.metrics.outOfSample
         let benchOos = run.metrics.benchmarkOos
         let excess = oos.cagr - benchOos.cagr
-        let bench = appState.workspace?.defaultBenchmark ?? "基准"
+        let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 } ?? "基准"
         let guardInfo = run.snoopingGuard
 
         return VStack(alignment: .leading, spacing: 16) {

@@ -4,34 +4,167 @@ struct WorkspaceInfo: Codable, Hashable {
     let name: String
     let rootDir: String
     let baseCurrency: String
-    let defaultBenchmark: String
-    let datasets: [DatasetInfo]
+    let defaultUniverse: String?
+    let registryPath: String
+    let sources: [SourceInfo]
+    let universes: [UniverseInfo]
+    let markets: [MarketInfo]
 
     enum CodingKeys: String, CodingKey {
-        case name
+        case name, sources, universes, markets
         case rootDir = "root_dir"
         case baseCurrency = "base_currency"
-        case defaultBenchmark = "default_benchmark"
-        case datasets
+        case defaultUniverse = "default_universe"
+        case registryPath = "registry_path"
+    }
+
+    func universe(_ id: String?) -> UniverseInfo? {
+        guard let id else { return nil }
+        return universes.first(where: { $0.id == id })
+    }
+
+    func source(_ id: String?) -> SourceInfo? {
+        guard let id else { return nil }
+        return sources.first(where: { $0.id == id })
+    }
+
+    func market(_ m: String?) -> MarketInfo? {
+        markets.first(where: { $0.market == m })
     }
 }
 
-struct DatasetInfo: Codable, Identifiable, Hashable {
-    let id: String
-    let name: String
-    let frequency: String
-    let symbolCount: Int
-    let symbols: [String]
+struct Coverage: Codable, Hashable {
+    let symbols: Int
     let dateRange: [String]
-    let priceAdjusted: Bool
-    let hasDividends: Bool
 
     enum CodingKeys: String, CodingKey {
-        case id, name, frequency, symbols
-        case symbolCount = "symbol_count"
+        case symbols
         case dateRange = "date_range"
-        case priceAdjusted = "price_adjusted"
-        case hasDividends = "has_dividends"
+    }
+}
+
+/// A registered data source: raw data read in place through an adapter.
+struct SourceInfo: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let market: String
+    let frequency: String
+    let timezone: String
+    let currency: String
+    let adjustment: String
+    let path: String
+    let adapter: String
+    let fields: [String]
+    let naturalOrder: String?
+    let memberships: [String]
+    let coverage: Coverage?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, market, frequency, timezone, currency, adjustment, path, adapter, fields, memberships, coverage, error
+        case naturalOrder = "natural_order"
+    }
+
+    var adjustmentLabel: String {
+        switch adjustment {
+        case "raw": return "不复权"
+        case "split": return "拆股调整"
+        case "total_return": return "全收益"
+        default: return adjustment
+        }
+    }
+}
+
+struct UniverseInfo: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let market: String
+    let kind: String
+    let source: String?
+    let membership: String?
+    let symbols: [String]
+
+    var kindLabel: String {
+        switch kind {
+        case "static": return "固定列表"
+        case "membership": return "时点成分"
+        case "all": return "全部标的"
+        default: return kind
+        }
+    }
+}
+
+struct ExecutionConfig: Codable, Hashable {
+    let signalLagBars: Int
+    let fillPrice: String
+    let commissionBps: Double
+    let slippageBps: Double
+    let spreadBps: Double
+
+    enum CodingKeys: String, CodingKey {
+        case signalLagBars = "signal_lag_bars"
+        case fillPrice = "fill_price"
+        case commissionBps = "commission_bps"
+        case slippageBps = "slippage_bps"
+        case spreadBps = "spread_bps"
+    }
+}
+
+struct MarketInfo: Codable, Hashable {
+    let market: String
+    let primarySource: String?
+    let defaultBenchmark: String
+    let execution: ExecutionConfig
+
+    enum CodingKeys: String, CodingKey {
+        case market, execution
+        case primarySource = "primary_source"
+        case defaultBenchmark = "default_benchmark"
+    }
+}
+
+struct InstrumentInfo: Codable, Identifiable, Hashable {
+    let id: String
+    let sourceId: String
+    let start: String
+    let end: String
+    let name: String?
+    let kind: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, start, end, name, kind
+        case sourceId = "source_id"
+    }
+}
+
+struct SampleRead: Codable, Hashable {
+    let what: String
+    let rows: Int
+    let millis: Int
+}
+
+/// Result of checking a source end to end (registration or 重新校验).
+struct ValidationReport: Codable, Hashable {
+    let sourceId: String
+    let ok: Bool
+    let instruments: Int
+    let samples: [SampleRead]
+    let errors: [String]
+    let warnings: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, instruments, samples, errors, warnings
+        case sourceId = "source_id"
+    }
+}
+
+struct RunWindow: Codable, Hashable {
+    let inSample: [String]
+    let outOfSample: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case inSample = "in_sample"
+        case outOfSample = "out_of_sample"
     }
 }
 
@@ -50,11 +183,17 @@ struct FactorSpec: Codable, Identifiable, Hashable {
     let tags: [String]
     let description: String
     let createdBy: String
+    /// Derived by the engine for DSL factors: fields the expression reads.
+    var requires: [String]? = nil
+    /// `time_series` (any single instrument) or `cross_sectional` (needs a universe).
+    var scope: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version, category, source, tags, description
+        case id, name, version, category, source, tags, description, requires, scope
         case createdBy = "created_by"
     }
+
+    var isCrossSectional: Bool { scope != "time_series" }
 }
 
 struct DateValuePoint: Codable, Identifiable, Hashable {
@@ -72,7 +211,9 @@ struct QuantileCurve: Codable, Identifiable, Hashable {
 
 struct FactorEvaluation: Codable, Hashable {
     let factorId: String
-    let datasetId: String
+    let universeId: String
+    let sourceId: String
+    let window: [String]
     let forwardDays: Int
     let meanIc: Double
     let stdIc: Double
@@ -88,7 +229,9 @@ struct FactorEvaluation: Codable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case factorId = "factor_id"
-        case datasetId = "dataset_id"
+        case universeId = "universe_id"
+        case sourceId = "source_id"
+        case window
         case forwardDays = "forward_days"
         case meanIc = "mean_ic"
         case stdIc = "std_ic"
@@ -198,7 +341,10 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
     let runId: String
     let strategyId: String
     let strategyName: String
-    let datasetId: String
+    let universeId: String?
+    let sourceId: String?
+    let window: RunWindow?
+    let benchmark: String?
     let parentRunId: String?
     let changeNote: String
     let createdAt: String
@@ -214,7 +360,9 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
         case runId = "run_id"
         case strategyId = "strategy_id"
         case strategyName = "strategy_name"
-        case datasetId = "dataset_id"
+        case universeId = "universe_id"
+        case sourceId = "source_id"
+        case window, benchmark
         case parentRunId = "parent_run_id"
         case changeNote = "change_note"
         case createdAt = "created_at"
@@ -307,7 +455,7 @@ struct SubSeries: Codable, Identifiable, Hashable {
 }
 
 struct ChartBundle: Codable, Hashable {
-    let datasetId: String
+    let sourceId: String
     let symbol: String
     let runId: String?
     let candles: [OhlcvBar]
@@ -318,7 +466,7 @@ struct ChartBundle: Codable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case symbol, candles, trades, annotations, overlays
-        case datasetId = "dataset_id"
+        case sourceId = "source_id"
         case runId = "run_id"
         case subSeries = "sub_series"
     }
@@ -326,19 +474,21 @@ struct ChartBundle: Codable, Hashable {
 
 struct UiContext: Codable, Hashable {
     var activeTab: String
-    var activeDatasetId: String?
+    var sourceId: String?
+    var universeId: String?
     var activeRunId: String?
     var activeFactorId: String?
-    var symbol: String?
+    var instrumentId: String?
     var visibleRange: [String]?
     var brushedRange: [String]?
     var selectedTradeId: String?
     var updatedAt: String = ""
 
     enum CodingKeys: String, CodingKey {
-        case symbol
         case activeTab = "active_tab"
-        case activeDatasetId = "active_dataset_id"
+        case sourceId = "source_id"
+        case universeId = "universe_id"
+        case instrumentId = "instrument_id"
         case activeRunId = "active_run_id"
         case activeFactorId = "active_factor_id"
         case visibleRange = "visible_range"
@@ -350,17 +500,18 @@ struct UiContext: Codable, Hashable {
 
 struct UiFocusCommand: Codable, Hashable {
     let tab: String?
-    let datasetId: String?
+    let sourceId: String?
     let runId: String?
     let factorId: String?
-    let symbol: String?
+    let instrumentId: String?
     let visibleRange: [String]?
     let highlightTradeId: String?
     let message: String?
 
     enum CodingKeys: String, CodingKey {
-        case tab, symbol, message
-        case datasetId = "dataset_id"
+        case tab, message
+        case sourceId = "source_id"
+        case instrumentId = "instrument_id"
         case runId = "run_id"
         case factorId = "factor_id"
         case visibleRange = "visible_range"
@@ -370,6 +521,7 @@ struct UiFocusCommand: Codable, Hashable {
 
 enum SidebarTab: String, CaseIterable, Identifiable {
     case overview = "overview"
+    case data = "data"
     case factors = "factors"
     case strategies = "strategies"
     case chart = "chart"
@@ -380,6 +532,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .overview: return "概览"
+        case .data: return "数据"
         case .factors: return "因子"
         case .strategies: return "回测"
         case .chart: return "K 线复盘"
@@ -391,6 +544,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .overview: return "square.grid.2x2"
+        case .data: return "cylinder.split.1x2"
         case .factors: return "function"
         case .strategies: return "play.rectangle"
         case .chart: return "chart.bar.xaxis"

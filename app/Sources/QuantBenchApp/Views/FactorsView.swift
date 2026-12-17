@@ -27,13 +27,29 @@ struct FactorsView: View {
 
             Divider()
 
-            ScrollView {
-                if let ev = appState.factorEval {
-                    detail(ev)
-                        .padding(24)
-                } else {
-                    ContentUnavailableView("选择左侧因子查看评估结果", systemImage: "function")
-                        .padding(.top, 120)
+            VStack(spacing: 0) {
+                scopeBar
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 10)
+                Divider()
+                ScrollView {
+                    if let err = appState.factorEvalError {
+                        ContentUnavailableView {
+                            Label("无法评估", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(err).textSelection(.enabled)
+                        }
+                        .padding(.top, 80)
+                    } else if let ev = appState.factorEval {
+                        detail(ev)
+                            .padding(24)
+                            .opacity(appState.isEvaluating ? 0.5 : 1)
+                    } else if appState.isEvaluating {
+                        ProgressView("评估中…").padding(.top, 120)
+                    } else {
+                        ContentUnavailableView("选择左侧因子查看评估结果", systemImage: "function")
+                            .padding(.top, 120)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -53,6 +69,58 @@ struct FactorsView: View {
         }
     }
 
+    /// 标的池 · 数据源 · 时间窗: where the factor is scored. Changing any of them re-evaluates.
+    private var scopeBar: some View {
+        let universe = appState.effectiveEvalUniverse
+        let sources = appState.sources(forMarket: universe?.market)
+        let primary = appState.primarySource(forMarket: universe?.market)
+        return HStack(spacing: 14) {
+            Picker("标的池", selection: Binding(
+                get: { universe?.id },
+                set: { appState.evalUniverseId = $0; appState.evalSourceId = nil; reevaluate() }
+            )) {
+                ForEach(appState.workspace?.universes ?? []) { u in
+                    Text(u.name).tag(Optional(u.id))
+                }
+            }
+            .fixedSize()
+            .help("因子在这个标的池内做截面打分；时点成分池按当日成分计算")
+
+            Picker("数据源", selection: Binding(
+                get: { appState.evalSourceId },
+                set: { appState.evalSourceId = $0; reevaluate() }
+            )) {
+                Text("默认（\(appState.sourceName(primary))）").tag(String?.none)
+                if !sources.isEmpty { Divider() }
+                ForEach(sources) { s in
+                    Text(s.name).tag(Optional(s.id))
+                }
+            }
+            .fixedSize()
+            .help("同一个因子可以换一份数据重新评估，用来检查结果是否依赖某个数据源")
+
+            Picker("时间窗", selection: Binding(
+                get: { appState.evalWindow },
+                set: { appState.evalWindow = $0; reevaluate() }
+            )) {
+                ForEach(EvalWindow.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+
+            Spacer()
+
+            if appState.isEvaluating {
+                ProgressView().controlSize(.small)
+            }
+        }
+    }
+
+    private func reevaluate() {
+        guard let fid = appState.selectedFactorId else { return }
+        Task { await appState.evaluateSelectedFactor(factorId: fid) }
+    }
+
     private func detail(_ ev: FactorEvaluation) -> some View {
         let factor = appState.factors.first(where: { $0.id == ev.factorId })
         return VStack(alignment: .leading, spacing: 20) {
@@ -65,6 +133,9 @@ struct FactorsView: View {
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 }
+                Text(scopeLine(ev, factor: factor))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             HStack(alignment: .top, spacing: 32) {
@@ -110,6 +181,14 @@ struct FactorsView: View {
             }
         }
         .frame(maxWidth: 1000, alignment: .leading)
+    }
+
+    private func scopeLine(_ ev: FactorEvaluation, factor: FactorSpec?) -> String {
+        var parts = [appState.universeName(ev.universeId), appState.sourceName(ev.sourceId)]
+        if ev.window.count == 2 { parts.append("\(ev.window[0]) 至 \(ev.window[1])") }
+        if let req = factor?.requires, !req.isEmpty { parts.append("用到 " + req.joined(separator: ", ")) }
+        if let scope = factor?.scope { parts.append(scope == "time_series" ? "时序因子" : "截面因子") }
+        return parts.joined(separator: " · ")
     }
 
     private func quantileChart(_ ev: FactorEvaluation) -> some View {

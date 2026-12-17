@@ -60,18 +60,33 @@ final class AppState: ObservableObject {
     @Published var statusBanner: String?
 
     @Published var workspace: WorkspaceInfo?
-    @Published var selectedDatasetId: String = ""
     @Published var selectedTab: SidebarTab = .overview
+
+    /// Sources with fields and coverage (probing starts adapters, so this loads with the 数据 page).
+    @Published var sources: [SourceInfo] = []
+    @Published var isLoadingSources = false
 
     @Published var factors: [FactorSpec] = []
     @Published var selectedFactorId: String?
     @Published var factorEval: FactorEvaluation?
+    @Published var factorEvalError: String?
+    @Published var isEvaluating = false
+    /// Factor evaluation scope: nil means the workspace default universe / the market's primary source.
+    @Published var evalUniverseId: String?
+    @Published var evalSourceId: String?
+    @Published var evalWindow: EvalWindow = .all
 
     @Published var runs: [BacktestRunSummary] = []
     @Published var selectedRunId: String?
     @Published var equityCurves: [String: [EquityPoint]] = [:]
 
-    @Published var selectedSymbol: String = "SPY"
+    /// Global instrument id shown on the K-line page.
+    @Published var selectedSymbol: String = "US:SPY"
+    /// nil: the run's source, else the market's primary source.
+    @Published var chartSourceId: String?
+    @Published var showSymbolSearch = false
+    @Published var chartError: String?
+    @Published var isLoadingChart = false
     @Published var chartFactorId: String?
     @Published var chartBundle: ChartBundle?
     @Published var chartFocusRange: [String]?
@@ -85,8 +100,28 @@ final class AppState: ObservableObject {
         self.client = EngineClient(baseURLString: url)
     }
 
-    var currentDataset: DatasetInfo? {
-        workspace?.datasets.first(where: { $0.id == selectedDatasetId }) ?? workspace?.datasets.first
+    /// The universe factor evaluation runs on (explicit choice, else the workspace default).
+    var effectiveEvalUniverse: UniverseInfo? {
+        workspace?.universe(evalUniverseId ?? workspace?.defaultUniverse) ?? workspace?.universes.first
+    }
+
+    /// Sources usable with a market (same market, daily).
+    func sources(forMarket market: String?) -> [SourceInfo] {
+        (workspace?.sources ?? []).filter { $0.market == market && $0.frequency == "1d" }
+    }
+
+    func primarySource(forMarket market: String?) -> String? {
+        workspace?.market(market)?.primarySource
+    }
+
+    func universeName(_ id: String?) -> String {
+        guard let id, !id.isEmpty else { return "—" }
+        return workspace?.universe(id)?.name ?? id
+    }
+
+    func sourceName(_ id: String?) -> String {
+        guard let id, !id.isEmpty else { return "—" }
+        return workspace?.source(id)?.name ?? id
     }
 
     var selectedRun: BacktestRunSummary? {
@@ -114,11 +149,9 @@ final class AppState: ObservableObject {
             let ws = try await client.fetchWorkspace()
             self.workspace = ws
             self.isConnected = true
-            if selectedDatasetId.isEmpty, let first = ws.datasets.first {
-                selectedDatasetId = first.id
-                if let bench = first.symbols.first(where: { $0 == ws.defaultBenchmark }) ?? first.symbols.first {
-                    selectedSymbol = bench
-                }
+            if !ws.sources.contains(where: { $0.market == marketOf(selectedSymbol) }),
+               let m = ws.markets.first {
+                selectedSymbol = m.defaultBenchmark
             }
             self.factors = try await client.fetchFactors()
             if selectedFactorId == nil {
@@ -131,7 +164,7 @@ final class AppState: ObservableObject {
             if let rid = selectedRunId {
                 await loadEquity(runId: rid)
             }
-            if let fid = selectedFactorId, !selectedDatasetId.isEmpty {
+            if let fid = selectedFactorId {
                 await evaluateSelectedFactor(factorId: fid)
             }
             await loadChart()
@@ -147,26 +180,78 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Whether a run's universe can contain the instrument (same market; listed, for a fixed list).
+    func runCanHold(_ run: BacktestRunSummary, _ instrumentId: String) -> Bool {
+        guard let u = workspace?.universe(run.universeId) else { return run.universeId == nil }
+        if u.market != marketOf(instrumentId) { return false }
+        return u.kind != "static" || u.symbols.contains(instrumentId)
+    }
+
+    func marketOf(_ instrumentId: String) -> String? {
+        instrumentId.split(separator: ":").first.map(String.init)
+    }
+
+    func loadSources() async {
+        isLoadingSources = true
+        defer { isLoadingSources = false }
+        if let list = try? await client.fetchSources(probe: true) {
+            sources = list
+        }
+    }
+
     func evaluateSelectedFactor(factorId: String) async {
-        guard !selectedDatasetId.isEmpty else { return }
         selectedFactorId = factorId
-        if let ev = try? await client.evaluateFactor(id: factorId, datasetId: selectedDatasetId) {
-            self.factorEval = ev
+        isEvaluating = true
+        defer { isEvaluating = false }
+        do {
+            factorEval = try await client.evaluateFactor(
+                id: factorId,
+                universeId: evalUniverseId,
+                sourceId: evalSourceId,
+                window: evalWindow.range(endingAt: workspaceDataEnd)
+            )
+            factorEvalError = nil
+        } catch {
+            factorEval = nil
+            factorEvalError = error.localizedDescription
         }
         await syncUiContext()
     }
 
+    /// Latest date any registered source has (for relative windows); falls back to today.
+    private var workspaceDataEnd: String {
+        let ends = (sources.isEmpty ? workspace?.sources ?? [] : sources).compactMap { $0.coverage?.dateRange.last }
+        return ends.max() ?? QB.dateParser.string(from: Date())
+    }
+
     func loadChart() async {
-        guard !selectedDatasetId.isEmpty, !selectedSymbol.isEmpty else { return }
-        if let bundle = try? await client.fetchChartBundle(
-            datasetId: selectedDatasetId,
-            symbol: selectedSymbol,
-            runId: selectedRunId,
-            factorId: chartFactorId
-        ) {
-            self.chartBundle = bundle
+        guard !selectedSymbol.isEmpty else { return }
+        // Cross-sectional sub-chart factors need a universe: the run's, else the evaluation universe.
+        let universe = selectedRun?.universeId.flatMap { $0.isEmpty ? nil : $0 } ?? effectiveEvalUniverse?.id
+        isLoadingChart = true
+        defer { isLoadingChart = false }
+        do {
+            chartBundle = try await client.fetchChartBundle(
+                instrumentId: selectedSymbol,
+                sourceId: chartSourceId,
+                universeId: universe,
+                runId: selectedRunId,
+                factorId: chartFactorId
+            )
+            chartError = nil
+        } catch {
+            chartError = error.localizedDescription
         }
         await syncUiContext()
+    }
+
+    /// Jump to an instrument's K-line (from ⌘K search or an Agent).
+    func openInstrument(_ id: String, sourceId: String?) {
+        selectedSymbol = id
+        chartSourceId = sourceId
+        if let run = selectedRun, !runCanHold(run, id) { selectedRunId = nil }
+        selectedTab = .chart
+        Task { await loadChart() }
     }
 
     func focusTrade(_ trade: TradeRecord) {
@@ -187,10 +272,11 @@ final class AppState: ObservableObject {
     func syncUiContext() async {
         let ctx = UiContext(
             activeTab: selectedTab.rawValue,
-            activeDatasetId: selectedDatasetId.isEmpty ? nil : selectedDatasetId,
+            sourceId: chartBundle?.sourceId ?? chartSourceId,
+            universeId: selectedRun?.universeId ?? effectiveEvalUniverse?.id,
             activeRunId: selectedRunId,
             activeFactorId: selectedFactorId,
-            symbol: selectedSymbol,
+            instrumentId: selectedSymbol,
             visibleRange: visibleRange,
             brushedRange: nil,
             selectedTradeId: selectedTradeId
@@ -237,10 +323,10 @@ final class AppState: ObservableObject {
         if let tabStr = cmd.tab, let tab = SidebarTab(rawValue: tabStr) {
             selectedTab = tab
         }
-        if let ds = cmd.datasetId { selectedDatasetId = ds }
+        if let src = cmd.sourceId { chartSourceId = src }
         if let rid = cmd.runId { selectedRunId = rid }
         if let fid = cmd.factorId { chartFactorId = fid }
-        if let sym = cmd.symbol { selectedSymbol = sym.uppercased() }
+        if let sym = cmd.instrumentId { selectedSymbol = sym }
         if let range = cmd.visibleRange, range.count == 2 { chartFocusRange = range }
         if let tid = cmd.highlightTradeId { selectedTradeId = tid }
         if let msg = cmd.message {
@@ -248,6 +334,28 @@ final class AppState: ObservableObject {
             recentAgentLog.insert("Focus: \(msg)", at: 0)
         }
         Task { await loadChart() }
+    }
+}
+
+/// Factor evaluation window, relative to the latest date in the data.
+enum EvalWindow: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case fiveYears = "近 5 年"
+    case threeYears = "近 3 年"
+    case oneYear = "近 1 年"
+
+    var id: String { rawValue }
+
+    func range(endingAt end: String) -> [String]? {
+        let years: Int
+        switch self {
+        case .all: return nil
+        case .fiveYears: years = 5
+        case .threeYears: years = 3
+        case .oneYear: years = 1
+        }
+        guard let e = QB.date(end), let s = Calendar.current.date(byAdding: .year, value: -years, to: e) else { return nil }
+        return [QB.dateParser.string(from: s), end]
     }
 }
 

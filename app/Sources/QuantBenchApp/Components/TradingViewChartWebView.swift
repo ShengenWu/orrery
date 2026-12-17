@@ -96,7 +96,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
                 webView.evaluateJavaScript("window.qbChart && window.qbChart.setTheme('\(pendingTheme)');", completionHandler: nil)
             }
             if let bundle = pendingBundle {
-                let key = "\(bundle.datasetId)|\(bundle.symbol)|\(bundle.runId ?? "")|\(bundle.trades.count)|\(bundle.annotations.count)|\(bundle.subSeries.first?.id ?? "")"
+                let key = "\(bundle.sourceId)|\(bundle.symbol)|\(bundle.runId ?? "")|\(bundle.trades.count)|\(bundle.annotations.count)|\(bundle.subSeries.first?.id ?? "")"
                 if key != lastRenderedKey {
                     lastRenderedKey = key
                     if let data = try? JSONEncoder().encode(bundle),
