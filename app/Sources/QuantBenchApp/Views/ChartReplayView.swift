@@ -108,7 +108,7 @@ struct ChartReplayView: View {
                 set: { appState.chartSourceId = $0; Task { await appState.loadChart() } }
             )) {
                 Text("默认（\(appState.sourceName(defaultSource))）").tag(String?.none)
-                let list = appState.sources(forMarket: market)
+                let list = appState.chartSources(forMarket: market)
                 if !list.isEmpty { Divider() }
                 ForEach(list) { s in
                     Text(s.name).tag(Optional(s.id))
@@ -116,7 +116,10 @@ struct ChartReplayView: View {
             }
             .fixedSize()
 
-            Picker("叠加策略", selection: $appState.selectedRunId) {
+            Picker("叠加策略", selection: Binding(
+                get: { overlayRuns.contains(where: { $0.runId == appState.selectedRunId }) ? appState.selectedRunId : nil },
+                set: { appState.selectedRunId = $0 }
+            )) {
                 Text("不叠加").tag(String?.none)
                 Divider()
                 ForEach(overlayRuns) { run in
@@ -124,6 +127,7 @@ struct ChartReplayView: View {
                 }
             }
             .frame(maxWidth: 300)
+            .disabled(intraday)
 
             Picker("副图因子", selection: $appState.chartFactorId) {
                 Text("无").tag(String?.none)
@@ -133,6 +137,7 @@ struct ChartReplayView: View {
                 }
             }
             .frame(maxWidth: 240)
+            .disabled(intraday)
 
             Spacer()
 
@@ -158,16 +163,22 @@ struct ChartReplayView: View {
             .toggleStyle(.button)
             .help("框选（或按住 Shift 拖动）")
 
-            Picker("区间", selection: $range) {
-                ForEach(RangeChoice.allCases) { Text($0.rawValue).tag($0) }
+            if let b = appState.chartBundle, b.isIntraday {
+                FactTag(text: "\(b.frequency) · \(b.candles.count) 根")
+            } else {
+                Picker("区间", selection: $range) {
+                    ForEach(RangeChoice.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
         }
     }
 
     private var market: String? { appState.marketOf(appState.selectedSymbol) }
+
+    private var intraday: Bool { appState.chartBundle?.isIntraday ?? false }
 
     /// Trades inside the selected range, or all of them.
     private var visibleTrades: [TradeRecord]? {

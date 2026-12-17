@@ -222,6 +222,11 @@
       },
       "type": "array"
     },
+    "frequency": {
+      "default": "1d",
+      "description": "`1d`, or `1m` / `5m` / `1h`: then candle `time` is the bar's open as UTC epoch seconds.",
+      "type": "string"
+    },
     "overlays": {
       "items": {
         "$ref": "#/definitions/SubSeries"

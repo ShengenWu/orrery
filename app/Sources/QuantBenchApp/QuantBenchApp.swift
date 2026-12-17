@@ -133,6 +133,11 @@ final class AppState: ObservableObject {
         (workspace?.sources ?? []).filter { $0.market == market && $0.frequency == "1d" }
     }
 
+    /// Every source of a market, intraday included (the K-line page can show any of them).
+    func chartSources(forMarket market: String?) -> [SourceInfo] {
+        (workspace?.sources ?? []).filter { $0.market == market }
+    }
+
     func primarySource(forMarket market: String?) -> String? {
         workspace?.market(market)?.primarySource
     }
@@ -403,7 +408,7 @@ final class AppState: ObservableObject {
         if let rid = cmd.runId { selectedRunId = rid }
         if let fid = cmd.factorId { chartFactorId = fid }
         if let sym = cmd.instrumentId { selectedSymbol = sym }
-        if let range = cmd.visibleRange, range.count == 2 { chartFocusRange = range }
+
         if let tid = cmd.highlightTradeId { selectedTradeId = tid }
         if let ids = cmd.compareFactorIds, ids.count >= 2 {
             if cmd.tab == nil { selectedTab = .factors }
@@ -417,7 +422,11 @@ final class AppState: ObservableObject {
             statusBanner = "Agent: \(msg)"
             recentAgentLog.insert("Focus: \(msg)", at: 0)
         }
-        Task { await loadChart() }
+        // Zoom after the new data is in, so the chart's fit-to-data does not undo it.
+        Task {
+            await loadChart()
+            if let range = cmd.visibleRange, range.count == 2 { chartFocusRange = range }
+        }
     }
 }
 

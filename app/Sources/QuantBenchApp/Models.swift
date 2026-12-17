@@ -517,6 +517,8 @@ struct SubSeries: Codable, Identifiable, Hashable {
 
 struct ChartBundle: Codable, Hashable {
     let sourceId: String
+    /// `1d`, or `1m` / `5m` / `1h` (candle time = UTC epoch seconds).
+    var frequency: String = "1d"
     let symbol: String
     let runId: String?
     let candles: [OhlcvBar]
@@ -525,11 +527,26 @@ struct ChartBundle: Codable, Hashable {
     let overlays: [SubSeries]
     let subSeries: [SubSeries]
 
+    var isIntraday: Bool { frequency != "1d" }
+
     enum CodingKeys: String, CodingKey {
-        case symbol, candles, trades, annotations, overlays
+        case symbol, candles, trades, annotations, overlays, frequency
         case sourceId = "source_id"
         case runId = "run_id"
         case subSeries = "sub_series"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sourceId = try c.decode(String.self, forKey: .sourceId)
+        frequency = try c.decodeIfPresent(String.self, forKey: .frequency) ?? "1d"
+        symbol = try c.decode(String.self, forKey: .symbol)
+        runId = try c.decodeIfPresent(String.self, forKey: .runId)
+        candles = try c.decode([OhlcvBar].self, forKey: .candles)
+        trades = try c.decode([TradeRecord].self, forKey: .trades)
+        annotations = try c.decode([ChartAnnotation].self, forKey: .annotations)
+        overlays = try c.decode([SubSeries].self, forKey: .overlays)
+        subSeries = try c.decode([SubSeries].self, forKey: .subSeries)
     }
 }
 

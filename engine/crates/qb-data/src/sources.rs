@@ -320,6 +320,56 @@ impl DataManager {
         Ok((batches, warnings.len()))
     }
 
+    /// The latest bars of one instrument from an intraday source, as chart candles (`time` = UTC epoch
+    /// seconds of the bar open): 1m covers the last 30 days, 5m 120, 1h a year.
+    pub fn intraday_candles(&self, source_id: &str, symbol: &str) -> Result<Vec<qb_schema::OhlcvBar>> {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Float64Type, TimestampMillisecondType};
+        let entry = self.registry().source(source_id)?.clone();
+        check_market(symbol, &entry.market)?;
+        let span_days = match entry.frequency.as_str() {
+            "1m" => 30,
+            "5m" => 120,
+            _ => 365,
+        };
+        let inst = self.instruments(source_id)?;
+        let last = inst
+            .iter()
+            .find(|e| e.symbol == symbol)
+            .ok_or_else(|| anyhow!("instrument '{}' has no data in source '{}'", symbol, source_id))?
+            .end
+            .clone();
+        let end = chrono::NaiveDate::parse_from_str(&last, "%Y-%m-%d")?;
+        let start = (end - chrono::Duration::days(span_days)).format("%Y-%m-%d").to_string();
+        let fields = ["open", "high", "low", "close", "volume"].iter().map(|s| s.to_string()).collect();
+        let req = ReadRequest { symbols: Some(vec![symbol.to_string()]), start: Some(start), end: Some(last), fields };
+        let (batches, _) = self.read(source_id, &req)?;
+        let mut out = Vec::new();
+        for b in &batches {
+            let ts = b.column_by_name("ts").ok_or_else(|| anyhow!("no ts column"))?.as_primitive::<TimestampMillisecondType>();
+            let col = |n: &str| b.column_by_name(n).map(|c| c.as_primitive::<Float64Type>().clone());
+            let (o, h, l, c, v) = (col("open"), col("high"), col("low"), col("close"), col("volume"));
+            let (Some(o), Some(h), Some(l), Some(c)) = (o, h, l, c) else { bail!("intraday batch lacks OHLC") };
+            for i in 0..b.num_rows() {
+                if c.is_null(i) || !c.value(i).is_finite() {
+                    continue;
+                }
+                out.push(qb_schema::OhlcvBar {
+                    time: (ts.value(i) / 1000).to_string(),
+                    open: o.value(i),
+                    high: h.value(i),
+                    low: l.value(i),
+                    close: c.value(i),
+                    volume: v.as_ref().filter(|v| !v.is_null(i)).map(|v| v.value(i)).unwrap_or(0.0),
+                    dividend: 0.0,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.time.parse::<i64>().unwrap_or(0).cmp(&b.time.parse::<i64>().unwrap_or(0)));
+        Ok(out)
+    }
+
     pub fn read_cache_stats(&self) -> CacheStats {
         self.reads.stats()
     }

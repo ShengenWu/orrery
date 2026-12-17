@@ -72,6 +72,37 @@
   let subChart, subLineSeries;
   let allTrades = [];
   let lastRangeTimer = null;
+  let bundleGen = 0, focusGen = -1;
+  // Intraday bundles carry UTC epoch seconds; the chart shows New York wall-clock time by shifting
+  // each timestamp by its offset (the library itself only knows UTC).
+  let intraday = false;
+  const nyFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const nyOffsetByDay = new Map();
+  function nyWall(sec) {
+    const day = Math.floor(sec / 86400);
+    let off = nyOffsetByDay.get(day);
+    if (off === undefined) {
+      const probe = day * 86400 + 12 * 3600;
+      const p = Object.fromEntries(nyFmt.formatToParts(new Date(probe * 1000)).map(x => [x.type, x.value]));
+      off = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) / 1000 - probe;
+      nyOffsetByDay.set(day, off);
+    }
+    return sec + off;
+  }
+  /// Bundle time -> chart time.
+  function tv(t) {
+    if (!intraday) return t;
+    if (/^\d+$/.test(String(t))) return nyWall(Number(t));
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(t));
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) / 1000 : t;
+  }
+  /// Chart time -> label ("2026-12-15" or "2026-12-15 09:35", New York).
+  function label(t) {
+    if (typeof t === 'number') return new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ');
+    if (t && typeof t === 'object' && 'year' in t) return `${t.year}-${String(t.month).padStart(2, '0')}-${String(t.day).padStart(2, '0')}`;
+    return String(t);
+  }
   const brushEl = document.getElementById('brush');
   let brushMode = false;      // toolbar toggle: plain drag selects instead of panning
   let brush = null;           // { from, to } as 'YYYY-MM-DD'
@@ -134,7 +165,7 @@
       if (!param || !param.time) { legendEl.textContent = lastSummary; return; }
       const bar = param.seriesData.get(candleSeries);
       if (bar) {
-        legendEl.textContent = `${param.time}   开 ${bar.open.toFixed(2)}   高 ${bar.high.toFixed(2)}   低 ${bar.low.toFixed(2)}   收 ${bar.close.toFixed(2)}`;
+        legendEl.textContent = `${label(param.time)}   开 ${bar.open.toFixed(2)}   高 ${bar.high.toFixed(2)}   低 ${bar.low.toFixed(2)}   收 ${bar.close.toFixed(2)}`;
       }
     });
 
@@ -151,7 +182,7 @@
       if (!range || !range.from || !range.to) return;
       clearTimeout(lastRangeTimer);
       lastRangeTimer = setTimeout(() => {
-        postSwift('onVisibleRangeChanged', { from: String(range.from), to: String(range.to) });
+        postSwift('onVisibleRangeChanged', { from: label(range.from), to: label(range.to) });
       }, 300);
       if (subChart) {
         try { subChart.timeScale().setVisibleRange(range); } catch (e) {}
@@ -192,12 +223,12 @@
   function timeAt(x) {
     const ts = mainChart.timeScale();
     let t = ts.coordinateToTime(x);
-    if (t) return String(t);
+    if (t) return t;
     const logical = ts.coordinateToLogical(x);
     const data = candleSeries.data();
     if (logical === null || !data.length) return null;
     const i = Math.max(0, Math.min(data.length - 1, Math.round(logical)));
-    return String(data[i].time);
+    return data[i].time;
   }
 
   function showBand(xa, xb) {
@@ -220,7 +251,7 @@
   function setBrush(b, notify) {
     brush = b;
     drawBrush();
-    if (notify) postSwift('onBrush', b ? { from: b.from, to: b.to } : { from: '', to: '' });
+    if (notify) postSwift('onBrush', b ? { from: label(b.from), to: label(b.to) } : { from: '', to: '' });
   }
 
   // WKWebView lays the page out at 0×0 first. A chart created (or fitted) at that size
@@ -250,16 +281,18 @@
     },
     setBrush(from, to) {
       if (!mainChart) return;
-      setBrush(from && to ? { from, to } : null, false);
+      setBrush(from && to ? { from: tv(from), to: tv(to) } : null, false);
     },
     setBundle(bundle) {
       if (!ensureChart()) { pendingBundle = bundle; return; }
+      intraday = !!bundle.frequency && bundle.frequency !== '1d';
+      mainChart.applyOptions({ timeScale: { timeVisible: intraday, secondsVisible: false } });
       const candles = (bundle.candles || []).map(c => ({
-        time: c.time, open: c.open, high: c.high, low: c.low, close: c.close
+        time: tv(c.time), open: c.open, high: c.high, low: c.low, close: c.close
       }));
       candleSeries.setData(candles);
       const vols = (bundle.candles || []).map(c => ({
-        time: c.time,
+        time: tv(c.time),
         value: c.volume,
         color: c.close >= c.open ? 'rgba(51,179,120,0.25)' : 'rgba(230,84,79,0.25)',
       }));
@@ -276,7 +309,7 @@
           priceLineVisible: false,
           lastValueVisible: false,
         });
-        line.setData((ov.points || []).map(p => ({ time: p.date, value: p.value })));
+        line.setData((ov.points || []).map(p => ({ time: tv(p.date), value: p.value })));
         overlaySeries.push(line);
       });
 
@@ -328,16 +361,19 @@
 
       lastSummary = bundle.symbol;
       legendEl.textContent = lastSummary;
+      const gen = ++bundleGen;
       mainChart.timeScale().fitContent();
-      requestAnimationFrame(() => mainChart.timeScale().fitContent());
+      // A focusRange that arrives right after this bundle wins over the deferred fit.
+      requestAnimationFrame(() => { if (focusGen !== gen) mainChart.timeScale().fitContent(); });
       postSwift('onLog', `rendered ${bundle.symbol}: ${candles.length} bars, canvas ${mainEl.clientWidth}x${mainEl.clientHeight}`);
     },
 
     focusRange(fromDate, toDate) {
       if (!fromDate || !toDate) return;
       if (!mainChart) { pendingFocus = [fromDate, toDate]; return; }
+      focusGen = bundleGen;
       try {
-        mainChart.timeScale().setVisibleRange({ from: fromDate, to: toDate });
+        mainChart.timeScale().setVisibleRange({ from: tv(fromDate), to: tv(toDate) });
       } catch (e) {}
     },
 

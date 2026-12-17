@@ -261,9 +261,20 @@ impl EngineState {
             (None, Some(r)) if !r.source_id.is_empty() => r.source_id.clone(),
             _ => reg.primary_source(market)?,
         };
-        let panel = self.data.panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[])?;
-        let candles = panel.symbol_candles(&sym)?;
-        let trades = if let Some(rid) = run_id { self.store.query_trades(rid, Some(&sym), None, None, 2000)? } else { Vec::new() };
+        let frequency = reg.source(&source_id)?.frequency.clone();
+        let intraday = frequency != "1d";
+        // Intraday sources: the latest bars only (runs, trades and factors are daily).
+        let (panel, candles) = if intraday {
+            (None, self.data.intraday_candles(&source_id, &sym)?)
+        } else {
+            let p = self.data.panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[])?;
+            let c = p.symbol_candles(&sym)?;
+            (Some(p), c)
+        };
+        let trades = match run_id {
+            Some(rid) if !intraday => self.store.query_trades(rid, Some(&sym), None, None, 2000)?,
+            _ => Vec::new(),
+        };
         let annotations = self.store.list_annotations(Some(&sym), run_id)?;
 
         // Overlays: 20d & 60d simple moving averages on close for context
@@ -283,7 +294,7 @@ impl EngineState {
         // Optional factor sub-series: time-series factors run on this instrument alone,
         // cross-sectional ones on a universe (given, the run's, or the workspace default).
         let mut sub_series = Vec::new();
-        if let Some(fid) = factor_id {
+        if let (Some(fid), Some(panel)) = (factor_id, panel.as_ref()) {
             let f = self.factor(fid)?;
             let fpanel: Arc<MarketPanel> = if f.scope == Some(FactorScope::TimeSeries) {
                 if f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
@@ -317,6 +328,7 @@ impl EngineState {
 
         Ok(ChartBundle {
             source_id,
+            frequency,
             symbol: sym,
             run_id: run_id.map(str::to_string),
             candles,

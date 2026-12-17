@@ -727,6 +727,9 @@ pub struct SubSeries {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ChartBundle {
     pub source_id: String,
+    /// `1d`, or `1m` / `5m` / `1h`: then candle `time` is the bar's open as UTC epoch seconds.
+    #[serde(default = "default_frequency")]
+    pub frequency: String,
     /// Global instrument id.
     pub symbol: String,
     pub run_id: Option<String>,
@@ -735,6 +738,10 @@ pub struct ChartBundle {
     pub annotations: Vec<ChartAnnotation>,
     pub overlays: Vec<SubSeries>,
     pub sub_series: Vec<SubSeries>,
+}
+
+fn default_frequency() -> String {
+    "1d".into()
 }
 
 /// Shared Viewport Context reported by the macOS UI so Agents know what the human sees.
