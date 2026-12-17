@@ -1448,12 +1448,16 @@ name = "qb-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrow-array",
+ "arrow-schema",
  "chrono",
+ "parquet",
  "qb-schema",
  "rusqlite",
  "serde",
  "serde_json",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,743 @@
+use super::*;
+use crate::migration::{Hooks, Step};
+use crate::run_files::Publication;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use qb_schema::TradeSide;
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::sync::mpsc::channel;
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("qb-store-test-{}", Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn summary(id: &str) -> BacktestRunSummary {
+    let metric = json!({
+        "total_return": 0.0, "cagr": 0.0, "annual_vol": 0.0, "sharpe": 0.0,
+        "sortino": 0.0, "max_dd": 0.0, "calmar": 0.0, "turnover_annual": 0.0,
+        "win_rate": 0.0, "trade_count": 0,
+    });
+    serde_json::from_value(json!({
+        "run_id": id, "strategy_id": "toy", "strategy_name": "toy",
+        "change_note": "", "created_at": "2024-01-01T00:00:00Z", "created_by": "fixture",
+        "verdict": "unreviewed", "verdict_reason": "",
+        "snooping_guard": {"oos_window": ["", ""], "oos_access_count": 0,
+            "is_truly_unseen": false, "compliance_warnings": []},
+        "metrics": {"full": metric, "in_sample": metric, "out_of_sample": metric,
+            "benchmark_full": metric, "benchmark_oos": metric},
+        "cost_sensitivity": [], "yearly_returns": [],
+        "spec": {"id": "toy", "name": "toy", "signals": [], "portfolio": {
+            "direction": "long_only", "selection": {"type": "top_n", "n": 1},
+            "weighting": "equal", "rebalance": "daily",
+        }},
+    }))
+    .unwrap()
+}
+
+fn equity(value: f64) -> EquityPoint {
+    EquityPoint {
+        date: "2024-01-02".into(),
+        equity: value,
+        drawdown: -0.015,
+        benchmark_equity: 110.126_849_821_406_1,
+        benchmark_drawdown: -0.0,
+        daily_return: 0.025,
+        gross_exposure: 0.95,
+    }
+}
+
+fn trade(run_id: &str, id: &str, date: &str, symbol: &str, pnl: Option<f64>) -> TradeRecord {
+    TradeRecord {
+        id: id.into(),
+        run_id: run_id.into(),
+        date: date.into(),
+        symbol: symbol.into(),
+        side: if pnl.is_some() {
+            TradeSide::Sell
+        } else {
+            TradeSide::Buy
+        },
+        price: 2.125,
+        weight_before: 0.4,
+        weight_after: 0.3,
+        weight_delta: -0.1,
+        realized_pnl_pct: pnl,
+        holding_days: pnl.map(|_| 2),
+        reason: "策略".into(),
+    }
+}
+
+fn encode(value: impl serde::Serialize) -> Value {
+    serde_json::to_value(value).unwrap()
+}
+
+fn open_error(path: &Path) -> anyhow::Error {
+    Store::open(path)
+        .err()
+        .expect("Store::open unexpectedly succeeded")
+}
+
+#[test]
+fn run_id_whitelist_applies_at_all_path_entry_points() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    for id in ["a", "Ab9_-", &"a".repeat(128)] {
+        store.save_run(&summary(id), &[], &[]).unwrap();
+        assert!(store.get_equity_curve(id).unwrap().is_empty());
+    }
+    for id in [
+        "",
+        ".",
+        ".x",
+        "../x",
+        "a/b",
+        "x\\y",
+        "é",
+        "has space",
+        &"a".repeat(129),
+    ] {
+        for result in [
+            store.save_run(&summary(id), &[], &[]).unwrap_err(),
+            store.get_equity_curve(id).unwrap_err(),
+            store.query_trades(id, None, None, None, 10).unwrap_err(),
+        ] {
+            assert!(result.to_string().contains("invalid run_id"));
+        }
+    }
+    assert!(store.get_equity_curve("missing").unwrap().is_empty());
+    assert!(
+        store
+            .query_trades("missing", None, None, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn parquet_round_trips_all_fields_and_writes_empty_schema() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    let mut points = vec![equity(1.0), equity(2.0)];
+    points[0].date = "2024-02-02".into();
+    let samples = vec![
+        trade("round", "z", "2024-01-01", "US:Z", None),
+        trade("round", "a", "2024-02-01", "US:A", Some(-0.0)),
+    ];
+    store
+        .save_run(&summary("round"), &points, &samples)
+        .unwrap();
+    let actual = store.get_equity_curve("round").unwrap();
+    assert_eq!(encode(&actual), encode(&points));
+    assert_eq!(actual[0].benchmark_drawdown.to_bits(), (-0.0_f64).to_bits());
+    let (physical, _) = columnar::read_trades(
+        File::open(store.runs.join("round").join(columnar::TRADES)).unwrap(),
+        "restored-id",
+    )
+    .unwrap();
+    let expected: Vec<_> = samples
+        .iter()
+        .rev()
+        .cloned()
+        .map(|mut row| {
+            row.run_id = "restored-id".into();
+            row
+        })
+        .collect();
+    assert_eq!(encode(&physical), encode(&expected));
+    assert_eq!(
+        physical[0].realized_pnl_pct.unwrap().to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    assert_eq!(
+        encode(store.query_trades("round", None, None, None, 20).unwrap()),
+        encode(&samples),
+    );
+
+    store.save_run(&summary("empty"), &[], &[]).unwrap();
+    for (name, columns) in [(columnar::EQUITY, 7), (columnar::TRADES, 11)] {
+        let open = |id| {
+            ParquetRecordBatchReaderBuilder::try_new(
+                File::open(store.runs.join(id).join(name)).unwrap(),
+            )
+            .unwrap()
+        };
+        let empty = open("empty");
+        assert_eq!(empty.schema().fields(), open("round").schema().fields());
+        assert_eq!(empty.schema().fields().len(), columns);
+        assert_eq!(empty.metadata().file_metadata().num_rows(), 0);
+    }
+}
+
+#[test]
+fn sorts_and_filters_trades_with_sqlite_ordering() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    let rows = [
+        trade("trades", "old", "2023-01-01", "US:A", Some(0.2)),
+        trade("trades", "t2", "2024-01-02", "US:A", Some(0.1)),
+        trade("trades", "t10", "2024-01-02", "US:A", Some(0.1)),
+        trade("trades", "first", "2024-01-01", "US:A", Some(0.1)),
+        trade("trades", "win", "2024-01-02", "US:A", Some(0.9)),
+        trade("trades", "none", "2024-01-03", "US:A", None),
+        trade("trades", "loss", "2024-01-04", "US:B", Some(-0.2)),
+    ];
+    store.save_run(&summary("trades"), &[], &rows).unwrap();
+    let query = |symbol, year, sort, limit| {
+        store
+            .query_trades("trades", symbol, year, sort, limit)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        query(None, None, None, 30),
+        ["old", "first", "t10", "t2", "win", "none", "loss"]
+    );
+    assert_eq!(
+        query(Some("us:a"), Some(2024), Some("pnl_asc"), 30),
+        ["first", "t10", "t2", "win"]
+    );
+    assert_eq!(
+        query(Some("us:a"), Some(2024), Some("pnl_desc"), 30),
+        ["win", "first", "t10", "t2"]
+    );
+    assert_eq!(query(Some("Us:A"), Some(2024), None, 0), ["first"]);
+
+    let large: Vec<_> = (0..8200)
+        .map(|id| trade("large", &format!("{id:04}"), "2024-01-01", "US:A", None))
+        .collect();
+    store.save_run(&summary("large"), &[], &large).unwrap();
+    assert_eq!(
+        store
+            .query_trades("large", None, None, None, 99999)
+            .unwrap()
+            .len(),
+        5000
+    );
+    let parquet = File::open(store.runs.join("large").join(columnar::TRADES)).unwrap();
+    let builder = ParquetRecordBatchReaderBuilder::try_new(parquet).unwrap();
+    assert_eq!(builder.metadata().row_group(0).num_rows(), 8192);
+    assert_eq!(builder.metadata().row_group(1).num_rows(), 8);
+}
+
+#[test]
+fn holds_process_lock_and_releases_it_at_drop() {
+    let dir = TempDir::new();
+    let first = Store::open(dir.path()).unwrap();
+    let error = open_error(dir.path()).to_string();
+    assert!(error.contains("another quant-bench process"));
+    assert!(error.contains("stop `qb serve` first or use HTTP/MCP"));
+    // A child between fork and exec, or any duplicate File, can briefly
+    // retain the open file description after the Store closes its own fd.
+    let duplicate = first._lock.0.try_clone().unwrap();
+    drop(first);
+    Store::open(dir.path()).unwrap();
+    drop(duplicate);
+}
+
+#[test]
+fn parquet_io_releases_read_pool_and_uses_open_file_across_overwrite() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .save_run(&summary("same"), &[equity(1.0)], &[])
+        .unwrap();
+    std::thread::scope(|scope| {
+        let (entered, ready) = channel();
+        let (release, resume) = channel();
+        let store = &store;
+        let opened = scope.spawn(move || {
+            store
+                .read_run_column("same", columnar::EQUITY, migration::legacy_equity, |file| {
+                    assert_eq!(store.readers.idle.lock().unwrap().len(), READ_CONNECTIONS);
+                    assert!(store.writer.try_lock().is_ok());
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(columnar::read_equity(file)?.0)
+                })
+                .unwrap()
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        store
+            .save_run(&summary("same"), &[equity(2.0)], &[])
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(opened.join().unwrap()[0].equity, 1.0);
+    });
+    assert_eq!(store.get_equity_curve("same").unwrap()[0].equity, 2.0);
+    assert_eq!(fs::read_dir(&store.runs).unwrap().count(), 1);
+    let forced: Result<Vec<EquityPoint>> =
+        store.read_run_column("same", columnar::EQUITY, migration::legacy_equity, |_| {
+            bail!("decoder failure")
+        });
+    assert!(forced.is_err());
+    assert_eq!(store.readers.idle.lock().unwrap().len(), READ_CONNECTIONS);
+}
+
+#[test]
+fn overwrite_waits_for_reader_file_open_and_rolls_back_sqlite_failure() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .save_run(&summary("same"), &[equity(1.0)], &[])
+        .unwrap();
+    let mut pending = Publication::stage(&store.runs, "same", &[equity(2.0)], &[]).unwrap();
+    std::thread::scope(|scope| {
+        let (parked, is_parked) = channel();
+        let (restore, restore_now) = channel();
+        let (reading, started_reading) = channel();
+        let (done, read) = channel();
+        let store = &store;
+        scope.spawn(move || {
+            let _write = store.publication.write().unwrap();
+            let failure = pending.publish(|| {
+                assert!(!store.runs.join("same").exists());
+                parked.send(()).unwrap();
+                restore_now.recv_timeout(Duration::from_secs(5)).unwrap();
+                bail!("injected failure between renames")
+            });
+            assert!(failure.is_err());
+            pending.rollback().unwrap();
+        });
+        is_parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        scope.spawn(move || {
+            reading.send(()).unwrap();
+            done.send(store.get_equity_curve("same").unwrap()[0].equity)
+                .unwrap();
+        });
+        started_reading
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(read.recv_timeout(Duration::from_millis(50)).is_err());
+        restore.send(()).unwrap();
+        assert_eq!(read.recv_timeout(Duration::from_secs(5)).unwrap(), 1.0);
+    });
+
+    store.writer.lock().unwrap().execute_batch(
+        "CREATE TRIGGER reject_run BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'injected transaction failure'); END;",
+    ).unwrap();
+    let err = store
+        .save_run(&summary("same"), &[equity(3.0)], &[])
+        .unwrap_err();
+    assert!(err.to_string().contains("injected transaction failure"));
+    assert_eq!(store.get_equity_curve("same").unwrap()[0].equity, 1.0);
+    assert_eq!(fs::read_dir(&store.runs).unwrap().count(), 1);
+}
+
+#[test]
+fn startup_restores_only_valid_old_copy_and_preserves_unknown_directories() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .save_run(&summary("same"), &[equity(1.0)], &[])
+        .unwrap();
+    let root = store.runs.clone();
+    let mut pending = Publication::stage(&root, "same", &[equity(2.0)], &[]).unwrap();
+    assert!(
+        pending
+            .publish(|| bail!("interrupted after parking"))
+            .is_err()
+    );
+    let orphan = root.join("orphan");
+    fs::create_dir(&orphan).unwrap();
+    columnar::write(&orphan, "orphan", &[], &[]).unwrap();
+    let old_orphan = root.join(format!("orphan.old-{}", Uuid::new_v4().simple()));
+    fs::create_dir(&old_orphan).unwrap();
+    let unknown = root.join("keep-me");
+    fs::create_dir(&unknown).unwrap();
+    fs::write(unknown.join("user-data"), "untouched").unwrap();
+    let target = dir.path().join("external-target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("user-data"), "untouched").unwrap();
+    #[cfg(unix)]
+    let symlink = {
+        let path = root.join(format!("mystery.tmp-{}", Uuid::new_v4().simple()));
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        path
+    };
+    let fake_tmp = root.join("mystery.tmp-user-notes");
+    fs::create_dir(&fake_tmp).unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.get_equity_curve("same").unwrap()[0].equity, 1.0);
+    assert!(!orphan.exists() && !old_orphan.exists());
+    assert_eq!(
+        fs::read_to_string(unknown.join("user-data")).unwrap(),
+        "untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("user-data")).unwrap(),
+        "untouched"
+    );
+    assert!(fake_tmp.is_dir());
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(symlink).unwrap().is_symlink());
+    let names: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.to_string_lossy().starts_with("same."))
+    );
+}
+
+#[test]
+fn startup_reconciles_overwrites_with_the_durable_sqlite_generation() {
+    for committed in [false, true] {
+        let dir = TempDir::new();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .save_run(&summary("same"), &[equity(1.0)], &[])
+            .unwrap();
+        let root = store.runs.clone();
+        let mut staged = Publication::stage(&root, "same", &[equity(2.0)], &[]).unwrap();
+        staged.publish(|| Ok(())).unwrap();
+        if committed {
+            store
+                .writer
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE runs SET publication = ?1 WHERE run_id = 'same'",
+                    [&staged.generation],
+                )
+                .unwrap();
+        }
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.get_equity_curve("same").unwrap()[0].equity,
+            if committed { 2.0 } else { 1.0 }
+        );
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+}
+
+fn legacy_db(path: &Path, ids: &[&str]) -> Connection {
+    let conn = Connection::open(path.join("state.sqlite")).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE runs(run_id TEXT PRIMARY KEY, strategy_id TEXT NOT NULL, parent_run_id TEXT,
+                           created_at TEXT NOT NULL, summary_json TEXT NOT NULL);
+         CREATE TABLE run_curves(run_id TEXT PRIMARY KEY, equity_json TEXT NOT NULL);
+         CREATE TABLE run_trades(id TEXT NOT NULL, run_id TEXT NOT NULL, date TEXT NOT NULL,
+                                 symbol TEXT NOT NULL, pnl_pct REAL, trade_json TEXT NOT NULL,
+                                 PRIMARY KEY(run_id, id));
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO runs VALUES (?1, 'toy', NULL, '2024-01-01', ?2)",
+            params![id, serde_json::to_string(&summary(id)).unwrap()],
+        )
+        .unwrap();
+        if i == 0 {
+            let values = vec![equity(1.0); 1000];
+            conn.execute(
+                "INSERT INTO run_curves VALUES (?1, ?2)",
+                params![id, serde_json::to_string(&values).unwrap()],
+            )
+            .unwrap();
+            for trade in [
+                trade(id, "t2", "2024-01-01", "US:A", None),
+                trade(id, "t10", "2024-01-01", "US:B", Some(-0.0)),
+            ] {
+                conn.execute(
+                    "INSERT INTO run_trades VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        trade.id,
+                        id,
+                        trade.date,
+                        trade.symbol,
+                        trade.realized_pnl_pct,
+                        serde_json::to_string(&trade).unwrap(),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+    conn
+}
+
+fn scalar(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+fn backups(path: &Path) -> Vec<PathBuf> {
+    fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("state.sqlite.bak.")
+        })
+        .collect()
+}
+
+fn check_migrated(path: &Path, store: &Store) -> Vec<(Value, Value)> {
+    let conn = store.readers.borrow();
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 1);
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM runs WHERE storage = 'parquet'"),
+        2
+    );
+    assert_eq!(scalar(&conn, "SELECT count(*) FROM run_curves"), 0);
+    assert_eq!(scalar(&conn, "SELECT count(*) FROM run_trades"), 0);
+    assert_eq!(scalar(&conn, "PRAGMA freelist_count"), 0);
+    assert_eq!(fs::read_dir(&store.runs).unwrap().count(), 2);
+    let files = backups(path);
+    assert_eq!(files.len(), 1);
+    let backup = Connection::open_with_flags(&files[0], OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        backup
+            .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(scalar(&backup, "PRAGMA user_version"), 0);
+    assert_eq!(
+        scalar(
+            &backup,
+            "SELECT count(*) FROM runs WHERE storage = 'sqlite'"
+        ),
+        2
+    );
+    assert_eq!(scalar(&backup, "SELECT count(*) FROM run_curves"), 1);
+    assert_eq!(scalar(&backup, "SELECT count(*) FROM run_trades"), 2);
+    assert!(scalar(&conn, "PRAGMA page_count") < scalar(&backup, "PRAGMA page_count"));
+    drop(conn);
+    ["a", "b"]
+        .into_iter()
+        .map(|id| {
+            let equity = store.get_equity_curve(id).unwrap();
+            let trades = store.query_trades(id, None, None, None, 100).unwrap();
+            assert_eq!(
+                encode(&equity),
+                encode(migration::legacy_equity(&backup, id).unwrap())
+            );
+            assert_eq!(
+                encode(&trades),
+                encode(migration::legacy_trades(&backup, id).unwrap())
+            );
+            (encode(equity), encode(trades))
+        })
+        .collect()
+}
+
+#[test]
+fn migrates_uncheckpointed_wal_and_restores_original_backup_in_isolation() {
+    let dir = TempDir::new();
+    let raw = legacy_db(dir.path(), &["a", "b"]);
+    let without_wal = dir.path().join("main-only.sqlite");
+    fs::copy(dir.path().join("state.sqlite"), &without_wal).unwrap();
+    assert_eq!(
+        scalar(
+            &Connection::open(without_wal).unwrap(),
+            "SELECT count(*) FROM runs"
+        ),
+        0
+    );
+    assert!(
+        fs::metadata(dir.path().join("state.sqlite-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
+
+    let store = Store::open(dir.path()).unwrap();
+    let migrated = check_migrated(dir.path(), &store);
+    let original = backups(dir.path()).pop().unwrap();
+    let original_bytes = fs::read(&original).unwrap();
+    drop((store, raw));
+    assert_eq!(
+        check_migrated(dir.path(), &Store::open(dir.path()).unwrap()),
+        migrated
+    );
+    assert_eq!(fs::read(&original).unwrap(), original_bytes);
+
+    let restored = TempDir::new();
+    fs::copy(original, restored.path().join("state.sqlite")).unwrap();
+    let conn = Connection::open(restored.path().join("state.sqlite")).unwrap();
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 0);
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM runs WHERE storage='sqlite'"),
+        2
+    );
+    assert_eq!(scalar(&conn, "SELECT count(*) FROM run_trades"), 2);
+}
+
+#[test]
+fn fresh_empty_db_has_no_backup_or_vacuum() {
+    let dir = TempDir::new();
+    let hooks = Hooks {
+        space: |_| panic!("fresh DB checked space"),
+        checkpoint: |step| {
+            assert_eq!(step, Step::Versioned);
+            Ok(())
+        },
+    };
+    let store = Store::open_with(dir.path(), &hooks).unwrap();
+    assert!(backups(dir.path()).is_empty());
+    assert_eq!(scalar(&store.readers.borrow(), "PRAGMA user_version"), 1);
+}
+
+#[test]
+fn insufficient_space_and_invalid_legacy_id_fail_before_backup_or_data_changes() {
+    let dir = TempDir::new();
+    let legacy = legacy_db(dir.path(), &["a"]);
+    let hooks = Hooks {
+        space: |_| Ok(0),
+        ..Hooks::default()
+    };
+    let error = Store::open_with(dir.path(), &hooks).err().unwrap();
+    assert!(error.to_string().contains("insufficient disk space"));
+    assert_eq!(scalar(&legacy, "SELECT count(*) FROM runs"), 1);
+    assert_eq!(scalar(&legacy, "SELECT count(*) FROM run_curves"), 1);
+    assert_eq!(scalar(&legacy, "SELECT count(*) FROM run_trades"), 2);
+    assert_eq!(
+        scalar(
+            &legacy,
+            "SELECT count(*) FROM pragma_table_info('runs') WHERE name='storage'"
+        ),
+        0
+    );
+    assert!(backups(dir.path()).is_empty());
+    assert!(!dir.path().join("runs").exists());
+
+    let invalid = TempDir::new();
+    let _conn = legacy_db(invalid.path(), &["../escape"]);
+    assert!(
+        open_error(invalid.path())
+            .to_string()
+            .contains("invalid run_id")
+    );
+    assert!(backups(invalid.path()).is_empty());
+    assert_eq!(
+        fs::read_dir(invalid.path().join("runs")).unwrap().count(),
+        0
+    );
+}
+
+thread_local! {
+    static INTERRUPT: Cell<Option<Step>> = const { Cell::new(None) };
+}
+
+fn interrupt_at(step: Step) -> Result<()> {
+    if INTERRUPT.get() == Some(step) {
+        bail!("injected interruption at {step:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_resumes_at_every_durable_boundary() {
+    let full = TempDir::new();
+    let _conn = legacy_db(full.path(), &["a", "b"]);
+    let expected = check_migrated(full.path(), &Store::open(full.path()).unwrap());
+
+    for step in [
+        Step::Prepared,
+        Step::BackupIntent,
+        Step::BackupWritten,
+        Step::BackupVerified,
+        Step::Staged,
+        Step::Parked,
+        Step::Published,
+        Step::Verified,
+        Step::Marked,
+        Step::Deleted,
+        Step::Vacuumed,
+        Step::Versioned,
+    ] {
+        let dir = TempDir::new();
+        let legacy = legacy_db(dir.path(), &["a", "b"]);
+        let hooks = Hooks {
+            checkpoint: interrupt_at,
+            ..Hooks::default()
+        };
+        if step == Step::Parked {
+            INTERRUPT.set(Some(Step::Published));
+            assert!(Store::open_with(dir.path(), &hooks).is_err());
+        }
+        INTERRUPT.set(Some(step));
+        let error = Store::open_with(dir.path(), &hooks)
+            .err()
+            .expect("fault was not triggered");
+        INTERRUPT.set(None);
+        assert!(format!("{error:#}").contains(&format!("injected interruption at {step:?}")));
+
+        if step == Step::Deleted {
+            assert_eq!(scalar(&legacy, "PRAGMA user_version"), 0);
+            assert_eq!(scalar(&legacy, "SELECT count(*) FROM run_curves"), 0);
+            assert!(scalar(&legacy, "PRAGMA freelist_count") > 0);
+        }
+        let before = backups(dir.path())
+            .into_iter()
+            .map(|file| {
+                let bytes = fs::read(&file).unwrap();
+                (file, bytes)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            check_migrated(dir.path(), &Store::open(dir.path()).unwrap()),
+            expected,
+            "{step:?}"
+        );
+        for (file, bytes) in before {
+            assert_eq!(fs::read(file).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn verified_backup_requires_migration_provenance() {
+    let dir = TempDir::new();
+    let _legacy = legacy_db(dir.path(), &["a", "b"]);
+    let hooks = Hooks {
+        checkpoint: interrupt_at,
+        ..Hooks::default()
+    };
+    INTERRUPT.set(Some(Step::BackupIntent));
+    assert!(Store::open_with(dir.path(), &hooks).is_err());
+    INTERRUPT.set(None);
+    let pending: String = Connection::open(dir.path().join("state.sqlite"))
+        .unwrap()
+        .query_row("SELECT backup_name FROM run_migration_v1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let fake = dir.path().join(pending);
+    Connection::open(&fake)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated(id INT)")
+        .unwrap();
+    let before = fs::read(&fake).unwrap();
+    Store::open(dir.path()).unwrap();
+    assert_eq!(backups(dir.path()).len(), 2);
+    assert_eq!(fs::read(fake).unwrap(), before);
+}

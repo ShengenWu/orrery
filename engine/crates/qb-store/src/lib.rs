@@ -1,26 +1,167 @@
-use anyhow::{Context, Result};
+mod columnar;
+mod migration;
+mod run_files;
+
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result, bail, ensure};
 use qb_schema::{
-    BacktestRunSummary, ChartAnnotation, EquityPoint, FactorSource, FactorSpec, TradeRecord, Verdict,
+    BacktestRunSummary, ChartAnnotation, EquityPoint, FactorSource, FactorSpec, TradeRecord,
+    Verdict,
 };
-use rusqlite::{Connection, params};
-use std::fs;
-use std::path::Path;
-use std::sync::Mutex;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, RwLock};
+use std::time::Duration;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_CONNECTIONS: usize = 4;
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    writer: Mutex<Connection>,
+    readers: ReadPool,
+    runs: PathBuf,
+    // Protects the rename pair and the corresponding SQLite update. Readers
+    // take it only to look up the row and open the immutable file.
+    publication: RwLock<()>,
+    _lock: WorkspaceLock,
+}
+
+// Dropped after the SQLite connections. Explicit unlock also releases the lock
+// if a duplicate descriptor is temporarily alive in a child between fork and exec.
+struct WorkspaceLock(File);
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "could not unlock state file");
+        }
+    }
+}
+
+struct ReadPool {
+    idle: Mutex<Vec<Connection>>,
+    available: Condvar,
+}
+
+impl ReadPool {
+    fn open(db_path: &Path) -> Result<Self> {
+        let mut idle = Vec::with_capacity(READ_CONNECTIONS);
+        for _ in 0..READ_CONNECTIONS {
+            let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            idle.push(conn);
+        }
+        Ok(Self {
+            idle: Mutex::new(idle),
+            available: Condvar::new(),
+        })
+    }
+
+    fn borrow(&self) -> ReadConnection<'_> {
+        let idle = self.idle.lock().unwrap();
+        let mut idle = self
+            .available
+            .wait_while(idle, |idle| idle.is_empty())
+            .unwrap();
+        ReadConnection {
+            pool: self,
+            conn: idle.pop(),
+        }
+    }
+}
+
+struct ReadConnection<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReadConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().unwrap()
+    }
+}
+
+impl Drop for ReadConnection<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .idle
+            .lock()
+            .unwrap()
+            .push(self.conn.take().unwrap());
+        self.pool.available.notify_one();
+    }
+}
+
+fn validate_run_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+        "invalid run_id {id:?}: expected 1–128 ASCII letters, digits, underscores or hyphens",
+    );
+    Ok(())
+}
+
+fn run_json(conn: &Connection, run_id: &str) -> Result<Option<BacktestRunSummary>> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT summary_json FROM runs WHERE run_id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
 }
 
 impl Store {
     pub fn open(state_dir: &Path) -> Result<Self> {
+        Self::open_with(state_dir, &migration::Hooks::default())
+    }
+
+    fn open_with(state_dir: &Path, hooks: &migration::Hooks) -> Result<Self> {
         fs::create_dir_all(state_dir)
             .with_context(|| format!("failed to create state dir {}", state_dir.display()))?;
+        let lock_path = state_dir.join("state.lock");
+        ensure!(
+            !run_files::metadata(&lock_path)?.is_some_and(|info| !info.is_file()),
+            "{} must be a regular file",
+            lock_path.display(),
+        );
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => bail!(
+                "workspace {} is in use by another quant-bench process; stop `qb serve` first or use HTTP/MCP",
+                state_dir.display(),
+            ),
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("lock {}", lock_path.display()));
+            }
+        }
+        let lock = WorkspaceLock(lock);
         let db_path = state_dir.join("state.sqlite");
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open sqlite db {}", db_path.display()))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
             CREATE TABLE IF NOT EXISTS factors (
                 id TEXT PRIMARY KEY,
                 spec_json TEXT NOT NULL,
@@ -72,8 +213,13 @@ impl Store {
             );
             ",
         )?;
+        let runs = migration::open(&mut conn, state_dir, hooks)?;
         let store = Self {
-            conn: Mutex::new(conn),
+            writer: Mutex::new(conn),
+            readers: ReadPool::open(&db_path)?,
+            runs,
+            publication: RwLock::new(()),
+            _lock: lock,
         };
         store.seed_default_factors()?;
         Ok(store)
@@ -120,7 +266,9 @@ impl Store {
                 version: "1.0.0".into(),
                 category: "trend".into(),
                 source: FactorSource::Dsl {
-                    expression: "(close - ts_min(low, 80)) / (ts_max(high, 80) - ts_min(low, 80) + 0.0001)".into(),
+                    expression:
+                        "(close - ts_min(low, 80)) / (ts_max(high, 80) - ts_min(low, 80) + 0.0001)"
+                            .into(),
                 },
                 tags: vec!["trend".into(), "breakout".into()],
                 description: "收盘价在80日唐奇安通道中的相对位置 [0, 1]".into(),
@@ -152,7 +300,7 @@ impl Store {
     }
 
     pub fn upsert_factor(&self, spec: &FactorSpec) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         let json = serde_json::to_string(spec)?;
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
@@ -164,7 +312,7 @@ impl Store {
     }
 
     pub fn get_factor(&self, id: &str) -> Result<Option<FactorSpec>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.readers.borrow();
         let mut stmt = conn.prepare("SELECT spec_json FROM factors WHERE id = ?1")?;
         let mut rows = stmt.query(params![id])?;
         if let Some(row) = rows.next()? {
@@ -176,7 +324,7 @@ impl Store {
     }
 
     pub fn list_factors(&self) -> Result<Vec<FactorSpec>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.readers.borrow();
         let mut stmt = conn.prepare("SELECT spec_json FROM factors ORDER BY id ASC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -186,8 +334,14 @@ impl Store {
         Ok(out)
     }
 
-    pub fn increment_oos_access(&self, universe_id: &str, source_id: &str, oos_start: &str, oos_end: &str) -> Result<u64> {
-        let conn = self.conn.lock().unwrap();
+    pub fn increment_oos_access(
+        &self,
+        universe_id: &str,
+        source_id: &str,
+        oos_start: &str,
+        oos_end: &str,
+    ) -> Result<u64> {
+        let conn = self.writer.lock().unwrap();
         conn.execute(
             "INSERT INTO oos_access_v2 (universe_id, source_id, oos_start, oos_end, access_count)
              VALUES (?1, ?2, ?3, ?4, 1)
@@ -209,46 +363,65 @@ impl Store {
         equity: &[EquityPoint],
         trades: &[TradeRecord],
     ) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO runs (run_id, strategy_id, parent_run_id, created_at, summary_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                summary.run_id,
-                summary.strategy_id,
-                summary.parent_run_id,
-                summary.created_at,
-                serde_json::to_string(summary)?
-            ],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO run_curves (run_id, equity_json) VALUES (?1, ?2)",
-            params![summary.run_id, serde_json::to_string(equity)?],
-        )?;
-        tx.execute("DELETE FROM run_trades WHERE run_id = ?1", params![summary.run_id])?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO run_trades (id, run_id, date, symbol, pnl_pct, trade_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        validate_run_id(&summary.run_id)?;
+        let mut ids = HashSet::with_capacity(trades.len());
+        ensure!(
+            trades.iter().all(|trade| ids.insert(trade.id.as_str())),
+            "duplicate trade ID for run {}",
+            summary.run_id,
+        );
+        let summary_json = serde_json::to_string(summary)?;
+        let mut run = run_files::Publication::stage(&self.runs, &summary.run_id, equity, trades)?;
+        let _publication = self.publication.write().unwrap();
+        let mut conn = self.writer.lock().unwrap();
+        let result = (|| -> Result<()> {
+            run.publish(|| Ok(()))?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO runs
+                    (run_id, strategy_id, parent_run_id, created_at, summary_json, storage, publication)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'parquet', ?6)",
+                params![
+                    summary.run_id,
+                    summary.strategy_id,
+                    summary.parent_run_id,
+                    summary.created_at,
+                    summary_json,
+                    run.generation,
+                ],
             )?;
-            for tr in trades {
-                stmt.execute(params![
-                    tr.id,
-                    tr.run_id,
-                    tr.date,
-                    tr.symbol,
-                    tr.realized_pnl_pct,
-                    serde_json::to_string(tr)?
-                ])?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // Check the durable generation before undoing a failed commit. If
+            // SQLite cannot be read either, leave both copies for startup recovery.
+            let stored = conn
+                .query_row(
+                    "SELECT publication FROM runs WHERE run_id = ?1",
+                    [&summary.run_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional();
+            match stored {
+                Ok(Some(Some(value))) if value == run.generation => run.finish(),
+                Ok(_) => {
+                    if let Err(rollback) = run.rollback() {
+                        tracing::error!(run_id = %summary.run_id, %rollback, "could not restore previous run directory");
+                    }
+                }
+                Err(check) => {
+                    tracing::error!(run_id = %summary.run_id, %check, "could not confirm run publication")
+                }
             }
+            return Err(error);
         }
-        tx.commit()?;
+        run.finish();
         Ok(())
     }
 
     pub fn list_runs(&self) -> Result<Vec<BacktestRunSummary>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.readers.borrow();
         let mut stmt = conn.prepare("SELECT summary_json FROM runs ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -262,23 +435,21 @@ impl Store {
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<Option<BacktestRunSummary>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT summary_json FROM runs WHERE run_id = ?1")?;
-        let mut rows = stmt.query(params![run_id])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(serde_json::from_str(&row.get::<_, String>(0)?)?))
-        } else {
-            Ok(None)
-        }
+        run_json(&self.readers.borrow(), run_id)
     }
 
-    pub fn update_verdict(&self, run_id: &str, verdict: Verdict, reason: &str) -> Result<Option<BacktestRunSummary>> {
-        let Some(mut run) = self.get_run(run_id)? else {
+    pub fn update_verdict(
+        &self,
+        run_id: &str,
+        verdict: Verdict,
+        reason: &str,
+    ) -> Result<Option<BacktestRunSummary>> {
+        let conn = self.writer.lock().unwrap();
+        let Some(mut run) = run_json(&conn, run_id)? else {
             return Ok(None);
         };
         run.verdict = verdict;
         run.verdict_reason = reason.to_string();
-        let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE runs SET summary_json = ?1 WHERE run_id = ?2",
             params![serde_json::to_string(&run)?, run_id],
@@ -287,14 +458,9 @@ impl Store {
     }
 
     pub fn get_equity_curve(&self, run_id: &str) -> Result<Vec<EquityPoint>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT equity_json FROM run_curves WHERE run_id = ?1")?;
-        let mut rows = stmt.query(params![run_id])?;
-        if let Some(row) = rows.next()? {
-            Ok(serde_json::from_str(&row.get::<_, String>(0)?)?)
-        } else {
-            Ok(Vec::new())
-        }
+        self.read_run_column(run_id, columnar::EQUITY, migration::legacy_equity, |file| {
+            Ok(columnar::read_equity(file)?.0)
+        })
     }
 
     pub fn query_trades(
@@ -305,49 +471,91 @@ impl Store {
         sort_by: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TradeRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut sql = String::from("SELECT trade_json FROM run_trades WHERE run_id = ?1");
-        if symbol.is_some() {
-            sql.push_str(" AND symbol = ?2");
-        }
-        if let Some(y) = year {
-            sql.push_str(&format!(" AND date LIKE '{:04}-%'", y));
-        }
-        match sort_by {
-            Some("pnl_asc") => sql.push_str(" AND pnl_pct IS NOT NULL ORDER BY pnl_pct ASC"),
-            Some("pnl_desc") => sql.push_str(" AND pnl_pct IS NOT NULL ORDER BY pnl_pct DESC"),
-            _ => sql.push_str(" ORDER BY date ASC, id ASC"),
-        }
-        sql.push_str(&format!(" LIMIT {}", limit.clamp(1, 5000)));
+        let mut trades =
+            self.read_run_column(run_id, columnar::TRADES, migration::legacy_trades, |file| {
+                Ok(columnar::read_trades(file, run_id)?.0)
+            })?;
+        let symbol = symbol.map(str::to_uppercase);
+        let year = year.map(|year| format!("{year:04}-"));
+        let by_pnl = matches!(sort_by, Some("pnl_asc" | "pnl_desc"));
+        trades.retain(|trade| {
+            symbol.as_ref().is_none_or(|symbol| *symbol == trade.symbol)
+                && year
+                    .as_ref()
+                    .is_none_or(|year| trade.date.starts_with(year))
+                && (!by_pnl || trade.realized_pnl_pct.is_some())
+        });
+        trades.sort_unstable_by(|a, b| {
+            let pnl_order = if by_pnl {
+                let a = a.realized_pnl_pct.unwrap();
+                let b = b.realized_pnl_pct.unwrap();
+                let order = a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b));
+                if sort_by == Some("pnl_desc") {
+                    order.reverse()
+                } else {
+                    order
+                }
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            pnl_order.then_with(|| (&a.date, &a.id).cmp(&(&b.date, &b.id)))
+        });
+        trades.truncate(limit.clamp(1, 5000));
+        Ok(trades)
+    }
 
-        let mut stmt = conn.prepare(&sql)?;
-        let mut out = Vec::new();
-        if let Some(sym) = symbol {
-            let rows = stmt.query_map(params![run_id, sym.to_uppercase()], |r| r.get::<_, String>(0))?;
-            for r in rows {
-                out.push(serde_json::from_str(&r?)?);
+    fn read_run_column<T>(
+        &self,
+        run_id: &str,
+        column: &str,
+        legacy: impl FnOnce(&Connection, &str) -> Result<Vec<T>>,
+        parquet: impl FnOnce(File) -> Result<Vec<T>>,
+    ) -> Result<Vec<T>> {
+        validate_run_id(run_id)?;
+        let file = {
+            let _publication = self.publication.read().unwrap();
+            let conn = self.readers.borrow();
+            let storage: Option<String> = conn
+                .query_row(
+                    "SELECT storage FROM runs WHERE run_id = ?1",
+                    [run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match storage.as_deref() {
+                None => return Ok(Vec::new()),
+                Some("sqlite") => return legacy(&conn, run_id),
+                Some("parquet") => {}
+                Some(other) => bail!("unknown storage {other:?} for run {run_id}"),
             }
-        } else {
-            let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
-            for r in rows {
-                out.push(serde_json::from_str(&r?)?);
-            }
-        }
-        Ok(out)
+            drop(conn);
+            run_files::open_column(&self.runs.join(run_id), column)?
+        };
+        parquet(file).with_context(|| format!("read {column} for run {run_id}"))
     }
 
     pub fn add_annotation(&self, ann: &ChartAnnotation) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO annotations (id, run_id, symbol, time, annotation_json)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![ann.id, ann.run_id, ann.symbol.to_uppercase(), ann.time, serde_json::to_string(ann)?],
+            params![
+                ann.id,
+                ann.run_id,
+                ann.symbol.to_uppercase(),
+                ann.time,
+                serde_json::to_string(ann)?
+            ],
         )?;
         Ok(())
     }
 
-    pub fn list_annotations(&self, symbol: Option<&str>, run_id: Option<&str>) -> Result<Vec<ChartAnnotation>> {
-        let conn = self.conn.lock().unwrap();
+    pub fn list_annotations(
+        &self,
+        symbol: Option<&str>,
+        run_id: Option<&str>,
+    ) -> Result<Vec<ChartAnnotation>> {
+        let conn = self.readers.borrow();
         let mut stmt = conn.prepare("SELECT annotation_json FROM annotations ORDER BY time ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
