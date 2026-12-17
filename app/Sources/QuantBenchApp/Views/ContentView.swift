@@ -61,6 +61,12 @@ struct ContentView: View {
                 .allowsHitTesting(false)
             }
         }
+        .overlay {
+            if appState.agentWorking {
+                AgentGlow().transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.7), value: appState.agentWorking)
         .navigationTitle(appState.selectedTab.title)
         .inspector(isPresented: Binding(
             get: { showInspector && appState.selectedTab == .chart },
@@ -83,6 +89,14 @@ struct ContentView: View {
                 .help("搜索标的并打开 K 线（⌘K）")
             }
             ToolbarItemGroup(placement: .primaryAction) {
+                switch appState.selectedTab {
+                case .factors:
+                    Button { appState.showNewFactor = true } label: { Label("新建因子", systemImage: "plus") }
+                case .strategies:
+                    Button { appState.showComposer = true } label: { Label("新建回测", systemImage: "plus") }
+                case .chart:
+                    EmptyView()
+                }
                 if !appState.isConnected {
                     Button {
                         openSettings(at: .engine)
@@ -112,11 +126,13 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder private var page: some View {
-        switch appState.selectedTab {
-        case .factors: FactorsView()
-        case .strategies: StrategiesView()
-        case .chart: ChartReplayView()
+    /// All three pages stay alive; switching only changes which one is shown, so nothing reloads
+    /// (the K-line web view, the charts) and the switch is instant.
+    private var page: some View {
+        ZStack {
+            FactorsView().shown(appState.selectedTab == .factors)
+            StrategiesView().shown(appState.selectedTab == .strategies)
+            ChartReplayView().shown(appState.selectedTab == .chart)
         }
     }
 
@@ -132,7 +148,7 @@ struct ContentView: View {
                         isSelected: appState.selectedTab == tab,
                         isHovered: hovered == .tab(tab)
                     ) {
-                        withAnimation(.snappy(duration: 0.25)) { appState.selectedTab = tab }
+                        appState.selectedTab = tab
                     }
                     .keyboardShortcut(tab.shortcut, modifiers: .command)
                     .accessibilityLabel(tab.title)
@@ -223,8 +239,19 @@ private struct RailButton: View {
                         .opacity(isSelected || isHovered ? 1 : 0)
                 }
                 .contentShape(Circle())
+                .animation(.snappy(duration: 0.18), value: isSelected)
         }
         .buttonStyle(.plain)
+    }
+}
+
+private extension View {
+    /// Keep the view mounted but out of sight, out of hit testing and out of accessibility.
+    func shown(_ visible: Bool) -> some View {
+        self.opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
+            .zIndex(visible ? 1 : 0)
     }
 }
 

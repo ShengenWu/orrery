@@ -751,6 +751,8 @@ pub enum EngineEvent {
     AnnotationAdded { annotation: ChartAnnotation },
     UiFocus { command: UiFocusCommand },
     UiContextUpdated { context: UiContext },
+    /// An Agent tool call started (`active: true`) or finished, seen on requests tagged `x-qb-agent-tool`.
+    AgentActivity { tool: String, active: bool },
 }
 
 /// Export all core JSON Schemas as a map of name -> JSON Value.

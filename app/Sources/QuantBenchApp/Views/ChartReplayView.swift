@@ -3,6 +3,7 @@ import SwiftUI
 struct ChartReplayView: View {
     @EnvironmentObject var appState: AppState
     @State private var range: RangeChoice = .all
+    @State private var brushMode = false
 
     enum RangeChoice: String, CaseIterable, Identifiable {
         case oneYear = "1 年"
@@ -38,6 +39,8 @@ struct ChartReplayView: View {
                 TradingViewChartWebView(
                     bundle: appState.chartBundle,
                     focusRange: appState.chartFocusRange,
+                    brushRange: appState.brushedRange,
+                    brushMode: brushMode,
                     onVisibleRangeChanged: { from, to in
                         Task { @MainActor in
                             appState.visibleRange = [from, to]
@@ -47,6 +50,12 @@ struct ChartReplayView: View {
                     onMarkerSelected: { tradeId, _ in
                         Task { @MainActor in
                             appState.selectedTradeId = tradeId
+                            await appState.syncUiContext()
+                        }
+                    },
+                    onBrush: { r in
+                        Task { @MainActor in
+                            appState.brushedRange = r
                             await appState.syncUiContext()
                         }
                     }
@@ -72,7 +81,10 @@ struct ChartReplayView: View {
             tradesTable
                 .frame(minHeight: 140, idealHeight: 220)
         }
-        .onChange(of: appState.selectedSymbol) { _, _ in Task { await appState.loadChart() } }
+        .onChange(of: appState.selectedSymbol) { _, _ in
+            appState.brushedRange = nil
+            Task { await appState.loadChart() }
+        }
         .onChange(of: appState.selectedRunId) { _, _ in Task { await appState.loadChart() } }
         .onChange(of: appState.chartFactorId) { _, _ in Task { await appState.loadChart() } }
         .onChange(of: range) { _, r in apply(r) }
@@ -124,6 +136,28 @@ struct ChartReplayView: View {
 
             Spacer()
 
+            if let b = appState.brushedRange, b.count == 2 {
+                HStack(spacing: 6) {
+                    Text("\(b[0]) – \(b[1])").monospacedDigit()
+                    Button {
+                        clearBrush()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .font(.callout)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.accentColor.opacity(0.16), in: Capsule())
+            }
+
+            Toggle(isOn: $brushMode) {
+                Label("框选", systemImage: "rectangle.dashed")
+            }
+            .toggleStyle(.button)
+            .help("框选（或按住 Shift 拖动）")
+
             Picker("区间", selection: $range) {
                 ForEach(RangeChoice.allCases) { Text($0.rawValue).tag($0) }
             }
@@ -134,6 +168,18 @@ struct ChartReplayView: View {
     }
 
     private var market: String? { appState.marketOf(appState.selectedSymbol) }
+
+    /// Trades inside the selected range, or all of them.
+    private var visibleTrades: [TradeRecord]? {
+        guard let trades = appState.chartBundle?.trades else { return nil }
+        guard let b = appState.brushedRange, b.count == 2 else { return trades }
+        return trades.filter { $0.date >= b[0] && $0.date <= b[1] }
+    }
+
+    private func clearBrush() {
+        appState.brushedRange = nil
+        Task { await appState.syncUiContext() }
+    }
 
     /// Run source if overlaying a run, else the market's primary source.
     private var defaultSource: String? {
@@ -151,7 +197,7 @@ struct ChartReplayView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("交易记录").font(.headline)
                 if let b = appState.chartBundle {
-                    Text("\(b.symbol) · \(b.trades.count) 笔")
+                    Text("\(b.symbol) · \((visibleTrades ?? []).count) 笔")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -160,7 +206,7 @@ struct ChartReplayView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
 
-            if let trades = appState.chartBundle?.trades, !trades.isEmpty {
+            if let trades = visibleTrades, !trades.isEmpty {
                 Table(trades, selection: tradeSelection) {
                     TableColumn("日期") { tr in Text(tr.date).monospacedDigit() }
                         .width(min: 86, ideal: 90)

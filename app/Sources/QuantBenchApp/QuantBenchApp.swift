@@ -57,8 +57,15 @@ final class AppState: ObservableObject {
 
     @Published var isConnected = false
     @Published var isAgentLive = false
+    /// An Agent is calling tools right now (or did within the last few seconds): drives the window glow.
+    @Published var agentWorking = false
+    @Published var agentTool: String?
+    private var agentCalls = 0
+    private var agentIdle: Task<Void, Never>?
     @Published var allowAgentControl = true
     @Published var statusBanner: String?
+    @Published var showNewFactor = false
+    @Published var showComposer = false
 
     @Published var workspace: WorkspaceInfo?
     @Published var selectedTab: SidebarTab = .factors
@@ -93,6 +100,8 @@ final class AppState: ObservableObject {
     @Published var chartFocusRange: [String]?
     @Published var selectedTradeId: String?
     @Published var visibleRange: [String]?
+    /// Range the human selected on the K-line (Shift-drag or 框选 mode); the Agent reads it from the UI context.
+    @Published var brushedRange: [String]?
 
     @Published var recentAgentLog: [String] = []
 
@@ -146,6 +155,7 @@ final class AppState: ObservableObject {
             onStatus: { [weak self] ok in
                 Task { @MainActor in
                     self?.isAgentLive = ok
+                    if !ok { self?.agentWorking = false }
                 }
             }
         )
@@ -285,7 +295,7 @@ final class AppState: ObservableObject {
             activeFactorId: selectedFactorId,
             instrumentId: selectedSymbol,
             visibleRange: visibleRange,
-            brushedRange: nil,
+            brushedRange: brushedRange,
             selectedTradeId: selectedTradeId
         )
         await client.pushUiContext(ctx)
@@ -311,6 +321,9 @@ final class AppState: ObservableObject {
         case "annotation_added":
             recentAgentLog.insert("Agent 添加了 K 线批注", at: 0)
             Task { await loadChart() }
+        case "agent_activity":
+            agentActivity(tool: obj["tool"] as? String, active: obj["active"] as? Bool ?? false)
+            return
         case "ui_focus":
             guard allowAgentControl else { return }
             if let cmdObj = obj["command"],
@@ -323,6 +336,27 @@ final class AppState: ObservableObject {
         }
         if recentAgentLog.count > 20 {
             recentAgentLog = Array(recentAgentLog.prefix(20))
+        }
+    }
+
+    /// Calls overlap (an Agent may run several tools at once); the glow stays until all are done
+    /// and a short pause has passed, so it doesn't flicker between consecutive calls.
+    private func agentActivity(tool: String?, active: Bool) {
+        if active {
+            agentCalls += 1
+            agentTool = tool
+            agentIdle?.cancel()
+            if !agentWorking { agentWorking = true }
+        } else {
+            agentCalls = max(0, agentCalls - 1)
+            guard agentCalls == 0 else { return }
+            agentIdle?.cancel()
+            agentIdle = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, !Task.isCancelled, self.agentCalls == 0 else { return }
+                self.agentWorking = false
+                self.agentTool = nil
+            }
         }
     }
 

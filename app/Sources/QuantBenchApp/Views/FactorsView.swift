@@ -4,7 +4,6 @@ import SwiftUI
 /// 因子: what the factor is (定义, independent of data) above how it did on one dataset (表现).
 struct FactorsView: View {
     @EnvironmentObject var appState: AppState
-    @State private var showNewSheet = false
 
     /// Sequential palette: Q1 (lowest factor value) faint → Q5 (highest) strong.
     static let quantileColors: [Color] = (0..<5).map { i in
@@ -51,17 +50,8 @@ struct FactorsView: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .toolbar {
-            ToolbarItem {
-                Button {
-                    showNewSheet = true
-                } label: {
-                    Label("新建因子", systemImage: "plus")
-                }
-            }
-        }
-        .sheet(isPresented: $showNewSheet) {
-            NewFactorSheet(isPresented: $showNewSheet)
+        .sheet(isPresented: $appState.showNewFactor) {
+            NewFactorSheet(isPresented: $appState.showNewFactor)
         }
     }
 

@@ -336,8 +336,31 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/ui/context", get(get_ui_context).post(set_ui_context))
         .route("/api/v1/ui/focus", post(post_ui_focus))
         .route("/ws/events", get(ws_events_handler))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), agent_activity))
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+/// Requests made by the MCP server carry `x-qb-agent-tool`; announce start and end so the app
+/// can show that an Agent is working.
+async fn agent_activity(
+    State(st): State<Arc<EngineState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let tool = req
+        .headers()
+        .get("x-qb-agent-tool")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if let Some(t) = &tool {
+        let _ = st.events_tx.send(EngineEvent::AgentActivity { tool: t.clone(), active: true });
+    }
+    let resp = next.run(req).await;
+    if let Some(t) = tool {
+        let _ = st.events_tx.send(EngineEvent::AgentActivity { tool: t, active: false });
+    }
+    resp
 }
 
 type ApiError = (StatusCode, Json<serde_json::Value>);

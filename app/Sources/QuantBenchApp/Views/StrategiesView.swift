@@ -3,7 +3,6 @@ import SwiftUI
 /// 策略: every run on the left, the selected run on the right.
 struct StrategiesView: View {
     @EnvironmentObject var appState: AppState
-    @State private var showComposer = false
 
     private var selection: Binding<String?> {
         Binding(
@@ -54,7 +53,7 @@ struct StrategiesView: View {
                     EmptyView()
                 } actions: {
                     if appState.runs.isEmpty {
-                        Button("新建回测") { showComposer = true }
+                        Button("新建回测") { appState.showComposer = true }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -63,17 +62,8 @@ struct StrategiesView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .toolbar {
-            ToolbarItem {
-                Button {
-                    showComposer = true
-                } label: {
-                    Label("新建回测", systemImage: "plus")
-                }
-            }
-        }
-        .sheet(isPresented: $showComposer) {
-            BacktestComposer(isPresented: $showComposer)
+        .sheet(isPresented: $appState.showComposer) {
+            BacktestComposer(isPresented: $appState.showComposer)
         }
     }
 

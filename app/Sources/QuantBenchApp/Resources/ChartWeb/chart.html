@@ -32,6 +32,17 @@
     border-top: 1px solid rgba(255,255,255,0.08);
     display: none;
   }
+  #brush {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 5;
+    display: none;
+    pointer-events: none;
+    background: rgba(120, 160, 255, 0.14);
+    border-left: 1px solid rgba(120, 160, 255, 0.7);
+    border-right: 1px solid rgba(120, 160, 255, 0.7);
+  }
   #legend {
     position: absolute;
     top: 8px;
@@ -47,7 +58,7 @@
 </head>
 <body>
 <div id="root">
-  <div id="main-chart"><div id="legend"></div></div>
+  <div id="main-chart"><div id="legend"></div><div id="brush"></div></div>
   <div id="sub-chart"></div>
 </div>
 <script>
@@ -61,6 +72,10 @@
   let subChart, subLineSeries;
   let allTrades = [];
   let lastRangeTimer = null;
+  const brushEl = document.getElementById('brush');
+  let brushMode = false;      // toolbar toggle: plain drag selects instead of panning
+  let brush = null;           // { from, to } as 'YYYY-MM-DD'
+  let dragStartX = null;
 
   window.addEventListener('error', e => postSwift('onLog', 'JS error: ' + e.message + ' @' + e.lineno));
 
@@ -141,8 +156,71 @@
       if (subChart) {
         try { subChart.timeScale().setVisibleRange(range); } catch (e) {}
       }
+      drawBrush();
     });
 
+    // Range selection: Shift-drag, or any drag while brush mode is on.
+    mainEl.addEventListener('mousedown', e => {
+      if (!(e.shiftKey || brushMode) || e.button !== 0) return;
+      dragStartX = localX(e);
+      mainChart.applyOptions({ handleScroll: false, handleScale: false });
+      showBand(dragStartX, dragStartX);
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+    window.addEventListener('mousemove', e => {
+      if (dragStartX === null) return;
+      showBand(dragStartX, localX(e));
+    });
+    window.addEventListener('mouseup', e => {
+      if (dragStartX === null) return;
+      const x0 = Math.min(dragStartX, localX(e)), x1 = Math.max(dragStartX, localX(e));
+      dragStartX = null;
+      mainChart.applyOptions({ handleScroll: true, handleScale: true });
+      const t0 = timeAt(x0), t1 = timeAt(x1);
+      if (x1 - x0 < 4 || !t0 || !t1 || t0 === t1) { setBrush(null, true); return; }
+      setBrush({ from: t0, to: t1 }, true);
+    });
+  }
+
+  function localX(e) {
+    const r = mainEl.getBoundingClientRect();
+    return Math.max(0, Math.min(mainEl.clientWidth, e.clientX - r.left));
+  }
+
+  /// Nearest bar time at an x coordinate (coordinateToTime is null between bars and past the ends).
+  function timeAt(x) {
+    const ts = mainChart.timeScale();
+    let t = ts.coordinateToTime(x);
+    if (t) return String(t);
+    const logical = ts.coordinateToLogical(x);
+    const data = candleSeries.data();
+    if (logical === null || !data.length) return null;
+    const i = Math.max(0, Math.min(data.length - 1, Math.round(logical)));
+    return String(data[i].time);
+  }
+
+  function showBand(xa, xb) {
+    brushEl.style.display = 'block';
+    brushEl.style.left = Math.min(xa, xb) + 'px';
+    brushEl.style.width = Math.abs(xb - xa) + 'px';
+  }
+
+  function drawBrush() {
+    if (!brush || !mainChart) { brushEl.style.display = 'none'; return; }
+    const ts = mainChart.timeScale();
+    let x0 = ts.timeToCoordinate(brush.from), x1 = ts.timeToCoordinate(brush.to);
+    const w = mainEl.clientWidth;
+    if (x0 === null && x1 === null) { brushEl.style.display = 'none'; return; }
+    if (x0 === null) x0 = 0;
+    if (x1 === null) x1 = w;
+    showBand(x0, x1);
+  }
+
+  function setBrush(b, notify) {
+    brush = b;
+    drawBrush();
+    if (notify) postSwift('onBrush', b ? { from: b.from, to: b.to } : { from: '', to: '' });
   }
 
   // WKWebView lays the page out at 0×0 first. A chart created (or fitted) at that size
@@ -166,6 +244,14 @@
   new ResizeObserver(() => { if (!mainChart) ensureChart(); }).observe(mainEl);
 
   window.qbChart = {
+    setBrushMode(on) {
+      brushMode = !!on;
+      mainEl.style.cursor = brushMode ? 'crosshair' : '';
+    },
+    setBrush(from, to) {
+      if (!mainChart) return;
+      setBrush(from && to ? { from, to } : null, false);
+    },
     setBundle(bundle) {
       if (!ensureChart()) { pendingBundle = bundle; return; }
       const candles = (bundle.candles || []).map(c => ({

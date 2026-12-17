@@ -442,7 +442,15 @@ fn kv_args(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: Value) -> Result<Value> {
+async fn dispatch_tool(_client: &reqwest::Client, base: &str, name: &str, args: Value) -> Result<Value> {
+    // Every engine request made for a tool names the tool, so the engine can tell the app
+    // an Agent is working (the app shows its glow while this is going on).
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(name) {
+        headers.insert("x-qb-agent-tool", v);
+    }
+    let owned = reqwest::Client::builder().default_headers(headers).build()?;
+    let client = &owned;
     let url = |path: &str| format!("{}{}", base.trim_end_matches('/'), path);
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let resp = match name {

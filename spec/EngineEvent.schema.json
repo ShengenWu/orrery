@@ -1133,6 +1133,29 @@
         "type"
       ],
       "type": "object"
+    },
+    {
+      "description": "An Agent tool call started (`active: true`) or finished, seen on requests tagged `x-qb-agent-tool`.",
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "agent_activity"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "active",
+        "tool",
+        "type"
+      ],
+      "type": "object"
     }
   ],
   "title": "EngineEvent"
