@@ -224,6 +224,61 @@ async fn send(
     app.call(request).await.unwrap()
 }
 
+#[tokio::test]
+async fn run_dsr_counts_inline_rule_parameters_from_the_saved_strategy() {
+    let fixture = Fixture::new();
+    let body = json!({
+        "source_id":"test",
+        "strategy":{
+            "spec_version":2,"id":"inline-dsr","name":"Inline DSR",
+            "portfolio":{
+                "filters":["close > 0"],
+                "sizing":{"type":"fixed","weights":{"US:A":0.4}},
+                "budget":{"gross_max":1.0},
+                "select":{
+                    "type":"rule",
+                    "entry_long":{"when":"let floor = 1; close > floor + floor and not false",
+                                  "order":{"type":"stop","price":"ref('US:SPY', close) * 0.7"}},
+                    "entry_short":{"when":"close < 3","order":{"type":"limit","price":"close * 1.1"}},
+                    "exit_long":{"when":"pos.return < -.1","order":{"type":"stop","price":"pos.avg_price * .9"}},
+                    "exit_short":{"when":"pos.bars_held > 3","order":{"type":"limit","price":"pos.avg_price * .8"}}
+                },
+                "overlay":[{"when":"portfolio.drawdown > .05 and portfolio.ret(\"20d\") < 0","exposure":0.5}],
+                "scale":[
+                    {"when":"pos.bars_held > 3","action":{"type":"add_units","units":1,"max_units":2.5},
+                     "once":true,"order":{"type":"limit","price":"pos.avg_price * 1.1"}},
+                    {"when":"pos.mfe > .1 and not false","action":{"type":"reduce","fraction":0.5},
+                     "once":false,"order":{"type":"stop","price":"pos.peak_price * .96"}}
+                ],
+                "exit":[
+                    {"type":"signal","when":"pos.return < -.1","action":{"type":"reduce","fraction":0.25},
+                     "order":{"type":"stop","price":"close * .99"},"cooldown":{"type":"bars","n":2}},
+                    {"type":"order","when":"pos.units >= 1","action":{"type":"close"},
+                     "order":{"type":"stop","price":"pos.peak_price - 2 * atr(\"5d\")"},"cooldown":{"type":"bars","n":3}}
+                ]
+            },
+            "execution_overrides":{
+                "accounting":"shares",
+                "account":{"initial_capital":1000,"initial_margin_rate":0.5,"maintenance_margin_rate":0.25}
+            }
+        },
+        "window":{"in_sample":DAILY_IS},
+        "cost_sensitivity_bps":[]
+    });
+    let run: BacktestRunSummary = serde_json::from_value(
+        fixture.post("/api/v1/runs", body, StatusCode::CREATED).await,
+    ).unwrap();
+    let report: DsrReport = serde_json::from_value(fixture.dsr(&run, "").await).unwrap();
+    assert_eq!(report.run_id, run.run_id);
+    assert!(report.bars >= 30);
+    let base = 1 + 1 + 1; // Filter threshold, fixed weight, gross cap.
+    let select = (1 + 1) + (1 + 1) + (1 + 1) + (1 + 1); // Each when and price, in clause order.
+    let overlay = 3 + 1; // Two thresholds, one quoted duration, one exposure.
+    let scale = (1 + 1 + 2) + (1 + 1 + 1); // When, price, then units/max_units or fraction.
+    let exit = (1 + 1 + 2) + (1 + 2 + 1); // Signal with fraction/cooldown, then trailing stop with cooldown.
+    assert_eq!(report.param_count, base + select + overlay + scale + exit);
+}
+
 fn write_prices(root: &std::path::Path) {
     let start = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
     let mut symbols = Vec::new();

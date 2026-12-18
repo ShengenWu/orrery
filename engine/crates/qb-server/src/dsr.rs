@@ -295,7 +295,9 @@ pub fn count_strategy_params(spec: &StrategySpec, factor_literals: &HashMap<Stri
         .map(|analysis| analysis.literal_count)
         .sum();
     let portfolio = serde_json::to_value(&spec.portfolio).expect("PortfolioConfig serializes");
-    let mut fields = vec!["select", "sizing", "budget", "rebalance_config"];
+    let mut fields = vec![
+        "select", "sizing", "budget", "rebalance_config", "overlay", "scale", "exit",
+    ];
     if spec.spec_version.unwrap_or(1) == 1 {
         fields.extend(["selection", "max_position_weight"]);
     }
@@ -303,12 +305,26 @@ pub fn count_strategy_params(spec: &StrategySpec, factor_literals: &HashMap<Stri
         .iter()
         .map(|&key| count_numeric_leaves(&portfolio[key]))
         .sum();
+    let select = &portfolio["select"];
+    let rule_literals: u32 = ["entry_long", "entry_short", "exit_long", "exit_short"]
+        .iter()
+        .map(|&key| &select[key])
+        .chain(
+            ["overlay", "scale", "exit"]
+                .iter()
+                .filter_map(|&key| portfolio[key].as_array())
+                .flatten(),
+        )
+        .flat_map(|rule| [&rule["when"], &rule["order"]["price"]])
+        .filter_map(Value::as_str)
+        .filter_map(|expression| qb_dsl::literal_count(expression).ok())
+        .sum();
     let weights = if spec.signals.len() > 1 {
         spec.signals.len() as u32
     } else {
         0
     };
-    signals + filters + portfolio_params + weights
+    signals + filters + portfolio_params + weights + rule_literals
 }
 
 fn count_numeric_leaves(value: &Value) -> u32 {
@@ -523,5 +539,50 @@ mod tests {
             ])),
             2
         );
+    }
+
+    #[test]
+    fn strategy_params_count_each_inline_rule_and_numeric_leaf_once() {
+        let mut strategy = json!({
+            "spec_version": 2,
+            "id": "inline",
+            "name": "Inline",
+            "portfolio": {
+                "filters": ["close > 0"],
+                "sizing": {"type":"atr_risk","atr_window":"10d","risk_per_trade":0.02,"stop_atr":2},
+                "budget": {"gross_max":1.0}
+            }
+        });
+        let count = |strategy: &Value| {
+            let spec = serde_json::from_value(strategy.clone()).unwrap();
+            count_strategy_params(&spec, &HashMap::new())
+        };
+        assert_eq!(count(&strategy), 5);
+        strategy["portfolio"]["select"] = json!({
+            "type":"rule",
+            "entry_long":{"when":"let level = 1; close > level + level and true","order":{"type":"stop","price":"ref('US:SPY', close) * 1.01"}},
+            "entry_short":{"when":"close < 3","order":{"type":"limit","price":"close * 1.1"}},
+            "exit_long":{"when":"pos.return < -.1","order":{"type":"stop","price":"pos.avg_price * .9"}},
+            "exit_short":{"when":"pos.bars_held > 3","order":{"type":"limit","price":"pos.avg_price * .8"}}
+        });
+        assert_eq!(count(&strategy), 5 + 8);
+        strategy["portfolio"]["overlay"] = json!([
+            {"symbol":"US:SPY","when":"portfolio.drawdown > .05 and portfolio.ret(\"20d\") < 0","exposure":0.5}
+        ]);
+        assert_eq!(count(&strategy), 5 + 8 + 4);
+        strategy["portfolio"]["scale"] = json!([
+            {"when":"pos.bars_held > 3","action":{"type":"add_units","units":1,"max_units":2.5},
+             "once":true,"order":{"type":"limit","price":"pos.avg_price * 1.1"}},
+            {"when":"pos.mfe > .1 and not false","action":{"type":"reduce","fraction":0.5},
+             "once":false,"order":{"type":"stop","price":"pos.peak_price * .96"}}
+        ]);
+        assert_eq!(count(&strategy), 5 + 8 + 4 + 4 + 3);
+        strategy["portfolio"]["exit"] = json!([
+            {"type":"signal","when":"pos.return < -.1","action":{"type":"reduce","fraction":0.25},
+             "order":{"type":"stop","price":"close * .99"},"cooldown":{"type":"bars","n":2}},
+            {"type":"order","when":"pos.units >= 1","action":{"type":"close"},
+             "order":{"type":"stop","price":"pos.peak_price - 2 * atr(\"5d\")"},"cooldown":{"type":"bars","n":3}}
+        ]);
+        assert_eq!(count(&strategy), 5 + 8 + 4 + 4 + 3 + 4 + 4);
     }
 }

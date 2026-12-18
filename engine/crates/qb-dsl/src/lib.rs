@@ -1156,6 +1156,11 @@ fn intraday_warmup(expr: &Expr) -> Result<usize, DslError> {
     }
 }
 
+/// Count numeric and duration literals before expanding bindings, including in stateful expressions.
+pub fn literal_count(expression: &str) -> Result<u32, DslError> {
+    parse_with_bindings(expression, HashSet::new(), true).map(|parsed| parsed.literal_count)
+}
+
 /// Parse an expression and derive its data requirements, scope and reference symbols.
 pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
     let parsed = parse_with_bindings(expression, HashSet::new(), false)?;
@@ -2420,6 +2425,14 @@ mod tests {
             let analysis = analyze(expression).unwrap_or_else(|err| panic!("{expression}: {err}"));
             assert_eq!(analysis.literal_count, expected, "{expression}");
         }
+    }
+
+    #[test]
+    fn literal_count_accepts_inline_state_and_excludes_strings_and_booleans() {
+        let expression = r#"let threshold = 0.5;
+            (portfolio.ret("20d") > threshold and pos.return > threshold)
+                or (atr(10) > ref("US:SPY", close) and not FALSE)"#;
+        assert_eq!(literal_count(expression).unwrap(), 3);
     }
 
     #[test]
