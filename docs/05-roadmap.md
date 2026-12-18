@@ -55,7 +55,8 @@
 详见 [08-quant-depth-and-extensibility.md](08-quant-depth-and-extensibility.md) §2、§3.1。
 - [x] 全市场 `< 400ms` 性能优化：DSL 标量广播 + AST 公共子表达式消除（CSE）+ $O(T \cdot N)$ 行主序流式滑窗；回测 `trigger_reasons` 延迟格式化；因子矩阵 LRU 缓存。
 - [x] 存储扩展：`StandardAdapter` Parquet RowGroup 谓词下推与轻量索引；`qb-store` 净值与成交迁移为 Parquet 列式落盘。
-- [ ] 因子纵深：支持分类字段与 `group_demean / group_zscore / cs_neutralize` 行业市值中性化；支持日内分钟线聚合因子与市场冲击成本模型。
+- [x] 因子纵深：支持分类字段（Parquet 适配、面板字典编码与 v2 缓存）、`let` 绑定、`group_demean / group_zscore / group_rank` 与 `cs_neutralize` 行业市值中性化。
+- [ ] 因子纵深（后续）：支持日内分钟线聚合因子与市场冲击成本模型。
 
 ---
 

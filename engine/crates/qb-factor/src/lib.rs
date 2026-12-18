@@ -35,7 +35,8 @@ pub fn enrich_factor(spec: &mut FactorSpec, workspace_root: &Path) -> Result<()>
 
 /// Refuse to run a factor on a panel that lacks a field it needs (never silently produce NaN).
 pub fn check_requirements(panel: &MarketPanel, spec: &FactorSpec) -> Result<()> {
-    let available = panel.available_fields();
+    let mut available = panel.available_fields();
+    available.extend(panel.categorical_fields());
     let missing: Vec<&String> = spec.requires.iter().filter(|f| !available.contains(*f)).collect();
     if !missing.is_empty() {
         bail!(
@@ -561,6 +562,39 @@ mod tests {
             scope: None,
             coverage: None,
         }
+    }
+
+    #[test]
+    fn categorical_requirements_pass_factor_computation() {
+        let mut p = panel(|_, _| true);
+        p.categorical.insert(
+            "sector".into(),
+            qb_data::CategoricalColumn {
+                dict: vec!["Energy".into(), "Utilities".into()],
+                codes: (0..p.close.len()).map(|i| (i % 2) as u32).collect(),
+            },
+        );
+        let mut spec = test_factor(FactorSource::Dsl {
+            expression: "group_demean(ret, sector)".into(),
+        });
+        let root = Path::new(".");
+        enrich_factor(&mut spec, root).unwrap();
+        assert_eq!(spec.requires, ["close", "sector"]);
+        assert_eq!(spec.scope, Some(FactorScope::CrossSectional));
+        check_requirements(&p, &spec).unwrap();
+        let values = compute_factor(&p, &spec, root).unwrap();
+        let n = p.n_symbols();
+        assert!(values[..n].iter().all(|v| v.is_nan()));
+        assert!(values[n..].iter().all(|v| v.is_finite()));
+        for row in values[n..].chunks_exact(n) {
+            for parity in 0..2 {
+                assert!(row.iter().skip(parity).step_by(2).sum::<f64>().abs() < 1e-12);
+            }
+        }
+
+        p.categorical.remove("sector");
+        assert!(check_requirements(&p, &spec).unwrap_err().to_string().contains("sector"));
+        assert!(compute_factor(&p, &spec, root).unwrap_err().to_string().contains("sector"));
     }
 
     #[test]
