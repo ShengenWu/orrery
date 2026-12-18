@@ -108,12 +108,23 @@
 }
 ```
 
-- `select.type` 当前支持 `rank`。至少指定 `long` 或 `short`，分别从最高分和最低分开始选股。空头 `threshold` 比较取负后的分数。M6.1 的 `top_n_buffer` 适用于纯多头。
+- `select.type` 当前支持 `rank`。至少指定 `long` 或 `short`。显式规则先从高分端选多头，再从剩余候选的低分端选空头，两侧严格互斥。空头 `threshold` 比较取负后的分数。两侧都支持 `top_n_buffer`。缓冲规则在本侧前 `keep_n` 名中优先保留同向持仓，再按排名补足至 `entry_n`，要求 `1 <= entry_n <= keep_n`。
+- `match_long` 仅用于 `select.short`，须配置多头且两侧均不可用缓冲。候选数 `m >= 2` 时从全体候选的低分端取 `max(1, min(入选多头数, floor(m / 2)))` 只。若两侧重叠，空头权重覆盖多头权重，沿用 v1 `long_short` 的行为。候选少于两只时不开空。
+- 分组选股须同时配置 `group_by` 和正整数 `per_group_n`，且 `group_by` 须为数据源声明的非空分类字段。每组先预留高分端最多 `per_group_n` 名给多头，再从组内剩余候选的低分端为短边预留同样数量。合并各组的候选池后分别应用全局多空规则。分类缺失的候选会被跳过，运行摘要汇总受影响的格数和决策 bar 数。分组与任一侧的 `top_n_buffer` 或 `match_long` 互斥。
 - `sizing.type` 支持 `equal`、`signal` 和 `inv_vol`。`inv_vol.window` 接受正整数字符串（bar 数）、`Nd` 和 `Nw`。`4h` 作为窗口无效，周线只接受 bar 数和 `Nw`。日和周的换算沿用 DSL 的交易日口径。
-- `budget.gross_max` 与 `budget.max_position_weight` 若提供，须为有限正数。v2 总敞口上限缺省为 `1.0`，同时配置多空时按两侧均分。
 - `strategy.timeframe` 和请求顶层的 `timeframe` 可以任设其一，两处均指定时须相同。均省略时沿用数据源的原生周期规则。
 - 两个提交端点对版本不合法、字段混用和周期冲突返回 HTTP 400。发现 `scale`、`exit`、`overlay` 或 `select.type: "rule"` 时返回 HTTP 400，文案包含「待 M6.4/M6.5 实现」。
 - 引擎在内存中解析 v1 策略。运行摘要的 `spec` 保存原有格式，历史运行可用原策略重放。Swift 应用可展示 v2 运行摘要，实时调参沙盒暂仅支持 v1。
+
+`budget` 在每次调仓决策中按固定顺序执行一遍。
+
+1. `gross_max` 缺省为 `1.0`。同时配置多空时两侧各取 `gross_max / 2`，只配置一侧时取 `min(gross_max, 1)`。定仓阶段按侧分配权重，单票触及 `max_position_weight` 时将可用余量分给该侧尚有容量的标的。
+2. `target_vol` 使用截至决策 bar（含）的 `window` 内，所有当前目标持仓的收益均有效的完整观测行。按样本全协方差估计年化组合波动率，乘以 `min(annual / 波动率, max_leverage)`。窗口单位同 `inv_vol.window`。完整观测少于 `max(10, floor(window / 2))` 或波动率无效时跳过缩放，并在摘要汇总告警。
+3. 总敞口先按 `gross_max` 等比缩减，再减小多头以满足 `net_max`，或减小空头以满足 `net_min`。`net_min`、`net_max` 须有限，且同时给定时下限不大于上限。减到零仍无法达到边界时汇总告警。
+4. 对缩放后的权重再次施加单票上限，然后按字段名顺序施加 `max_group_weight` 中的各分类上限。每组以 `sum(abs(weight))` 计算敞口，超限时组内等比缩减，分类缺失的标的免于该字段约束。截断释放的权重留作现金。
+5. `max_turnover` 使用双边换手 `sum(abs(w_new - w_old))`，其中 `w_old` 是决策时漂移后的实际权重。目标超限时从 `w_old` 向 `w_new` 线性插值。实际持仓已漂移超限时，插值目标仍可能超出第 3、4 步的边界。换手上限约束决策目标，决策到成交之间的价格变动可使实际成交换手不同。强平和穿仓平仓独立执行。
+
+`gross_max`、`max_position_weight`、`max_turnover`、`target_vol.annual`、`target_vol.max_leverage` 和每个分组上限均须为有限正数。`max_group_weight` 的键须为数据源声明的非空分类字段。v1 与只配置基础总敞口和单票上限的 v2 策略沿用第 1 步。各类汇总告警只统计主模拟的决策，写入 `summary.snooping_guard.compliance_warnings`，成本敏感性网格独立计算。
 
 设置 `portfolio.rebalance_config` 后，引擎按其中的 `schedule` 调仓，v1 的 `portfolio.rebalance` 仍须提供。v2 缺省使用每日第一根 bar。
 
@@ -131,7 +142,7 @@
 
 #### 账户 v2
 
-v1 可配置 `strategy.execution_overrides.account` 启用股数账本，例如 `{"initial_capital":100000,"initial_margin_rate":0.5,"maintenance_margin_rate":0.25}`。v1 省略账户时沿用权重回测。
+v1 可配置 `strategy.execution_overrides.account` 启用股数账本，例如 `{"initial_capital":100000,"initial_margin_rate":0.5,"maintenance_margin_rate":0.25}`。显式设置 `accounting` 时，`"shares"` 须同时提供 `account`，`"weights"` 须省略 `account`，冲突返回 HTTP 400。省略 `accounting` 时，仍按是否提供账户选择股数或权重账本，运行记录继续省略该键。
 
 v2 的 `execution_overrides.accounting` 取 `"shares"` 或 `"weights"`，缺省为 `"shares"`（`DEFAULT_V2_ACCOUNTING`）。启用股数账本时，省略 `account` 将使用账户币种的 `1_000_000` 初始资金（`DEFAULT_V2_INITIAL_CAPITAL`）以及市场保证金预设。运行摘要在 `execution` 中记录解析后的模式和账户。显式指定 `"weights"` 时须省略 `account`，同时设置将返回 HTTP 400。融资与交易成本的账户前置校验以解析后的账户为准。
 
@@ -182,7 +193,7 @@ v2 的 `execution_overrides.accounting` 取 `"shares"` 或 `"weights"`，缺省�
 
 - **涨跌停**。启用约束时自动请求数据源声明的 `limit_up` 和 `limit_down`。每侧优先用有限正的字段值，其次用上一本地交易日最后一个有限正的收盘价和 `limit_pct` 计算。缺少基准时该侧不拦截。开盘价达到涨停且最高价与最低价在相对容差内相等时拦买，一字跌停时拦卖。v1 的比例预设统一适用于 A 股。ST、科创板和创业板的差异由数据源提供的涨跌停价表达。
 - **T+1**。A 股当日新增的多头股数在下一交易日解锁。4h 的上午和下午属于同一交易日。允许卖空的标的也须等锁仓解锁才能从多头翻为空头。`shortable` 沿用股数账本规则。
-- **整手与最小成交额**。先应用参与率、涨跌停和 T+1，再向下取整到整手，最后用成交量乘以成交价和合约乘数检查 `min_notional`。启用整手的标的如提供 `InstrumentInfo.lot_size`，其值须有限且大于零。卖单可用零股一次清仓，清仓豁免最小成交额。市价成交价保留原精度，暂不应用 `tick_size`。
+- **整手与最小成交额**。先应用参与率、涨跌停和 T+1，再向下取整到整手，最后用成交量乘以成交价和合约乘数检查 `min_notional`。启用整手的标的如提供 `InstrumentInfo.lot_size`，其值须有限且大于零。卖出平多和买入平空均可用零股一次清仓，清仓豁免最小成交额。市价成交价保留原精度，暂不应用 `tick_size`。
 - **剩余单与强平**。参与率、一字板或 T+1 截断的可执行数量使用原有剩余单机制，整手尾差和不足最小成交额的数量不会单独顺延。新调仓到期时从实际持仓计算目标。强平在受限时先成交可卖部分并顺延受限余量，遇到一字板或 T+1 锁仓时在合规告警中汇总一条。
 
 ### 1.4 `BacktestRun`（回测结果）

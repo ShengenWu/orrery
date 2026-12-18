@@ -2,9 +2,10 @@ use anyhow::{Result, anyhow, bail, ensure};
 use qb_schema::{
     AccountConfig, AccountingMode, BudgetSpec, CalendarPeriod, DEFAULT_V2_ACCOUNTING,
     DEFAULT_V2_INITIAL_CAPITAL, Direction, ExecutionConfig, PortfolioConfig, RebalanceConfig,
-    RebalanceSchedule, RebalanceTrigger, SelectSpec, SelectionRule, SizingSpec, StrategySpec,
-    Timeframe, WeightingScheme,
+    RebalanceSchedule, RebalanceTrigger, SelectSpec, SelectionRule, ShortSelectionRule, SizingSpec,
+    StrategySpec, Timeframe, WeightingScheme,
 };
+use std::collections::BTreeMap;
 
 use crate::sizing::Sizing;
 
@@ -17,7 +18,7 @@ pub struct ResolvedStrategy {
     pub(super) timeframe: Timeframe,
     pub(super) select: ResolvedSelect,
     pub(super) sizing: Sizing,
-    pub(super) budget: BudgetSpec,
+    pub(super) budget: ResolvedBudget,
     pub(super) filters: Vec<String>,
     pub(super) rebalance_config: RebalanceConfig,
     pub(super) accounting: AccountingMode,
@@ -27,8 +28,38 @@ pub struct ResolvedStrategy {
 #[derive(Debug)]
 pub(super) struct ResolvedSelect {
     pub long: Option<SelectionRule>,
-    pub short: Option<SelectionRule>,
-    pub v1_match_long: bool,
+    pub short: Option<ResolvedShort>,
+    pub grouping: Option<SelectionGrouping>,
+}
+
+#[derive(Debug)]
+pub(super) enum ResolvedShort {
+    Rule(SelectionRule),
+    MatchLong,
+}
+
+#[derive(Debug)]
+pub(super) struct SelectionGrouping {
+    pub field: String,
+    pub per_group_n: usize,
+}
+
+#[derive(Debug)]
+pub(super) struct ResolvedBudget {
+    pub gross_max: f64,
+    pub net_min: Option<f64>,
+    pub net_max: Option<f64>,
+    pub target_vol: Option<ResolvedTargetVol>,
+    pub max_position_weight: Option<f64>,
+    pub max_group_weight: Option<BTreeMap<String, f64>>,
+    pub max_turnover: Option<f64>,
+}
+
+#[derive(Debug)]
+pub(super) struct ResolvedTargetVol {
+    pub annual: f64,
+    pub window: usize,
+    pub max_leverage: f64,
 }
 
 impl ResolvedStrategy {
@@ -39,6 +70,20 @@ impl ResolvedStrategy {
     pub fn filters(&self) -> &[String] {
         &self.filters
     }
+
+    pub fn categorical_fields(&self) -> impl Iterator<Item = &str> {
+        self.select
+            .grouping
+            .iter()
+            .map(|group| group.field.as_str())
+            .chain(
+                self.budget
+                    .max_group_weight
+                    .iter()
+                    .flat_map(BTreeMap::keys)
+                    .map(String::as_str),
+            )
+    }
 }
 
 struct StrategyParts {
@@ -46,7 +91,6 @@ struct StrategyParts {
     sizing: SizingSpec,
     budget: BudgetSpec,
     rebalance_config: RebalanceConfig,
-    v1_match_long: bool,
 }
 
 pub fn resolve_timeframe(
@@ -107,21 +151,8 @@ pub fn resolve_strategy(
         version => bail!("strategy.spec_version must be 1 or 2, got {version}"),
     };
 
-    let SelectSpec::Rank { long, short } = parts.select;
-    if let Some(SelectionRule::TopNBuffer { entry_n, keep_n }) = &long {
-        ensure!(
-            *entry_n >= 1 && entry_n <= keep_n,
-            "top_n_buffer requires 1 <= entry_n <= keep_n"
-        );
-        ensure!(
-            short.is_none() && !parts.v1_match_long,
-            "top_n_buffer requires long_only direction"
-        );
-    }
-    ensure!(
-        !matches!(short, Some(SelectionRule::TopNBuffer { .. })),
-        "top_n_buffer requires long_only direction",
-    );
+    let select = resolve_select(parts.select, is_from_v1)?;
+    let budget = resolve_budget(parts.budget, is_from_v1, timeframe, market)?;
 
     let sizing = match parts.sizing {
         SizingSpec::Equal => Sizing::Equal,
@@ -139,8 +170,17 @@ pub fn resolve_strategy(
         } else {
             AccountingMode::Weights
         };
-        // Preserve the omitted key on v1 execution records.
-        execution.accounting = execution.accounting.map(|_| mode);
+        match execution.accounting {
+            Some(AccountingMode::Shares) => ensure!(
+                mode == AccountingMode::Shares,
+                "v1 execution.accounting=shares requires execution.account",
+            ),
+            Some(AccountingMode::Weights) => ensure!(
+                mode == AccountingMode::Weights,
+                "v1 execution.accounting=weights conflicts with execution.account",
+            ),
+            None => {} // Preserve the omitted key on v1 execution records.
+        }
         mode
     } else {
         let mode = execution.accounting.unwrap_or(DEFAULT_V2_ACCOUNTING);
@@ -171,17 +211,146 @@ pub fn resolve_strategy(
         spec: spec.clone(),
         is_from_v1,
         timeframe,
-        select: ResolvedSelect {
-            long,
-            short,
-            v1_match_long: parts.v1_match_long,
-        },
+        select,
         sizing,
-        budget: parts.budget,
+        budget,
         filters: portfolio.filters.clone(),
         rebalance_config: parts.rebalance_config,
         accounting,
         execution,
+    })
+}
+
+fn resolve_select(select: SelectSpec, is_from_v1: bool) -> Result<ResolvedSelect> {
+    let SelectSpec::Rank {
+        long,
+        short,
+        group_by,
+        per_group_n,
+    } = select;
+    ensure!(
+        long.is_some() || short.is_some(),
+        "portfolio.select rank requires a long or short rule"
+    );
+    let short = short.map(|rule| {
+        ResolvedShort::Rule(match rule {
+            ShortSelectionRule::TopN { n } => SelectionRule::TopN { n },
+            ShortSelectionRule::TopPct { pct } => SelectionRule::TopPct { pct },
+            ShortSelectionRule::Threshold { min_score } => SelectionRule::Threshold { min_score },
+            ShortSelectionRule::TopNBuffer { entry_n, keep_n } => {
+                SelectionRule::TopNBuffer { entry_n, keep_n }
+            }
+            ShortSelectionRule::MatchLong => return ResolvedShort::MatchLong,
+        })
+    });
+    let short_rule = match &short {
+        Some(ResolvedShort::Rule(rule)) => Some(rule),
+        _ => None,
+    };
+    let mut buffered = false;
+    for rule in [long.as_ref(), short_rule] {
+        if let Some(SelectionRule::TopNBuffer { entry_n, keep_n }) = rule {
+            ensure!(
+                *entry_n >= 1 && entry_n <= keep_n,
+                "top_n_buffer requires 1 <= entry_n <= keep_n"
+            );
+            buffered = true;
+        }
+    }
+    let match_long = matches!(short, Some(ResolvedShort::MatchLong));
+    if match_long {
+        ensure!(
+            long.is_some(),
+            "select.short match_long requires select.long"
+        );
+        if is_from_v1 {
+            ensure!(!buffered, "top_n_buffer requires long_only direction");
+        } else {
+            ensure!(!buffered, "match_long cannot be combined with top_n_buffer");
+        }
+    }
+    let grouping = match (group_by, per_group_n) {
+        (Some(field), Some(per_group_n)) => {
+            ensure!(!field.trim().is_empty(), "select.group_by must be nonempty");
+            ensure!(per_group_n >= 1, "select.per_group_n must be at least 1");
+            ensure!(
+                !buffered && !match_long,
+                "group_by cannot be combined with top_n_buffer or match_long"
+            );
+            Some(SelectionGrouping { field, per_group_n })
+        }
+        (None, None) => None,
+        _ => bail!("select.group_by and select.per_group_n must be provided together"),
+    };
+    Ok(ResolvedSelect {
+        long,
+        short,
+        grouping,
+    })
+}
+
+fn resolve_budget(
+    budget: BudgetSpec,
+    is_from_v1: bool,
+    timeframe: Timeframe,
+    market: &str,
+) -> Result<ResolvedBudget> {
+    let positive = |name: &str, value: f64| {
+        ensure!(
+            value.is_finite() && value > 0.0,
+            "portfolio.budget.{name} must be finite and greater than 0"
+        );
+        Ok(())
+    };
+    if !is_from_v1 {
+        for (name, value) in [
+            ("gross_max", budget.gross_max),
+            ("max_position_weight", budget.max_position_weight),
+            ("max_turnover", budget.max_turnover),
+        ] {
+            if let Some(value) = value {
+                positive(name, value)?;
+            }
+        }
+    }
+    for (name, value) in [("net_min", budget.net_min), ("net_max", budget.net_max)] {
+        ensure!(
+            value.is_none_or(f64::is_finite),
+            "portfolio.budget.{name} must be finite"
+        );
+    }
+    if let (Some(min), Some(max)) = (budget.net_min, budget.net_max) {
+        ensure!(min <= max, "portfolio.budget.net_min must be <= net_max");
+    }
+    let target_vol = if let Some(spec) = budget.target_vol {
+        positive("target_vol.annual", spec.annual)?;
+        positive("target_vol.max_leverage", spec.max_leverage)?;
+        let window = timeframe
+            .parse_window_bars(&spec.window, market)
+            .map_err(|error| anyhow!("portfolio.budget.target_vol.window: {error}"))?;
+        Some(ResolvedTargetVol {
+            annual: spec.annual,
+            window,
+            max_leverage: spec.max_leverage,
+        })
+    } else {
+        None
+    };
+    for (field, &cap) in budget.max_group_weight.iter().flatten() {
+        ensure!(
+            !field.trim().is_empty(),
+            "portfolio.budget.max_group_weight field must be nonempty"
+        );
+        positive(&format!("max_group_weight.{field}"), cap)?;
+    }
+    Ok(ResolvedBudget {
+        gross_max: budget.gross_max.unwrap_or(1.0),
+        net_min: budget.net_min,
+        net_max: budget.net_max,
+        target_vol,
+        max_position_weight: budget.max_position_weight,
+        max_group_weight: budget.max_group_weight,
+        max_turnover: budget.max_turnover,
     })
 }
 
@@ -207,8 +376,8 @@ fn upgrade_v1(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
         .as_ref()
         .ok_or_else(|| anyhow!("v1 portfolio requires rebalance"))?;
 
-    let v1_match_long = matches!(direction, Direction::LongShort);
-    let gross_max = if v1_match_long && portfolio.allow_leverage.unwrap_or(false) {
+    let short = matches!(direction, Direction::LongShort).then_some(ShortSelectionRule::MatchLong);
+    let gross_max = if short.is_some() && portfolio.allow_leverage.unwrap_or(false) {
         2.0
     } else {
         1.0
@@ -238,15 +407,17 @@ fn upgrade_v1(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
     Ok(StrategyParts {
         select: SelectSpec::Rank {
             long: Some(selection),
-            short: None,
+            short,
+            group_by: None,
+            per_group_n: None,
         },
         sizing,
         budget: BudgetSpec {
             gross_max: Some(gross_max),
             max_position_weight: Some(portfolio.max_position_weight),
+            ..BudgetSpec::default()
         },
         rebalance_config,
-        v1_match_long,
     })
 }
 
@@ -263,32 +434,10 @@ fn read_v2(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
         .select
         .clone()
         .ok_or_else(|| anyhow!("v2 portfolio requires select"))?;
-    ensure!(
-        !matches!(
-            select,
-            SelectSpec::Rank {
-                long: None,
-                short: None
-            }
-        ),
-        "portfolio.select rank requires a long or short rule",
-    );
     let sizing = portfolio
         .sizing
         .clone()
         .ok_or_else(|| anyhow!("v2 portfolio requires sizing"))?;
-    let budget = portfolio.budget.clone().unwrap_or_default();
-    for (name, value) in [
-        ("gross_max", budget.gross_max),
-        ("max_position_weight", budget.max_position_weight),
-    ] {
-        if let Some(value) = value {
-            ensure!(
-                value.is_finite() && value > 0.0,
-                "portfolio.budget.{name} must be finite and greater than 0"
-            );
-        }
-    }
     let rebalance_config = portfolio
         .rebalance_config
         .clone()
@@ -303,8 +452,266 @@ fn read_v2(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
     Ok(StrategyParts {
         select,
         sizing,
-        budget,
+        budget: portfolio.budget.clone().unwrap_or_default(),
         rebalance_config,
-        v1_match_long: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qb_schema::TargetVolSpec;
+
+    #[test]
+    fn v1_explicit_accounting_must_match_account_presence() {
+        let spec = crate::tests::spec_top1("accounting");
+        for account in [
+            None,
+            Some(AccountConfig {
+                initial_capital: 1000.0,
+                initial_margin_rate: None,
+                maintenance_margin_rate: None,
+            }),
+        ] {
+            let expected = if account.is_some() {
+                AccountingMode::Shares
+            } else {
+                AccountingMode::Weights
+            };
+            for explicit in [
+                None,
+                Some(AccountingMode::Shares),
+                Some(AccountingMode::Weights),
+            ] {
+                let execution = ExecutionConfig {
+                    account: account.clone(),
+                    accounting: explicit,
+                    ..ExecutionConfig::preset("US")
+                };
+                let result = resolve_strategy(&spec, execution, "US", Timeframe::D1);
+                if explicit.is_some_and(|mode| mode != expected) {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("v1 execution.accounting")
+                    );
+                } else {
+                    let resolved = result.unwrap();
+                    assert_eq!(resolved.accounting, expected);
+                    assert_eq!(resolved.execution().accounting, explicit);
+                    assert_eq!(resolved.execution().account, account);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rank_rejects_invalid_sides_buffers_and_grouping() {
+        let long = Some(SelectionRule::TopN { n: 2 });
+        let short = Some(ShortSelectionRule::TopN { n: 2 });
+        let long_buffer = Some(SelectionRule::TopNBuffer {
+            entry_n: 1,
+            keep_n: 2,
+        });
+        let short_buffer = Some(ShortSelectionRule::TopNBuffer {
+            entry_n: 1,
+            keep_n: 2,
+        });
+        let matched = Some(ShortSelectionRule::MatchLong);
+        for (long, short, field, per_group_n, message) in [
+            (None, None, None, None, "requires a long or short"),
+            (None, matched.clone(), None, None, "requires select.long"),
+            (
+                long_buffer.clone(),
+                matched.clone(),
+                None,
+                None,
+                "match_long cannot",
+            ),
+            (
+                long.clone(),
+                short.clone(),
+                Some("sector"),
+                None,
+                "provided together",
+            ),
+            (
+                long.clone(),
+                short.clone(),
+                None,
+                Some(2),
+                "provided together",
+            ),
+            (long.clone(), short.clone(), Some(" "), Some(2), "nonempty"),
+            (
+                long.clone(),
+                short.clone(),
+                Some("sector"),
+                Some(0),
+                "at least 1",
+            ),
+            (
+                long_buffer,
+                short.clone(),
+                Some("sector"),
+                Some(1),
+                "group_by cannot",
+            ),
+            (
+                long.clone(),
+                short_buffer,
+                Some("sector"),
+                Some(1),
+                "group_by cannot",
+            ),
+            (
+                long.clone(),
+                matched,
+                Some("sector"),
+                Some(1),
+                "group_by cannot",
+            ),
+        ] {
+            let result = resolve_select(
+                SelectSpec::Rank {
+                    long,
+                    short,
+                    group_by: field.map(str::to_owned),
+                    per_group_n,
+                },
+                false,
+            );
+            assert!(
+                result.unwrap_err().to_string().contains(message),
+                "{message}"
+            );
+        }
+        for (entry_n, keep_n) in [(0, 3), (4, 3), (1, 0)] {
+            let invalid_long = Some(SelectionRule::TopNBuffer { entry_n, keep_n });
+            let invalid_short = Some(ShortSelectionRule::TopNBuffer { entry_n, keep_n });
+            for (long, short) in [(invalid_long, short.clone()), (long.clone(), invalid_short)] {
+                let result = resolve_select(
+                    SelectSpec::Rank {
+                        long,
+                        short,
+                        group_by: None,
+                        per_group_n: None,
+                    },
+                    false,
+                );
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("1 <= entry_n <= keep_n")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn budget_rejects_invalid_limits_and_resolves_trading_windows() {
+        let resolve = |budget| resolve_budget(budget, false, Timeframe::H4, "US");
+        let tv = TargetVolSpec {
+            annual: 0.10,
+            window: "2w".into(),
+            max_leverage: 2.0,
+        };
+        let resolved = resolve(BudgetSpec {
+            target_vol: Some(tv.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(resolved.target_vol.unwrap().window, 20);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (budget, field) in [
+                (
+                    BudgetSpec {
+                        net_min: Some(invalid),
+                        ..Default::default()
+                    },
+                    "net_min",
+                ),
+                (
+                    BudgetSpec {
+                        net_max: Some(invalid),
+                        ..Default::default()
+                    },
+                    "net_max",
+                ),
+            ] {
+                assert!(resolve(budget).unwrap_err().to_string().contains(field));
+            }
+        }
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (budget, field) in [
+                (
+                    BudgetSpec {
+                        max_turnover: Some(invalid),
+                        ..Default::default()
+                    },
+                    "max_turnover",
+                ),
+                (
+                    BudgetSpec {
+                        max_group_weight: Some(BTreeMap::from([("sector".into(), invalid)])),
+                        ..Default::default()
+                    },
+                    "max_group_weight",
+                ),
+                (
+                    BudgetSpec {
+                        target_vol: Some(TargetVolSpec {
+                            annual: invalid,
+                            ..tv.clone()
+                        }),
+                        ..Default::default()
+                    },
+                    "target_vol.annual",
+                ),
+                (
+                    BudgetSpec {
+                        target_vol: Some(TargetVolSpec {
+                            max_leverage: invalid,
+                            ..tv.clone()
+                        }),
+                        ..Default::default()
+                    },
+                    "target_vol.max_leverage",
+                ),
+            ] {
+                assert!(resolve(budget).unwrap_err().to_string().contains(field));
+            }
+        }
+        for (budget, field) in [
+            (
+                BudgetSpec {
+                    net_min: Some(0.5),
+                    net_max: Some(0.4),
+                    ..Default::default()
+                },
+                "net_min",
+            ),
+            (
+                BudgetSpec {
+                    max_group_weight: Some(BTreeMap::from([(String::new(), 0.5)])),
+                    ..Default::default()
+                },
+                "nonempty",
+            ),
+            (
+                BudgetSpec {
+                    target_vol: Some(TargetVolSpec {
+                        window: "0".into(),
+                        ..tv
+                    }),
+                    ..Default::default()
+                },
+                "target_vol.window",
+            ),
+        ] {
+            assert!(resolve(budget).unwrap_err().to_string().contains(field));
+        }
+    }
 }
