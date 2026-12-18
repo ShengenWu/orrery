@@ -362,6 +362,7 @@ impl EngineState {
         }
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let execution = ExecutionConfig::preset(&b.market).with_overrides(&req.strategy.execution_overrides);
+        validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
         qb_backtest::validate_account_config(execution.account.as_ref(), &b.market)?;
         let reg = self.data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
@@ -404,6 +405,14 @@ impl EngineState {
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
         let universe = UniverseSel::Registered(b.universe_id.clone());
+        if execution.account.is_some() {
+            let desc = self.data.describe(&b.source_id)?;
+            for field in ["funding_rate", "borrow_rate"] {
+                if desc.fields.iter().any(|name| name == field) && !fields.iter().any(|name| name == field) {
+                    fields.push(field.into());
+                }
+            }
+        }
         let panel = self.data.factor_panel_at(
             &b.source_id,
             &universe,
@@ -433,6 +442,7 @@ impl EngineState {
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         ensure!(!is_cancelled(), BacktestCancelled);
+        let mut instrument_warning = None;
         let instruments = if ctx.execution.account.is_some() {
             let instruments = match self.data.list_instruments(&b.source_id, None, usize::MAX) {
                 Ok(list) => list.into_iter()
@@ -440,6 +450,9 @@ impl EngineState {
                     .map(|instrument| (instrument.id.clone(), instrument)).collect(),
                 Err(error) => {
                     tracing::warn!(source_id = %b.source_id, %error, "using market account defaults without instrument metadata");
+                    instrument_warning = Some(format!(
+                        "数据源 {} 无法加载标的交易元数据，使用市场账户默认值：{error:#}", b.source_id,
+                    ));
                     HashMap::new()
                 }
             };
@@ -448,9 +461,11 @@ impl EngineState {
         } else {
             HashMap::new()
         };
-        qb_backtest::run_backtest_with_filters_and_meta(
+        let mut output = qb_backtest::run_backtest_with_filters_and_meta(
             &panel, &factor_mats, &filter_mats, &req.strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
-        )
+        )?;
+        output.summary.snooping_guard.compliance_warnings.extend(instrument_warning);
+        Ok(output)
     }
 
     pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
@@ -872,6 +887,14 @@ async fn import_run_handler(State(st): State<Arc<EngineState>>, Json(req): Json<
     Ok(Json(summary))
 }
 
+fn validate_borrow_rate(rate: Option<f64>, has_account: bool) -> Result<()> {
+    if let Some(rate) = rate {
+        ensure!(rate.is_finite() && rate >= 0.0, "borrow_rate_annual 须为有限非负数");
+        ensure!(has_account, "borrow_rate_annual 须启用 execution.account");
+    }
+    Ok(())
+}
+
 fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestRequest>, JsonRejection>) -> Result<BacktestRequest, Response> {
     let Json(req) = body.map_err(|rejection| {
         // Axum's JSON data errors include the Serde path of the first invalid field.
@@ -881,7 +904,8 @@ fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestReques
                 && (field.starts_with("strategy.portfolio.rebalance_config.")
                     || field.starts_with("strategy.portfolio.rebalance_config:")
                     || field.starts_with("strategy.execution_overrides.account.")
-                    || field.starts_with("strategy.execution_overrides.account:"))
+                    || field.starts_with("strategy.execution_overrides.account:")
+                    || field.starts_with("strategy.execution_overrides.borrow_rate_annual:"))
             {
                 return err_resp(StatusCode::BAD_REQUEST, field).into_response();
             }
@@ -890,8 +914,10 @@ fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestReques
     })?;
     qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())
         .map_err(|error| err_resp(StatusCode::BAD_REQUEST, error).into_response())?;
-    if let Some(account) = &req.strategy.execution_overrides.account {
-        let bad_request = |error| err_resp(StatusCode::BAD_REQUEST, error).into_response();
+    let bad_request = |error| err_resp(StatusCode::BAD_REQUEST, error).into_response();
+    let overrides = &req.strategy.execution_overrides;
+    validate_borrow_rate(overrides.borrow_rate_annual, overrides.account.is_some()).map_err(bad_request)?;
+    if let Some(account) = &overrides.account {
         let binding = st.bind(req.universe_id.as_deref(), req.source_id.as_deref()).map_err(bad_request)?;
         qb_backtest::validate_account_config(Some(account), &binding.market).map_err(bad_request)?;
     }
