@@ -729,6 +729,11 @@ impl DataManager {
                 end: e.end.clone(),
                 name: e.name.clone(),
                 kind: e.kind.clone(),
+                lot_size: e.lot_size,
+                tick_size: e.tick_size,
+                multiplier: e.multiplier,
+                margin_rate: e.margin_rate,
+                shortable: e.shortable,
             });
         }
         // Exact code matches first, then shorter codes.

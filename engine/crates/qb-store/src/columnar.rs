@@ -25,6 +25,9 @@ fn equity_schema() -> SchemaRef {
         Field::new("benchmark_drawdown", DataType::Float64, false),
         Field::new("daily_return", DataType::Float64, false),
         Field::new("gross_exposure", DataType::Float64, false),
+        Field::new("cash", DataType::Float64, true),
+        Field::new("margin_used", DataType::Float64, true),
+        Field::new("net_exposure", DataType::Float64, true),
     ]))
 }
 
@@ -41,6 +44,7 @@ fn trades_schema() -> SchemaRef {
         Field::new("realized_pnl_pct", DataType::Float64, true),
         Field::new("holding_days", DataType::UInt64, true),
         Field::new("reason", DataType::Utf8, false),
+        Field::new("quantity", DataType::Float64, true),
     ]))
 }
 
@@ -59,6 +63,9 @@ pub(crate) fn write(
             let numeric = |field: fn(&EquityPoint) -> f64| -> ArrayRef {
                 Arc::new(Float64Array::from_iter_values(rows.iter().map(field)))
             };
+            let optional = |field: fn(&EquityPoint) -> Option<f64>| -> ArrayRef {
+                Arc::new(rows.iter().map(field).collect::<Float64Array>())
+            };
             vec![
                 Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.date))),
                 numeric(|r| r.equity),
@@ -67,6 +74,9 @@ pub(crate) fn write(
                 numeric(|r| r.benchmark_drawdown),
                 numeric(|r| r.daily_return),
                 numeric(|r| r.gross_exposure),
+                optional(|r| r.cash),
+                optional(|r| r.margin_used),
+                optional(|r| r.net_exposure),
             ]
         },
     )?;
@@ -110,6 +120,7 @@ pub(crate) fn write(
                         .collect::<UInt64Array>(),
                 ),
                 string(|r| &r.reason),
+                Arc::new(rows.iter().map(|r| r.quantity).collect::<Float64Array>()),
             ]
         },
     )
@@ -139,10 +150,21 @@ fn write_rows<T>(
     Ok(())
 }
 
-fn reader(file: File, schema: SchemaRef) -> Result<(ParquetRecordBatchReader, Option<String>)> {
+fn reader(
+    file: File,
+    schema: SchemaRef,
+    required_columns: usize,
+) -> Result<(ParquetRecordBatchReader, Option<String>)> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let actual = builder.schema().fields();
+    let expected = schema.fields();
     ensure!(
-        builder.schema().fields() == schema.fields(),
+        actual.len() >= required_columns
+            && actual[..required_columns] == expected[..required_columns]
+            && actual[required_columns..].iter().all(|field| expected[required_columns..].contains(field))
+            && actual[required_columns..].iter().enumerate().all(|(index, field)| {
+                !actual[required_columns..required_columns + index].contains(field)
+            }),
         "unexpected run Parquet schema"
     );
     let generation = builder
@@ -156,13 +178,21 @@ fn reader(file: File, schema: SchemaRef) -> Result<(ParquetRecordBatchReader, Op
     Ok((builder.build()?, generation))
 }
 
+fn nullable_float<'a>(batch: &'a RecordBatch, name: &str) -> impl Fn(usize) -> Option<f64> + use<'a> {
+    let column = batch.column_by_name(name).map(|col| col.as_primitive::<Float64Type>());
+    move |i| column.filter(|col| col.is_valid(i)).map(|col| col.value(i))
+}
+
 pub(crate) fn read_equity(file: File) -> Result<(Vec<EquityPoint>, Option<String>)> {
-    let (reader, generation) = reader(file, equity_schema())?;
+    let (reader, generation) = reader(file, equity_schema(), 7)?;
     let mut rows = Vec::new();
     for batch in reader {
         let batch = batch?;
         let date = batch.column(0).as_string::<i32>();
         let numeric = |column: usize| batch.column(column).as_primitive::<Float64Type>();
+        let cash = nullable_float(&batch, "cash");
+        let margin_used = nullable_float(&batch, "margin_used");
+        let net_exposure = nullable_float(&batch, "net_exposure");
         for i in 0..batch.num_rows() {
             rows.push(EquityPoint {
                 date: date.value(i).into(),
@@ -172,6 +202,9 @@ pub(crate) fn read_equity(file: File) -> Result<(Vec<EquityPoint>, Option<String
                 benchmark_drawdown: numeric(4).value(i),
                 daily_return: numeric(5).value(i),
                 gross_exposure: numeric(6).value(i),
+                cash: cash(i),
+                margin_used: margin_used(i),
+                net_exposure: net_exposure(i),
             });
         }
     }
@@ -179,7 +212,7 @@ pub(crate) fn read_equity(file: File) -> Result<(Vec<EquityPoint>, Option<String
 }
 
 pub(crate) fn read_trades(file: File, run_id: &str) -> Result<(Vec<TradeRecord>, Option<String>)> {
-    let (reader, generation) = reader(file, trades_schema())?;
+    let (reader, generation) = reader(file, trades_schema(), 11)?;
     let mut rows = Vec::new();
     for batch in reader {
         let batch = batch?;
@@ -187,6 +220,7 @@ pub(crate) fn read_trades(file: File, run_id: &str) -> Result<(Vec<TradeRecord>,
         let numeric = |column: usize| batch.column(column).as_primitive::<Float64Type>();
         let pnl = numeric(8);
         let holding = batch.column(9).as_primitive::<UInt64Type>();
+        let quantity = nullable_float(&batch, "quantity");
         for i in 0..batch.num_rows() {
             rows.push(TradeRecord {
                 id: string(0).value(i).into(),
@@ -208,6 +242,7 @@ pub(crate) fn read_trades(file: File, run_id: &str) -> Result<(Vec<TradeRecord>,
                     .then(|| usize::try_from(holding.value(i)))
                     .transpose()?,
                 reason: string(10).value(i).into(),
+                quantity: quantity(i),
             });
         }
     }

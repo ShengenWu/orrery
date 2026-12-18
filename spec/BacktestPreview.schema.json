@@ -1,6 +1,33 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "AccountConfig": {
+      "description": "Enable a share-based account with capital in account currency.",
+      "properties": {
+        "initial_capital": {
+          "format": "double",
+          "type": "number"
+        },
+        "initial_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "maintenance_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "initial_capital"
+      ],
+      "type": "object"
+    },
     "BacktestRunSummary": {
       "description": "Immutable record of one backtest execution.",
       "properties": {
@@ -198,6 +225,14 @@
           "format": "double",
           "type": "number"
         },
+        "cash": {
+          "description": "Settled cash in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "daily_return": {
           "format": "double",
           "type": "number"
@@ -210,12 +245,29 @@
           "type": "number"
         },
         "equity": {
+          "description": "Normalized net asset value. For a share-based account, equity divided by initial capital.",
           "format": "double",
           "type": "number"
         },
         "gross_exposure": {
           "format": "double",
           "type": "number"
+        },
+        "margin_used": {
+          "description": "Initial margin occupied at the bar close, in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "net_exposure": {
+          "description": "Sum of signed position values divided by equity at the fill reference, before fees.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         }
       },
       "required": [
@@ -232,6 +284,16 @@
     "ExecutionConfig": {
       "description": "Resolved execution rules: the market preset with the strategy's overrides applied.",
       "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "cash_rate_annual": {
           "default": 0.0,
           "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",
@@ -273,6 +335,16 @@
     "ExecutionOverrides": {
       "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
       "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "cash_rate_annual": {
           "format": "double",
           "type": [

@@ -1543,6 +1543,7 @@ done
             realized_pnl_pct: Some(0.0),
             holding_days: Some(1),
             reason: String::new(),
+            quantity: None,
         }).collect();
         state.store.save_run(&run, &[], &trades).unwrap();
 

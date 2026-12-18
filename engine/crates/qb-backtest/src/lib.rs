@@ -817,6 +817,9 @@ pub fn run_from_equity(
             benchmark_drawdown: b_eq / b_peak - 1.0,
             daily_return: if i > 0 { equity[i] / equity[i - 1] - 1.0 } else { 0.0 },
             gross_exposure: 0.0,
+            cash: None,
+            margin_used: None,
+            net_exposure: None,
         });
     }
     let w = &ctx.window;
@@ -1117,6 +1120,7 @@ fn simulate_with_cost(
                     realized_pnl_pct,
                     holding_days,
                     reason,
+                    quantity: None,
                 });
             }
             cur_w[s] = w_new;
@@ -1209,6 +1213,9 @@ fn simulate_with_cost(
             benchmark_drawdown: bench_dd,
             daily_return: net_ret,
             gross_exposure: gross,
+            cash: None,
+            margin_used: None,
+            net_exposure: None,
         });
     }
 
@@ -2232,6 +2239,9 @@ mod tests {
                 benchmark_drawdown: 0.0,
                 daily_return: if i > 0 { daily_g - 1.0 } else { 0.0 },
                 gross_exposure: 1.0,
+                cash: None,
+                margin_used: None,
+                net_exposure: None,
             });
         }
         let m = compute_metrics(&curve, None, None, &[], false, bars_per_year("CRYPTO", Timeframe::D1), 0.0);

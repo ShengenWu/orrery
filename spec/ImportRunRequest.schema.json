@@ -1,6 +1,33 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "AccountConfig": {
+      "description": "Enable a share-based account with capital in account currency.",
+      "properties": {
+        "initial_capital": {
+          "format": "double",
+          "type": "number"
+        },
+        "initial_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "maintenance_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "initial_capital"
+      ],
+      "type": "object"
+    },
     "EquityValues": {
       "enum": [
         "equity",
@@ -11,6 +38,16 @@
     "ExecutionOverrides": {
       "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
       "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "cash_rate_annual": {
           "format": "double",
           "type": [

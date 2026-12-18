@@ -15,9 +15,36 @@
         "null"
       ]
     },
+    "lot_size": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "margin_rate": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "multiplier": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
     "name": {
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "shortable": {
+      "type": [
+        "boolean",
         "null"
       ]
     },
@@ -26,6 +53,13 @@
     },
     "start": {
       "type": "string"
+    },
+    "tick_size": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
     }
   },
   "required": [

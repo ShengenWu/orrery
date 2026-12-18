@@ -90,6 +90,16 @@ pub struct InstrumentInfo {
     pub end: String,
     pub name: Option<String>,
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortable: Option<bool>,
 }
 
 /// Source definition for a factor: either an engine-native DSL expression or an external artifact.
@@ -354,6 +364,16 @@ pub enum FillPrice {
     NextClose,
 }
 
+/// Enable a share-based account with capital in account currency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AccountConfig {
+    pub initial_capital: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_margin_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_margin_rate: Option<f64>,
+}
+
 /// Resolved execution rules: the market preset with the strategy's overrides applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionConfig {
@@ -370,6 +390,8 @@ pub struct ExecutionConfig {
     /// Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.
     #[serde(default)]
     pub cash_rate_annual: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountConfig>,
 }
 
 fn default_signal_lag() -> usize {
@@ -401,6 +423,7 @@ impl ExecutionConfig {
             slippage_bps,
             spread_bps,
             cash_rate_annual: 0.0,
+            account: None,
         }
     }
 
@@ -422,6 +445,9 @@ impl ExecutionConfig {
         }
         if let Some(v) = o.cash_rate_annual {
             self.cash_rate_annual = v;
+        }
+        if let Some(v) = &o.account {
+            self.account = Some(v.clone());
         }
         self
     }
@@ -549,6 +575,8 @@ pub struct ExecutionOverrides {
     pub spread_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cash_rate_annual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountConfig>,
 }
 
 /// In-sample and optional out-of-sample date ranges, inclusive.
@@ -817,12 +845,22 @@ pub enum EquityValues {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EquityPoint {
     pub date: String,
+    /// Normalized net asset value. For a share-based account, equity divided by initial capital.
     pub equity: f64,
     pub drawdown: f64,
     pub benchmark_equity: f64,
     pub benchmark_drawdown: f64,
     pub daily_return: f64,
     pub gross_exposure: f64,
+    /// Settled cash in account currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash: Option<f64>,
+    /// Initial margin occupied at the bar close, in account currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_used: Option<f64>,
+    /// Sum of signed position values divided by equity at the fill reference, before fees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_exposure: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -846,6 +884,9 @@ pub struct TradeRecord {
     pub realized_pnl_pct: Option<f64>,
     pub holding_days: Option<usize>,
     pub reason: String,
+    /// Signed shares or contracts: positive for buys and negative for sells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

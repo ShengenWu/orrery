@@ -154,6 +154,14 @@
           "format": "double",
           "type": "number"
         },
+        "quantity": {
+          "description": "Signed shares or contracts: positive for buys and negative for sells.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "realized_pnl_pct": {
           "format": "double",
           "type": [
