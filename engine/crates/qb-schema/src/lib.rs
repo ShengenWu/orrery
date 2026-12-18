@@ -457,6 +457,16 @@ pub struct BudgetSpec {
     pub max_turnover: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OverlayRule {
+    /// DSL condition evaluated at the decision close.
+    pub when: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Target exposure in the inclusive range [0, 1].
+    pub exposure: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PortfolioConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,6 +476,8 @@ pub struct PortfolioConfig {
     /// DSL filter expressions evaluated on decision bar `t`; a symbol passes iff every filter evaluates to `> 0.0` (`NaN` fails).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay: Vec<OverlayRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weighting: Option<WeightingScheme>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

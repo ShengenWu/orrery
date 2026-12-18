@@ -514,6 +514,30 @@
       },
       "type": "object"
     },
+    "OverlayRule": {
+      "properties": {
+        "exposure": {
+          "description": "Target exposure in the inclusive range [0, 1].",
+          "format": "double",
+          "type": "number"
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "when": {
+          "description": "DSL condition evaluated at the decision close.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "exposure",
+        "when"
+      ],
+      "type": "object"
+    },
     "PerformanceMetrics": {
       "properties": {
         "annual_vol": {
@@ -611,6 +635,12 @@
           "default": 1.0,
           "format": "double",
           "type": "number"
+        },
+        "overlay": {
+          "items": {
+            "$ref": "#/definitions/OverlayRule"
+          },
+          "type": "array"
         },
         "rebalance": {
           "anyOf": [

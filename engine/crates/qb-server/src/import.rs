@@ -54,6 +54,7 @@ impl EngineState {
             change_note: req.change_note.clone(),
             signals: Vec::new(),
             portfolio: PortfolioConfig {
+                overlay: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 0 }),
                 filters: vec![],

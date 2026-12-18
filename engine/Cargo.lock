@@ -1332,6 +1332,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "qb-data",
+ "qb-dsl",
  "qb-schema",
 ]
 
