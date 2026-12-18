@@ -98,6 +98,10 @@
 
 `POST /api/v1/runs` 和 `POST /api/v1/runs/preview` 在回测前校验 `rebalance_config`。`n` 须至少为 1，`nth_bar` 须为非零整数，`drift_trigger` 须为有限正数，`min_trade_weight` 须为 `[0, 1)` 内的有限数。非法配置返回 HTTP 400，响应体为 `{"error":"..."}`。
 
+设置 `strategy.execution_overrides.fill_price` 为 `"vwap_next"` 后，权重回测和股数账本均在配置的成交 bar 使用正且有限的 VWAP，原生 VWAP 和重采样聚合的 VWAP 均可用。无 `vwap` 列或该格 VWAP 无效时，若 `high`、`low`、`close` 均为正且有限，则用 `(high + low + close) / 3`，否则用正且有限的 `close`。原生数据源有 `vwap` 列但个别 bar 缺失时，数据面板已用 `close` 回填，按 `close` 成交。没有可用价格的 bar 无法成交。组合和基准的收益区间使用相邻成交参考价及区间末端分红，任一端缺价时该标的区间收益按零处理，强平和漂移检查仍按收盘价估值。
+
+止损和限价单供股数账本内部使用，同一 bar 内按最不利顺序撮合。`intrabar: fine` 需要细粒度数据，v1 暂未实现。
+
 #### 账户 v2
 
 配置 `strategy.execution_overrides.account` 可启用股数账本，例如 `{"initial_capital":100000,"initial_margin_rate":0.5,"maintenance_margin_rate":0.25}`。保存的回测将此配置保留在 `execution.account`。省略账户配置时执行原有权重回测，响应省略账户专用字段。

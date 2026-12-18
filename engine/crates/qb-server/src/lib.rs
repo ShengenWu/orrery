@@ -1387,6 +1387,173 @@ done
         }
     }
 
+    #[cfg(unix)]
+    mod vwap_next {
+        use super::*;
+        use arrow_array::{ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray};
+        use arrow_ipc::writer::StreamWriter;
+        use std::os::unix::fs::PermissionsExt;
+
+        const SYMBOL: &str = "US:AAA";
+        const DATES: [&str; 6] = [
+            "2024-01-02", "2024-01-03", "2024-01-08", "2024-01-09", "2024-01-16", "2024-01-17",
+        ];
+
+        fn fixture(vwap: Option<[Option<f64>; 6]>) -> (TestWorkspace, Arc<EngineState>) {
+            let (workspace, state) = TestWorkspace::open();
+            let day = |date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap().to_epoch_days();
+            let prices = |values: [f64; 6]| Arc::new(Float64Array::from(values.to_vec())) as ArrayRef;
+            let mut columns = vec![
+                ("symbol", Arc::new(StringArray::from(vec![SYMBOL; DATES.len()])) as ArrayRef),
+                ("ts", Arc::new(Date32Array::from(DATES.map(day).to_vec()))),
+                ("open", prices([100.0, 103.0, 110.0, 120.0, 125.0, 127.0])),
+                ("high", prices([122.0, 134.0, 148.0, 152.0, 153.0, 151.0])),
+                ("low", prices([90.0, 92.0, 100.0, 106.0, 114.0, 115.0])),
+                ("close", prices([104.0, 110.0, 116.0, 120.0, 129.0, 132.0])),
+                ("volume", prices([1_000.0; 6])),
+            ];
+            if let Some(vwap) = vwap {
+                columns.push(("vwap", Arc::new(Float64Array::from(vwap.to_vec()))));
+            }
+            let describe = json!({
+                "ok": true, "result": {
+                    "market": "US", "frequency": "1d", "timezone": "UTC", "currency": "USD",
+                    "adjustment": "split", "natural_order": "by_symbol",
+                    "fields": columns.iter().skip(2).map(|(name, _)| *name).collect::<Vec<_>>()
+                }
+            });
+            let batch = RecordBatch::try_from_iter(columns).unwrap();
+            let bars = std::fs::File::create(workspace.0.join("bars.arrow")).unwrap();
+            let mut writer = StreamWriter::try_new(bars, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            std::fs::write(workspace.0.join("describe.json"), format!("{describe}\n")).unwrap();
+            let adapter = workspace.0.join("vwap-adapter");
+            if vwap.is_some() {
+                std::fs::File::create(workspace.0.join("requires-vwap")).unwrap();
+            }
+            std::fs::write(&adapter, r#"#!/bin/sh
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"describe"'*) /bin/cat "$3/describe.json" ;;
+        *'"op":"read"'*)
+            if [ -f "$3/requires-vwap" ]; then
+                case "$request" in
+                    *'"vwap"'*) ;;
+                    *) printf '%s\n' '{"ok":false,"error":"read must project vwap"}'; continue ;;
+                esac
+            fi
+            printf '%s\n' '{"ok":true,"stream":true}'
+            /bin/cat "$3/bars.arrow" || exit 1 ;;
+        *) printf '%s\n' '{"ok":false,"error":"unexpected fixture operation"}' ;;
+    esac
+done
+"#).unwrap();
+            std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+            state.data.update_registry(|registry| {
+                registry.sources.insert("vwap-fixture".into(), SourceEntry {
+                    name: "VWAP fixture".into(),
+                    market: "US".into(),
+                    frequency: "1d".into(),
+                    timezone: "UTC".into(),
+                    currency: "USD".into(),
+                    adjustment: "split".into(),
+                    path: workspace.0.display().to_string(),
+                    adapter: adapter.display().to_string(),
+                    field_aggregations: Default::default(),
+                    bars_per_year: Default::default(),
+                    adapter_args: Default::default(),
+                });
+                registry.universes.insert("one".into(), UniverseEntry {
+                    name: None,
+                    market: "US".into(),
+                    kind: qb_data::UniverseKind::Static,
+                    symbols: vec![SYMBOL.into()],
+                    source: None,
+                    membership: None,
+                });
+                Ok(())
+            }).unwrap();
+            state.register_factor(serde_json::from_value(json!({
+                "id": "score", "name": "Score", "source": {"type": "dsl", "expression": "close"}
+            })).unwrap()).unwrap();
+            (workspace, state)
+        }
+
+        async fn request(
+            mut service: impl axum::ServiceExt<axum::extract::Request, Response = Response, Error = std::convert::Infallible>,
+            path: &str,
+            body: Option<Value>,
+            status: StatusCode,
+        ) -> Value {
+            let request = match body {
+                Some(body) => axum::extract::Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string())),
+                None => axum::extract::Request::get(path).body(axum::body::Body::empty()),
+            }.unwrap();
+            std::future::poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+            let response = service.call(request).await.unwrap();
+            let actual = response.status();
+            let body = body_json(response).await;
+            assert_eq!(actual, status, "{path}: {body}");
+            body
+        }
+
+        async fn assert_saved_fill(vwap: Option<[Option<f64>; 6]>, timeframe: &str, date: &str, price: f64) {
+            let (_workspace, state) = fixture(vwap);
+            let mut router = build_router(state);
+            let body = json!({
+                "source_id": "vwap-fixture", "universe_id": "one", "benchmark": SYMBOL,
+                "timeframe": timeframe, "window": {"in_sample": [DATES[0], "2024-01-19"]},
+                "strategy": {
+                    "id": "vwap", "name": "VWAP next", "signals": [{"factor_id": "score", "weight": 1.0}],
+                    "portfolio": {
+                        "direction": "long_only", "weighting": "equal", "rebalance": "daily",
+                        "rebalance_config": {"schedule": {"type": "every_n_bars", "n": 100}},
+                        "selection": {"type": "top_n", "n": 1}
+                    },
+                    "execution_overrides": {"fill_price": "vwap_next"}
+                }
+            });
+            let created = request(router.as_service(), "/api/v1/runs", Some(body), StatusCode::CREATED).await;
+            assert_eq!(created["execution"]["fill_price"], "vwap_next");
+            assert_eq!(created["timeframe"], timeframe);
+            let path = format!("/api/v1/runs/{}", created["run_id"].as_str().unwrap());
+            let saved = request(router.as_service(), &path, None, StatusCode::OK).await;
+            assert_eq!(saved, created);
+            let trades = request(router.as_service(), &format!("{path}/trades"), None, StatusCode::OK).await;
+            let [trade] = trades.as_array().unwrap().as_slice() else { panic!("{trades}") };
+            assert_eq!(trade["date"], date);
+            assert_eq!(trade["symbol"], SYMBOL);
+            assert_eq!(trade["side"], "buy");
+            assert_eq!(trade["price"], price);
+        }
+
+        #[tokio::test]
+        async fn vwap_next_without_column_uses_typical_price_instead_of_close() {
+            assert_saved_fill(None, "1d", "2024-01-03", 112.0).await;
+        }
+
+        #[tokio::test]
+        async fn vwap_next_with_column_uses_native_price() {
+            let vwap = [Some(101.0), Some(107.0), None, None, Some(130.0), Some(132.0)];
+            assert_saved_fill(Some(vwap), "1d", "2024-01-03", 107.0).await;
+        }
+
+        #[tokio::test]
+        async fn vwap_next_resampled_missing_cell_uses_aggregated_typical_price() {
+            let vwap = [Some(101.0), Some(107.0), None, None, Some(130.0), Some(132.0)];
+            assert_saved_fill(Some(vwap), "1w", "2024-01-08", 124.0).await;
+        }
+
+        #[tokio::test]
+        async fn vwap_next_native_missing_cell_keeps_panel_close_imputation() {
+            let vwap = [Some(101.0), None, None, None, Some(130.0), Some(132.0)];
+            assert_saved_fill(Some(vwap), "1d", "2024-01-03", 110.0).await;
+        }
+    }
+
     struct TestWorkspace(PathBuf);
 
     impl TestWorkspace {
