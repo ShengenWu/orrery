@@ -1,4 +1,6 @@
-# 指南：编写 Rust 数据适配器
+# 指南：编写数据适配器
+
+[English](write-adapter.en.md) · [数据模型与格式](../06-data-model.md)
 
 > 给 Agent 和用户看的操作说明。数据格式见 `qb://guides/data-format`，完整设计见 `docs/06-data-model.md` §5.2。
 
@@ -61,3 +63,30 @@ qb source register my_source \
 ## 5. 运行方式
 
 引擎首次用到数据源时启动 `<adapter> serve --path <path> --market … [--key value]…`，进程常驻；请求是 stdin 上的一行 JSON，数据以 Arrow IPC 流写回 stdout。适配器崩溃只影响它自己，引擎会报错并在下次请求时重启它。
+
+## 6. 用 Rust SDK 编写事件源
+
+在 `describe` 中返回 `SourceKind::Events`，并在注册表条目中设置 `kind = "events"`。可填写 `frequency = "events"` 或省略该项。声明事件的数值和分类列。Trait 仍要求实现 `read`，事件读取在 `read_events(&self, req: &ReadRequest, sink: &mut EventSink) -> Result<()>` 中完成。
+
+每行输出标的、UTC 毫秒格式的 `event_time` 和 `available_at`，以及请求投影的字段。按 `available_at` 的 UTC 日期过滤，包含日期范围首尾。注册表显式配置正整数延迟（如 `delay = "1d"`）时可以省略整列 `available_at`，通过 `EventSink::omit_available_at()` 也可声明空流的省略模式。此时按 `event_time` 过滤。请求字段的缺失值用 `EventValue::Null`。
+
+引擎按 `available_at` 或 `event_time + delay` 计算可见时刻，与目标 bar 的结束时间对齐。修订单独保留一行，并记录自己的可见时间。同一个 `cargo run --release -- test --path …` 走 SDK 的 `self_test`，调用 `read_events` 并校验 Arrow 事件流。[事件源契约](../02-contract-and-agent-protocol.md#事件型数据源m73b)
+
+## 7. 用 Python SDK 编写行情适配器
+
+v1 Python 适配器 SDK 仅支持 `bars`，`events` 接入留待后续。目前事件源可用 Rust SDK 或直接输出 Arrow IPC 实现。参见 [SDK 实现](../../sdk/python/src/quant_bench/adapter.py)和[合成行情适配器](../../sdk/python/examples/sample_adapter.py)。
+
+确保 `qb` 在 `PATH` 中，并在已激活的 Python 3.11+ 环境从仓库根目录执行：
+
+```sh
+python3 -m pip install -e sdk/python
+python3 sdk/python/examples/sample_adapter.py test --path examples/demo-workspace/data --frequency 4h
+```
+
+示例自行生成测试行情。测试使用临时注册表调用 `qb source test`，通过 `PATH` 或 `QB_BIN` 查找 `qb`。
+
+## 8. 使用工作区本地注册表
+
+在 `quant-bench.toml` 同级的 `registry.toml` 中新增或覆盖条目。引擎按 ID 整条替换同名的数据源、标的池和市场条目，并以工作区为基准解析本地相对路径。[演示工作区](../../examples/demo-workspace)使用内置 `standard` 适配器，无须授信或安装 Python 即可打开。[演示注册表](../../examples/demo-workspace/registry.toml)展示了本地路径与市场覆盖。`qb source register` 写入全局注册表，需要仅在工作区内生效的条目时请直接编辑本地文件。
+
+未授信时，本地自定义源处于停用状态，仍会遮蔽同 ID 的全局源。核对注册表与适配器程序后，可通过 App 弹窗或 `qb workspace trust --workspace /path/to/workspace` 授信。授信绑定本地注册表的原始字节。编辑后重载会刷新配置，修改任意字节后须重新核对并授信。在 macOS 上运行 `qb workspace untrust` 会撤销信任，并终止在途本地适配器进程组。[工作区信任契约](../02-contract-and-agent-protocol.md#工作区信任模型)
