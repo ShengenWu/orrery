@@ -20,7 +20,7 @@ use anyhow::{Result, anyhow, ensure};
 use budget::{BudgetWarnings, apply_limits, cap_turnover, weight_budget};
 use chrono::Datelike;
 use lifecycle::{Lifecycle, LifecycleRules};
-use orders::{IntrabarMode, OrderSchedule, OrderSpec};
+use orders::{IntrabarMode, OrderKind, OrderSchedule, OrderSpec};
 use qb_data::MarketPanel;
 use qb_data::panel::bar_window_bounds;
 use qb_schema::{
@@ -31,7 +31,7 @@ use qb_schema::{
 };
 use select::{Picks, rank_candidates, select_sides};
 use sizing::{Sizing, SizingContext, SizingWarnings, assign_fixed_weights, assign_weights, relative_weights, volatility};
-use state::{Overlay, PortfolioTracker, SettledState};
+use state::{Overlay, OverlayExposure, PortfolioTracker, SettledState};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -297,6 +297,7 @@ pub fn run_resolved_strategy_with_state(
         Vec::new()
     };
     let settlement = SettlementExpressions {
+        v2_reasons: spec.spec_version == Some(2),
         rules: rules.as_ref(),
         overlay: overlay.as_ref(),
         lifecycle: lifecycle.as_ref(),
@@ -432,7 +433,11 @@ pub fn run_resolved_strategy_with_state(
         instruments,
         is_cancelled,
         None,
-        SettlementExpressions { overlay: overlay.as_ref(), ..SettlementExpressions::default() },
+        SettlementExpressions {
+            v2_reasons: settlement.v2_reasons,
+            overlay: overlay.as_ref(),
+            ..SettlementExpressions::default()
+        },
     )?;
     out.composite_signal = composite;
     Ok(out)
@@ -596,6 +601,7 @@ fn simulate_targets(
     let close_decisions = drift_trigger.is_some() || settlement.overlay.is_some() || settlement.lifecycle.is_some();
     let rebalance = RebalancePlan {
         scheduled: signal_rebalance,
+        v2_reasons: settlement.v2_reasons,
         // Close-time drift decisions require at least one bar of execution lag.
         lag: exec.signal_lag_bars.max(usize::from(close_decisions)),
         drift_trigger: drift_trigger.or(scheduled_at_close.then_some(f64::INFINITY)),
@@ -1137,6 +1143,7 @@ enum SignalTargets<'a> {
 
 struct RebalancePlan<'a> {
     scheduled: Option<&'a [bool]>,
+    v2_reasons: bool,
     lag: usize,
     drift_trigger: Option<f64>,
     min_trade_weight: Option<f64>,
@@ -1144,6 +1151,7 @@ struct RebalancePlan<'a> {
 
 #[derive(Clone, Copy, Default)]
 struct SettlementExpressions<'a> {
+    v2_reasons: bool,
     rules: Option<&'a rule::RuleOrders<'a>>,
     overlay: Option<&'a Overlay<'a>>,
     lifecycle: Option<&'a LifecycleRules<'a>>,
@@ -1174,7 +1182,7 @@ struct PendingRebalance {
     fill_bar: usize,
     dynamic: Option<DynamicOrder>,
     overlay_weights: Option<Vec<f64>>,
-    overlay_adjustment: bool,
+    overlay_adjustment: Option<OrderSource>,
     held_symbols: Option<Vec<bool>>,
 }
 
@@ -1225,7 +1233,7 @@ impl PendingRebalance {
             fill_bar,
             dynamic,
             overlay_weights: None,
-            overlay_adjustment: false,
+            overlay_adjustment: None,
             held_symbols: lifecycle.filter(|_| apply_turnover).map(|life| {
                 (0..weights.len()).map(|s| life.holds_target(s)).collect()
             }),
@@ -1268,7 +1276,7 @@ impl OverlayRebalance {
         &mut self,
         t: usize,
         last_bar: usize,
-        exposure: f64,
+        exposure: OverlayExposure,
         plan: &RebalancePlan<'_>,
         targets: SignalTargets<'_>,
         held: &[f64],
@@ -1277,8 +1285,8 @@ impl OverlayRebalance {
         pending: &mut VecDeque<PendingRebalance>,
         lifecycle: Option<&Lifecycle<'_>>,
     ) {
-        let changed = exposure != self.exposure;
-        self.exposure = exposure;
+        let changed = exposure.value != self.exposure;
+        self.exposure = exposure.value;
         let Some(fill_bar) = t.checked_add(plan.lag).filter(|&fill| fill <= last_bar) else {
             return;
         };
@@ -1288,7 +1296,7 @@ impl OverlayRebalance {
         }
         if (regular || changed) && let Some(latest) = &self.latest {
             let mut weights: Vec<_> = latest.target(targets, held.len()).iter()
-                .map(|weight| weight * exposure).collect();
+                .map(|weight| weight * exposure.value).collect();
             if let Some(lifecycle) = lifecycle {
                 for (s, weight) in weights.iter_mut().enumerate() {
                     *weight = lifecycle.target_weight(s, *weight, held[s]);
@@ -1304,7 +1312,7 @@ impl OverlayRebalance {
                     DynamicOrder { weights: Vec::new(), retained: Some(retained) }
                 }),
                 overlay_weights: Some(weights),
-                overlay_adjustment: changed,
+                overlay_adjustment: changed.then_some(OrderSource::Overlay(exposure.rule)),
                 held_symbols: lifecycle.map(|life| {
                     (0..held.len()).map(|s| life.holds_target(s)).collect()
                 }),
@@ -1313,21 +1321,100 @@ impl OverlayRebalance {
     }
 }
 
-fn trade_reason(
+pub(crate) fn reason_code(reason: &str) -> &str {
+    reason.split(':').next().unwrap_or(reason)
+}
+
+#[derive(Clone, Copy)]
+enum OrderSource {
+    RankEntry,
+    RebalanceExit,
+    BufferKeep,
+    Drift,
+    Budget,
+    SelectEntry(OrderKind),
+    SelectExit(OrderKind),
+    ExitRule(usize, OrderKind),
+    ScaleAdd(usize),
+    ScaleReduce(usize),
+    Overlay(Option<usize>),
+    Liquidation,
+}
+
+impl OrderSource {
+    fn trade_reason(self) -> String {
+        use OrderKind::{Limit, Market, Stop};
+        let (code, rule) = match self {
+            Self::RankEntry => ("entry_rank", None),
+            Self::RebalanceExit => ("rebalance_exit", None),
+            Self::BufferKeep => ("buffer_keep", None),
+            Self::Drift => ("drift", None),
+            Self::Budget => ("budget", None),
+            Self::SelectEntry(Market) => ("entry_rule", None),
+            Self::SelectExit(Market) => ("rule_exit", None),
+            Self::SelectEntry(Stop { .. }) | Self::SelectExit(Stop { .. }) => ("stop", None),
+            Self::SelectEntry(Limit { .. }) | Self::SelectExit(Limit { .. }) => ("limit", None),
+            Self::ExitRule(index, Market) => ("rule_exit", Some(index)),
+            Self::ExitRule(index, Stop { .. }) => ("stop", Some(index)),
+            Self::ExitRule(index, Limit { .. }) => ("limit", Some(index)),
+            Self::ScaleAdd(index) => ("scale_add", Some(index)),
+            Self::ScaleReduce(index) => ("scale_reduce", Some(index)),
+            Self::Overlay(index) => ("overlay", index),
+            Self::Liquidation => ("liquidation", None),
+        };
+        match rule {
+            Some(index) => format!("{code}:{index}"),
+            None => code.into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum TradeReason {
+    Source(OrderSource),
+    Legacy(String),
+}
+
+impl TradeReason {
+    fn into_record_reason(self) -> String {
+        match self {
+            Self::Source(source) => source.trade_reason(),
+            Self::Legacy(reason) => reason,
+        }
+    }
+}
+
+fn rebalance_reason(
+    plan: &RebalancePlan<'_>,
     order: &PendingRebalance,
     reason_at: &dyn Fn(usize, usize) -> String,
     s: usize,
     w_old: f64,
     w_new: f64,
-) -> String {
-    if order.overlay_adjustment {
-        return "overlay".into();
-    }
-    if let Some(retained) = order
+) -> TradeReason {
+    let retained = order
         .dynamic
         .as_ref()
-        .and_then(|order| order.retained.as_ref())
-    {
+        .and_then(|order| order.retained.as_ref());
+    if plan.v2_reasons {
+        let source = if let Some(overlay) = order.overlay_adjustment {
+            overlay
+        } else if w_new == 0.0 {
+            OrderSource::RebalanceExit
+        } else if w_old == 0.0 || w_old.is_sign_positive() != w_new.is_sign_positive() {
+            OrderSource::RankEntry
+        } else if !plan.is_scheduled(order.decision_bar) {
+            OrderSource::Drift
+        } else if retained.is_some_and(|retained| retained[s]) {
+            OrderSource::BufferKeep
+        } else {
+            OrderSource::Budget
+        };
+        return TradeReason::Source(source);
+    }
+    let reason = if order.overlay_adjustment.is_some() {
+        "overlay".into()
+    } else if let Some(retained) = retained {
         if w_old > 0.0 && w_new <= 0.0 {
             "rebalance_exit"
         } else if w_old <= 0.0 && w_new > 0.0 {
@@ -1345,7 +1432,8 @@ fn trade_reason(
         .to_owned()
     } else {
         reason_at(order.decision_bar, s)
-    }
+    };
+    TradeReason::Legacy(reason)
 }
 
 fn open_price(panel: &MarketPanel, i: usize) -> f64 {
@@ -1536,7 +1624,9 @@ fn simulate_with_cost(
                 trade_seq += 1;
                 let side = if dw > 0.0 { TradeSide::Buy } else { TradeSide::Sell };
                 let (realized_pnl_pct, holding_days) = update_basis_on_trade(&mut basis[s], t, px, w_old, w_new, trade_epsilon);
-                let reason = order.as_ref().map(|order| trade_reason(order, reason_at, s, w_old, w_new)).unwrap_or_default();
+                let reason = order.as_ref().map(|order| {
+                    rebalance_reason(rebalance, order, reason_at, s, w_old, w_new).into_record_reason()
+                }).unwrap_or_default();
                 trades.push(TradeRecord {
                     id: format!("tr_{:05}", trade_seq),
                     run_id: run_id.to_string(),
@@ -2178,7 +2268,19 @@ mod tests {
         ctx.execution.accounting = Some(AccountingMode::Weights);
 
         let legacy = run_backtest(&panel, &factors, &v1, &ctx, "inv-vol", 0).unwrap();
-        let current = run_backtest(&panel, &factors, &v2, &ctx, "inv-vol", 0).unwrap();
+        let mut current = run_backtest(&panel, &factors, &v2, &ctx, "inv-vol", 0).unwrap();
+        for (trade, legacy_trade) in current.trades.iter_mut().zip(&legacy.trades) {
+            let expected = if trade.weight_after == 0.0 {
+                "rebalance_exit"
+            } else if trade.weight_before == 0.0 {
+                "entry_rank"
+            } else {
+                "budget"
+            };
+            assert_eq!(trade.reason, expected);
+            // Compare the full execution fingerprint after checking the v2 display field.
+            trade.reason.clone_from(&legacy_trade.reason);
+        }
         assert_eq!(v1_matrix_fingerprint(&legacy), v1_matrix_fingerprint(&current));
         let non_equal = &current.realized_weights[20 * 2..21 * 2];
         assert!(non_equal.iter().all(|weight| *weight > 0.0) && non_equal[0] != non_equal[1]);
@@ -2338,7 +2440,7 @@ mod tests {
         ] {
             let mut spec = v2_sizing(sizing, Some(SelectionRule::TopNBuffer { entry_n: 2, keep_n: 3 }));
             let out = run_backtest(&panel, &factors, &spec, &ctx, "sizing", 0).unwrap();
-            assert!(out.trades.iter().any(|trade| trade.reason == "entry"));
+            assert!(out.trades.iter().any(|trade| trade.reason == "entry_rank"));
             assert_eq!(out.summary.cost_sensitivity.len(), 3);
             assert_eq!(out.summary.snooping_guard.compliance_warnings, [message]);
             let weights = &out.realized_weights[57..60];
@@ -2685,13 +2787,13 @@ mod tests {
                 .map(|trade| (trade.symbol.as_str(), trade.reason.as_str()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(reasons(1), [("US:A", "entry"), ("US:B", "entry")]);
+        assert_eq!(reasons(1), [("US:A", "entry_rank"), ("US:B", "entry_rank")]);
         assert_eq!(
             reasons(2),
             [("US:A", "buffer_keep"), ("US:B", "buffer_keep")]
         );
         assert!(reasons(3).contains(&("US:B", "rebalance_exit")));
-        assert!(reasons(3).contains(&("US:C", "entry")));
+        assert!(reasons(3).contains(&("US:C", "entry_rank")));
     }
 
     #[test]
@@ -2733,7 +2835,7 @@ mod tests {
                         .iter()
                         .find(|trade| trade.symbol == "US:B")
                         .unwrap();
-                    assert!(b.reason.starts_with("rank=1/2"), "{}", b.reason);
+                    assert_eq!(b.reason, "entry_rank");
                 }
             }
         }

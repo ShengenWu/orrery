@@ -1540,6 +1540,7 @@ async fn stateful_exit_and_overlay_are_executed_and_replayed() {
             .store
             .query_trades(id, None, None, None, 1000)
             .unwrap();
+        // The 2024-01-08 buy restores exposure to 1.0 after the overlay stops matching.
         for reason in ["entry_rule", "rule_exit", "overlay"] {
             assert!(
                 trades.iter().any(|trade| trade.reason == reason),
@@ -1871,9 +1872,9 @@ async fn lifecycle_grid_replays_real_fills_and_uses_each_atr_warmup() {
                 .collect::<Vec<_>>(),
             [
                 ("2024-01-05", "entry_rule"),
-                ("2024-01-09", "scale_add"),
-                ("2024-01-11", "scale_reduce"),
-                ("2024-01-16", "exit"),
+                ("2024-01-09", "scale_add:0"),
+                ("2024-01-11", "scale_reduce:1"),
+                ("2024-01-16", "limit:0"),
                 ("2024-01-22", "entry_rule"),
             ]
         );

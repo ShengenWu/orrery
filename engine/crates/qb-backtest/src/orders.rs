@@ -1,11 +1,10 @@
 //! Bar-based order matching for the share account.
 
-use crate::account::fill_at;
-use crate::costs::unfilled_qty;
+use crate::{OrderSource, account::fill_at, costs::unfilled_qty, reason_code};
 use anyhow::{Result, ensure};
 use qb_data::MarketPanel;
 use qb_schema::{FillPrice, TradeSide};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const POSITION_TOLERANCE: f64 = 1e-12;
 
@@ -86,6 +85,9 @@ pub(super) struct OrderSchedule<'a> {
 /// Orders submitted between calls become eligible on the next processed bar.
 pub struct OrderBook {
     pending: Vec<OrderSpec>,
+    // Native attribution travels with the order ID through GTC orders and
+    // triggered remainders. Public orders continue to supply their own reason.
+    sources: HashMap<String, OrderSource>,
     // Triggered remainders form a prefix; new submissions append to the end.
     remainder_count: usize,
 }
@@ -98,6 +100,7 @@ impl OrderBook {
         );
         Ok(Self {
             pending: Vec::new(),
+            sources: HashMap::new(),
             remainder_count: 0,
         })
     }
@@ -130,6 +133,21 @@ impl OrderBook {
             );
         }
         self.pending.push(order);
+        Ok(())
+    }
+
+    pub(super) fn submit_attributed(
+        &mut self,
+        order: OrderSpec,
+        source: OrderSource,
+        reversal_source: Option<OrderSource>,
+    ) -> Result<()> {
+        self.submit(order)?;
+        let order = self.pending.last().unwrap();
+        self.sources.insert(order.id.clone(), source);
+        if let Some((reverse, source)) = order.on_full_close.as_ref().zip(reversal_source) {
+            self.sources.insert(reverse.id.clone(), source);
+        }
         Ok(())
     }
 
@@ -215,7 +233,7 @@ impl OrderBook {
 
     pub(super) fn has_rule_exit_remainder(&self, symbol_idx: usize) -> bool {
         self.pending[..self.remainder_count].iter().any(|order| {
-            order.symbol_idx == symbol_idx && order.reduce_only && order.reason == "rule_exit"
+            order.symbol_idx == symbol_idx && order.reduce_only && reason_code(&order.reason) == "rule_exit"
         })
     }
 
@@ -244,9 +262,9 @@ impl OrderBook {
         panel: &MarketPanel,
         t: usize,
         fill_price: &FillPrice,
-        settle: impl FnMut(&mut OrderSpec, f64) -> Option<OrderSettlement>,
+        mut settle: impl FnMut(&mut OrderSpec, f64) -> Option<OrderSettlement>,
     ) -> Result<()> {
-        self.process_bar_prioritized(panel, t, fill_price, |_| 0, settle)
+        self.process_bar_prioritized(panel, t, fill_price, |_| 0, |order, price, _| settle(order, price))
     }
 
     pub(super) fn process_bar_prioritized(
@@ -255,7 +273,7 @@ impl OrderBook {
         t: usize,
         fill_price: &FillPrice,
         priority: impl Fn(&OrderSpec) -> u8,
-        mut settle: impl FnMut(&mut OrderSpec, f64) -> Option<OrderSettlement>,
+        mut settle: impl FnMut(&mut OrderSpec, f64, Option<OrderSource>) -> Option<OrderSettlement>,
     ) -> Result<()> {
         ensure!(t < panel.n_dates(), "order bar index {t} is out of range");
         for order in &self.pending {
@@ -274,6 +292,11 @@ impl OrderBook {
         pending.sort_by_key(|(order, _)| {
             (priority(order), !matches!(order.kind, OrderKind::Stop { .. }))
         });
+        let sources = &self.sources;
+        let mut settle = |order: &mut OrderSpec, price| {
+            let source = sources.get(&order.id).copied();
+            settle(order, price, source)
+        };
         let mut remainders = Vec::new();
         let mut cancelled_groups = HashSet::new();
         for (mut order, is_remainder) in pending {
@@ -346,6 +369,10 @@ impl OrderBook {
         remainders.retain(|order| !cancelled(order, &cancelled_groups));
         self.remainder_count = remainders.len();
         self.pending.splice(..0, remainders);
+        if !self.sources.is_empty() {
+            let pending_ids: HashSet<_> = self.pending.iter().map(|order| order.id.as_str()).collect();
+            self.sources.retain(|id, _| pending_ids.contains(id.as_str()));
+        }
         Ok(())
     }
 }

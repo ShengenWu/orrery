@@ -427,7 +427,7 @@ async fn stateful_exits_use_settled_position_and_trailing_stop_price() {
         (date(21).as_str(), date(23).as_str())
     );
     assert!((trades[1].price - 114.0 * 0.92).abs() < 1e-10);
-    assert_eq!(trades[1].reason, "rule_exit");
+    assert_eq!(trades[1].reason, "stop");
     assert_eq!(trades[1].weight_after, 0.0);
 
     let market = json!({
@@ -472,7 +472,7 @@ async fn overlay_only_trades_on_changes_in_both_ledgers_and_loads_nonmembers() {
             trades.iter().map(|t| t.date.clone()).collect::<Vec<_>>(),
             [date(2), date(4), date(9)]
         );
-        assert_eq!(trades.iter().filter(|t| t.reason == "overlay").count(), 2);
+        assert_eq!((trades[1].reason.as_str(), trades[2].reason.as_str()), ("overlay:1", "overlay"));
         for (trade, weight) in trades.iter().zip([0.4, 0.2, 0.4]) {
             assert_eq!(trade.symbol, STOCK);
             assert!((trade.weight_after - weight).abs() < 1e-12, "{trade:?}");
@@ -486,7 +486,7 @@ async fn overlay_only_trades_on_changes_in_both_ledgers_and_loads_nonmembers() {
             "{ledger} must coalesce the two decisions on bar 2"
         );
         assert_eq!(trades[1].date, date(3));
-        assert_eq!(trades[1].reason, "overlay");
+        assert_eq!(trades[1].reason, "overlay:1");
 
         let mut zero = request(
             fixed(json!([
@@ -526,7 +526,7 @@ async fn overlay_only_trades_on_changes_in_both_ledgers_and_loads_nonmembers() {
     let trades = f.both(&ranked).await;
     assert_eq!(trades.len(), 2);
     assert!(trades.iter().all(|trade| trade.symbol == STOCK));
-    assert_eq!(trades[1].reason, "overlay");
+    assert_eq!(trades[1].reason, "overlay:0");
     assert!((trades[1].weight_after - 0.5).abs() < 1e-12);
     let reads = fs::read_to_string(f.root.join("reads.jsonl")).unwrap();
     assert!(
@@ -557,7 +557,7 @@ async fn frozen_replay_reexecutes_atr_stateful_exit_and_overlay_with_a_pinned_co
             .iter()
             .map(|trade| trade.reason.as_str())
             .collect::<Vec<_>>(),
-        ["entry_rule", "overlay", "overlay", "rule_exit"]
+        ["entry_rule", "overlay:0", "overlay", "rule_exit"]
     );
     assert_eq!(
         trades
@@ -640,7 +640,7 @@ async fn stateful_overlay_reads_fine_dependencies_before_sampling_the_scalar() {
     let trades = f.both(&body).await;
     assert_eq!(trades.len(), 3);
     assert!(trades.iter().all(|trade| trade.symbol == STOCK));
-    assert!(trades[1..].iter().all(|trade| trade.reason == "overlay"));
+    assert_eq!((trades[1].reason.as_str(), trades[2].reason.as_str()), ("overlay:0", "overlay"));
     assert!((trades[1].weight_after - 0.2).abs() < 1e-12);
     f.replay_matches(&trades).await;
     let reads = fs::read_to_string(f.root.join("reads.jsonl")).unwrap();
@@ -671,7 +671,7 @@ async fn portfolio_only_overlay_uses_close_drawdown_in_both_ledgers() {
         let trades = f.both(&body).await;
         assert_eq!(trades.len(), 2);
         assert_eq!(trades[1].date, date(25));
-        assert_eq!(trades[1].reason, "overlay");
+        assert_eq!(trades[1].reason, "overlay:0");
         assert_eq!(trades[1].weight_after, 0.0);
     }
 }

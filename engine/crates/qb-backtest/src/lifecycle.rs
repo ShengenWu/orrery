@@ -11,6 +11,7 @@ use crate::orders::{OrderBook, OrderKind, OrderSpec, POSITION_TOLERANCE, TimeInF
 use crate::resolve::ResolvedBudget;
 use crate::rule::{RuleAccount, RuleOrder, RulePoint, RuleValue, order, time_in_force};
 use crate::state::{CooldownTracker, PositionTracker, StateExpression, StateExpressions};
+use crate::{OrderSource, reason_code};
 
 pub(super) struct LifecycleRules<'a> {
     panel: &'a MarketPanel,
@@ -232,7 +233,7 @@ impl<'a> Lifecycle<'a> {
     }
 
     pub fn priority(order: &OrderSpec) -> u8 {
-        match order.reason.as_str() {
+        match reason_code(&order.reason) {
             "exit" => 0,
             "scale_reduce" => 1,
             "scale_add" => 3,
@@ -280,10 +281,10 @@ impl<'a> Lifecycle<'a> {
         } else if symbol.activity == Activity::ExitClose
             || symbol.activity == Activity::ScaleReduce
             || (!order.reduce_only && self.blocks_entry(s) && !adds_to_position(order.side, held))
-            || (order.reason == "entry_rule"
+            || (reason_code(&order.reason) == "entry_rule"
                 && (symbol.closed_by_lifecycle
                     || (held.abs() > POSITION_TOLERANCE && !adds_to_position(order.side, held))))
-            || (order.reason == "overlay" && self.blocks_overlay(s))
+            || (reason_code(&order.reason) == "overlay" && self.blocks_overlay(s))
         {
             return false;
         }
@@ -304,7 +305,7 @@ impl<'a> Lifecycle<'a> {
             {
                 self.symbols[s].cooldown.record_exit(cooldown, t);
             }
-        } else if matches!(order.reason.as_str(), "rule_exit" | "entry_rule") {
+        } else if matches!(reason_code(&order.reason), "rule_exit" | "entry_rule") {
             self.mark_rule(s);
         }
     }
@@ -314,7 +315,7 @@ impl<'a> Lifecycle<'a> {
             let s = order.symbol_idx;
             self.active.get(&order.id).map_or_else(
                 || {
-                    !(order.reason == "entry_rule"
+                    !(reason_code(&order.reason) == "entry_rule"
                         && (self.symbols[s].closed_by_lifecycle || self.blocks_entry(s)))
                 },
                 |meta| {
@@ -670,15 +671,14 @@ impl<'a> Lifecycle<'a> {
         kind: (OrderKind, TimeInForce),
         meta: ActiveOrder,
     ) -> Result<()> {
-        let reason = match meta.activity {
-            Activity::ScaleAdd => "scale_add",
-            Activity::ScaleReduce => "scale_reduce",
-            _ => "exit",
+        let (reason, index, source) = match meta.source {
+            Source::Exit(index) => ("exit", index, OrderSource::ExitRule(index, kind.0)),
+            Source::Scale(index) => match self.rules.scale[index].action {
+                ScaleAction::AddUnits { .. } => ("scale_add", index, OrderSource::ScaleAdd(index)),
+                ScaleAction::Reduce { .. } => ("scale_reduce", index, OrderSource::ScaleReduce(index)),
+            },
         };
         let mut submitted = order(meta.decision_bar, s, side, quantity, kind, reason);
-        let index = match meta.source {
-            Source::Exit(i) | Source::Scale(i) => i,
-        };
         submitted.id.push_str(&format!(":{index}"));
         submitted.reduce_only = meta.max_units.is_none();
         if let Source::Exit(i) = meta.source
@@ -687,7 +687,7 @@ impl<'a> Lifecycle<'a> {
             submitted.oco_group = Some(format!("exit_oco:{}:{s}", meta.decision_bar));
         }
         let id = submitted.id.clone();
-        book.submit(submitted)?;
+        book.submit_attributed(submitted, source, None)?;
         self.active.insert(id, meta);
         if let Source::Scale(i) = meta.source
             && self.rules.scale[i].once
@@ -1045,7 +1045,7 @@ mod tests {
             at(
                 &panel,
                 &full.trades,
-                &[(1, "entry_rule", 10. * sign), (2, "scale_add", 15. * sign)],
+                &[(1, "entry_rule", 10. * sign), (2, "scale_add:0", 15. * sign)],
             );
 
             let budget = portfolio.budget.as_mut().unwrap();
@@ -1055,7 +1055,7 @@ mod tests {
             at(
                 &panel,
                 &capped.trades,
-                &[(1, "entry_rule", 10. * sign), (2, "scale_add", 2. * sign)],
+                &[(1, "entry_rule", 10. * sign), (2, "scale_add:0", 2. * sign)],
             );
         }
     }
@@ -1076,10 +1076,10 @@ mod tests {
             &out.trades,
             &[
                 (1, "entry_rule", 10.),
-                (2, "scale_add", 10.),
-                (5, "exit", -20.),
+                (2, "scale_add:0", 10.),
+                (5, "rule_exit:0", -20.),
                 (7, "entry_rule", 10.),
-                (8, "scale_add", 10.),
+                (8, "scale_add:0", 10.),
             ],
         );
 
@@ -1094,10 +1094,10 @@ mod tests {
             &out.trades,
             &[
                 (1, "entry_rule", 10.),
-                (2, "scale_add", 10.),
+                (2, "scale_add:0", 10.),
                 (5, "rule_exit", -20.),
                 (5, "entry_rule", -10.),
-                (6, "scale_add", -10.),
+                (6, "scale_add:0", -10.),
             ],
         );
 
@@ -1127,7 +1127,7 @@ mod tests {
         at(
             &panel,
             &reduced.trades,
-            &[(1, "entry_rule", 10.), (2, "scale_reduce", -5.)],
+            &[(1, "entry_rule", 10.), (2, "scale_reduce:1", -5.)],
         );
 
         portfolio.exit = vec![
@@ -1138,7 +1138,7 @@ mod tests {
         at(
             &panel,
             &closed.trades,
-            &[(1, "entry_rule", 10.), (2, "exit", -10.)],
+            &[(1, "entry_rule", 10.), (2, "rule_exit:1", -10.)],
         );
     }
 
@@ -1161,7 +1161,7 @@ mod tests {
         at(
             &panel,
             &out.trades,
-            &[(1, "entry_rule", 10.), (2, "exit", -5.)],
+            &[(1, "entry_rule", 10.), (2, "rule_exit:1", -5.)],
         );
     }
 
@@ -1205,7 +1205,7 @@ mod tests {
             at(
                 &panel,
                 &out.trades,
-                &[(1, "entry_rule", 10. * sign), (3, "exit", -10. * sign)],
+                &[(1, "entry_rule", 10. * sign), (3, "stop:0", -10. * sign)],
             );
             assert!((out.trades[1].price - if long { 108. } else { 88. }).abs() < 1e-10);
         }
@@ -1248,7 +1248,7 @@ mod tests {
             ctx.window.in_sample[0] = panel.bar_label(20);
             let out = run(&panel, portfolio, &ctx);
             let entry_reason = if window == 20 {
-                "rebalance"
+                "entry_rank"
             } else {
                 "entry_rule"
             };
@@ -1257,8 +1257,8 @@ mod tests {
                 &out.trades,
                 &[
                     (21, entry_reason, 10.),
-                    (22, "scale_reduce", -2.5),
-                    (23, "exit", -7.5),
+                    (22, "scale_reduce:0", -2.5),
+                    (23, "rule_exit:0", -7.5),
                 ],
             );
         }
@@ -1282,7 +1282,7 @@ mod tests {
         at(
             &panel,
             &out.trades,
-            &[(1, "rebalance", 10.), (2, "exit", -4.), (3, "exit", -6.)],
+            &[(1, "entry_rank", 10.), (2, "stop:0", -4.), (3, "stop:0", -6.)],
         );
         assert_eq!(out.trades[1].partial, Some(true));
         assert_eq!(out.trades[2].price, 100.);
@@ -1303,8 +1303,8 @@ mod tests {
             &out.trades,
             &[
                 (1, "entry_rule", 10.),
-                (2, "scale_add", 4.),
-                (3, "scale_add", 11.),
+                (2, "scale_add:0", 4.),
+                (3, "scale_add:0", 11.),
             ],
         );
         assert_eq!(out.trades[1].partial, Some(true));
@@ -1326,7 +1326,7 @@ mod tests {
             &[
                 (1, "entry_rule", 10.),
                 (2, "entry_rule", 10.),
-                (3, "scale_add", 5.),
+                (3, "scale_add:0", 5.),
             ],
         );
         assert_eq!(out.trades[0].partial, Some(true));
@@ -1400,7 +1400,7 @@ mod tests {
             &out.trades,
             &[
                 (1, "entry_rule", 10.),
-                (2, "exit", -10.),
+                (2, "rule_exit:0", -10.),
                 (6, "entry_rule", 10.),
             ],
         );
@@ -1418,11 +1418,11 @@ mod tests {
             &panel,
             &out.trades,
             &[
-                (1, "rebalance", 10.),
-                (2, "exit", -10.),
-                (3, "rebalance", 10.),
-                (6, "rebalance", 10.),
-                (6, "rebalance", -10.),
+                (1, "entry_rank", 10.),
+                (2, "rule_exit:0", -10.),
+                (3, "entry_rank", 10.),
+                (6, "entry_rank", 10.),
+                (6, "rebalance_exit", -10.),
             ],
         );
 
@@ -1433,9 +1433,9 @@ mod tests {
             &panel,
             &out.trades,
             &[
-                (1, "rebalance", 10.),
-                (2, "exit", -10.),
-                (6, "rebalance", 10.),
+                (1, "entry_rank", 10.),
+                (2, "rule_exit:0", -10.),
+                (6, "entry_rank", 10.),
             ],
         );
     }
@@ -1517,7 +1517,7 @@ mod tests {
             &out.trades,
             &[
                 (1, "entry_rule", 10.),
-                (2, "overlay", -10.),
+                (2, "overlay:0", -10.),
                 (4, "entry_rule", 10.),
             ],
         );
@@ -1535,9 +1535,9 @@ mod tests {
             &panel,
             &out.trades,
             &[
-                (1, "rebalance", 10.),
-                (3, "scale_add", 10.),
-                (5, "exit", -20.),
+                (1, "entry_rank", 10.),
+                (3, "scale_add:0", 10.),
+                (5, "rule_exit:0", -20.),
             ],
         );
 
@@ -1553,8 +1553,8 @@ mod tests {
             &panel,
             &out.trades,
             &[
-                (1, "rebalance", 10.),
-                (3, "overlay", -10.),
+                (1, "entry_rank", 10.),
+                (3, "overlay:0", -10.),
                 (4, "overlay", 10.),
             ],
         );

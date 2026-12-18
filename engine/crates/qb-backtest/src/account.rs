@@ -4,16 +4,15 @@ use super::costs::{
 };
 use super::lifecycle::{Lifecycle, reduction_target};
 use super::orders::{
-    IntrabarMode, OrderBook, OrderFill, OrderSchedule, OrderSettlement, POSITION_TOLERANCE,
-    make_fill,
+    IntrabarMode, OrderBook, OrderFill, OrderSchedule, OrderSettlement, POSITION_TOLERANCE, make_fill,
 };
 use super::rule::{RuleAccount, RuleWarnings};
-use super::{
-    BacktestCancelled, OverlayRebalance, PendingRebalance, RebalancePlan, SettlementExpressions,
-    SignalTargets, SimResult, benchmark_return, financing, open_price, trade_reason,
-    update_basis_on_trade, vwap_next_return, vwap_price,
-};
 use super::state::{PortfolioTracker, PositionTracker, SettledState};
+use super::{
+    BacktestCancelled, OrderSource, OverlayRebalance, PendingRebalance, RebalancePlan,
+    SettlementExpressions, SignalTargets, SimResult, TradeReason, benchmark_return, financing,
+    open_price, reason_code, rebalance_reason, update_basis_on_trade, vwap_next_return, vwap_price,
+};
 use anyhow::{Result, ensure};
 use qb_data::MarketPanel;
 use qb_schema::{
@@ -242,7 +241,7 @@ struct RebalanceRemainder {
     delta: f64,
     generation: Option<usize>,
     decision_bar: usize,
-    reason: Option<String>,
+    reason: Option<TradeReason>,
 }
 
 struct MarginOrder {
@@ -613,7 +612,7 @@ pub(super) fn simulate(
     turnover_cap: Option<f64>,
 ) -> Result<SimResult> {
     let n = panel.n_symbols();
-    let SettlementExpressions { rules, overlay, lifecycle, entry_atr, track_portfolio } = settlement;
+    let SettlementExpressions { rules, overlay, lifecycle, entry_atr, track_portfolio, .. } = settlement;
     let mut lifecycle = lifecycle.map(Lifecycle::new);
     let mut book = Ledger {
         cash: settings.initial_capital,
@@ -760,10 +759,10 @@ pub(super) fn simulate(
         if !bankrupt && !liquidating
             && let (Some(life), Some(order_book)) = (&mut lifecycle, &mut order_book)
         {
-            let regular_target = order.as_ref().filter(|order| !order.overlay_adjustment);
+            let regular_target = order.as_ref().filter(|order| order.overlay_adjustment.is_none());
             fees += match_account_orders(
                 order_book, &mut book, &mut out, panel, run_id, t, fill_price,
-                &mut marks, &mut quantities, rules.is_some(), Some(life),
+                &mut marks, &mut quantities, rules.is_some(), rebalance.v2_reasons, Some(life),
                 |s, held, life| regular_target.is_some_and(|order| {
                     let target = life.target_weight(s, order.target(signal_targets, n)[s], held);
                     !order.holds(s) && rebalance.trades(target, held)
@@ -810,7 +809,7 @@ pub(super) fn simulate(
                             price,
                             capped,
                             fill_equity,
-                            Some("liquidation".into()),
+                            Some(TradeReason::Source(OrderSource::Liquidation)),
                             t.checked_sub(1),
                             remaining != 0.0,
                         );
@@ -836,7 +835,7 @@ pub(super) fn simulate(
                 for (s, &desired) in target.iter().enumerate() {
                     let position = &mut book.positions[s];
                     if order.holds(s) || lifecycle.as_ref().is_some_and(|life| {
-                        life.holds_target(s) || (order.overlay_adjustment && life.blocks_overlay(s))
+                        life.holds_target(s) || (order.overlay_adjustment.is_some() && life.blocks_overlay(s))
                     }) {
                         pending_weights[s] = weights[s];
                         continue;
@@ -991,7 +990,7 @@ pub(super) fn simulate(
                         .expect("quantity change has a rebalance decision");
                     let reason = record_trades.then(|| {
                         let weight_after = quantity * price * multiplier / fill_equity;
-                        trade_reason(order, reason_at, s, weights[s], weight_after)
+                        rebalance_reason(rebalance, order, reason_at, s, weights[s], weight_after)
                     });
                     (order.decision_bar, reason)
                 };
@@ -1026,7 +1025,7 @@ pub(super) fn simulate(
             if lifecycle.is_none() && !bankrupt && !liquidating {
                 fees += match_account_orders(
                     order_book, &mut book, &mut out, panel, run_id, t, fill_price,
-                    &mut marks, &mut quantities, rules.is_some(), None, |_, _, _| false,
+                    &mut marks, &mut quantities, rules.is_some(), rebalance.v2_reasons, None, |_, _, _| false,
                 )?;
             } else if bankrupt || liquidating {
                 // Consume time-in-force on the liquidation bar as on the legacy path.
@@ -1138,12 +1137,12 @@ pub(super) fn simulate(
                         Some((life, &book.position_state)),
                     )?;
                 } else {
-                    let exposure = overlay.map_or(1.0, |overlay| {
-                        overlay.exposure(t, n, &state, overlay_rebalance.exposure)
-                    });
-                    if overlay.is_some() {
+                    let mut exposure = 1.0;
+                    if let Some(overlay) = overlay {
+                        let next = overlay.exposure(t, n, &state, overlay_rebalance.exposure);
+                        exposure = next.value;
                         overlay_rebalance.decide(
-                            t, range.1, exposure, rebalance, signal_targets, account.weights,
+                            t, range.1, next, rebalance, signal_targets, account.weights,
                             last_target.as_deref(), turnover_cap, &mut pending, Some(life),
                         );
                     } else if regular {
@@ -1242,7 +1241,7 @@ pub(super) fn simulate(
                             price,
                             capped,
                             close_equity,
-                            Some("liquidation".into()),
+                            Some(TradeReason::Source(OrderSource::Liquidation)),
                             t.checked_sub(1),
                             remaining != 0.0,
                         );
@@ -1345,6 +1344,7 @@ fn match_account_orders(
     marks: &mut [f64],
     quantities: &mut [f64],
     rule_orders: bool,
+    v2_reasons: bool,
     mut lifecycle: Option<&mut Lifecycle<'_>>,
     rebalance_takes_priority: impl Fn(usize, f64, &Lifecycle<'_>) -> bool,
 ) -> Result<f64> {
@@ -1353,14 +1353,14 @@ fn match_account_orders(
     let mut addition_entries = prioritized.then(|| vec![0.0; marks.len()]);
     order_book.process_bar_prioritized(panel, t, fill_price, |order| {
         if prioritized { Lifecycle::priority(order) } else { 0 }
-    }, |order, price| {
+    }, |order, price, source| {
         let s = order.symbol_idx;
         let held = book.positions[s].quantity;
         if let Some(life) = &mut lifecycle {
             if !life.prepare_fill(order, held, &book.position_state[s]) {
                 return None;
             }
-            if order.reason == "scale_add" {
+            if reason_code(&order.reason) == "scale_add" {
                 let prior_mark = std::mem::replace(&mut marks[s], price);
                 let equity = book.equity(marks);
                 for (s, weight) in quantities.iter_mut().enumerate() {
@@ -1378,7 +1378,7 @@ fn match_account_orders(
         }
         if order.reduce_only {
             order.quantity = order.reducible_quantity(held)?;
-        } else if order.reason == "overlay" && rule_orders
+        } else if reason_code(&order.reason) == "overlay" && rule_orders
             && !super::lifecycle::adds_to_position(order.side, held)
         {
             return None;
@@ -1386,6 +1386,7 @@ fn match_account_orders(
         let decision_bar = lifecycle.as_ref().and_then(|life| life.decision_bar(order)).or_else(|| t.checked_sub(1));
         let (settlement, fee) = settle_order(
             book, out, panel, run_id, t, &make_fill(order, price), marks, quantities, decision_bar,
+            source.filter(|_| v2_reasons),
         );
         if settlement.quantity > 0.0 && let Some(life) = &mut lifecycle {
             life.record_fill(order, t, settlement.position_closed);
@@ -1407,6 +1408,7 @@ fn settle_order(
     marks: &mut [f64],
     quantities: &mut [f64],
     decision_bar: Option<usize>,
+    source: Option<OrderSource>,
 ) -> (OrderSettlement, f64) {
     let s = fill.symbol_idx;
     let held = book.positions[s].quantity;
@@ -1450,7 +1452,7 @@ fn settle_order(
         fill.price,
         target,
         equity,
-        Some(fill.reason.clone()),
+        Some(source.map_or_else(|| TradeReason::Legacy(fill.reason.clone()), TradeReason::Source)),
         decision_bar,
         remaining != 0.0,
     );
@@ -1469,7 +1471,7 @@ fn record_fill(
     price: f64,
     target: f64,
     fill_equity: f64,
-    reason: Option<String>,
+    reason: Option<TradeReason>,
     decision_t: Option<usize>,
     partial: bool,
 ) -> f64 {
@@ -1496,7 +1498,7 @@ fn record_fill(
             weight_delta: weight_after - weight_before,
             realized_pnl_pct,
             holding_days,
-            reason,
+            reason: reason.into_record_reason(),
             quantity: Some(quantity),
             partial: partial.then_some(true),
         });
@@ -1529,6 +1531,7 @@ mod tests {
     fn plan(min_trade_weight: Option<f64>) -> RebalancePlan<'static> {
         RebalancePlan {
             scheduled: None,
+            v2_reasons: false,
             lag: 0,
             drift_trigger: None,
             min_trade_weight,
