@@ -28,9 +28,11 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            page
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.leading, Self.contentLeading)
+            Group {
+                if !appState.isWorkspaceHandoff { page.id(appState.workspaceGeneration) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.leading, Self.contentLeading)
 
             FloatingRailOverlay(openSettingsAt: openSettings(at:))
 
@@ -47,6 +49,14 @@ struct ContentView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .disabled(appState.isSwitchingWorkspace)
+        .overlay {
+            if appState.isSwitchingWorkspace {
+                ProgressView("正在切换工作区…")
+                    .padding(20)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
         .overlay {
             if appState.agentWorking {
                 AgentGlow().transition(.opacity)
@@ -59,6 +69,7 @@ struct ContentView: View {
             set: { showInspector = $0 }
         )) {
             InspectorPanel()
+                .id(appState.workspaceGeneration)
                 .inspectorColumnWidth(min: 260, ideal: 300, max: 360)
         }
         .toolbar {
@@ -114,21 +125,37 @@ struct ContentView: View {
         .onAppear {
             if appState.selectedTab == .chart { chartVisited = true }
         }
+        .onChange(of: appState.workspaceGeneration) { _, _ in
+            chartVisited = appState.selectedTab == .chart
+            showInspector = false
+        }
         .onChange(of: appState.selectedTab) { _, newTab in
-            if newTab == .chart {
-                chartVisited = true
-                if appState.chartBundle == nil
-                    || appState.chartBundle?.symbol != appState.selectedSymbol
-                    || appState.chartBundle?.runId != appState.selectedRunId {
-                    Task { await appState.loadChart() }
+            if newTab == .chart { chartVisited = true }
+            let generation = appState.workspaceGeneration
+            Task {
+                guard appState.isCurrentGeneration(generation) else { return }
+                if newTab == .chart,
+                   appState.chartBundle == nil
+                   || appState.chartBundle?.symbol != appState.selectedSymbol
+                   || appState.chartBundle?.runId != appState.selectedRunId {
+                    await appState.loadChart()
+                } else if newTab == .factors, appState.factorEval == nil, let fid = appState.selectedFactorId {
+                    await appState.evaluateSelectedFactor(factorId: fid)
                 }
-            } else if newTab == .factors, appState.factorEval == nil, let fid = appState.selectedFactorId {
-                Task { await appState.evaluateSelectedFactor(factorId: fid) }
+                if appState.isCurrentGeneration(generation) { await appState.syncUiContext() }
             }
-            Task { await appState.syncUiContext() }
         }
         .sheet(isPresented: $appState.showSymbolSearch) {
-            InstrumentSearchSheet()
+            InstrumentSearchSheet().id(appState.workspaceGeneration)
+        }
+        .alert("取消在途任务并切换工作区？", isPresented: Binding(
+            get: { appState.pendingWorkspaceSwitch != nil },
+            set: { if !$0 { appState.pendingWorkspaceSwitch = nil } }
+        ), presenting: appState.pendingWorkspaceSwitch) { request in
+            Button("取消并切换", role: .destructive) { appState.confirmWorkspaceSwitch(request) }
+            Button("继续等待", role: .cancel) { appState.pendingWorkspaceSwitch = nil }
+        } message: { request in
+            Text(request.counts.summaryText()).monospacedDigit()
         }
     }
 
@@ -238,6 +265,10 @@ private struct FloatingRailOverlay: View {
             }
         }
         .onChange(of: appState.selectedTab) { _, _ in
+            hovered = nil
+            showAgentCard = false
+        }
+        .onChange(of: appState.workspaceGeneration) { _, _ in
             hovered = nil
             showAgentCard = false
         }

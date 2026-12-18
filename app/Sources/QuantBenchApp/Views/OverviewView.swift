@@ -643,6 +643,8 @@ struct OverviewView: View {
         }
         sandboxError = nil
         previewTask = Task { @MainActor in
+            guard let backtest = appState.beginBacktest() else { return }
+            defer { appState.endBacktest(backtest) }
             try? await Task.sleep(for: .milliseconds(150))
             guard isCurrentPreview(gen, runId: baseRun.runId) else { return }
             isPreviewing = true
@@ -673,6 +675,8 @@ struct OverviewView: View {
     private func commitSandbox(baseRun: BacktestRunSummary) async {
         guard appState.selectedRun?.runId == baseRun.runId,
               let payload = buildSandboxPayload(baseRun: baseRun, forCommit: true) else { return }
+        guard let backtest = appState.beginBacktest() else { return }
+        defer { appState.endBacktest(backtest) }
         isSavingSandbox = true
         defer { isSavingSandbox = false }
         do {

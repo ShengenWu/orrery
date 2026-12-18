@@ -332,6 +332,8 @@ private struct BacktestComposer: View {
             return
         }
         let end = oosEnd.trimmingCharacters(in: .whitespaces).isEmpty ? dataEnd : oosEnd
+        guard let backtest = appState.beginBacktest() else { return }
+        defer { appState.endBacktest(backtest) }
         isRunning = true
         defer { isRunning = false }
         let t0 = Date()
