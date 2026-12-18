@@ -95,14 +95,20 @@
 详见 [13](13-strategy-spec-v2-blueprint.md) §6（原 M7 中的子进程协议提前至 v1）。
 - [ ] **M7.1** 逐决策 bar 回调协议与 Rust 宿主：握手、Arrow IPC、超时、代码哈希。
 - [ ] **M7.2** Python `Strategy` 基类、`qb strategy scaffold` 与三个模板（配对交易、滚动训练、均值方差优化），含原生字段（如 vwap）逐格缺失掩码。
+  - [ ] Python 桥通过 HTTP 接口与 `bars()` 分块流式读取原始 `1m / 5m / 1h` bar：复用 M5.3b-intraday 引擎侧绕开磁盘缓存的分块读取器，以长表 Arrow 批次返回，不物化 `MarketPanel`。
+  - [ ] 分类型 `Dataset` 使用用户提供的分类标签字段，直接并入面板并以 `CategoricalColumn` 字典编码，供 `group_*`、`cs_neutralize` 与 `filters` 使用；不纳入 `FactorSpec` / `FactorCache`，`PanelKey` 纳入 Dataset 字段。
 - [ ] **M7.3** Python 数据适配器 SDK（原 M5.1b）。
+  - [ ] 支持事件型数据源与双时间戳 PIT 对齐：以 `event_time` 和 `available_at` 表示事件及可见时间，按 `available_at <= bar_ends[t]` 判定可见；同一 `(bar, symbol)` 按字段声明聚合（默认 `last`），自动生成 `<field>_count`；修订保留旧行并按 `available_at` as-of，缺少 `available_at` 时拒绝，除非显式声明 `delay`；默认稀疏并支持 `ffill_max_age`。
 
 ## M8：研究纪律与自主研究
 详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §6。
 - [ ] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
 - [ ] 多重检验校正：按假设族统计试验次数与参数个数（含 [13](13-strategy-spec-v2-blueprint.md) §7 的计数规则），自动给出 Deflated Sharpe。
+  - [ ] 因子评估（`evaluate`）作为试验对象落库，记录 `hypothesis_id`、表达式哈希与参数个数；课题试验次数为 `Run` 数与因子评估数之和，同时保留工作区全局累计数，防止拆分课题稀释。
 - [ ] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
+  - [ ] `Factor.parent_factor_id` 派生链显式写入，不自动推断；`Run.hypothesis_id` 可选，agent 模式强制填写；不建 `Hypothesis` ↔ `Factor` 显式多对多表，由课题下的 `Run` 与因子评估反推。
 - [ ] **冻结证据**：每个 `Run` 记录引擎版本、策略与参数哈希，以及逐标的数据快照内容哈希；可按证据原样重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
+  - [ ] 同时冻结注册表条目（adapter、path、参数、frequency、复权口径）与标的池展开快照，配合逐标的数据快照内容哈希，确保全局注册表变化后仍可原样重放。
 - [ ] **执行假设显式披露**：运行结果列出 `execution_assumptions` 与已知局限（[13](13-strategy-spec-v2-blueprint.md) §5.6）。
 - [ ] **结论稳定性检验**：同一规则在不同信号时点、价格口径、成本假设下重跑并比较持仓重合度与绩效区间；以 QuantDinger 对照为首个案例（[12](12-quantdinger-hands-on-comparison.md) §4、[11](11-agent-native-criteria-and-research-gaps.md) §3.6）。
 
@@ -110,6 +116,7 @@
 - [x] macOS Release App 内嵌 arm64 引擎，自动拉起并托管引擎子进程，支持打开工作区并在重启后切换。
 - [ ] 支持 macOS App 内多工作区（Workspace）热切换。
 - [ ] 提供含公开样本数据与演示策略的 `examples/demo-workspace`，做到 `clone` 后 1 分钟开箱体验。
+  - [ ] 支持工作区可选的本地 `registry.toml` 覆盖全局注册表，保障 `demo-workspace` clone 即跑。
 - [ ] 补全中英文文档与自定义适配器 / 自定义策略子进程示例。
 
 ---
@@ -118,6 +125,7 @@
 
 ## M10：组合构建、归因与实盘对照
 - [ ] 期货换月（推迟至 M10）。
+- [ ] 文本与向量 embedding 作为工作区下带哈希、可追溯的只读研究工件，供 Python 与 M7 子进程读取，不进入 Rust DSL。
 - [ ] 风险模型与风格归因。
 - [ ] 引擎内置二次规划优化器（v1 由子进程模板提供）。
 - [ ] 模拟盘与实盘对照回测、因子衰减监控。
