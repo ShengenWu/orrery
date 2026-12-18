@@ -58,22 +58,25 @@
 
 | 类别 | 例子 | 依赖 | 实现 |
 |---|---|---|---|
-| 无状态截面 | 双重排序 | 当日截面 | `selection` 改为步骤链 |
-| 依赖持仓 | 换手缓冲 | 上期持仓 | 选股阶段读取当前持仓 |
+| 无状态截面 | 双重排序 | 当日截面 | `filters` 筛选后按 `selection` 选股 |
+| 依赖持仓 | 换手缓冲 | 决策日漂移后的实际持仓 | `selection` 使用 `top_n_buffer` |
 | 路径依赖 | 大盘择时、回撤减仓、移动止损 | 回测自身产生的净值与持仓路径 | 回测主循环逐日求值规则 |
 
 **筛选链**（双重排序）：
 
 ```json
-"selection": [
-  {"filter": "cs_pct_rank(value) >= 0.7"},
-  {"top_n": 10, "by": "momentum_12_1"}
-]
+{
+  "direction": "long_only",
+  "filters": ["cs_rank(value) > 0.7"],
+  "selection": {"type": "top_n", "n": 10},
+  "weighting": "equal",
+  "rebalance": "daily"
+}
 ```
 
-每一步在上一步剩余的标的上执行；`signals` 加权打分保留，作为 `by` 的默认值。
+`PortfolioConfig.filters` 中每条 DSL 表达式在决策日截面上求值。每条结果都为有限值且 `> 0` 的标的才通过筛选，`NaN` 会被淘汰。随后按 `signals` 的加权得分执行由 `type` 标记的 `selection`。
 
-**换手缓冲**：`TopNBuffer { entry_n: 5, keep_n: 15 }`，进入前 `entry_n` 买入，跌出前 `keep_n` 才卖出。
+**换手缓冲** `{"type": "top_n_buffer", "entry_n": 5, "keep_n": 15}` 适用于纯多头。策略在通过筛选的前 15 名中优先保留决策日实际持有的标的，最多保留得分最高的 5 只，再按得分填补空缺至 5 只或候选耗尽。
 
 **组合状态变量**（只在回测循环中存在，不能预先由 DSL 算出）：
 
