@@ -46,6 +46,7 @@ impl EngineState {
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
         };
         let spec = StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: req.strategy_id.clone().unwrap_or_else(|| slug(&req.name)),

@@ -12,11 +12,13 @@ use std::os::fd::OwnedFd;
 use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const STDERR_CAPACITY: usize = 64 * 1024;
+const MAX_STDOUT_LINE: usize = 16 * 1024 * 1024;
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const DRAIN_GRACE: Duration = Duration::from_millis(25);
 
@@ -25,6 +27,8 @@ pub struct HostConfig {
     pub command: Vec<String>,
     pub working_dir: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
+    pub env_clear: bool,
+    pub stderr_capacity: usize,
     pub handshake_timeout: Duration,
     pub step_timeout: Duration,
     pub has_rebalance_config: bool,
@@ -37,6 +41,8 @@ impl HostConfig {
             command,
             working_dir: None,
             env: BTreeMap::new(),
+            env_clear: false,
+            stderr_capacity: STDERR_CAPACITY,
             handshake_timeout: timeout,
             step_timeout: timeout,
             has_rebalance_config: false,
@@ -132,13 +138,16 @@ impl StrategyHost {
             .filter(|(program, _)| !program.is_empty())
             .ok_or_else(|| HostError::protocol("command must specify an executable"))?;
         let mut command = Command::new(program);
+        if config.env_clear {
+            command.env_clear();
+        }
         command.args(args).envs(&config.env);
         if let Some(working_dir) = &config.working_dir {
             command.current_dir(working_dir);
         }
         Ok(Self {
+            process: WorkerProcess::spawn(command, config.stderr_capacity)?,
             config,
-            process: WorkerProcess::spawn(command)?,
             capability: None,
             known_symbols: BTreeSet::new(),
             last_pushed_bar: None,
@@ -315,7 +324,11 @@ impl StrategyHost {
                 written,
             })
             .map_err(|_| closed_transport())?;
-        match deadline.receive(&write_result)? {
+        let written = deadline.receive(&write_result);
+        if self.process.stdout_too_long.load(Ordering::Acquire) {
+            return Err(oversized_response());
+        }
+        match written? {
             Ok(()) => {}
             Err(error)
                 if matches!(
@@ -334,6 +347,9 @@ impl StrategyHost {
             .as_ref()
             .ok_or_else(closed_transport)?;
         let line = deadline.receive(responses)??;
+        if line.len() > MAX_STDOUT_LINE {
+            return Err(oversized_response());
+        }
         if line.is_empty() {
             return Err(self.crashed(None));
         }
@@ -350,6 +366,10 @@ impl StrategyHost {
         }
         Ok(response)
     }
+}
+
+fn oversized_response() -> HostError {
+    HostError::protocol("strategy stdout response exceeds 16 MiB")
 }
 
 fn check_version(version: u32) -> Result<()> {
@@ -419,6 +439,8 @@ struct Request {
 
 struct WorkerProcess {
     child: Option<Child>,
+    group: Arc<Mutex<Option<u32>>>,
+    stdout_too_long: Arc<AtomicBool>,
     stdin: UnixStream,
     stdout: UnixStream,
     stderr: UnixStream,
@@ -431,7 +453,7 @@ struct WorkerProcess {
 }
 
 impl WorkerProcess {
-    fn spawn(mut command: Command) -> io::Result<Self> {
+    fn spawn(mut command: Command, stderr_capacity: usize) -> io::Result<Self> {
         // Socket pairs supply ordinary blocking stdio to the worker, with a shutdown
         // handle on the host side to interrupt I/O even when another process holds a descriptor.
         let (stdin, child_stdin) = UnixStream::pair()?;
@@ -448,6 +470,8 @@ impl WorkerProcess {
         let (send_request, receive_request) = mpsc::sync_channel::<Request>(1);
         let (send_response, receive_response) = mpsc::sync_channel(1);
         let mut process = Self {
+            group: Arc::new(Mutex::new(Some(child.id()))),
+            stdout_too_long: Arc::new(AtomicBool::new(false)),
             child: Some(child),
             stdin,
             stdout,
@@ -457,7 +481,7 @@ impl WorkerProcess {
             writer: None,
             stdout_reader: None,
             stderr_reader: None,
-            stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_CAPACITY))),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
         };
 
         let stdin = process.stdin.try_clone()?;
@@ -474,6 +498,8 @@ impl WorkerProcess {
             },
         )?);
         let stdout = process.stdout.try_clone()?;
+        let group = Arc::clone(&process.group);
+        let stdout_too_long = Arc::clone(&process.stdout_too_long);
         process.stdout_reader = Some(
             thread::Builder::new()
                 .name("strategy-stdout".into())
@@ -481,8 +507,19 @@ impl WorkerProcess {
                     let mut stdout = BufReader::new(stdout);
                     loop {
                         let mut line = Vec::new();
-                        let result = stdout.read_until(b'\n', &mut line);
-                        let done = !matches!(result, Ok(count) if count > 0);
+                        let result = (&mut stdout)
+                            .take((MAX_STDOUT_LINE + 1) as u64)
+                            .read_until(b'\n', &mut line);
+                        let oversized = line.len() > MAX_STDOUT_LINE;
+                        if oversized {
+                            stdout_too_long.store(true, Ordering::Release);
+                            // Signal while the leader PID is still reserved, even if the
+                            // host is blocked sending an Arrow stream to the worker.
+                            if let Some(pid) = *group.lock().unwrap() {
+                                kill_group(pid);
+                            }
+                        }
+                        let done = oversized || !matches!(result, Ok(count) if count > 0);
                         if send_response.send(result.map(|_| line)).is_err() || done {
                             break;
                         }
@@ -494,7 +531,7 @@ impl WorkerProcess {
         process.stderr_reader = Some(
             thread::Builder::new()
                 .name("strategy-stderr".into())
-                .spawn(move || drain_stderr(stderr, &stderr_tail))?,
+                .spawn(move || drain_stderr(stderr, &stderr_tail, stderr_capacity))?,
         );
         Ok(process)
     }
@@ -526,16 +563,15 @@ impl WorkerProcess {
         let Some(mut child) = self.child.take() else {
             return Ok(None);
         };
-        let signal = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !signal.is_ok_and(|status| status.success()) {
-            let _ = child.kill();
-        }
-        let status = child.wait();
+        let status = {
+            let mut group = self.group.lock().unwrap();
+            if !kill_group(child.id()) {
+                let _ = child.kill();
+            }
+            let status = child.wait();
+            *group = None;
+            status
+        };
 
         self.requests.take();
         self.responses.take();
@@ -561,6 +597,16 @@ impl WorkerProcess {
     }
 }
 
+fn kill_group(pid: u32) -> bool {
+    Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
         let _ = self.cleanup();
@@ -574,7 +620,7 @@ fn wait_briefly(thread: &JoinHandle<()>) {
     }
 }
 
-fn drain_stderr(mut stderr: UnixStream, tail: &Mutex<VecDeque<u8>>) {
+fn drain_stderr(mut stderr: UnixStream, tail: &Mutex<VecDeque<u8>>, capacity: usize) {
     let mut buffer = [0; 8192];
     loop {
         let count = match stderr.read(&mut buffer) {
@@ -584,9 +630,10 @@ fn drain_stderr(mut stderr: UnixStream, tail: &Mutex<VecDeque<u8>>) {
             Err(_) => break,
         };
         let mut tail = tail.lock().unwrap();
-        let excess = (tail.len() + count).saturating_sub(STDERR_CAPACITY);
+        let chunk = &buffer[count.saturating_sub(capacity)..count];
+        let excess = (tail.len() + chunk.len()).saturating_sub(capacity);
         tail.drain(..excess);
-        tail.extend(&buffer[..count]);
+        tail.extend(chunk);
     }
 }
 

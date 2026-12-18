@@ -82,6 +82,15 @@ pub(super) struct OrderSchedule<'a> {
     pub intrabar: IntrabarMode,
 }
 
+impl OrderSchedule<'_> {
+    pub(super) fn submit(book: &mut OrderBook, orders: impl IntoIterator<Item = OrderSpec>) -> Result<()> {
+        for order in orders {
+            book.submit(order)?;
+        }
+        Ok(())
+    }
+}
+
 /// Orders submitted between calls become eligible on the next processed bar.
 pub struct OrderBook {
     pending: Vec<OrderSpec>,

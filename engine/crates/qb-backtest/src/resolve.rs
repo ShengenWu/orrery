@@ -78,6 +78,10 @@ impl ResolvedStrategy {
         &self.execution
     }
 
+    pub fn subprocess(&self) -> Option<&qb_schema::SubprocessSpec> {
+        self.spec.subprocess.as_ref()
+    }
+
     pub fn filters(&self) -> &[String] {
         &self.filters
     }
@@ -89,7 +93,8 @@ impl ResolvedStrategy {
     /// Weight and equity imports supply their own positions or returns.
     pub fn validate_native_signals(&self) -> Result<()> {
         ensure!(
-            !self.spec.signals.is_empty() || matches!(self.sizing, Sizing::Fixed { .. }) || self.uses_rules(),
+            !self.spec.signals.is_empty() || matches!(self.sizing, Sizing::Fixed { .. })
+                || self.uses_rules() || self.subprocess().is_some(),
             "strategy '{}' must specify at least one signal",
             self.spec.id,
         );
@@ -257,6 +262,15 @@ fn resolve(
 ) -> Result<ResolvedStrategy> {
     resolve_timeframe(spec.timeframe, Some(timeframe))?;
     let portfolio = &spec.portfolio;
+    if spec.subprocess.is_some() {
+        ensure!(spec.spec_version == Some(2), "strategy.subprocess requires strategy.spec_version 2");
+        ensure!(
+            spec.signals.is_empty() && portfolio.select.is_none() && portfolio.sizing.is_none()
+                && portfolio.scale.is_empty() && portfolio.exit.is_empty() && portfolio.overlay.is_empty()
+                && portfolio.rebalance_config.is_none(),
+            "strategy.subprocess conflicts with signals, select, sizing, scale, exit, overlay and rebalance_config"
+        );
+    }
     ensure!(
         spec.spec_version == Some(2) || portfolio.overlay.is_empty(),
         "portfolio.overlay requires strategy.spec_version 2"
@@ -277,7 +291,7 @@ fn resolve(
     validate_rebalance_config(portfolio.rebalance_config.as_ref())?;
     let (parts, is_from_v1) = match spec.spec_version.unwrap_or(1) {
         1 => (upgrade_v1(portfolio)?, true),
-        2 => (read_v2(portfolio)?, false),
+        2 => (read_v2(portfolio, spec.subprocess.is_some())?, false),
         version => bail!("strategy.spec_version must be 1 or 2, got {version}"),
     };
 
@@ -633,7 +647,7 @@ fn upgrade_v1(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
     })
 }
 
-fn read_v2(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
+fn read_v2(portfolio: &PortfolioConfig, subprocess: bool) -> Result<StrategyParts> {
     ensure!(
         portfolio.direction.is_none()
             && portfolio.selection.is_none()
@@ -645,6 +659,7 @@ fn read_v2(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
     let sizing = portfolio
         .sizing
         .clone()
+        .or_else(|| subprocess.then_some(SizingSpec::Equal))
         .ok_or_else(|| anyhow!("v2 portfolio requires sizing"))?;
     let select = portfolio.select.clone();
     if matches!(sizing, SizingSpec::Fixed { .. }) {
@@ -653,7 +668,7 @@ fn read_v2(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
             "portfolio.sizing.fixed requires omitting portfolio.select"
         );
     } else {
-        ensure!(select.is_some(), "v2 portfolio requires select");
+        ensure!(subprocess || select.is_some(), "v2 portfolio requires select");
     }
     if let Some(SelectSpec::Rule { entry_long, entry_short, exit_long, exit_short }) = &select {
         ensure!(entry_long.is_some() || entry_short.is_some(), "portfolio.select rule requires entry_long or entry_short");

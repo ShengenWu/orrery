@@ -322,6 +322,46 @@
       ],
       "type": "object"
     },
+    "SubprocessSnapshot": {
+      "properties": {
+        "code_hash": {
+          "type": "string"
+        },
+        "code_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "config_hash": {
+          "type": "string"
+        },
+        "deps": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deps_hash": {
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "strategy_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code_hash",
+        "config_hash",
+        "deps",
+        "deps_hash",
+        "strategy_id"
+      ],
+      "type": "object"
+    },
     "Timeframe": {
       "enum": [
         "4h",
@@ -443,7 +483,16 @@
     "strategy_sha256": {
       "type": "string"
     },
-    "subprocess": true,
+    "subprocess": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SubprocessSnapshot"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "universe_snapshot": {
       "$ref": "#/definitions/UniverseSnapshot"
     }

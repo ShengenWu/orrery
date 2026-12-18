@@ -414,6 +414,12 @@ fn tool_definitions() -> Value {
             "inputSchema": backtest_input_schema
         },
         {
+            "name": "list_local_strategies",
+            "description": "List workspace-local strategy IDs, descriptions and validation status without starting any strategies.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
             "name": "list_runs",
             "description": "List all backtest runs with their universe, source, window, IS/OOS metrics, benchmark comparison and verdict.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -429,14 +435,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "replay_run",
-            "description": "Rebuild a backtest from verified evidence and save a new replay run under the original hypothesis. Agent replays with an out-of-sample window consume its OOS budget. Artifact and Dataset drift block replay by default.",
+            "description": "Rebuild a backtest from verified evidence and save a new replay run under the original hypothesis. Agent replays with an out-of-sample window consume its OOS budget. Artifact, Dataset and local strategy drift block replay by default.",
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id"],
                 "properties": {
                     "run_id": { "type": "string" },
                     "allow_artifact_drift": { "type": "boolean", "default": false },
-                    "allow_dataset_drift": { "type": "boolean", "default": false, "description": "Treat a Dataset checksum mismatch as a warning. The Dataset must still be readable and valid." }
+                    "allow_dataset_drift": { "type": "boolean", "default": false, "description": "Treat a Dataset checksum mismatch as a warning. The Dataset must still be readable and valid." },
+                    "allow_strategy_drift": { "type": "boolean", "default": false, "description": "Allow changes to the local strategy code, configuration or dependencies and report the changes in strategy_drift." }
                 }
             }
         },
@@ -984,6 +991,7 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
                 .await?
         }
         "run_backtest" => post("/api/v1/runs").json(&args).send().await?,
+        "list_local_strategies" => get("/api/v1/strategies/local").send().await?,
         "list_hypotheses" | "list_factor_evals" => {
             let (path, filters) = if name == "list_hypotheses" {
                 ("/api/v1/hypotheses", ["status", "family"])
@@ -1038,6 +1046,9 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             let mut body = json!({"allow_artifact_drift": args.get("allow_artifact_drift").and_then(Value::as_bool).unwrap_or(false)});
             if let Some(flag) = args.get("allow_dataset_drift") {
                 body["allow_dataset_drift"] = flag.clone();
+            }
+            if let Some(flag) = args.get("allow_strategy_drift") {
+                body["allow_strategy_drift"] = flag.clone();
             }
             post(&run_resource("replay")?).json(&body).send().await?
         }
@@ -1428,7 +1439,7 @@ mod tests {
             "get_chart_bundle", "get_run_symbols", "query_trades", "list_hypotheses",
             "create_hypothesis", "get_hypothesis", "archive_hypothesis", "create_finding",
             "list_factor_evals", "get_trial_counts", "get_run_evidence", "replay_run",
-            "get_run_dsr", "create_sweep", "get_sweep", "list_sweeps", "cancel_sweep",
+            "get_run_dsr", "create_sweep", "get_sweep", "list_sweeps", "cancel_sweep", "list_local_strategies",
         ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }
@@ -1446,6 +1457,8 @@ mod tests {
         assert!(eval["inputSchema"]["required"].as_array().unwrap().contains(&json!("hypothesis_id")));
         let strat_props = &bt["inputSchema"]["properties"]["strategy"]["properties"];
         assert!(strat_props.get("signals").is_some(), "StrategySpec.signals missing");
+        let subprocess = strat_props["subprocess"]["properties"].as_object().unwrap();
+        assert_eq!(subprocess.keys().map(String::as_str).collect::<Vec<_>>(), ["params", "strategy_id", "timeout_ms"]);
         assert!(strat_props["portfolio"]["properties"]["selection"]["properties"].get("type").is_some());
         let win_req = bt["inputSchema"]["properties"]["window"]["required"].as_array().unwrap();
         assert_eq!(win_req, &[json!("in_sample")], "out_of_sample should be optional in RunWindow");
@@ -1468,6 +1481,8 @@ mod tests {
         assert_eq!(replay["required"], json!(["run_id"]));
         assert_eq!(replay["properties"]["allow_dataset_drift"]["type"], "boolean");
         assert_eq!(replay["properties"]["allow_dataset_drift"]["default"], false);
+        assert_eq!(replay["properties"]["allow_strategy_drift"]["type"], "boolean");
+        assert_eq!(replay["properties"]["allow_strategy_drift"]["default"], false);
     }
 
     #[tokio::test]
@@ -1556,6 +1571,8 @@ mod tests {
             ("cancel_sweep", "POST /api/v1/sweeps/study/cancel", json!({"sweep_id":"study"}), None),
             ("get_run_evidence", "GET /api/v1/runs/saved/evidence", json!({"run_id":"saved"}), None),
             ("replay_run", "POST /api/v1/runs/saved/replay", json!({"run_id":"saved","allow_artifact_drift":true}), Some(json!({"allow_artifact_drift":true}))),
+            ("replay_run", "POST /api/v1/runs/saved/replay", json!({"run_id":"saved","allow_strategy_drift":true}), Some(json!({"allow_artifact_drift":false,"allow_strategy_drift":true}))),
+            ("list_local_strategies", "GET /api/v1/strategies/local", json!({}), None),
             ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
             ("create_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
             ("set_verdict", "PATCH /api/v1/runs/saved/verdict", json!({"run_id":"saved","verdict":"unreviewed"}), Some(json!({"run_id":"saved","verdict":"unreviewed"}))),

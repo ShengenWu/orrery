@@ -8,6 +8,10 @@
     "allow_dataset_drift": {
       "default": false,
       "type": "boolean"
+    },
+    "allow_strategy_drift": {
+      "default": false,
+      "type": "boolean"
     }
   },
   "title": "ReplayRequest",

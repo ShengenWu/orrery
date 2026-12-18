@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "code_hash": {
+      "type": "string"
+    },
+    "code_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "config_hash": {
+      "type": "string"
+    },
+    "deps": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "deps_hash": {
+      "type": "string"
+    },
+    "params": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "strategy_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "code_hash",
+    "config_hash",
+    "deps",
+    "deps_hash",
+    "strategy_id"
+  ],
+  "title": "SubprocessSnapshot",
+  "type": "object"
+}

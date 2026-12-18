@@ -409,6 +409,33 @@ time.sleep(60)
 }
 
 #[test]
+fn stdout_limit_accepts_exact_boundary_and_reaps_group_on_overflow() {
+    let script = r#"
+receive('handshake')
+ack()
+receive('bar')
+line = b'{"type":"target_weights","weights":{},"reasons":{}}'
+sys.stdout.buffer.write(line.ljust(16 * 1024 * 1024 - 1) + b'\n')
+sys.stdout.buffer.flush()
+receive('bar')
+spawn_grandchild()
+sys.stdout.buffer.write(b'x' * (16 * 1024 * 1024 + 1))
+sys.stdout.buffer.flush()
+time.sleep(60)
+"#;
+    let hello = handshake(Timeframe::D1);
+    let mut host = StrategyHost::spawn(config(script)).unwrap();
+    host.handshake(&hello).unwrap();
+    host.step(&bar(0, 0, false), &schema(&hello), &[]).unwrap();
+    let error = host.step(&bar(1, 1, false), &schema(&hello), &[]).unwrap_err();
+    let HostError::Protocol { message, stderr_tail } = error else {
+        panic!("expected stdout protocol error, got {error:?}");
+    };
+    assert!(message.contains("16 MiB"));
+    assert_gone(pid_from_tail(&stderr_tail), "stdout overflow");
+}
+
+#[test]
 fn handshake_timeout_covers_blocked_json_write() {
     let mut config = config("time.sleep(60)");
     config.handshake_timeout = SHORT_TIMEOUT;

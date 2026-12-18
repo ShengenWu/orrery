@@ -167,6 +167,20 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 - 两个提交端点对版本不合法、字段混用和周期冲突返回 HTTP 400。发现 `scale` 或 `exit` 时返回 HTTP 400，文案包含「待 M6.4/M6.5 实现」。含非空 `overlay` 的策略须使用 `spec_version: 2`。
 - 引擎在内存中解析 v1 策略。运行摘要的 `spec` 保存原有格式，历史运行可用原策略重放。Swift 应用可展示 v2 运行摘要，实时调参沙盒暂仅支持 v1。
 
+#### 工作区子进程策略（M7.1b）
+
+在 `spec_version: 2` 的策略顶层设置 [`subprocess`](../spec/SubprocessSpec.schema.json)，例如 `{"strategy_id":"pairs","params":{"entry_z":2.5},"timeout_ms":30000}`，并提供 `portfolio`。HTTP 和 MCP 通过 `strategy_id` 绑定 `<workspace>/strategies/<id>/`。ID 使用 1–64 个小写 ASCII 字母、数字、下划线或连字符。回测和预览的请求禁止提交启动字段 `command`、`argv`、`path`、`cmd`、`args`、`exe`。参数对象仅传入策略协议。子进程策略须省略非空 `signals` 及 `portfolio.select`、`sizing`、`scale`、`exit`、`overlay`、`rebalance_config`。可设置 `execution_overrides`。目标权重模式支持 `portfolio.budget`，订单模式要求生效的 `accounting: "shares"`。
+
+工作区作者在策略目录提供 `strategy.toml`。配置包含 `lookback_bars`，可选的 `fields`、`factors`、`params`、`command`、`name` 和 `description`，并兼容 M7.2a 模板的 `id`、`lang`、`template` 元数据。引擎按名称投影行情字段及注册因子。请求参数逐键覆盖文件默认值，传入与合并后的 JSON 对象各限 64 KiB。每次协议应答的 `timeout_ms` 缺省为 30,000，范围为 1–600,000 毫秒。
+
+省略文件内的 `command` 时执行 `strategy.py`，解释器取 `QB_PYTHON`，缺省为 `python3`。文件内也可指定 `python`、`python3`、与宿主 `QB_PYTHON` 一致的解释器或策略目录内的可执行文件。Python 脚本须位于同一策略目录。目录及其内容拒绝符号链接和非普通条目。可哈希文件合计限 64 MiB，跳过点文件、`__pycache__`、`.pyc`，并单独哈希 `strategy.toml`。启动时校验工作区信任，未信任返回 HTTP 409。进程以策略目录为工作目录，只继承 `PATH`、`HOME`、`LANG`、`TMPDIR` 及 `QB_*`，并设置 `PYTHONHASHSEED=0`。授信允许以引擎进程的系统用户权限运行工作区中的代码。
+
+`POST /api/v1/runs` 创建正式运行。`POST /api/v1/backtests/preview` 与 `POST /api/v1/runs/preview` 共用预览处理，应用相同的身份、信任和样本外检查。首次决策发送截至当根的历史窗口，后续发送自上次决策后新增的 bar。返回 `next_wakeup_bars: n` 时，下次在第 `n` 根新 bar 调用，之间的持仓随价格漂移。目标权重按回测执行配置撮合，最早在下一根 bar 执行。订单在下一根 bar 开始撮合。策略触发的成交以 `subprocess` 为原因。成本敏感性使用同一组策略决策计算不同费用下的结果。
+
+`GET /api/v1/strategies/local` 与 MCP `list_local_strategies` 只读扫描工作区策略目录，按 ID 返回 [`LocalStrategyInfo`](../spec/LocalStrategyInfo.schema.json) 的 `id`、`name`、`description`、`valid`、`error`。目录缺失时返回 `[]`。扫描不会启动策略，也不返回源码、配置内容或启动命令。
+
+超时、崩溃、非法决策及包括 stdout 单条超过 16 MiB 在内的协议错误会终止进程组。正式运行失败时在 `<state_dir>/runs/failed/<run_id>/` 保存已完成 bar 的 `equity.parquet`、`trades.parquet`、最多 1 MiB 的 `stderr.log` 和 `error.json`。目录最多保留最近 20 个失败。HTTP 失败正文含 `error`、`completed_bars`、`last_bar`、`last_equity`、`stderr_tail` 和 `failed_dir`。预览失败的 `failed_dir` 为 `null`。失败不登记运行或试验，启动前扣除的样本外额度不退回。
+
 #### `select.rule`
 
 `entry_long`、`entry_short`、`exit_long` 和 `exit_short` 各接收一条规则，至少提供一条入场规则。规则的 `when` 使用 DSL，有限且大于零时触发。`order` 可省略，默认市价单，也可指定 `{"type":"stop","price":"…"}` 或 `{"type":"limit","price":"…"}`。条件单的 `price` 使用决策 bar 收盘可得的数据，价格须有限且为正。订单从下一根 bar 起撮合。条件单默认 `tif: "next_bar"`，可设 `"gtc"` 持续挂单。同标的同方向有未成交挂单或可重试余单时，跳过新的同向订单。
@@ -226,7 +240,7 @@ v2 策略可配置一组 `{"when":"portfolio.drawdown > 0.1","exposure":0.5}` �
 | `budget` | 其余存量仓位的权重再平衡，包括预算截断和常规权重调整 | `budget` |
 | `drift` | 漂移触发的存量仓位调整 | `drift` |
 | `liquidation` | 强平或穿仓平仓，v1 和 v2 均使用此码 | `liquidation` |
-| `subprocess` | 策略子进程，预留至 M7.1b | `subprocess` |
+| `subprocess` | 策略子进程输出的目标权重或订单 | `subprocess` |
 
 截面选股与固定权重调仓先归类开仓、反手和清仓，再对存量仓位调整依次匹配 `drift`、`buffer_keep`、`budget`。调度与漂移在同一根 bar 触发时，采用常规调度归因。敞口变化与普通调仓合并的决定按 `overlay` 归因。`select.rule` 条件单使用无序号的 `stop` 或 `limit`，`portfolio.exit` 的 `signal` 与 `order` 条件单按实际单型附加规则序号。
 
@@ -432,6 +446,7 @@ v2 的 `execution_overrides.accounting` 取 `"shares"` 或 `"weights"`，缺省�
 | | `list_runs` / `get_run` | 查询回测运行列表、完整指标、成本敏感性与谱系 |
 | | `get_run_evidence` | 查询已校验的冻结证据与完整执行假设 |
 | | `replay_run` | 按冻结证据重跑并保存为新运行，样本外重放使用原课题的额度 |
+| | `list_local_strategies` | 列出工作区策略 ID、说明与校验状态 |
 | | `compare_runs` | 横向对比多个 `run_id`（同起点样本外净值、超额、回撤、换手、分年表现） |
 | | `get_run_symbols` | 按累计已实现盈亏或成交数排序，返回 `{"total": total, "symbols": [...]}`。默认最多返回 50 只标的 |
 | | `query_trades` | 按标的、年份和盈亏筛选逐笔成交，始终返回 `{"total": total, "offset": offset, "trades": [...]}`。默认偏移为 0 |
@@ -580,7 +595,7 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 - 分段先按闭区间选取净值，再用段内相邻净值计算逐 bar 收益，前一点净值不大于零时该期收益为零。`bars` 是实际收益数 \(T\)，因此有 \(k\) 个净值点的分段有 \(k-1\) 个收益（\(k\ge 1\)）。`bar_sharpe` 使用样本标准差，并按运行周期从 `cash_rate_annual` 复利折算逐 bar 无风险利率。年化频率使用运行的市场与周期，原生回测也读取数据源当前登记的频率覆盖值。`kurtosis` 是原始峰度 γ₄，正态分布的值为 3。
 - 家族与全局校正分别使用对应范围的研究回测与因子评估试验数。`replay` 和 `robustness` 既不增加试验数，也不参与估计方差。家族方差使用同一 `family` 至少两个有效逐 bar 夏普值的正样本方差，每个运行使用自己的分段边界、周期和利率。否则回退到 \(1/(T-1)\)。未关联课题的运行以一次试验计算家族 PSR，全局 DSR 仍使用工作区试验数。
 - `effective_dsr` 取家族与全局 DSR 的较小值。样本不足 30、波动率为零或统计量无效时，相关字段在逻辑上为 `null`，JSON 省略对应的可选键，并提供 `reason`。任一 DSR 未定义时也省略 `effective_dsr`。空段或仅一个收益时，未能估计回退方差的 `sharpe_variance` 记为 0。
-- 策略报告的 `param_count` 汇总信号因子、过滤器、`select.rule` 的 `when` 与 `order.price`，以及 `overlay`、`scale`、`exit` 规则中的内联 DSL 字面量。DSL 在展开 `let` 前统计数值和时长字面量，支持规则中合法的 `pos.*` 与 `portfolio.*` 表达式。带证据的运行使用冻结的信号因子定义，历史运行使用当前注册的信号因子。Artifact 因子计 0。组合参数计入 `select`、`sizing`、`budget`、`rebalance_config` 的数值和非空窗口字符串，以及规则中的 `exposure`、`units`、`max_units`、`fraction` 和冷却 bar 数等数值叶子。普通字符串和布尔值不计。v1 也计入 `selection` 与 `max_position_weight`。两个及以上信号时，每个信号权重各计 1。子进程策略的预留计数规则使用握手参数的键数。[策略蓝图 §7](13-strategy-spec-v2-blueprint.md#7-研究纪律接入)
+- 策略报告的 `param_count` 汇总信号因子、过滤器、`select.rule` 的 `when` 与 `order.price`，以及 `overlay`、`scale`、`exit` 规则中的内联 DSL 字面量。DSL 在展开 `let` 前统计数值和时长字面量，支持规则中合法的 `pos.*` 与 `portfolio.*` 表达式。带证据的运行使用冻结的信号因子定义，历史运行使用当前注册的信号因子。Artifact 因子计 0。组合参数计入 `select`、`sizing`、`budget`、`rebalance_config` 的数值和非空窗口字符串，以及规则中的 `exposure`、`units`、`max_units`、`fraction` 和冷却 bar 数等数值叶子。普通字符串和布尔值不计。v1 也计入 `selection` 与 `max_position_weight`。两个及以上信号时，每个信号权重各计 1。子进程策略加计实际传给握手的合并参数键数。[策略蓝图 §7](13-strategy-spec-v2-blueprint.md#7-研究纪律接入)
 
 ### 2.7 冻结证据与重放（M8.2）
 
@@ -588,6 +603,7 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 
 - `GET /api/v1/runs/{id}/evidence` 返回 [RunEvidence](../spec/RunEvidence.schema.json)。运行或历史证据不存在时返回 HTTP 404。已保存摘要哈希的证据丢失或校验失败时返回 HTTP 409。
 - `POST /api/v1/runs/{id}/replay` 接收 [ReplayRequest](../spec/ReplayRequest.schema.json)，按原策略、因子定义、窗口、基准和实际执行配置重建数据，并保存父级为原运行的新运行。重放使用新读取的数据，返回 [ReplayResult](../spec/ReplayResult.schema.json)，逐标列出面板差异，比较净值、日收益和摘要指标。证据校验失败或 Artifact 文件发生漂移时返回 HTTP 409。传入 `{"allow_artifact_drift":true}` 可使用仍可读取的新版 Artifact，结果列出发生漂移的因子和警告。
+- 子进程运行在 `RunEvidence.subprocess` 保存 [`SubprocessSnapshot`](../spec/SubprocessSnapshot.schema.json)，包括本地 ID、代码与配置 SHA-256、可选代码版本、已排序的依赖清单及其 SHA-256，以及实际使用的合并参数。Python 清单包含解释器版本。重放再次校验工作区信任，并分别比较代码、配置与依赖。漂移默认返回 HTTP 409，列出 `strategy_drift` 中的 `code`、`config` 或 `deps`。HTTP 或 MCP `replay_run` 传入 `allow_strategy_drift: true` 后可重放并在结果中查看漂移和警告。
 - REST 与 MCP 的重放均支持独立的 `allow_dataset_drift`，默认值为 `false`。已冻结的 Dataset 发生内容哈希变化时默认返回 HTTP 409。传入 `{"allow_dataset_drift":true}` 可使用完整且仍提供所需字段的新版本，响应在 `drifted_datasets` 中列出相应 ID，并给出警告。Dataset 缺失、损坏或不可读时均返回 HTTP 409。`mismatched_symbols` 汇总主面板与已记录的粗面板中发生哈希变化的标的。
 - 数据源快照仅在适配器参数中脱敏。参数键名（含嵌套对象）中包含 `token`、`secret`、`password` 或 `key` 时，不区分大小写，将值替换为 `"<redacted>"`。顶层参数以键名记录，嵌套参数以 JSON Pointer 记录。重放只从当前同名数据源补回列出的参数，缺失时返回错误。其他配置取自原运行。
 - 重放继承原运行的课题，以本次请求的身份保存，并标记 `purpose = replay`。Agent 必须具备原课题，有样本外窗口时在读取行情、Artifact 或 Dataset 内容前原子扣减该课题额度，并记录访问。预检通过数据源声明及 Dataset 元数据校验面板字段，普通请求引用未知字段时返回 HTTP 400 并保留额度。重放计入样本外访问记录，工作区和课题族试验次数保持不变。
@@ -604,6 +620,8 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 | 请求取消并返回当前摘要，终态可以重复调用 | `POST /api/v1/sweeps/{id}/cancel` | `cancel_sweep` |
 
 提交的 `base` 使用 [BacktestRequest](../spec/BacktestRequest.schema.json)。两个样本外端点均须为空，半填窗口也返回 HTTP 400。MCP 以 Agent 身份调用，须提供 `base.hypothesis_id`，组合或折数上限为 256。Human 默认上限为 256，可用 `max_combinations` 调整至 1–1000。Human 提供课题时，课题必须存在且未归档。通过预检并保存扫描后，关联课题从 `draft` 转为 `active`。扫描只在样本内运行，样本外额度与访问记录保持原值。
+
+`grid`、`walk_forward`、`stability` 遇到 `base.strategy.subprocess` 均返回 HTTP 400「子进程策略暂不支持 Sweep」。该检查先于扫描落库、子进程启动与样本外扣额。
 
 - `kind.type = "grid"` 对 `axes` 取笛卡尔积。每轴的 `pointer` 是相对 `base.strategy` 的 RFC 6901 JSON Pointer，例如 `/portfolio/select/long/n`。路径须已存在、互不重复，`values` 须非空。引擎先校验组合数，再逐项替换、解析并校验展开的策略。全部组合共用数据源、标的池和周期。首轴索引变化最快，两个轴时以首轴作列、第二轴作行，缺失或未完成单元格为 `null`。
 - `kind.type = "walk_forward"` 按共享面板的实际样本内 bar 编号切分，`train_bars`、`test_bars`、`step_bars` 均为正整数。第 `k` 折的训练结束索引（不含）为 `train_bars + k * step_bars`，测试从该索引开始并取 `test_bars` 根 bar。`anchored = true` 时训练从首根样本内 bar 开始，否则训练保留固定长度。行参数的 `train_window` 和 `test_window` 保留原始标签，重采样折同时提供 `train_actual_window` 和 `test_actual_window`。实际终点取末桶排他覆盖终点前 1 毫秒、母窗口终点与下一桶起点的共同限制。日线或周线用 UTC 日期表示可容纳的闭区间，精确端点与 4h 用 UTC 时间戳。子运行及其证据使用实际测试窗口。训练段及更早的历史提供因子输入，策略参数沿用提交值，业绩和成交限定在测试段。

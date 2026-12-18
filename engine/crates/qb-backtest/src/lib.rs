@@ -32,7 +32,7 @@ use qb_schema::{
 use select::{Picks, rank_candidates, select_sides};
 use sizing::{Sizing, SizingContext, SizingWarnings, assign_fixed_weights, assign_weights, relative_weights, volatility};
 use state::{Overlay, OverlayExposure, PortfolioTracker, SettledState};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
@@ -44,6 +44,65 @@ pub struct BacktestOutput {
     pub composite_signal: Vec<f64>,
     /// Daily realized portfolio weight matrix [T x N].
     pub realized_weights: Vec<f64>,
+}
+
+/// A synchronous decision source. All indices refer to the loaded market panel.
+pub trait StrategyCallback {
+    fn decide(&mut self, bar: StrategyBar) -> Result<StrategyDecision>;
+}
+
+pub struct StrategyBar {
+    pub bar_index: usize,
+    /// Inclusive indices of the new data, ending at the current decision close.
+    pub bar_range: [usize; 2],
+    pub positions: BTreeMap<String, StrategyPosition>,
+    pub nav: f64,
+    pub cash: f64,
+    pub drawdown: f64,
+    pub gross: f64,
+    pub net: f64,
+    pub membership_added: Vec<String>,
+    pub membership_removed: Vec<String>,
+}
+
+pub struct StrategyPosition {
+    /// Actual shares in share accounting, implied units in weight accounting.
+    pub quantity: f64,
+    pub weight: f64,
+    pub avg_price: f64,
+    pub bars_held: usize,
+    pub unrealized_return: Option<f64>,
+}
+
+pub enum StrategyDecision {
+    TargetWeights {
+        weights: BTreeMap<String, f64>,
+        reasons: BTreeMap<String, String>,
+        next_wakeup_bars: Option<usize>,
+    },
+    Orders {
+        orders: Vec<OrderSpec>,
+        next_wakeup_bars: Option<usize>,
+    },
+}
+
+#[derive(Debug)]
+pub struct StrategyCallbackFailure {
+    pub error: anyhow::Error,
+    pub equity: Vec<EquityPoint>,
+    pub trades: Vec<TradeRecord>,
+}
+
+impl fmt::Display for StrategyCallbackFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for StrategyCallbackFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
 }
 
 /// Everything a run binds besides the strategy itself.
@@ -222,6 +281,7 @@ pub fn run_resolved_strategy_with_state(
     oos_access_count: u64,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
+    ensure!(strategy.subprocess().is_none(), "subprocess strategy requires a decision callback");
     ensure!(strategy.timeframe == panel.timeframe, "resolved strategy timeframe conflicts with panel timeframe");
     strategy.validate_native_signals()?;
     strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
@@ -443,6 +503,44 @@ pub fn run_resolved_strategy_with_state(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_resolved_strategy_with_callback(
+    panel: &MarketPanel,
+    filters: &[&[f64]],
+    strategy: &ResolvedStrategy,
+    ctx: &RunContext,
+    instruments: &HashMap<String, InstrumentInfo>,
+    run_id: &str,
+    oos_access_count: u64,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    lookback: usize,
+    callback: &mut dyn StrategyCallback,
+) -> Result<BacktestOutput> {
+    ensure!(strategy.subprocess().is_some(), "strategy must declare subprocess");
+    ensure!(strategy.timeframe == panel.timeframe, "resolved strategy timeframe conflicts with panel timeframe");
+    for field in strategy.categorical_fields() {
+        ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
+    }
+    let (first, _) = window_range(panel, &ctx.window)?;
+    let driver = RefCell::new(CallbackDriver {
+        live: Some(callback),
+        next_bar: first,
+        next_start: first.saturating_sub(lookback),
+        members: vec![false; panel.n_symbols()],
+        peak: None,
+        history: BTreeMap::new(),
+        save_decisions: !ctx.cost_sensitivity_bps.is_empty(),
+        strategy,
+        filters,
+        warnings: DecisionWarnings::default(),
+    });
+    simulate_targets(
+        panel, SignalTargets::Callback(&driver), &[], None, &|_, _| "subprocess".into(),
+        strategy, ctx, run_id, oos_access_count, Vec::new(), None, instruments,
+        is_cancelled, None, SettlementExpressions::default(),
+    )
+}
+
 /// Backwards-compatible entry point for external daily weight tables (`qb import-run`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_from_weights(
@@ -599,11 +697,12 @@ fn simulate_targets(
     let scheduled_at_close = !strategy.is_from_v1 && exec.signal_lag_bars > 0
         && matches!(signal_targets, SignalTargets::Dynamic(_));
     let close_decisions = drift_trigger.is_some() || settlement.overlay.is_some() || settlement.lifecycle.is_some();
+    let callback = signal_targets.callback();
     let rebalance = RebalancePlan {
         scheduled: signal_rebalance,
         v2_reasons: settlement.v2_reasons,
         // Close-time drift decisions require at least one bar of execution lag.
-        lag: exec.signal_lag_bars.max(usize::from(close_decisions)),
+        lag: exec.signal_lag_bars.max(usize::from(close_decisions || callback.is_some())),
         drift_trigger: drift_trigger.or(scheduled_at_close.then_some(f64::INFINITY)),
         min_trade_weight: config.min_trade_weight,
     };
@@ -612,7 +711,8 @@ fn simulate_targets(
     let (t_start, t_end) = window_range(panel, &ctx.window)?;
 
     if rebalance.lag != exec.signal_lag_bars {
-        let trigger = if drift_trigger.is_some() { "drift_trigger" }
+        let trigger = if callback.is_some() { "subprocess" }
+            else if drift_trigger.is_some() { "drift_trigger" }
             else if settlement.overlay.is_some() { "overlay" }
             else { "scale and exit" };
         warnings.push(format!("{trigger} requires at least one bar of execution lag; using signal_lag_bars = 1"));
@@ -676,6 +776,9 @@ fn simulate_targets(
     };
     let sim = simulate(total_bps, true)?;
     warnings.extend(sim.warnings);
+    if let Some(callback) = callback {
+        callback.replay_decisions(&mut warnings);
+    }
 
     // Cost sensitivity grid
     let mut cost_sensitivity = Vec::new();
@@ -1133,12 +1236,182 @@ impl DynamicTargets<'_> {
 #[derive(Clone, Copy)]
 enum SignalTargets<'a> {
     Precomputed(&'a [f64]),
+    Callback(&'a dyn CallbackSource),
     Dynamic(&'a DynamicTargets<'a>),
     Observed {
         targets: &'a SignalTargets<'a>,
         diagnostics: &'a [DecisionDiagnostics],
         warnings: &'a Cell<DecisionWarnings>,
     },
+}
+
+impl<'a> SignalTargets<'a> {
+    fn callback(self) -> Option<&'a dyn CallbackSource> {
+        match self {
+            Self::Callback(driver) => Some(driver),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CallbackAction {
+    Target(Vec<f64>),
+    Orders(Vec<OrderSpec>),
+}
+
+struct CallbackDriver<'a> {
+    live: Option<&'a mut dyn StrategyCallback>,
+    next_bar: usize,
+    next_start: usize,
+    members: Vec<bool>,
+    peak: Option<f64>,
+    history: BTreeMap<usize, CallbackAction>,
+    save_decisions: bool,
+    strategy: &'a ResolvedStrategy,
+    filters: &'a [&'a [f64]],
+    warnings: DecisionWarnings,
+}
+
+trait CallbackSource {
+    fn advance(
+        &self, panel: &MarketPanel, t: usize, held: &[f64], nav: f64, cash: f64,
+        positions: &mut dyn FnMut() -> BTreeMap<String, StrategyPosition>,
+    ) -> Result<Option<CallbackAction>>;
+
+    fn replay_decisions(&self, warnings: &mut Vec<String>);
+}
+
+impl CallbackSource for RefCell<CallbackDriver<'_>> {
+    fn advance(
+        &self, panel: &MarketPanel, t: usize, held: &[f64], nav: f64, cash: f64,
+        positions: &mut dyn FnMut() -> BTreeMap<String, StrategyPosition>,
+    ) -> Result<Option<CallbackAction>> {
+        let mut driver = self.borrow_mut();
+        driver.mark(nav);
+        driver.due(t).then(|| driver.step(panel, t, held, nav, cash, positions)).transpose()
+    }
+
+    fn replay_decisions(&self, warnings: &mut Vec<String>) {
+        let mut driver = self.borrow_mut();
+        driver.live = None;
+        driver.warnings.append_to(warnings);
+    }
+}
+
+impl CallbackDriver<'_> {
+    fn mark(&mut self, nav: f64) {
+        self.peak = Some(self.peak.map_or(nav, |peak| peak.max(nav)));
+    }
+
+    fn due(&self, bar: usize) -> bool {
+        if self.live.is_some() { bar == self.next_bar } else { self.history.contains_key(&bar) }
+    }
+
+    fn step(
+        &mut self,
+        panel: &MarketPanel,
+        t: usize,
+        held: &[f64],
+        nav: f64,
+        cash: f64,
+        positions: impl FnOnce() -> BTreeMap<String, StrategyPosition>,
+    ) -> Result<CallbackAction> {
+        let action = if let Some(live) = &mut self.live {
+            ensure!(nav.is_finite() && cash.is_finite(), "non-finite strategy portfolio state");
+            let mut membership_added = Vec::new();
+            let mut membership_removed = Vec::new();
+            for (s, symbol) in panel.symbols.iter().enumerate() {
+                let member = panel.is_member(t, s)
+                    && self.filters.iter().all(|matrix| matrix[panel.idx(t, s)] > 0.0);
+                match (self.members[s], member) {
+                    (false, true) => membership_added.push(symbol.clone()),
+                    (true, false) => membership_removed.push(symbol.clone()),
+                    _ => {}
+                }
+                self.members[s] = member;
+            }
+            let decision = live.decide(StrategyBar {
+                bar_index: t,
+                bar_range: [self.next_start, t],
+                positions: positions(),
+                nav,
+                cash,
+                drawdown: self.peak.filter(|peak| *peak > 0.0).map_or(0.0, |peak| nav / peak - 1.0),
+                gross: held.iter().map(|w| w.abs()).sum(),
+                net: held.iter().sum(),
+                membership_added,
+                membership_removed,
+            })?;
+            let (action, wakeup) = match decision {
+                StrategyDecision::TargetWeights { weights, reasons, next_wakeup_bars } => {
+                    let mut target = vec![0.0; panel.n_symbols()];
+                    for (symbol, weight) in weights {
+                        let &s = panel.symbol_to_idx.get(&symbol)
+                            .ok_or_else(|| anyhow!("unknown strategy symbol '{symbol}'"))?;
+                        ensure!(weight.is_finite(), "strategy weight for '{symbol}' must be finite");
+                        target[s] = weight;
+                    }
+                    ensure!(reasons.keys().all(|symbol| panel.symbol_to_idx.contains_key(symbol)), "unknown strategy reason symbol");
+                    if self.strategy.spec.portfolio.budget.is_some() {
+                        let overflow = relative_weights(&mut target, &BTreeMap::new());
+                        let budget = apply_limits(panel, t, &self.strategy.budget, &mut target, overflow);
+                        self.warnings.record(DecisionDiagnostics { budget, ..Default::default() });
+                    }
+                    ensure!(target.iter().map(|w| w.abs()).sum::<f64>().is_finite(), "strategy gross weight overflow");
+                    (CallbackAction::Target(target), next_wakeup_bars)
+                }
+                StrategyDecision::Orders { mut orders, next_wakeup_bars } => {
+                    ensure!(self.strategy.accounting == AccountingMode::Shares, "subprocess orders require execution.accounting=shares");
+                    for order in &mut orders {
+                        ensure!(order.symbol_idx < panel.n_symbols(), "unknown strategy order symbol");
+                        order.reason = "subprocess".into();
+                    }
+                    (CallbackAction::Orders(orders), next_wakeup_bars)
+                }
+            };
+            let wakeup = wakeup.unwrap_or(1);
+            ensure!(wakeup > 0, "next_wakeup_bars must be at least 1");
+            self.next_bar = t.saturating_add(wakeup);
+            self.next_start = t + 1;
+            if self.save_decisions {
+                self.history.insert(t, action.clone());
+            }
+            action
+        } else {
+            self.history[&t].clone()
+        };
+        Ok(match action {
+            CallbackAction::Target(mut target) => {
+                if let Some(cap) = self.strategy.budget.max_turnover {
+                    cap_turnover(&mut target, held, cap);
+                }
+                CallbackAction::Target(target)
+            }
+            orders => orders,
+        })
+    }
+}
+
+fn callback_position(
+    t: usize, quantity: f64, weight: f64, mark: f64, basis: Option<(usize, f64)>,
+) -> StrategyPosition {
+    let (opened, avg_price) = basis.unwrap_or((t, mark));
+    let unrealized = quantity.signum() * (mark / avg_price - 1.0);
+    StrategyPosition {
+        quantity, weight, avg_price, bars_held: t - opened,
+        unrealized_return: unrealized.is_finite().then_some(unrealized),
+    }
+}
+
+fn callback_failure(
+    error: anyhow::Error,
+    equity: &mut Vec<EquityPoint>,
+    trades: &mut Vec<TradeRecord>,
+    completed_trades: usize,
+) -> anyhow::Error {
+    trades.truncate(completed_trades);
+    StrategyCallbackFailure { error, equity: std::mem::take(equity), trades: std::mem::take(trades) }.into()
 }
 
 struct RebalancePlan<'a> {
@@ -1187,6 +1460,14 @@ struct PendingRebalance {
 }
 
 impl PendingRebalance {
+    fn from_callback(decision_bar: usize, fill_bar: usize, weights: Vec<f64>) -> Self {
+        Self {
+            decision_bar, fill_bar,
+            dynamic: Some(DynamicOrder { weights, retained: None }),
+            overlay_weights: None, overlay_adjustment: None, held_symbols: None,
+        }
+    }
+
     fn new(
         decision_bar: usize,
         fill_bar: usize,
@@ -1253,7 +1534,7 @@ impl PendingRebalance {
                 let start = self.decision_bar * n_symbols;
                 &weights[start..start + n_symbols]
             }
-            SignalTargets::Dynamic(_) => &self.dynamic.as_ref().unwrap().weights,
+            SignalTargets::Dynamic(_) | SignalTargets::Callback(_) => &self.dynamic.as_ref().unwrap().weights,
             SignalTargets::Observed { targets, .. } => self.target(*targets, n_symbols),
         }
     }
@@ -1566,15 +1847,17 @@ fn simulate_with_cost(
     let mut pending = VecDeque::new();
     let mut overlay_rebalance = OverlayRebalance::default();
     let mut portfolio = overlay.map(|_| PortfolioTracker::new(range.1 - range.0 + 1));
+    let callback = signal_targets.callback();
 
     for t in range.0..=range.1 {
-        if (t - range.0) % 256 == 0 {
+        if callback.is_some() || (t - range.0) % 256 == 0 {
             ensure!(!is_cancelled(), BacktestCancelled);
         }
+        let completed_trades = trades.len();
         let mut turnover = 0.0;
         let mut gross = 0.0;
         // Preserve the existing buffered-selection snapshot for scheduled runs without drift.
-        if overlay.is_none() && rebalance.drift_trigger.is_none()
+        if callback.is_none() && overlay.is_none() && rebalance.drift_trigger.is_none()
             && let Some(decision_bar) = t.checked_sub(usize::from(rebalance.lag > 0))
             && decision_bar >= range.0
             && let Some(fill_bar) = decision_bar.checked_add(rebalance.lag)
@@ -1650,7 +1933,28 @@ fn simulate_with_cost(
             }
         }
 
-        if let (Some(overlay), Some(portfolio)) = (overlay, &mut portfolio) {
+        if let Some(callback) = callback {
+            let (close_weights, close_factor) = weights_at_close(panel, t, &cur_w, fill_price);
+            let nav = equity * (close_factor - turnover * cost_rate);
+            let cash = nav * (1.0 - close_weights.iter().sum::<f64>());
+            let action = callback.advance(panel, t, &close_weights, nav, cash, &mut || {
+                close_weights.iter().enumerate().filter_map(|(s, &weight)| {
+                    if weight == 0.0 {
+                        return None;
+                    }
+                    let basis = basis[s];
+                    let close = panel.close[panel.idx(t, s)];
+                    let mark = if close.is_finite() && close > 0.0 { close }
+                        else { basis.map_or(1.0, |(_, avg)| avg) };
+                    Some((panel.symbols[s].clone(), callback_position(t, weight * nav / mark, weight, mark, basis)))
+                }).collect()
+            }).map_err(|error| callback_failure(error, &mut equity_curve, &mut trades, completed_trades))?;
+            if let Some(CallbackAction::Target(weights)) = action
+                && let Some(fill_bar) = t.checked_add(rebalance.lag).filter(|&fill| fill <= range.1)
+            {
+                pending.push_back(PendingRebalance::from_callback(t, fill_bar, weights));
+            }
+        } else if let (Some(overlay), Some(portfolio)) = (overlay, &mut portfolio) {
             let (close_weights, close_factor) = weights_at_close(panel, t, &cur_w, fill_price);
             let nav = equity * (close_factor - turnover * cost_rate);
             portfolio.mark(nav, &close_weights);
@@ -3077,6 +3381,7 @@ mod tests {
         fm2.insert("f".into(), f2);
 
         let spec = StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: "audit".into(),
@@ -3129,6 +3434,7 @@ mod tests {
 
     pub(super) fn spec_top1(id: &str) -> StrategySpec {
         StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: id.into(),
@@ -4414,6 +4720,7 @@ mod tests {
         let panel = MarketPanel::from_prices(dates, symbols, open.clone(), open, vec![0.0; 8], vec![true; 8]);
         let fm = HashMap::from([("f".to_string(), vec![1.0; 8])]);
         let spec = StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: "drift".into(),

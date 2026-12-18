@@ -9,9 +9,10 @@ use super::orders::{
 use super::rule::{RuleAccount, RuleWarnings};
 use super::state::{PortfolioTracker, PositionTracker, SettledState};
 use super::{
-    BacktestCancelled, OrderSource, OverlayRebalance, PendingRebalance, RebalancePlan,
+    BacktestCancelled, CallbackAction, OrderSource, OverlayRebalance, PendingRebalance, RebalancePlan,
     SettlementExpressions, SignalTargets, SimResult, TradeReason, benchmark_return, financing,
-    open_price, reason_code, rebalance_reason, update_basis_on_trade, vwap_next_return, vwap_price,
+    callback_failure, callback_position, open_price, reason_code, rebalance_reason,
+    update_basis_on_trade, vwap_next_return, vwap_price,
 };
 use anyhow::{Result, ensure};
 use qb_data::MarketPanel;
@@ -647,7 +648,8 @@ pub(super) fn simulate(
     let mut portfolio = (track_portfolio || overlay.is_some()).then(|| PortfolioTracker::new(range.1 - range.0 + 1));
     let mut rule_exposure = 1.0;
     let mut overlay_rebalance = OverlayRebalance::default();
-    let mut order_book = if orders.is_some() || rules.is_some() || lifecycle.is_some() {
+    let callback = signal_targets.callback();
+    let mut order_book = if orders.is_some() || callback.is_some() || rules.is_some() || lifecycle.is_some() {
         Some(OrderBook::new(orders.map_or(IntrabarMode::WorstCase, |schedule| schedule.intrabar))?)
     } else {
         None
@@ -682,9 +684,10 @@ pub(super) fn simulate(
     let mut remainders: Vec<Option<RebalanceRemainder>> = (0..n).map(|_| None).collect();
 
     for t in range.0..=range.1 {
-        if (t - range.0) % 256 == 0 {
+        if callback.is_some() || (t - range.0) % 256 == 0 {
             ensure!(!is_cancelled(), BacktestCancelled);
         }
+        let completed_trades = out.trades.len();
         if let Some(life) = &mut lifecycle {
             life.start_bar();
         }
@@ -725,7 +728,7 @@ pub(super) fn simulate(
             *weight = book.weight(s, marks[s], fill_equity);
         }
 
-        if overlay.is_none() && lifecycle.is_none() && !bankrupt
+        if callback.is_none() && overlay.is_none() && lifecycle.is_none() && !bankrupt
             && rebalance.drift_trigger.is_none()
             && let Some(decision_bar) = t.checked_sub(usize::from(rebalance.lag > 0))
             && decision_bar >= range.0
@@ -1096,9 +1099,35 @@ pub(super) fn simulate(
             && let Some(order_book) = &mut order_book
             && let Some(submitted) = orders.and_then(|schedule| schedule.orders.get(&t))
         {
-            for order in submitted {
-                order_book.submit(order.clone())?;
+            OrderSchedule::submit(order_book, submitted.iter().cloned())?;
+        }
+        if let Some(callback) = callback && !bankrupt {
+            for (s, weight) in pending_weights.iter_mut().enumerate() {
+                *weight = book.weight(s, close_marks[s], close_equity);
             }
+            let decision = (|| {
+                let action = callback.advance(panel, t, &pending_weights, close_equity, book.cash, &mut || {
+                    book.positions.iter().enumerate().filter(|(_, position)| position.quantity != 0.0)
+                        .map(|(s, position)| {
+                            let snapshot = callback_position(t, position.quantity, pending_weights[s],
+                                close_marks[s], position.basis);
+                            (panel.symbols[s].clone(), snapshot)
+                        }).collect()
+                })?;
+                match action {
+                    Some(CallbackAction::Orders(orders)) => {
+                        OrderSchedule::submit(order_book.as_mut().expect("callback has an order book"), orders)?;
+                    }
+                    Some(CallbackAction::Target(weights)) => {
+                        if let Some(fill_bar) = t.checked_add(rebalance.lag).filter(|&fill| fill <= range.1) {
+                            pending.push_back(PendingRebalance::from_callback(t, fill_bar, weights));
+                        }
+                    }
+                    None => {}
+                }
+                Ok(())
+            })();
+            decision.map_err(|error| callback_failure(error, &mut out.equity_curve, &mut out.trades, completed_trades))?;
         }
 
         if portfolio.is_some() || rules.is_some() || lifecycle.is_some() {
