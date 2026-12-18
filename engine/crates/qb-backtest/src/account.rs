@@ -2,6 +2,7 @@ use super::constraints::{self, LotSize, MinNotional, PriceLimits, TPlusOne};
 use super::costs::{
     Costs, ExecutionCap, FeeQuote, FillCap, FillCapContext, ParticipationCap, unfilled_qty,
 };
+use super::lifecycle::{Lifecycle, reduction_target};
 use super::orders::{
     IntrabarMode, OrderBook, OrderFill, OrderSchedule, OrderSettlement, POSITION_TOLERANCE,
     make_fill,
@@ -239,6 +240,7 @@ struct CappedFill {
 
 struct RebalanceRemainder {
     delta: f64,
+    generation: Option<usize>,
     decision_bar: usize,
     reason: Option<String>,
 }
@@ -611,7 +613,8 @@ pub(super) fn simulate(
     turnover_cap: Option<f64>,
 ) -> Result<SimResult> {
     let n = panel.n_symbols();
-    let SettlementExpressions { rules, overlay, entry_atr, track_portfolio } = settlement;
+    let SettlementExpressions { rules, overlay, lifecycle, entry_atr, track_portfolio } = settlement;
+    let mut lifecycle = lifecycle.map(Lifecycle::new);
     let mut book = Ledger {
         cash: settings.initial_capital,
         positions: vec![Position::default(); n],
@@ -645,12 +648,12 @@ pub(super) fn simulate(
     let mut portfolio = (track_portfolio || overlay.is_some()).then(|| PortfolioTracker::new(range.1 - range.0 + 1));
     let mut rule_exposure = 1.0;
     let mut overlay_rebalance = OverlayRebalance::default();
-    let mut order_book = if orders.is_some() || rules.is_some() {
+    let mut order_book = if orders.is_some() || rules.is_some() || lifecycle.is_some() {
         Some(OrderBook::new(orders.map_or(IntrabarMode::WorstCase, |schedule| schedule.intrabar))?)
     } else {
         None
     };
-    let multipliers: Vec<_> = if rules.is_some() {
+    let multipliers: Vec<_> = if rules.is_some() || lifecycle.is_some() {
         book.instruments.iter().map(|instrument| instrument.multiplier).collect()
     } else {
         Vec::new()
@@ -682,6 +685,9 @@ pub(super) fn simulate(
     for t in range.0..=range.1 {
         if (t - range.0) % 256 == 0 {
             ensure!(!is_cancelled(), BacktestCancelled);
+        }
+        if let Some(life) = &mut lifecycle {
+            life.start_bar();
         }
         book.used_notional.fill(0.0);
         liquidation_market_locked.fill(false);
@@ -715,12 +721,12 @@ pub(super) fn simulate(
             marks[s] = position.last_fill.or(position.last_close).unwrap_or(0.0);
             quantities[s] = position.quantity;
         }
-        let fill_equity = book.equity(&marks);
+        let mut fill_equity = book.equity(&marks);
         for (s, weight) in weights.iter_mut().enumerate() {
             *weight = book.weight(s, marks[s], fill_equity);
         }
 
-        if overlay.is_none() && !bankrupt
+        if overlay.is_none() && lifecycle.is_none() && !bankrupt
             && rebalance.drift_trigger.is_none()
             && let Some(decision_bar) = t.checked_sub(usize::from(rebalance.lag > 0))
             && decision_bar >= range.0
@@ -745,8 +751,28 @@ pub(super) fn simulate(
         let liquidating = liquidation.is_some();
         if liquidating || order.is_some() {
             remainders.fill_with(|| None);
-            if !liquidating && let Some(order_book) = &mut order_book {
+            if !liquidating && lifecycle.is_none() && let Some(order_book) = &mut order_book {
                 order_book.clear_remainders();
+            }
+        }
+        // A conditional exit can settle before today's queued rank/fixed target.
+        // Reprice that target from the resulting account and apply the symbol's fill restrictions.
+        if !bankrupt && !liquidating
+            && let (Some(life), Some(order_book)) = (&mut lifecycle, &mut order_book)
+        {
+            let regular_target = order.as_ref().filter(|order| !order.overlay_adjustment);
+            fees += match_account_orders(
+                order_book, &mut book, &mut out, panel, run_id, t, fill_price,
+                &mut marks, &mut quantities, rules.is_some(), Some(life),
+                |s, held, life| regular_target.is_some_and(|order| {
+                    let target = life.target_weight(s, order.target(signal_targets, n)[s], held);
+                    !order.holds(s) && rebalance.trades(target, held)
+                }),
+            )?;
+            fill_equity = book.equity(&marks);
+            for (s, position) in book.positions.iter().enumerate() {
+                quantities[s] = position.quantity;
+                weights[s] = book.weight(s, marks[s], fill_equity);
             }
         }
         if let Some(mut target) = liquidation.take() {
@@ -809,6 +835,13 @@ pub(super) fn simulate(
                 let target = order.target(signal_targets, n);
                 for (s, &desired) in target.iter().enumerate() {
                     let position = &mut book.positions[s];
+                    if order.holds(s) || lifecycle.as_ref().is_some_and(|life| {
+                        life.holds_target(s) || (order.overlay_adjustment && life.blocks_overlay(s))
+                    }) {
+                        pending_weights[s] = weights[s];
+                        continue;
+                    }
+                    let desired = lifecycle.as_ref().map_or(desired, |life| life.target_weight(s, desired, weights[s]));
                     let desired = if desired < 0.0 && !book.instruments[s].shortable {
                         if !position.short_warning && record_trades {
                             out.warnings.push(format!(
@@ -838,8 +871,16 @@ pub(super) fn simulate(
                 for (s, remainder) in remainders.iter().enumerate() {
                     if let Some(remainder) = remainder
                         && fill_prices[s].is_some()
+                        && remainder.generation.is_none_or(|generation| generation == book.position_state[s].generation())
+                        && lifecycle.as_ref().is_none_or(|life| !life.holds_target(s))
                     {
-                        quantities[s] += remainder.delta;
+                        let held = quantities[s];
+                        let target = held + remainder.delta;
+                        quantities[s] = if lifecycle.as_ref().is_some_and(|life| life.blocks_entry(s)) {
+                            reduction_target(target, held)
+                        } else {
+                            target
+                        };
                         if !book.instruments[s].shortable {
                             quantities[s] = quantities[s].max(0.0);
                         }
@@ -954,13 +995,6 @@ pub(super) fn simulate(
                     });
                     (order.decision_bar, reason)
                 };
-                if remaining != 0.0 {
-                    remainders[s] = Some(RebalanceRemainder {
-                        delta: remaining,
-                        decision_bar,
-                        reason: reason.clone(),
-                    });
-                }
                 if filled {
                     fees += record_fill(
                         &mut book,
@@ -972,41 +1006,35 @@ pub(super) fn simulate(
                         price,
                         capped,
                         fill_equity,
-                        reason,
+                        reason.clone(),
                         Some(decision_bar),
                         remaining != 0.0,
                     );
+                }
+                if remaining != 0.0 {
+                    remainders[s] = Some(RebalanceRemainder {
+                        delta: remaining,
+                        generation: lifecycle.as_ref().map(|_| book.position_state[s].generation()),
+                        decision_bar,
+                        reason,
+                    });
                 }
             }
         }
 
         if let Some(order_book) = &mut order_book {
-            order_book.process_bar_with(panel, t, fill_price, |order, price| {
-                if bankrupt || liquidating {
-                    return Some(OrderSettlement::default());
-                }
-                if order.reduce_only {
-                    let held = book.positions[order.symbol_idx].quantity;
-                    order.quantity = order.reducible_quantity(held)?;
-                } else if order.reason == "overlay" && rules.is_some() {
-                    let held = book.positions[order.symbol_idx].quantity;
-                    if held.abs() <= POSITION_TOLERANCE || (held > 0.0) != (order.side == TradeSide::Buy) {
-                        return None;
-                    }
-                }
-                let (settlement, fee) = settle_order(
-                    &mut book,
-                    &mut out,
-                    panel,
-                    run_id,
-                    t,
-                    &make_fill(order, price),
-                    &mut marks,
-                    &mut quantities,
-                );
-                fees += fee;
-                Some(settlement)
-            })?;
+            if lifecycle.is_none() && !bankrupt && !liquidating {
+                fees += match_account_orders(
+                    order_book, &mut book, &mut out, panel, run_id, t, fill_price,
+                    &mut marks, &mut quantities, rules.is_some(), None, |_, _, _| false,
+                )?;
+            } else if bankrupt || liquidating {
+                // Consume time-in-force on the liquidation bar as on the legacy path.
+                order_book.process_bar_with(panel, t, fill_price, |_, _| Some(OrderSettlement::default()))?;
+            }
+            if let Some(life) = &mut lifecycle {
+                life.retire(order_book, &book.position_state);
+            }
             order_book.retire_unreducible(|s| book.positions.get(s).map(|position| position.quantity));
         }
 
@@ -1074,7 +1102,7 @@ pub(super) fn simulate(
             }
         }
 
-        if portfolio.is_some() || rules.is_some() {
+        if portfolio.is_some() || rules.is_some() || lifecycle.is_some() {
             for (s, position) in book.positions.iter().enumerate() {
                 quantities[s] = position.quantity;
                 pending_weights[s] = if position.quantity.abs() > POSITION_TOLERANCE {
@@ -1088,7 +1116,60 @@ pub(super) fn simulate(
             }
         }
         let state = SettledState { positions: &book.position_state, portfolio: portfolio.as_ref() };
-        if t < range.1 && !bankrupt && !liquidating && liquidation.is_none()
+        if let Some(life) = &mut lifecycle {
+            if t < range.1 && !bankrupt && !liquidating && liquidation.is_none() {
+                let fill_bar = t.checked_add(rebalance.lag).filter(|&fill| fill <= range.1);
+                let regular = rules.is_none() && fill_bar.is_some()
+                    && rebalance.decides(t, &pending_weights, last_target.as_deref(), pending.is_empty());
+                life.start_decisions();
+                life.advance_cooldowns(t, regular);
+                let account = RuleAccount {
+                    quantities: &quantities,
+                    weights: &mut pending_weights,
+                    multipliers: &multipliers,
+                    equity: close_equity,
+                    state: &state,
+                };
+                let order_book = order_book.as_mut().expect("lifecycle requires an order book");
+                life.submit_reductions(t, &account, &book.position_state, order_book)?;
+                if let Some(rules) = rules {
+                    rules.submit(
+                        t, account, order_book, overlay, &mut rule_exposure, rule_warnings.as_mut(),
+                        Some((life, &book.position_state)),
+                    )?;
+                } else {
+                    let exposure = overlay.map_or(1.0, |overlay| {
+                        overlay.exposure(t, n, &state, overlay_rebalance.exposure)
+                    });
+                    if overlay.is_some() {
+                        overlay_rebalance.decide(
+                            t, range.1, exposure, rebalance, signal_targets, account.weights,
+                            last_target.as_deref(), turnover_cap, &mut pending, Some(life),
+                        );
+                    } else if regular {
+                        pending.push_back(PendingRebalance::decision(
+                            t, fill_bar.unwrap(), signal_targets, account.weights, true, Some(life),
+                        ));
+                    }
+                    if regular && let Some(order) = pending.back().filter(|order| order.decision_bar == t) {
+                        for (s, (&target, &held)) in order.target(signal_targets, n).iter().zip(account.weights.iter()).enumerate() {
+                            if !order.holds(s) && rebalance.trades(target, held) {
+                                life.mark_rule(s);
+                            }
+                        }
+                    }
+                    life.submit_adds(t, &account, &book.position_state, order_book, exposure)?;
+                    if !regular
+                        && let Some(order) = pending.back_mut().filter(|order| order.decision_bar == t)
+                        && let Some(held_symbols) = &mut order.held_symbols
+                    {
+                        for (s, held) in held_symbols.iter_mut().enumerate() {
+                            *held |= life.blocks_overlay(s);
+                        }
+                    }
+                }
+            }
+        } else if t < range.1 && !bankrupt && !liquidating && liquidation.is_none()
             && let (Some(rules), Some(order_book)) = (rules, &mut order_book)
         {
             rules.submit(t, RuleAccount {
@@ -1097,22 +1178,22 @@ pub(super) fn simulate(
                 multipliers: &multipliers,
                 equity: close_equity,
                 state: &state,
-            }, order_book, overlay, &mut rule_exposure, rule_warnings.as_mut())?;
+            }, order_book, overlay, &mut rule_exposure, rule_warnings.as_mut(), None)?;
         }
 
-        if let Some(overlay) = overlay {
+        if lifecycle.is_none() && let Some(overlay) = overlay {
             if !bankrupt && !liquidating && liquidation.is_none() {
                 if rules.is_none() {
                     let exposure = overlay.exposure(t, n, &state, overlay_rebalance.exposure);
                     overlay_rebalance.decide(
                         t, range.1, exposure, rebalance, signal_targets, &pending_weights,
-                        last_target.as_deref(), turnover_cap, &mut pending,
+                        last_target.as_deref(), turnover_cap, &mut pending, None,
                     );
                 } else if t == range.1 {
                     overlay.exposure(t, n, &state, rule_exposure);
                 }
             }
-        } else if !bankrupt
+        } else if lifecycle.is_none() && !bankrupt
             && let (Some(threshold), Some(last)) = (rebalance.drift_trigger, &last_target)
             && let Some(fill_bar) = t.checked_add(rebalance.lag)
             && fill_bar <= range.1
@@ -1246,7 +1327,73 @@ pub(super) fn simulate(
     if let Some(warnings) = rule_warnings {
         warnings.append_to(&mut out.warnings);
     }
+    if record_trades && let Some(life) = lifecycle {
+        life.append_warnings(&mut out.warnings);
+    }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_account_orders(
+    order_book: &mut OrderBook,
+    book: &mut Ledger<'_>,
+    out: &mut SimResult,
+    panel: &MarketPanel,
+    run_id: &str,
+    t: usize,
+    fill_price: &FillPrice,
+    marks: &mut [f64],
+    quantities: &mut [f64],
+    rule_orders: bool,
+    mut lifecycle: Option<&mut Lifecycle<'_>>,
+    rebalance_takes_priority: impl Fn(usize, f64, &Lifecycle<'_>) -> bool,
+) -> Result<f64> {
+    let prioritized = lifecycle.is_some();
+    let mut fees = 0.0;
+    let mut addition_entries = prioritized.then(|| vec![0.0; marks.len()]);
+    order_book.process_bar_prioritized(panel, t, fill_price, |order| {
+        if prioritized { Lifecycle::priority(order) } else { 0 }
+    }, |order, price| {
+        let s = order.symbol_idx;
+        let held = book.positions[s].quantity;
+        if let Some(life) = &mut lifecycle {
+            if !life.prepare_fill(order, held, &book.position_state[s]) {
+                return None;
+            }
+            if order.reason == "scale_add" {
+                let prior_mark = std::mem::replace(&mut marks[s], price);
+                let equity = book.equity(marks);
+                for (s, weight) in quantities.iter_mut().enumerate() {
+                    *weight = book.weight(s, marks[s], equity);
+                }
+                marks[s] = prior_mark;
+                let held_weight = quantities[s];
+                if rebalance_takes_priority(s, held_weight, life) || !life.cap_add_fill(
+                    order, quantities, addition_entries.as_mut().unwrap(),
+                    price * book.instruments[s].multiplier / equity,
+                ) {
+                    return None;
+                }
+            }
+        }
+        if order.reduce_only {
+            order.quantity = order.reducible_quantity(held)?;
+        } else if order.reason == "overlay" && rule_orders
+            && !super::lifecycle::adds_to_position(order.side, held)
+        {
+            return None;
+        }
+        let decision_bar = lifecycle.as_ref().and_then(|life| life.decision_bar(order)).or_else(|| t.checked_sub(1));
+        let (settlement, fee) = settle_order(
+            book, out, panel, run_id, t, &make_fill(order, price), marks, quantities, decision_bar,
+        );
+        if settlement.quantity > 0.0 && let Some(life) = &mut lifecycle {
+            life.record_fill(order, t, settlement.position_closed);
+        }
+        fees += fee;
+        Some(settlement)
+    })?;
+    Ok(fees)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1259,6 +1406,7 @@ fn settle_order(
     fill: &OrderFill,
     marks: &mut [f64],
     quantities: &mut [f64],
+    decision_bar: Option<usize>,
 ) -> (OrderSettlement, f64) {
     let s = fill.symbol_idx;
     let held = book.positions[s].quantity;
@@ -1275,7 +1423,7 @@ fn settle_order(
         *quantity = position.quantity;
     }
     quantities[s] = target;
-    book.cap_opening_quantities(quantities, marks, equity, panel, |_| t.checked_sub(1));
+    book.cap_opening_quantities(quantities, marks, equity, panel, |_| decision_bar);
     marks[s] = previous_mark;
 
     let target = quantities[s];
@@ -1303,7 +1451,7 @@ fn settle_order(
         target,
         equity,
         Some(fill.reason.clone()),
-        t.checked_sub(1),
+        decision_bar,
         remaining != 0.0,
     );
     settlement.position_closed = book.positions[s].quantity.abs() <= POSITION_TOLERANCE;

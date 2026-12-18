@@ -7,32 +7,33 @@ use qb_dsl::StateVars;
 use qb_schema::{RuleClause, RuleOrderSpec, RuleTimeInForce, SelectSpec, TradeSide};
 
 use crate::budget::apply_new_entry_limits;
+use crate::lifecycle::Lifecycle;
 use crate::orders::{OrderBook, OrderKind, OrderSpec, POSITION_TOLERANCE, TimeInForce};
 use crate::resolve::ResolvedBudget;
 use crate::sizing::{Sizing, SizingContext, SizingWarnings, assign_weights};
-use crate::state::{Overlay, StateExpression, StateExpressions};
+use crate::state::{Overlay, PositionTracker, StateExpression, StateExpressions};
 
 /// Precomputed [T × N] matrices keyed by each rule's `when` or `price` expression.
 pub type RuleMatrices<'a> = HashMap<String, &'a [f64]>;
 
 #[derive(Clone, Copy)]
-enum RuleOrder<'a> {
+pub(super) enum RuleOrder<'a> {
     Market,
     Stop(RuleValue<'a>, TimeInForce),
     Limit(RuleValue<'a>, TimeInForce),
 }
 
 #[derive(Clone, Copy)]
-enum RuleValue<'a> {
+pub(super) enum RuleValue<'a> {
     Matrix(&'a [f64]),
     State(&'a StateExpression<'a>),
 }
 
-struct RulePoint<'a> {
-    t: usize,
-    s: usize,
-    n: usize,
-    state: &'a dyn StateVars,
+pub(super) struct RulePoint<'a> {
+    pub t: usize,
+    pub s: usize,
+    pub n: usize,
+    pub state: &'a dyn StateVars,
 }
 
 impl RuleValue<'_> {
@@ -60,25 +61,28 @@ impl Clause<'_> {
         point: &RulePoint<'_>,
         warnings: Option<&mut RuleWarnings>,
     ) -> Option<(OrderKind, TimeInForce)> {
-        let (kind, tif, price) = match self.order {
-            RuleOrder::Market => return Some((OrderKind::Market, TimeInForce::NextBar)),
-            RuleOrder::Stop(value, tif) => {
+        let order = self.order.at(point);
+        if order.is_none() && let Some(warnings) = warnings {
+            warnings.invalid_price = true;
+        }
+        order
+    }
+}
+
+impl RuleOrder<'_> {
+    pub(super) fn at(self, point: &RulePoint<'_>) -> Option<(OrderKind, TimeInForce)> {
+        let (kind, tif, price) = match self {
+            Self::Market => return Some((OrderKind::Market, TimeInForce::NextBar)),
+            Self::Stop(value, tif) => {
                 let price = value.at(point);
                 (OrderKind::Stop { stop_price: price }, tif, price)
             }
-            RuleOrder::Limit(value, tif) => {
+            Self::Limit(value, tif) => {
                 let price = value.at(point);
                 (OrderKind::Limit { limit_price: price }, tif, price)
             }
         };
-        if positive(price) {
-            Some((kind, tif))
-        } else {
-            if let Some(warnings) = warnings {
-                warnings.invalid_price = true;
-            }
-            None
-        }
+        positive(price).then_some((kind, tif))
     }
 }
 
@@ -152,14 +156,14 @@ fn positive(value: f64) -> bool {
     value.is_finite() && value > 0.0
 }
 
-fn time_in_force(tif: Option<RuleTimeInForce>) -> TimeInForce {
+pub(super) fn time_in_force(tif: Option<RuleTimeInForce>) -> TimeInForce {
     match tif.unwrap_or_default() {
         RuleTimeInForce::NextBar => TimeInForce::NextBar,
         RuleTimeInForce::Gtc => TimeInForce::Gtc,
     }
 }
 
-fn order(
+pub(super) fn order(
     t: usize,
     s: usize,
     side: TradeSide,
@@ -258,14 +262,19 @@ impl<'a> RuleOrders<'a> {
         overlay: Option<&Overlay<'_>>,
         exposure: &mut f64,
         mut warnings: Option<&mut RuleWarnings>,
+        mut lifecycle: Option<(&mut Lifecycle<'_>, &[PositionTracker])>,
     ) -> Result<()> {
         let panel = self.sizing.panel;
         let mut exits = Vec::new();
         let mut entries = Vec::new();
         for (s, &qty) in account.quantities.iter().enumerate() {
+            if lifecycle.as_ref().is_some_and(|(life, _)| life.blocks_rule(s)) {
+                continue;
+            }
             let i = panel.idx(t, s);
             let point = RulePoint { t, s, n: panel.n_symbols(), state: account.state };
-            let can_enter = panel.is_member(t, s)
+            let can_enter = lifecycle.as_ref().is_none_or(|(life, _)| !life.blocks_entry(s))
+                && panel.is_member(t, s)
                 && positive(panel.close[i])
                 && self.filters.iter().all(|values| positive(values[i]));
             let long = self.entry_long.filter(|clause| clause.matches(&point));
@@ -290,7 +299,13 @@ impl<'a> RuleOrders<'a> {
                     (None, None) => continue,
                 }
             };
-            if book.has_pending(s, side) {
+            let pending = match &lifecycle {
+                Some((life, _)) => book.pending().iter().any(|order| {
+                    order.symbol_idx == s && order.side == side && !life.owns(order)
+                }),
+                None => book.has_pending(s, side),
+            };
+            if pending {
                 continue;
             }
             let parent = if qty.abs() > POSITION_TOLERANCE {
@@ -422,8 +437,19 @@ impl<'a> RuleOrders<'a> {
                 });
             }
         }
-        for order in exits.into_iter().chain(fresh_orders).chain(adjustments) {
+        for order in exits.into_iter().chain(fresh_orders) {
+            if let Some((life, _)) = &mut lifecycle {
+                life.mark_rule(order.symbol_idx);
+            }
             book.submit(order)?;
+        }
+        if let Some((life, positions)) = &mut lifecycle {
+            life.submit_adds(t, &account, positions, book, *exposure)?;
+        }
+        for order in adjustments {
+            if lifecycle.as_ref().is_none_or(|(life, _)| !life.blocks_overlay(order.symbol_idx)) {
+                book.submit(order)?;
+            }
         }
         Ok(())
     }
@@ -806,7 +832,7 @@ mod tests {
         rules.submit(1, RuleAccount {
             quantities: &[0., -4.], weights: &mut [0., -0.4], multipliers: &[1., 1.],
             equity: 1000., state: &SettledState { positions: &[], portfolio: None },
-        }, &mut book, overlay.as_ref(), &mut exposure, None).unwrap();
+        }, &mut book, overlay.as_ref(), &mut exposure, None, None).unwrap();
         assert_eq!(exposure, 0.);
         assert_eq!(book.pending().len(), 2, "triggered exit already targets a full close");
         book.clear_remainders();
