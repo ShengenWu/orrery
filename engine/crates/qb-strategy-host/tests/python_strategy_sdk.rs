@@ -15,11 +15,11 @@ use qb_strategy_host::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs};
 
 fn sdk() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -28,23 +28,56 @@ fn sdk() -> PathBuf {
         .unwrap()
 }
 
-fn worker(args: Vec<String>) -> HostConfig {
-    static PYTHON: OnceLock<String> = OnceLock::new();
-    let python = PYTHON.get_or_init(|| {
-        let python = std::env::var("QB_PYTHON").unwrap_or_else(|_| "python3".into());
-        let probe = Command::new(&python)
-            .args(["-c", "import platform, sys, pyarrow; print(sys.executable, 'Python', platform.python_version(), 'PyArrow', pyarrow.__version__)"])
-            .output()
-            .unwrap();
-        assert!(
-            probe.status.success(),
-            "{python}: {}",
-            String::from_utf8_lossy(&probe.stderr)
+fn python_with_pyarrow() -> Option<&'static Path> {
+    static PYTHON: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PYTHON.get_or_init(probe_python).as_deref()
+}
+
+fn probe_python() -> Option<PathBuf> {
+    let python = env::var_os("QB_PYTHON")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let stock =
+                PathBuf::from(env::var_os("HOME")?).join("miniconda3/envs/stock/bin/python");
+            stock.is_file().then_some(stock)
+        })
+        .unwrap_or_else(|| PathBuf::from("python3"));
+    let output = match Command::new(&python)
+        .args([
+            "-B",
+            "-c",
+            "import platform, sys, pyarrow; print(sys.executable, platform.python_version(), 'PyArrow', pyarrow.__version__)",
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if python == Path::new("python3") && error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping qb-strategy-host Python SDK integration: python3 not found");
+            return None;
+        }
+        Err(error) => panic!("could not run {}: {error}", python.display()),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.lines().last() == Some("ModuleNotFoundError: No module named 'pyarrow'")
+    {
+        eprintln!(
+            "skipping qb-strategy-host Python SDK integration: {} has no PyArrow",
+            python.display()
         );
-        print!("{}", String::from_utf8(probe.stdout).unwrap());
-        python
-    });
-    let mut config = HostConfig::new([vec![python.clone(), "-B".into()], args].concat());
+        return None;
+    }
+    assert!(output.status.success(), "{}: {stderr}", python.display());
+    eprintln!(
+        "running qb-strategy-host Python SDK integration with {}",
+        String::from_utf8_lossy(&output.stdout).trim()
+    );
+    Some(python)
+}
+
+fn worker(python: &Path, args: Vec<String>) -> HostConfig {
+    let python = python.to_str().expect("Python path must be valid UTF-8");
+    let mut config = HostConfig::new([vec![python.into(), "-B".into()], args].concat());
     config
         .env
         .insert("PYTHONPATH".into(), sdk().join("src").display().to_string());
@@ -176,15 +209,21 @@ fn native_top_n(rows: &[Row], members: &BTreeSet<&str>, n: usize) -> BTreeMap<St
 }
 
 fn top_n(timeframe: Timeframe) {
+    let Some(python) = python_with_pyarrow() else {
+        return;
+    };
     let symbols = ["D", "C", "B", "A"];
     let mut hello = hello(timeframe, &symbols, &["score"], 2);
     hello.params.insert("n".into(), json!(2));
-    let mut host = StrategyHost::spawn(worker(vec![
-        sdk()
-            .join("examples/top_n_strategy.py")
-            .display()
-            .to_string(),
-    ]))
+    let mut host = StrategyHost::spawn(worker(
+        python,
+        vec![
+            sdk()
+                .join("examples/top_n_strategy.py")
+                .display()
+                .to_string(),
+        ],
+    ))
     .unwrap();
     let ack = host.handshake(&hello).unwrap();
     assert_eq!(ack.capability, StrategyCapability::TargetWeights);
@@ -314,9 +353,12 @@ impl Drop for TempDir {
 
 #[test]
 fn generated_pairs_runs_through_real_host() {
+    let Some(python) = python_with_pyarrow() else {
+        return;
+    };
     let dir = TempDir::new();
     scaffold::generate("pair", "pairs", Some(&dir.0), false).unwrap();
-    let mut config = worker(vec!["strategy.py".into()]);
+    let mut config = worker(python, vec!["strategy.py".into()]);
     config.working_dir = Some(dir.0.clone());
     let mut host = StrategyHost::spawn(config).unwrap();
     let mut hello = hello(Timeframe::D1, &["A", "B"], &[], 4);
@@ -383,6 +425,9 @@ fn generated_pairs_runs_through_real_host() {
 
 #[test]
 fn real_host_accepts_all_order_kinds() {
+    let Some(python) = python_with_pyarrow() else {
+        return;
+    };
     let script = r#"
 from quant_bench.strategy import Order, OrderKind, Orders, Strategy, run_strategy
 
@@ -406,7 +451,7 @@ class Bracket(Strategy):
 run_strategy(Bracket)
 "#;
     let hello = hello(Timeframe::H4, &["A", "B"], &[], 1);
-    let mut host = StrategyHost::spawn(worker(vec!["-c".into(), script.into()])).unwrap();
+    let mut host = StrategyHost::spawn(worker(python, vec!["-c".into(), script.into()])).unwrap();
     let ack = host.handshake(&hello).unwrap();
     assert_eq!(ack.capability, StrategyCapability::Orders);
     assert_eq!(ack.code_version.as_deref(), Some("sdk-orders"));
