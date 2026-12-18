@@ -340,7 +340,24 @@ def receive():
 def send(kind, **fields):
     print(json.dumps(dict(type=kind, **fields)), flush=True)
 
+def hold(stage):
+    if not (root / f"hold-{stage}").exists():
+        return
+    child = subprocess.Popen([sys.executable, "-c",
+        "import pathlib, sys, time; time.sleep(3); pathlib.Path(sys.argv[1]).touch()",
+        str(root / f"{stage}-child-delayed")])
+    if stage == "step":
+        sys.stderr.write("discard-this-prefix\n" + "a" * (1100 * 1024) + "\nwaiting in step\n")
+        sys.stderr.flush()
+    marker = root / f"{stage}-pending"
+    marker.write_text(f"{os.getpid()} {child.pid}\n")
+    marker.replace(root / f"{stage}-ready")
+    time.sleep(3)
+    (root / f"{stage}-leader-delayed").touch()
+    child.wait()
+
 hello = receive()
+hold("handshake")
 params = hello["params"]
 mode = params.get("mode", "target_weights")
 deps = root / "deps-version"
@@ -352,6 +369,7 @@ calls = 0
 while True:
     message = receive()
     if message["type"] == "end":
+        hold("end")
         send("end_ack")
         break
     frame = pa.ipc.open_stream(sys.stdin.buffer).read_all()
@@ -365,6 +383,8 @@ while True:
     with (root / "trace.jsonl").open("a") as f:
         print(json.dumps({"range": [first, last], "context": message}), file=f)
     calls += 1
+    if calls == 3:
+        hold("step")
     failure = params.get("failure")
     if calls == 3 and failure:
         if failure == "invalid_weight":
@@ -828,6 +848,318 @@ print(json.dumps({"equity": equity, "trades": trades}))
         String::from_utf8_lossy(&result.stderr)
     );
     serde_json::from_slice(&result.stdout).unwrap()
+}
+
+const RELOAD: &str = "/api/v1/registry/reload";
+const REVOKE_DEADLINE: Duration = Duration::from_millis(1500);
+
+async fn wait_ready(root: &Path, stage: &str) -> [u32; 2] {
+    let path = root.join(format!("{stage}-ready"));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                let pids: Vec<u32> = raw
+                    .split_whitespace()
+                    .map(|pid| pid.parse().unwrap())
+                    .collect();
+                let [leader, child] = pids.try_into().unwrap();
+                for pid in [leader, child] {
+                    let output = Command::new("/bin/ps")
+                        .args(["-o", "pgid=", "-p", &pid.to_string()])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{stage} PID {pid} exited before revocation"
+                    );
+                    assert_eq!(
+                        String::from_utf8_lossy(&output.stdout).trim(),
+                        leader.to_string()
+                    );
+                }
+                return [leader, child];
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{stage} did not report readiness"))
+}
+
+fn start_request(
+    f: &Arc<Fixture>,
+    path: impl Into<String>,
+    request: Value,
+    actor: &'static str,
+) -> tokio::task::JoinHandle<Value> {
+    let f = f.clone();
+    let path = path.into();
+    tokio::spawn(async move { f.post_as(&path, request, StatusCode::CONFLICT, actor).await })
+}
+
+async fn reload_and_check(
+    f: &Fixture,
+    start: Instant,
+    requests: Vec<tokio::task::JoinHandle<Value>>,
+    groups: &[[u32; 2]],
+) -> Vec<Value> {
+    let responses = async {
+        let mut bodies = Vec::new();
+        for request in requests {
+            bodies.push(request.await.unwrap());
+            eprintln!("in-flight request returned 409 after {:?}", start.elapsed());
+        }
+        bodies
+    };
+    let reload = async {
+        assert_eq!(
+            f.post(RELOAD, Value::Null, StatusCode::OK).await,
+            json!({"ok": true})
+        );
+        eprintln!("registry reload completed after {:?}", start.elapsed());
+    };
+    let pids = async {
+        for group in groups {
+            for &pid in group {
+                let pid = pid.to_string();
+                tokio::task::spawn_blocking(move || assert_process_gone(&pid))
+                    .await
+                    .unwrap();
+            }
+            eprintln!(
+                "process group {group:?} disappeared after {:?}",
+                start.elapsed()
+            );
+        }
+    };
+    let (_, bodies, ()) = tokio::time::timeout_at((start + REVOKE_DEADLINE).into(), async {
+        tokio::join!(reload, responses, pids)
+    })
+    .await
+    .expect("reload, HTTP 409 and group termination must finish well before the 3 s worker delay");
+    assert!(!f.state.data.is_workspace_trusted());
+    for body in &bodies {
+        assert!(
+            body["error"].as_str().unwrap().contains("untrusted"),
+            "{}",
+            abbreviated(body)
+        );
+    }
+    bodies
+}
+
+async fn assert_no_delayed_markers(root: &Path, start: Instant, stages: &[&str]) {
+    tokio::time::sleep_until((start + Duration::from_millis(3500)).into()).await;
+    for stage in stages {
+        for process in ["leader", "child"] {
+            let path = root.join(format!("{stage}-{process}-delayed"));
+            assert!(!path.exists(), "delayed marker written: {}", path.display());
+        }
+    }
+}
+
+fn failed_columns(f: &Fixture, body: &Value) -> Value {
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("trust was revoked")
+    );
+    let dir = Path::new(body["failed_dir"].as_str().unwrap());
+    assert_eq!(
+        dir.parent().unwrap(),
+        f.state.config.state_dir_path(f.root()).join("runs/failed")
+    );
+    let detail: Value = serde_json::from_slice(&fs::read(dir.join("error.json")).unwrap()).unwrap();
+    assert_eq!(detail["error"], body["error"]);
+    assert_eq!(detail["completed_bars"], body["completed_bars"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("stderr.log")).unwrap(),
+        body["stderr_tail"].as_str().unwrap()
+    );
+    assert!(fs::metadata(dir.join("stderr.log")).unwrap().len() <= 1024 * 1024);
+    read_partial(dir)
+}
+
+#[tokio::test]
+async fn revocation_during_strategy_step_keeps_partial_results_and_oos_debit() {
+    if !isolated("revocation_during_strategy_step_keeps_partial_results_and_oos_debit") {
+        return;
+    }
+    let f = Arc::new(Fixture::new());
+    f.trust(true);
+    f.worker("toy", WORKER, CONFIG);
+    f.hypothesis("revoked").await;
+    let mut request = run("toy");
+    request["hypothesis_id"] = json!("revoked");
+    request["window"] = json!({"in_sample": ["2024-01-04", "2024-01-08"], "out_of_sample": ["2024-01-09", "2024-01-12"]});
+    let expected = f.post(PREVIEW, request.clone(), StatusCode::OK).await;
+    fs::write(f.root().join("hold-step"), "").unwrap();
+    let request = start_request(&f, RUNS, request, "agent");
+    let group = wait_ready(f.root(), "step").await;
+    assert!(!request.is_finished());
+
+    let start = Instant::now();
+    assert!(qb_data::trust::untrust_workspace(f.root()).unwrap());
+    let bodies = reload_and_check(&f, start, vec![request], &[group]).await;
+    let body = &bodies[0];
+    let columns = failed_columns(&f, body);
+    assert_eq!(body["completed_bars"], 2);
+    assert_eq!(
+        columns["equity"],
+        json!(&expected["equity_curve"].as_array().unwrap()[..2])
+    );
+    assert_eq!(columns["trades"].as_array().unwrap().len(), 1);
+    assert_eq!(columns["trades"][0]["reason"], "subprocess");
+    let stderr = body["stderr_tail"].as_str().unwrap();
+    assert_eq!(stderr.len(), 1024 * 1024);
+    assert!(!stderr.contains("discard-this-prefix"));
+    assert!(stderr.ends_with("waiting in step\n"));
+    assert_eq!(f.get(RUNS).await, json!([]));
+    let hypothesis = f.state.store.hypothesis_detail("revoked").unwrap();
+    assert_eq!(hypothesis.hypothesis.oos_used, 1);
+    assert_eq!(hypothesis.family_trials, 0);
+    assert!(hypothesis.run_ids.is_empty());
+    let counts = f.state.store.trial_counts().unwrap();
+    assert_eq!((counts.total_trials, counts.total_runs), (0, 0));
+    assert_no_delayed_markers(f.root(), start, &["step"]).await;
+}
+
+#[tokio::test]
+async fn revocation_during_preview_handshake_does_not_block_reload() {
+    if !isolated("revocation_during_preview_handshake_does_not_block_reload") {
+        return;
+    }
+    let f = Arc::new(Fixture::new());
+    f.trust(true);
+    f.worker("toy", WORKER, CONFIG);
+    fs::write(f.root().join("hold-handshake"), "").unwrap();
+    let request = start_request(&f, PREVIEW, run("toy"), "human");
+    let group = wait_ready(f.root(), "handshake").await;
+    assert!(!request.is_finished());
+
+    let start = Instant::now();
+    assert!(qb_data::trust::untrust_workspace(f.root()).unwrap());
+    let bodies = reload_and_check(&f, start, vec![request], &[group]).await;
+    assert_eq!(bodies[0]["completed_bars"], 0);
+    assert!(bodies[0]["failed_dir"].is_null());
+    assert!(
+        !f.state
+            .config
+            .state_dir_path(f.root())
+            .join("runs/failed")
+            .exists()
+    );
+    assert_eq!(f.get(RUNS).await, json!([]));
+    assert_no_delayed_markers(f.root(), start, &["handshake"]).await;
+}
+
+#[tokio::test]
+async fn registry_change_revokes_strategy_and_resident_adapter_together() {
+    if !isolated("registry_change_revokes_strategy_and_resident_adapter_together") {
+        return;
+    }
+    let f = Arc::new(Fixture::new());
+    let original = fs::read_to_string(f.root().join("adapter")).unwrap();
+    let adapter = original.replace(
+        "*'\"op\":\"read\"'*)",
+        r#"*'"op":"read"'*)
+            ( /bin/sleep 3; touch "$3/adapter-child-delayed" ) &
+            child=$!
+            printf '%s %s\n' "$$" "$child" > "$3/adapter-pending"
+            mv "$3/adapter-pending" "$3/adapter-ready"
+            /bin/sleep 3
+            touch "$3/adapter-leader-delayed"
+        "#,
+    );
+    executable(&f.root().join("blocking-adapter"), &adapter);
+    let mut source = f.state.data.source_entry("test").unwrap();
+    source.adapter = "./blocking-adapter".into();
+    source.path = ".".into();
+    let mut registry = qb_data::Registry::default();
+    registry.sources.insert("local".into(), source);
+    let registry_path = f.root().join("registry.toml");
+    let registry = toml::to_string(&registry).unwrap();
+    fs::write(&registry_path, &registry).unwrap();
+    qb_data::trust::trust_workspace(
+        f.root(),
+        f.state.data.registry_path(),
+        Some(&qb_schema::sha256_hex(registry.as_bytes())),
+    )
+    .unwrap();
+    f.state.data.reload().unwrap();
+    f.worker("toy", WORKER, CONFIG);
+    fs::write(f.root().join("hold-step"), "").unwrap();
+    let strategy = start_request(&f, RUNS, run("toy"), "human");
+    let adapter = start_request(
+        &f,
+        "/api/v1/panel",
+        json!({
+            "source_id": "local", "universe_id": "test", "fields": ["close"],
+        }),
+        "human",
+    );
+    let (strategy_pids, adapter_pids) = tokio::join!(
+        wait_ready(f.root(), "step"),
+        wait_ready(f.root(), "adapter")
+    );
+    assert!(!strategy.is_finished() && !adapter.is_finished());
+    let start = Instant::now();
+    fs::write(
+        &registry_path,
+        format!("{registry}\n# the trusted registry digest changed\n"),
+    )
+    .unwrap();
+    let bodies = reload_and_check(
+        &f,
+        start,
+        vec![strategy, adapter],
+        &[strategy_pids, adapter_pids],
+    )
+    .await;
+    assert_eq!(
+        failed_columns(&f, &bodies[0])["equity"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(f.get(RUNS).await, json!([]));
+    assert_no_delayed_markers(f.root(), start, &["step", "adapter"]).await;
+}
+
+#[tokio::test]
+async fn revocation_during_replay_exit_saves_failure_and_keeps_original() {
+    if !isolated("revocation_during_replay_exit_saves_failure_and_keeps_original") {
+        return;
+    }
+    let f = Arc::new(Fixture::new());
+    f.trust(true);
+    f.worker("toy", WORKER, CONFIG);
+    f.hypothesis("replay-revoked").await;
+    let mut request = run("toy");
+    request["hypothesis_id"] = json!("replay-revoked");
+    let original = f.post(RUNS, request, StatusCode::CREATED).await;
+    let id = original["run_id"].as_str().unwrap();
+    fs::write(f.root().join("hold-end"), "").unwrap();
+    let replay = start_request(&f, format!("{RUNS}/{id}/replay"), json!({}), "human");
+    let group = wait_ready(f.root(), "end").await;
+    assert!(!replay.is_finished());
+
+    let start = Instant::now();
+    assert!(qb_data::trust::untrust_workspace(f.root()).unwrap());
+    let bodies = reload_and_check(&f, start, vec![replay], &[group]).await;
+    f.trust(true);
+    let columns = failed_columns(&f, &bodies[0]);
+    assert_eq!(bodies[0]["completed_bars"], 7);
+    assert_eq!(columns["equity"].as_array().unwrap().len(), 7);
+    assert!(!columns["trades"].as_array().unwrap().is_empty());
+    let runs = f.get(RUNS).await;
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(runs[0]["run_id"], id);
+    let counts = f.state.store.trial_counts().unwrap();
+    assert_eq!((counts.total_trials, counts.total_runs), (1, 1));
+    assert_no_delayed_markers(f.root(), start, &["end"]).await;
 }
 
 #[tokio::test]
