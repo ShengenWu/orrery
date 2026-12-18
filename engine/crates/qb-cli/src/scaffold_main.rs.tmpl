@@ -68,6 +68,7 @@ impl Adapter for MyAdapter {
             currency: "USD".into(),
             adjustment: "split".into(),
             fields: vec!["open".into(), "high".into(), "low".into(), "close".into(), "volume".into()],
+            categorical_fields: vec![],
             natural_order: NaturalOrder::BySymbol,
             memberships: vec![],
         })

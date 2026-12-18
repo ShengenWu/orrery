@@ -138,7 +138,7 @@ fn check_equal(adapter: &StandardAdapter, req: &ReadRequest, want_rows: usize) {
         let mut bytes = Vec::new();
         let mut count = 0;
         adapter
-            .read_rows(req, &req.fields, prune, &mut |symbol, ts, bar| {
+            .read_rows(req, &req.fields, prune, &mut |symbol, ts, bar, _| {
                 add_bytes(&mut bytes, symbol, ts, bar);
                 count += 1;
                 Ok(())
@@ -528,7 +528,7 @@ fn undefined_order_does_not_use_modern_symbol_bounds() {
         for batch in reader {
             let batch = batch.unwrap();
             rows += batch.num_rows();
-            emit_batch(&batch, None, &path, &mut |symbol, ts, bar| {
+            emit_batch(&batch, None, &path, &[], &mut |symbol, ts, bar, _| {
                 if req.wants_symbol(symbol) && req.wants_date_str(&ts_date_string(ts)) {
                     add_bytes(&mut bytes, symbol, ts, bar);
                 }
@@ -673,4 +673,31 @@ fn failed_index_scan_does_not_cache_partial_results_or_influence_reads() {
     check_equal(&adapter, &request(None, None, Some(&["US:A"])), 1);
     csv(&b, &["2024-02-01,1,2,0,1,9"]);
     assert_eq!(adapter.instruments().unwrap().len(), 2);
+}
+
+#[test]
+fn categorical_dictionary_preserves_nulls_and_empty_strings_for_all_key_types() {
+    fn check<K: ArrowDictionaryKeyType>(keys: arrow_array::PrimitiveArray<K>) {
+        for values in [
+            Arc::new(StringArray::from(vec![Some(""), None, Some("sector")])) as ArrayRef,
+            Arc::new(LargeStringArray::from(vec![Some(""), None, Some("sector")])),
+        ] {
+            let dict = DictionaryArray::try_new(keys.clone(), values).unwrap();
+            let categories = CategoryArray::new(&dict).unwrap();
+            assert_eq!(
+                (0..dict.len()).map(|row| categories.get(row)).collect::<Vec<_>>(),
+                [Some(""), None, None, Some("sector")],
+            );
+        }
+    }
+
+    let keys = [Some(0), Some(1), None, Some(2)];
+    check(arrow_array::Int8Array::from_iter(keys));
+    check(arrow_array::Int16Array::from_iter(keys.map(|key| key.map(i16::from))));
+    check(arrow_array::Int32Array::from_iter(keys.map(|key| key.map(i32::from))));
+    check(arrow_array::Int64Array::from_iter(keys.map(|key| key.map(i64::from))));
+    check(arrow_array::UInt8Array::from_iter([Some(0), Some(1), None, Some(2)]));
+    check(arrow_array::UInt16Array::from_iter([Some(0), Some(1), None, Some(2)]));
+    check(arrow_array::UInt32Array::from_iter([Some(0), Some(1), None, Some(2)]));
+    check(arrow_array::UInt64Array::from_iter([Some(0), Some(1), None, Some(2)]));
 }

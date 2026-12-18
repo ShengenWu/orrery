@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 /// Default size cap; override with `QB_READ_CACHE_MAX_GB`.
 const DEFAULT_MAX_BYTES: u64 = 8 << 30;
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 
 pub struct ReadCache {
     dir: Option<PathBuf>,
@@ -26,7 +27,13 @@ pub struct ReadCache {
 /// What a cached read stores besides the bars.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Meta {
+    #[serde(default = "legacy_cache_version")]
+    version: u32,
     warnings: usize,
+}
+
+fn legacy_cache_version() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -94,6 +101,11 @@ impl ReadCache {
     pub fn get(&self, key: &str) -> Option<(Vec<RecordBatch>, usize)> {
         let (data, meta) = self.paths(key)?;
         let m: Meta = serde_json::from_slice(&fs::read(&meta).ok()?).ok()?;
+        if m.version != CACHE_FORMAT_VERSION {
+            let _ = fs::remove_file(&data);
+            let _ = fs::remove_file(&meta);
+            return None;
+        }
         let file = fs::File::open(&data).ok()?;
         let reader = FileReader::try_new(file, None).ok()?;
         let batches: std::result::Result<Vec<RecordBatch>, _> = reader.collect();
@@ -128,7 +140,7 @@ impl ReadCache {
             }
             w.finish()?;
         }
-        fs::write(&meta, serde_json::to_vec(&Meta { warnings })?)?;
+        fs::write(&meta, serde_json::to_vec(&Meta { version: CACHE_FORMAT_VERSION, warnings })?)?;
         fs::rename(&tmp, &data)?;
         self.prune();
         Ok(())

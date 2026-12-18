@@ -9,11 +9,36 @@ use arrow_array::types::{
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use qb_adapter_sdk::date_from_days;
+use qb_adapter_sdk::{date_from_days, is_reserved_field};
 use qb_schema::{Coverage, OhlcvBar};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
+
+/// The code for a missing cell in a categorical column.
+pub const MISSING_CATEGORY: u32 = u32::MAX;
+
+/// A dictionary of category values and row-major [T x N] codes into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoricalColumn {
+    pub dict: Vec<String>,
+    pub codes: Vec<u32>,
+}
+
+impl CategoricalColumn {
+    pub fn get(&self, idx: usize) -> Option<&str> {
+        let code = *self.codes.get(idx)?;
+        if code == MISSING_CATEGORY {
+            return None;
+        }
+        self.dict.get(code as usize).map(String::as_str)
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.codes.len() * std::mem::size_of::<u32>()
+            + self.dict.iter().map(|s| s.len() + std::mem::size_of::<String>()).sum::<usize>()
+    }
+}
 
 /// Contiguous row-major [T x N] panel of aligned OHLCV + total-return fields.
 #[derive(Debug, Clone)]
@@ -53,6 +78,8 @@ pub struct MarketPanel {
     pub adv20: Vec<f64>,
     /// Source-specific [T x N] fields beyond bars (fundamentals, …), by name.
     pub extra: BTreeMap<String, Vec<f64>>,
+    /// Source-specific [T x N] categorical fields, by name.
+    pub categorical: BTreeMap<String, CategoricalColumn>,
 }
 
 /// Fields every panel derives from bars; any other name is a source field (see `MarketPanel::extra`).
@@ -96,6 +123,7 @@ impl MarketPanel {
     pub fn approx_bytes(&self) -> usize {
         let cells = self.dates.len() * self.symbols.len();
         cells * ((11 + self.extra.len()) * 8 + 1) + (self.dates.len() + self.symbols.len()) * 48
+            + self.categorical.values().map(CategoricalColumn::approx_bytes).sum::<usize>()
     }
 
     /// Raw fields the source provides in this panel.
@@ -109,6 +137,14 @@ impl MarketPanel {
         }
         v.extend(self.extra.keys().cloned());
         v
+    }
+
+    pub fn categorical_field(&self, name: &str) -> Option<&CategoricalColumn> {
+        self.categorical.get(name)
+    }
+
+    pub fn categorical_fields(&self) -> Vec<String> {
+        self.categorical.keys().cloned().collect()
     }
 
     pub fn field(&self, name: &str) -> Option<&[f64]> {
@@ -425,6 +461,7 @@ impl MarketPanel {
             close_to_next_close_ret,
             adv20,
             extra: BTreeMap::new(),
+            categorical: BTreeMap::new(),
         }
     }
 }
@@ -434,6 +471,39 @@ pub fn in_membership(ranges: &[(String, Option<String>)], date: &str) -> bool {
     ranges.iter().any(|(s, e)| date >= s.as_str() && e.as_deref().map(|e| date <= e).unwrap_or(true))
 }
 
+#[derive(Default)]
+struct CategoricalBuilder {
+    dict: Vec<String>,
+    dict_index: HashMap<String, u32>,
+    /// Codes indexed by symbol and by the row's index in `PanelBuilder::rows` for that symbol.
+    rows: BTreeMap<String, Vec<u32>>,
+}
+
+impl CategoricalBuilder {
+    fn push(&mut self, symbol: &str, row_idx: usize, value: Option<&str>) -> Result<()> {
+        let code = match value {
+            None => MISSING_CATEGORY,
+            Some(value) => {
+                if let Some(&code) = self.dict_index.get(value) {
+                    code
+                } else {
+                    if self.dict.len() == MISSING_CATEGORY as usize {
+                        bail!("categorical dictionary exhausted its u32 codes");
+                    }
+                    let code = self.dict.len() as u32;
+                    self.dict.push(value.to_string());
+                    self.dict_index.insert(value.to_string(), code);
+                    code
+                }
+            }
+        };
+        let codes = self.rows.entry(symbol.to_string()).or_default();
+        codes.resize(row_idx, MISSING_CATEGORY);
+        codes.push(code);
+        Ok(())
+    }
+}
+
 /// Accumulates standard daily bar batches into a panel.
 #[derive(Default)]
 pub struct PanelBuilder {
@@ -441,6 +511,7 @@ pub struct PanelBuilder {
     /// Source fields beyond bars, in first-seen order; `extra_rows` holds their values per row.
     extra_names: Vec<String>,
     extra_rows: BTreeMap<String, Vec<Vec<f64>>>,
+    categorical: BTreeMap<String, CategoricalBuilder>,
     has_vwap: bool,
     has_dividend_col: bool,
 }
@@ -462,8 +533,13 @@ impl PanelBuilder {
         let (o, h, l, c, v, vw, dv) = (col("open"), col("high"), col("low"), col("close"), col("volume"), col("vwap"), col("dividend"));
         // Any other numeric column is a source field.
         let mut extras: Vec<(usize, arrow_array::PrimitiveArray<Float64Type>)> = Vec::new();
-        for f in b.schema().fields().iter() {
+        let mut categories = Vec::new();
+        for (f, column) in b.schema().fields().iter().zip(b.columns()) {
             let name = f.name();
+            if f.data_type() == &DataType::Utf8 && !is_reserved_field(name) {
+                self.categorical.entry(name.clone()).or_default();
+                categories.push((name.clone(), column.as_string::<i32>()));
+            }
             if matches!(name.as_str(), "symbol" | "ts" | "open" | "high" | "low" | "close" | "volume" | "vwap" | "dividend" | "amount" | "split_ratio")
                 || f.data_type() != &DataType::Float64
             {
@@ -488,6 +564,7 @@ impl PanelBuilder {
             }
         };
         for i in 0..b.num_rows() {
+            let symbol = sym.value(i);
             let row = Row {
                 open: get(&o, i),
                 high: get(&h, i),
@@ -497,7 +574,9 @@ impl PanelBuilder {
                 vwap: get(&vw, i),
                 dividend: get(&dv, i),
             };
-            self.rows.entry(sym.value(i).to_string()).or_default().push((ts.value(i), row));
+            let rows = self.rows.entry(symbol.to_string()).or_default();
+            let row_idx = rows.len();
+            rows.push((ts.value(i), row));
             if !extras.is_empty() {
                 let mut vals = vec![f64::NAN; n_extra];
                 for (slot, a) in &extras {
@@ -505,13 +584,17 @@ impl PanelBuilder {
                         vals[*slot] = a.value(i);
                     }
                 }
-                let list = self.extra_rows.entry(sym.value(i).to_string()).or_default();
+                let list = self.extra_rows.entry(symbol.to_string()).or_default();
                 // Rows of this symbol without extras so far stay aligned with NaN.
-                let have = self.rows[sym.value(i)].len() - 1;
-                while list.len() < have {
+                while list.len() < row_idx {
                     list.push(Vec::new());
                 }
                 list.push(vals);
+            }
+            for (name, values) in &categories {
+                let value = (!values.is_null(i)).then(|| values.value(i));
+                self.categorical.get_mut(name).unwrap().push(symbol, row_idx, value)
+                    .with_context(|| format!("categorical field '{name}'"))?;
             }
         }
         Ok(())
@@ -586,6 +669,22 @@ impl PanelBuilder {
             }
         }
 
+        let mut categorical = BTreeMap::new();
+        for (name, column) in self.categorical {
+            let mut codes = vec![MISSING_CATEGORY; total];
+            for (s, (sym, rows)) in self.rows.iter().enumerate() {
+                let Some(row_codes) = column.rows.get(sym) else { continue };
+                for ((d, r), &code) in rows.iter().zip(row_codes) {
+                    if !r.close.is_finite() {
+                        continue;
+                    }
+                    let Some(&t) = day_idx.get(d) else { continue };
+                    codes[t * n_len + s] = code;
+                }
+            }
+            categorical.insert(name, CategoricalColumn { dict: column.dict, codes });
+        }
+
         let mut member = vec![false; total];
         for (s, sym) in symbols.iter().enumerate() {
             for (t, date) in dates.iter().enumerate() {
@@ -620,6 +719,7 @@ impl PanelBuilder {
             close_to_next_close_ret,
             adv20,
             extra,
+            categorical,
         })
     }
 }
@@ -717,6 +817,7 @@ mod tests {
                 currency: "USD".into(),
                 adjustment: "split".into(),
                 fields: ["open", "high", "low", "close", "volume", "vwap", "dividend", "book"].iter().map(|s| s.to_string()).collect(),
+                categorical_fields: vec![],
                 natural_order: NaturalOrder::BySymbol,
                 memberships: vec![],
             })
