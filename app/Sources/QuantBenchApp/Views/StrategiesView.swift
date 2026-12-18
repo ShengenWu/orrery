@@ -17,10 +17,12 @@ struct StrategiesView: View {
             set: { ids in
                 let ordered = appState.runs.map(\.runId).filter(ids.contains)
                 if ordered.count >= 2 {
+                    if ordered == appState.compareRunIds { return }
+                    appState.compareRunIds = ordered
                     Task { await appState.compareRuns(ordered) }
                     return
                 }
-                appState.compareRunIds = []
+                if !appState.compareRunIds.isEmpty { appState.compareRunIds = [] }
                 guard let id = ordered.first, id != appState.selectedRunId else { return }
                 appState.selectedRunId = id
                 Task {
