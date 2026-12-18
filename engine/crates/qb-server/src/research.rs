@@ -1,7 +1,7 @@
 #[path = "dsr.rs"]
 mod dsr;
 
-use super::{ApiError, EngineState, blocking, err_resp};
+use super::{ApiError, EngineState, blocking, err_resp, evidence};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
@@ -11,13 +11,13 @@ use axum::{
     routing::{get, post},
 };
 use qb_data::{
-    Registry,
+    DataManager, Registry,
     panel::{bar_window_bound, bar_window_bounds},
     sources::FactorPanel,
 };
 use qb_schema::{
     Actor, BacktestRunSummary, CreateFindingRequest, CreateHypothesisRequest, DsrReport,
-    DsrSegment, FactorSource, FactorSpec, HypothesisStatus, OosGrantRequest, Timeframe,
+    DsrSegment, FactorSource, FactorSpec, HypothesisStatus, OosGrantRequest, ReplayRequest, Timeframe,
     bars_per_year, sha256_hex,
 };
 use qb_store::Store;
@@ -37,6 +37,8 @@ pub(super) fn router() -> Router<Arc<EngineState>> {
         .route("/api/v1/factor-evals", get(list_factor_evals))
         .route("/api/v1/trials", get(get_trial_counts))
         .route("/api/v1/runs/{id}/dsr", get(get_run_dsr))
+        .route("/api/v1/runs/{id}/evidence", get(get_run_evidence))
+        .route("/api/v1/runs/{id}/replay", post(replay_run))
 }
 
 fn actor(headers: &HeaderMap) -> Result<Actor, ApiError> {
@@ -67,12 +69,12 @@ pub(super) fn check_trial(
 }
 
 pub(super) fn check_oos_source<'a>(
-    st: &EngineState,
+    data: &DataManager,
     source: &str,
     target: Timeframe,
     fields: impl Iterator<Item = &'a String>,
 ) -> Result<()> {
-    let desc = st.data.describe(source)?;
+    let desc = data.describe(source)?;
     match desc.frequency.as_str() {
         "4h" | "1d" => {
             let native = desc
@@ -264,15 +266,16 @@ fn run_dsr(st: &EngineState, run_id: &str, segment: DsrSegment) -> Result<Option
             None => note.into(),
         });
     }
-    let mut factor_literals = HashMap::new();
-    for signal in &run.spec.signals {
-        if let Some(factor) = st.store.get_factor(&signal.factor_id)?
-            && let FactorSource::Dsl { expression } = factor.source
-            && let Ok(analysis) = qb_dsl::analyze(&expression)
-        {
-            factor_literals.insert(signal.factor_id.clone(), analysis.literal_count);
-        }
-    }
+    let factors = if run.evidence_sha256.is_some() {
+        evidence::frozen_signal_factors(&st.store, run_id)?
+    } else {
+        run.spec.signals.iter().map(|signal| st.store.get_factor(&signal.factor_id))
+            .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect()
+    };
+    let factor_literals: HashMap<_, _> = factors.into_iter().filter_map(|factor| {
+        let FactorSource::Dsl { expression } = factor.source else { return None; };
+        qb_dsl::analyze(&expression).ok().map(|analysis| (factor.id, analysis.literal_count))
+    }).collect();
     Ok(Some(DsrReport {
         run_id: run.run_id,
         segment,
@@ -346,50 +349,83 @@ fn run_annualizer(registry: &Registry, run: &BacktestRunSummary) -> f64 {
         .unwrap_or_else(|| bars_per_year(market, timeframe))
 }
 
-struct ArtifactSnapshot(PathBuf);
+async fn get_run_evidence(
+    State(st): State<Arc<EngineState>>,
+    _actor: RequestActor,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(&st, move |st| evidence::verified_evidence(&st.store, &id)).await?))
+}
 
-impl Drop for ArtifactSnapshot {
+async fn replay_run(
+    State(st): State<Arc<EngineState>>,
+    RequestActor(actor): RequestActor,
+    Path(id): Path<String>,
+    Json(req): Json<ReplayRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let result = blocking(&st, move |st| evidence::replay(st, &id, req, actor)).await?;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+pub(super) struct ArtifactFile {
+    file: PathBuf,
+    original: PathBuf,
+    pub(super) sha256: String,
+}
+
+impl Drop for ArtifactFile {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_file(&self.0) {
-            tracing::warn!(%error, path = %self.0.display(), "cannot remove factor evaluation snapshot");
+        if let Err(error) = fs::remove_file(&self.file) {
+            tracing::warn!(%error, path = %self.file.display(), "cannot remove factor snapshot");
         }
+    }
+}
+
+impl ArtifactFile {
+    pub(super) fn read(st: &EngineState, path: &str) -> Result<Self> {
+        // Keep the extension for format selection. The digest covers the exact file
+        // contents from which the factor matrix is computed.
+        let original = st.workspace_root.join(path);
+        let bytes = fs::read(&original).with_context(|| format!("read artifact {}", original.display()))?;
+        let mut file = std::env::temp_dir().join(format!("qb-artifact-{}", uuid::Uuid::new_v4()));
+        if let Some(extension) = original.extension() {
+            file.set_extension(extension);
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(&file)?;
+        let snapshot = Self { file, original, sha256: sha256_hex(&bytes) };
+        output.write_all(&bytes)?;
+        Ok(snapshot)
+    }
+
+    pub(super) fn compute(
+        &self, st: &EngineState, panel: &FactorPanel, mut factor: FactorSpec,
+    ) -> Result<Arc<Vec<f64>>> {
+        let FactorSource::Artifact { path, .. } = &mut factor.source else {
+            bail!("expected an artifact factor");
+        };
+        *path = self.file.to_str().context("artifact snapshot path is not UTF-8")?.to_owned();
+        let matrix = qb_factor::compute_factor(panel, &factor, &st.workspace_root)
+            .with_context(|| format!("evaluate artifact {}", self.original.display()))?;
+        Ok(Arc::new(matrix))
     }
 }
 
 pub(super) fn compute_artifact_eval(
     st: &EngineState,
     panel: &FactorPanel,
-    mut factor: FactorSpec,
+    factor: FactorSpec,
 ) -> Result<(Arc<Vec<f64>>, String)> {
-    let FactorSource::Artifact { path, .. } = &mut factor.source else {
+    let FactorSource::Artifact { path, .. } = &factor.source else {
         bail!("expected an artifact factor");
     };
-    // The loader resolves relative paths from the workspace and uses the
-    // extension and file magic to select its parser. Hash the bytes it will read.
-    let original = st.workspace_root.join(path.as_str());
-    let bytes =
-        fs::read(&original).with_context(|| format!("read artifact {}", original.display()))?;
-    let mut file = std::env::temp_dir().join(format!("qb-artifact-{}", uuid::Uuid::new_v4()));
-    if let Some(extension) = original.extension() {
-        file.set_extension(extension);
-    }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut output = options.open(&file)?;
-    let snapshot = ArtifactSnapshot(file);
-    output.write_all(&bytes)?;
-    drop(output);
-    *path = snapshot
-        .0
-        .to_str()
-        .context("artifact snapshot path is not UTF-8")?
-        .to_owned();
-    let matrix = qb_factor::compute_factor(panel, &factor, &st.workspace_root)
-        .with_context(|| format!("evaluate artifact {}", original.display()))?;
-    Ok((Arc::new(matrix), sha256_hex(&bytes)))
+    let artifact = ArtifactFile::read(st, path)?;
+    let matrix = artifact.compute(st, panel, factor)?;
+    Ok((matrix, artifact.sha256.clone()))
 }

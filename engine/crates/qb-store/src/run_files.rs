@@ -5,10 +5,12 @@ use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Metadata};
 use std::io::ErrorKind;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const ORPHAN_DIR: &str = ".orphaned";
+pub(crate) const EVIDENCE: &str = "evidence.json";
 
 pub(crate) fn metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
@@ -52,7 +54,7 @@ pub(crate) fn open_column(dir: &Path, column: &str) -> Result<File> {
 }
 
 // Recognize only directories containing files this store writes. An interrupted
-// write or removal may leave either file absent. Unknown entries protect the whole directory.
+// write or removal may leave files absent. Unknown entries protect the whole directory.
 fn owned_dir(path: &Path) -> Result<bool> {
     if !metadata(path)?.is_some_and(|info| info.is_dir()) {
         return Ok(false);
@@ -62,7 +64,7 @@ fn owned_dir(path: &Path) -> Result<bool> {
         if !entry.file_type()?.is_file()
             || !matches!(
                 entry.file_name().to_str(),
-                Some(columnar::EQUITY | columnar::TRADES)
+                Some(columnar::EQUITY | columnar::TRADES | EVIDENCE)
             )
         {
             return Ok(false);
@@ -125,6 +127,16 @@ impl<'a> Publication<'a> {
         equity: &[EquityPoint],
         trades: &[TradeRecord],
     ) -> Result<Self> {
+        Self::stage_with_evidence(root, run_id, equity, trades, None)
+    }
+
+    pub(crate) fn stage_with_evidence(
+        root: &'a Path,
+        run_id: &str,
+        equity: &[EquityPoint],
+        trades: &[TradeRecord],
+        evidence: Option<&[u8]>,
+    ) -> Result<Self> {
         validate_run_id(run_id)?;
         let generation = Uuid::new_v4().simple().to_string();
         let publication = Self {
@@ -138,6 +150,14 @@ impl<'a> Publication<'a> {
         };
         fs::create_dir(&publication.staged)?;
         let result = columnar::write(&publication.staged, &publication.generation, equity, trades)
+            .and_then(|()| {
+                if let Some(bytes) = evidence {
+                    let mut file = File::create_new(publication.staged.join(EVIDENCE))?;
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                }
+                Ok(())
+            })
             .and_then(|()| sync_dir(&publication.staged))
             .and_then(|()| sync_dir(root));
         if let Err(error) = result {
