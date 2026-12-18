@@ -1325,4 +1325,279 @@ mod tests {
         // Check that the new request consumes the complete matrix inserted above.
         assert!(Arc::ptr_eq(&fresh, &state.compute_factor(&panel, &open).unwrap()));
     }
+
+    #[cfg(unix)]
+    mod staged_strategy {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::unix::pipe;
+
+        const SOURCE: &str = "synthetic";
+        const UNIVERSE: &str = "two";
+        const BENCHMARK: &str = "US:SPY";
+        const START: &str = "2024-01-01";
+        const END: &str = "2024-01-04";
+        const FILTERS: [&str; 2] = ["only_filter > 0", "close > 0"];
+
+        // Arrow IPC schema and record batch metadata for eight rows:
+        // symbol (UTF-8), ts (Date32), then open/high/low/close/volume/only_filter (Float64).
+        // The synthetic values are written below. Only the wire metadata is fixed.
+        const ARROW_SCHEMA: &str = "
+            fffffffff80100001000000000000a000c000a00090004000a00000010000000000104000800080000000400
+            080000000400000008000000780100003401000004010000c400000098000000680000003800000004000000
+            24ffffff10000000140000000000010310000000e2feffff00000200000000000b0000006f6e6c795f66696c
+            7465720054ffffff1000000014000000000001031000000012ffffff000002000000000006000000766f6c75
+            6d65000080ffffff100000001400000000000103100000003effffff000002000000000005000000636c6f73
+            65000000acffffff100000001400000000000103100000006affffff0000020000000000030000006c6f7700
+            d4ffffff1000000014000000000001031000000092ffffff0000020000000000040000006869676800000000
+            1000140010000e000f000400000008001000000010000000140000000000010310000000ceffffff00000200
+            00000000040000006f70656e00000000d0ffffff1c0000000c00000000000008180000000000000000000600
+            080006000600000000000000020000007473000010001400100000000f000400000008001000000018000000
+            0c00000000000005100000000000000004000400040000000600000073796d626f6c
+        ";
+        const ARROW_BATCH: &str = "
+            fffffffff8010000100000000c001a0018001700040008000c00000020000000400200000000000000000000
+            0000000304000a0018000c00080004000a0000009c0000001000000008000000000000000000000008000000
+            0800000000000000000000000000000008000000000000000000000000000000080000000000000000000000
+            0000000008000000000000000000000000000000080000000000000000000000000000000800000000000000
+            0000000000000000080000000000000000000000000000000800000000000000000000000000000000000000
+            1100000000000000000000000000000000000000000000000000000024000000000000004000000000000000
+            30000000000000008000000000000000000000000000000080000000000000002000000000000000c0000000
+            000000000000000000000000c000000000000000400000000000000000010000000000000000000000000000
+            0001000000000000400000000000000040010000000000000000000000000000400100000000000040000000
+            000000008001000000000000000000000000000080010000000000004000000000000000c001000000000000
+            0000000000000000c00100000000000040000000000000000002000000000000000000000000000000020000
+            0000000040
+        ";
+
+        fn append_ipc_metadata(out: &mut Vec<u8>, hex: &str) {
+            let start = out.len();
+            for line in hex.split_whitespace() {
+                for pair in line.as_bytes().chunks_exact(2) {
+                    out.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+                }
+            }
+            // The continuation marker, length and padded metadata occupy 512 bytes.
+            out.resize(start + 512, 0);
+        }
+
+        fn fixture_bars() -> Vec<u8> {
+            let mut out = Vec::new();
+            append_ipc_metadata(&mut out, ARROW_SCHEMA);
+            append_ipc_metadata(&mut out, ARROW_BATCH);
+            let mut buffer = |bytes: &[u8]| {
+                out.extend(bytes);
+                out.resize(out.len().next_multiple_of(64), 0);
+            };
+            let symbols = ["US:AAA", "US:AAA", "US:AAA", "US:AAA", "US:SPY", "US:SPY", "US:SPY", "US:SPY"];
+            let offsets: Vec<u8> = (0_i32..=8).flat_map(|i| (i * 6).to_le_bytes()).collect();
+            buffer(&offsets);
+            buffer(symbols.concat().as_bytes());
+
+            let first = chrono::NaiveDate::parse_from_str(START, "%Y-%m-%d").unwrap();
+            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let first = (first - epoch).num_days() as i32;
+            let dates: Vec<u8> = (first..first + 4).cycle().take(8).flat_map(i32::to_le_bytes).collect();
+            buffer(&dates);
+            let prices = [100.0, 101.0, 102.0, 103.0, 10.0, 11.0, 12.0, 13.0];
+            let eligibility = [-1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0];
+            for column in [prices, prices, prices, prices, [1_000.0; 8], eligibility] {
+                let bytes: Vec<u8> = column.into_iter().flat_map(f64::to_le_bytes).collect();
+                buffer(&bytes);
+            }
+            out.extend([255, 255, 255, 255, 0, 0, 0, 0]);
+            out
+        }
+
+        fn fixture() -> (TestWorkspace, Arc<EngineState>, BacktestRequest) {
+            let (workspace, state) = TestWorkspace::open();
+            let adapter = workspace.0.join("fixture-adapter");
+            std::fs::write(workspace.0.join("bars.arrow"), fixture_bars()).unwrap();
+            // The server starts this fixture through the normal adapter protocol. Refuse reads
+            // that omitted the extra field so a projection regression cannot pass by accident.
+            std::fs::write(&adapter, r#"#!/bin/sh
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"describe"'*)
+            printf '%s\n' '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"split","natural_order":"by_symbol","fields":["open","high","low","close","volume","only_filter"]}}' ;;
+        *'"op":"instruments"'*)
+            printf '%s\n' '{"ok":true,"result":[{"symbol":"US:AAA","start":"2024-01-01","end":"2024-01-04"},{"symbol":"US:SPY","start":"2024-01-01","end":"2024-01-04"}]}' ;;
+        *'"op":"read"'*'"only_filter"'*)
+            if [ -p "$3/read-ready" ] && [ -z "$read_released" ]; then
+                printf '\n' > "$3/read-ready"
+                IFS= read -r release < "$3/read-continue" || exit 1
+                read_released=1
+            fi
+            printf '%s\n' '{"ok":true,"stream":true}'
+            /bin/cat "$3/bars.arrow" || exit 1 ;;
+        *)
+            printf '%s\n' '{"ok":false,"error":"expected a read projecting only_filter"}' ;;
+    esac
+done
+"#).unwrap();
+            std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+            state.data.update_registry(|registry| {
+                registry.sources.insert(SOURCE.into(), SourceEntry {
+                    name: "Fixture".into(),
+                    market: "US".into(),
+                    frequency: "1d".into(),
+                    timezone: "UTC".into(),
+                    currency: "USD".into(),
+                    adjustment: "split".into(),
+                    path: workspace.0.to_str().unwrap().into(),
+                    adapter: adapter.to_str().unwrap().into(),
+                    adapter_args: Default::default(),
+                });
+                registry.universes.insert(UNIVERSE.into(), UniverseEntry {
+                    name: None,
+                    market: "US".into(),
+                    kind: qb_data::UniverseKind::Static,
+                    symbols: vec!["US:AAA".into(), BENCHMARK.into()],
+                    source: None,
+                    membership: None,
+                });
+                Ok(())
+            }).unwrap();
+            let signal = state.register_factor(serde_json::from_value(json!({
+                "id": "score", "name": "Close score", "source": {"type": "dsl", "expression": "close"}
+            })).unwrap()).unwrap();
+            assert_eq!(signal.requires, ["close"]);
+            let request = serde_json::from_value(json!({
+                "source_id": SOURCE, "universe_id": UNIVERSE, "benchmark": BENCHMARK,
+                "window": {"in_sample": [START, END]},
+                "strategy": {
+                    "id": "filtered", "name": "Filtered",
+                    "signals": [{"factor_id": "score", "weight": 1.0}],
+                    "portfolio": {
+                        "direction": "long_only", "weighting": "equal", "rebalance": "daily",
+                        "filters": FILTERS, "selection": {"type": "top_n_buffer", "entry_n": 1, "keep_n": 2}
+                    }
+                }
+            })).unwrap();
+            (workspace, state, request)
+        }
+
+        #[test]
+        fn filter_projects_its_own_field_and_excludes_the_top_scoring_symbol() {
+            let (_workspace, state, req) = fixture();
+            let out = state.simulate_request(&req, "filtered", false, &|| false).unwrap();
+            // Both scores exist on the first decision bar. AAA outranks SPY but fails the filter.
+            assert_eq!(&out.composite_signal[..2], &[100.0, 10.0]);
+            let trades: Vec<_> = out.trades.iter().map(|trade| {
+                (trade.date.as_str(), trade.symbol.as_str(), trade.side, trade.reason.as_str())
+            }).collect();
+            assert_eq!(trades, [
+                ("2024-01-02", "US:SPY", TradeSide::Buy, "entry"),
+                ("2024-01-04", "US:AAA", TradeSide::Buy, "entry"),
+                ("2024-01-04", "US:SPY", TradeSide::Sell, "rebalance_exit"),
+            ]);
+        }
+
+        #[test]
+        fn filtered_buffer_preview_and_saved_run_have_identical_equity_and_trades() {
+            let (_workspace, state, req) = fixture();
+            let preview = state.preview_backtest(req.clone()).unwrap();
+            let preview_run = state.simulate_request(&req, "preview", false, &|| false).unwrap();
+            assert!(state.store.list_runs().unwrap().is_empty());
+            assert_eq!(preview.summary.run_id, preview_run.summary.run_id);
+            assert_eq!(
+                serde_json::to_vec(&preview.equity_curve).unwrap(),
+                serde_json::to_vec(&preview_run.equity_curve).unwrap(),
+            );
+            assert!(!preview_run.trades.is_empty());
+
+            let executed = state.execute_backtest(req).unwrap();
+            assert_ne!(executed.run_id, preview.summary.run_id);
+            let saved_equity = state.store.get_equity_curve(&executed.run_id).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&preview.equity_curve).unwrap(),
+                serde_json::to_vec(&saved_equity).unwrap(),
+            );
+            let (mut saved_trades, count) = state.store
+                .query_trades_page(&executed.run_id, None, None, None, 0, 100).unwrap();
+            assert_eq!(count, preview_run.trades.len());
+            for trade in &mut saved_trades {
+                assert_eq!(trade.run_id, executed.run_id);
+                trade.run_id = preview.summary.run_id.clone();
+            }
+            assert_eq!(
+                serde_json::to_vec(&preview_run.trades).unwrap(),
+                serde_json::to_vec(&saved_trades).unwrap(),
+            );
+        }
+
+        #[test]
+        fn saved_summary_preserves_filter_order_and_buffer_limits() {
+            let (_workspace, state, req) = fixture();
+            let executed = state.execute_backtest(req).unwrap();
+            let saved = state.store.get_run(&executed.run_id).unwrap().unwrap();
+            assert_eq!(saved.spec.portfolio.filters, FILTERS);
+            assert!(matches!(saved.spec.portfolio.selection,
+                qb_schema::SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 }));
+        }
+
+        #[tokio::test]
+        async fn cancelled_filtered_preview_skips_the_next_filter_and_returns_conflict() {
+            let (_workspace, state, req) = fixture();
+            let checks = AtomicUsize::new(0);
+            // The checkpoints are request entry, signal evaluation, then each filter in order.
+            let error = state.preview_backtest_cancellable(req, &|| checks.fetch_add(1, Ordering::Relaxed) == 3)
+                .unwrap_err();
+            assert!(error.is::<BacktestCancelled>());
+            assert_eq!(checks.load(Ordering::Relaxed), 4);
+            let start = shift_date(START, WARMUP_DAYS).unwrap();
+            let panel = state.data.factor_panel(
+                SOURCE, &UniverseSel::Registered(UNIVERSE.into()), Some(&start), Some(END),
+                &[BENCHMARK.into()], &["only_filter".into()],
+            ).unwrap();
+            let cache = state.data.factor_cache();
+            let first = qb_schema::FactorSource::Dsl { expression: FILTERS[0].into() };
+            let second = qb_schema::FactorSource::Dsl { expression: FILTERS[1].into() };
+            let completed = cache.get_or_compute(&panel, &first, None, || panic!("first filter was not cached")).unwrap();
+            assert_eq!(completed.as_slice(), &[0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+            let mut cache_miss = false;
+            cache.get_or_compute(&panel, &second, None, || {
+                cache_miss = true;
+                Ok(vec![0.0; panel.close.len()])
+            }).unwrap();
+            assert!(cache_miss, "the cancelled preview evaluated the next filter");
+
+            // Exercise the HTTP handler on a fresh workspace. Wait for its adapter read
+            // before superseding the generation, then let the in-flight handler finish.
+            let (workspace, state, req) = fixture();
+            let ready_path = workspace.0.join("read-ready");
+            let continue_path = workspace.0.join("read-continue");
+            assert!(std::process::Command::new("mkfifo").args([&ready_path, &continue_path])
+                .status().unwrap().success());
+            let pipe = pipe::OpenOptions::new();
+            let mut ready = pipe.open_receiver(&ready_path).unwrap();
+            let _ready_writer = pipe.open_sender(&ready_path).unwrap();
+            let _continue_reader = pipe.open_receiver(&continue_path).unwrap();
+            let mut proceed = pipe.open_sender(&continue_path).unwrap();
+
+            let mut headers = HeaderMap::new();
+            headers.insert(PREVIEW_SESSION_HEADER, HeaderValue::from_static("filtered"));
+            headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("1"));
+            let mut in_flight = tokio::spawn(preview_backtest_handler(State(state.clone()), headers.clone(), Json(req)));
+            let mut mark = [0];
+            tokio::select! {
+                signal = tokio::time::timeout(Duration::from_secs(5), ready.read_exact(&mut mark)) => {
+                    signal.expect("preview did not reach the adapter read").unwrap();
+                }
+                completed = &mut in_flight => panic!("preview finished before it reached the adapter: {completed:?}"),
+            }
+            headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("2"));
+            let current = begin_preview(&state, &headers);
+            proceed.write_all(b"\n").await.unwrap();
+            assert_eq!(mark, [b'\n']);
+            assert!(!current.unwrap().unwrap().is_cancelled());
+
+            let response = in_flight.await.unwrap().unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(body_json(response).await, json!({"error": "preview_superseded"}));
+            assert!(state.store.list_runs().unwrap().is_empty());
+        }
+    }
 }
