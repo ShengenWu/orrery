@@ -1,0 +1,11 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Whether a registered source can be used in this workspace.",
+  "enum": [
+    "active",
+    "conflict",
+    "unavailable"
+  ],
+  "title": "SourceStatus",
+  "type": "string"
+}

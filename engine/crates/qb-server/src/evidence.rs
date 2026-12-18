@@ -62,7 +62,7 @@ impl std::error::Error for DatasetDrift {}
 /// inputs without changing the public strategy or request representation.
 #[derive(Serialize, Deserialize)]
 pub(super) struct ReplayInputs {
-    universe: UniverseEntry,
+    pub(super) universe: UniverseEntry,
     pub(super) signal_factors: Vec<FactorSpec>,
     cost_sensitivity_bps: Vec<f64>,
     auxiliary_symbols: BTreeMap<Timeframe, Vec<String>>,
@@ -592,6 +592,7 @@ pub(super) fn replay(
         original.hypothesis_id.as_deref(),
         original.window.has_oos(),
     )?;
+    st.check_backtest_sources(&evidence.source_id, &evidence.universe_snapshot.id, Some(&inputs.universe))?;
     let current = if evidence.redacted_keys.is_empty() {
         None
     } else {

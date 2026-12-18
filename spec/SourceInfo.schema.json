@@ -23,6 +23,15 @@
         "symbols"
       ],
       "type": "object"
+    },
+    "SourceStatus": {
+      "description": "Whether a registered source can be used in this workspace.",
+      "enum": [
+        "active",
+        "conflict",
+        "unavailable"
+      ],
+      "type": "string"
     }
   },
   "description": "A registered data source (raw data read in place through an adapter).",
@@ -37,6 +46,12 @@
     },
     "categorical_fields": {
       "description": "Categorical (string) bar fields the adapter provides (disjoint from `fields`).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "conflicting_fields": {
       "items": {
         "type": "string"
       },
@@ -100,6 +115,15 @@
     "path": {
       "description": "Raw data location.",
       "type": "string"
+    },
+    "status": {
+      "$ref": "#/definitions/SourceStatus"
+    },
+    "status_detail": {
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "timezone": {
       "type": "string"

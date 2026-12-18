@@ -445,6 +445,7 @@ impl EngineState {
         if *src_market != market {
             bail!("universe '{}' is in market {} but source '{}' is {}", universe_id, market, source_id, src_market);
         }
+        self.data.require_active_panel_sources(&source_id, Some(&universe_id))?;
         Ok(Binding { universe_id, source_id, market })
     }
 
@@ -960,6 +961,19 @@ impl EngineState {
         Ok((output, access))
     }
 
+    fn check_backtest_sources(
+        &self, source: &str, universe: &str, frozen: Option<&qb_data::UniverseEntry>,
+    ) -> Result<()> {
+        let Some(frozen) = frozen else {
+            return self.data.require_active_panel_sources(source, Some(universe));
+        };
+        self.data.require_active_source_if_registered(source)?;
+        if let Some(dependency) = frozen.source.as_deref().filter(|_| frozen.kind != qb_data::UniverseKind::Static) {
+            self.data.require_active_source_if_registered(dependency)?;
+        }
+        Ok(())
+    }
+
     fn backtest_inputs(
         &self,
         req: &BacktestRequest,
@@ -969,6 +983,7 @@ impl EngineState {
         let PreparedBacktest { binding: b, timeframe, strategy, expressions, .. } = prepared;
         let timeframe = *timeframe;
         let data = replay.map_or(&self.data, |plan| &plan.data);
+        self.check_backtest_sources(&b.source_id, &b.universe_id, replay.map(|plan| &plan.inputs.universe))?;
         let reg = data.registry();
         let execution = strategy.execution();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
@@ -1115,6 +1130,12 @@ impl EngineState {
         replay: Option<&evidence::ReplayPlan>,
     ) -> Result<(qb_backtest::BacktestOutput, Option<i64>, Option<evidence::RunCapture>)> {
         ensure!(!is_cancelled(), BacktestCancelled);
+        let check_sources = |binding: &Binding| {
+            self.check_backtest_sources(
+                &binding.source_id, &binding.universe_id, replay.map(|plan| &plan.inputs.universe),
+            )
+        };
+        check_sources(&prepared.binding)?;
         let data = replay.map_or(&self.data, |plan| &plan.data);
         let generation = prepared.generation.clone();
         let unchanged = || Arc::ptr_eq(&generation, &data.factor_cache().generation());
@@ -1156,11 +1177,15 @@ impl EngineState {
             evidence::RunPanels::pin(data, &b.source_id, panel_fields(), replay, persist_oos_count)?
         };
         self.validate_strategy_projections(data, &b, timeframe, &expressions, &inputs, &panels.datasets)?;
-        let calculation = shared.as_ref().map(|shared| shared.calculate(data, req, cut.as_ref())).transpose()?;
+        let calculation = shared.as_ref().map(|shared| {
+            check_sources(&b)?;
+            shared.calculate(data, req, cut.as_ref())
+        }).transpose()?;
         let oos_access = if agent_oos {
             research::check_oos_source(
                 data, &b.source_id, timeframe, panel_fields(), &inputs.intraday_fields, &panels.datasets,
             )?;
+            check_sources(&b)?;
             ensure!(!is_cancelled(), BacktestCancelled);
             let hypothesis = req.hypothesis_id.as_deref().ok_or_else(|| anyhow!("缺少 hypothesis_id"))?;
             let kind = if persist_oos_count { OosAccessKind::Run } else { OosAccessKind::Preview };
@@ -1378,6 +1403,7 @@ impl EngineState {
             (None, Some(r)) if !r.source_id.is_empty() => r.source_id.clone(),
             _ => reg.primary_source(market)?,
         };
+        self.data.require_active_source(&source_id)?;
         let src_entry = reg.source(&source_id)?;
         let frequency = src_entry.frequency.clone();
         let timezone = src_entry.timezone.clone();
@@ -1499,7 +1525,9 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn operation_error(error: anyhow::Error) -> ApiError {
-    if error.is::<BacktestCancelled>() {
+    if let Some(disabled) = error.downcast_ref::<qb_data::SourceDisabledError>() {
+        err_resp(StatusCode::CONFLICT, &disabled.detail)
+    } else if error.is::<BacktestCancelled>() {
         preview_superseded()
     } else if error.is::<OosBudgetExceeded>() {
         err_resp(StatusCode::FORBIDDEN, error)
@@ -1620,30 +1648,10 @@ struct RegisterSourceReq {
 async fn register_source(State(st): State<Arc<EngineState>>, Json(req): Json<RegisterSourceReq>) -> Result<impl IntoResponse, ApiError> {
     let (report, warnings) = blocking(&st, move |st| {
         let id = req.id;
-        let mut previous = st.data.global_registry().sources.get(&id).cloned();
-        let (_, warnings) = st.data.update_registry_with_warnings(|global| {
-            let replaced = global.sources.insert(id.clone(), req.entry.clone());
-            // Use the actual replaced value if another writer changed it after the snapshot.
-            if replaced != previous {
-                previous = replaced;
-            }
-            Ok(())
-        })?;
-        let report = if st.data.is_source_shadowed(&id) {
-            st.data.validate_source_entry(&id, &req.entry, None)
-        } else {
-            st.data.validate_source(&id, None)
-        };
-        if !report.ok && !req.force {
-            st.data.update_registry(|global| {
-                if global.sources.get(&id) == Some(&req.entry) {
-                    match previous {
-                        Some(entry) => global.sources.insert(id, entry),
-                        None => global.sources.remove(&id),
-                    };
-                }
-                Ok(())
-            })?;
+        let (registration, warnings) = st.data.register_source_entry(&id, &req.entry, false)?;
+        let mut report = st.data.validate_source_registration(&registration);
+        if !report.ok && !req.force && !st.data.rollback_source_registration(registration)? {
+            report.errors.push("回滚跳过：该源已被并发修改".into());
         }
         Ok((report, warnings))
     })
@@ -1863,8 +1871,8 @@ fn validate_raw_strategy(raw: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validated_backtest_request(
-    st: &EngineState,
+async fn validated_backtest_request(
+    st: &Arc<EngineState>,
     actor: Actor,
     body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<(BacktestRequest, PreparedBacktest), Response> {
@@ -1886,11 +1894,12 @@ fn validated_backtest_request(
         }
         rejection.into_response()
     })?;
-    research::check_trial(&st.store, actor, req.hypothesis_id.as_deref(), req.window.has_oos())
-        .map_err(|error| operation_error(error).into_response())?;
-    let mut prepared = st.prepare_backtest(&req).map_err(bad_request)?;
-    prepared.actor = Some(actor);
-    Ok((req, prepared))
+    blocking(st, move |st| {
+        research::check_trial(&st.store, actor, req.hypothesis_id.as_deref(), req.window.has_oos())?;
+        let mut prepared = st.prepare_backtest(&req)?;
+        prepared.actor = Some(actor);
+        Ok((req, prepared))
+    }).await.map_err(IntoResponse::into_response)
 }
 
 async fn run_backtest_handler(
@@ -1898,7 +1907,7 @@ async fn run_backtest_handler(
     RequestActor(actor): RequestActor,
     body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<impl IntoResponse, Response> {
-    let (req, prepared) = validated_backtest_request(&st, actor, body)?;
+    let (req, prepared) = validated_backtest_request(&st, actor, body).await?;
     let summary = blocking(&st, move |st| st.execute_prepared_backtest(req, prepared)).await.map_err(IntoResponse::into_response)?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
@@ -1931,7 +1940,7 @@ async fn preview_backtest_handler(
     headers: HeaderMap,
     body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Response, Response> {
-    let (req, prepared) = validated_backtest_request(&st, actor, body)?;
+    let (req, prepared) = validated_backtest_request(&st, actor, body).await?;
     let ticket = begin_preview(&st, &headers).map_err(IntoResponse::into_response)?;
     let running = ticket.clone();
     let preview = blocking(&st, move |st| {

@@ -134,6 +134,16 @@ pub fn register_from_ipc(
     source: String,
     input: impl Read,
 ) -> Result<DatasetInfo> {
+    register_from_ipc_with_warnings(manager, id, name, source, input).map(|(info, _)| info)
+}
+
+pub fn register_from_ipc_with_warnings(
+    manager: &DataManager,
+    id: &str,
+    name: Option<String>,
+    source: String,
+    input: impl Read,
+) -> Result<(DatasetInfo, Vec<String>)> {
     validate_id(id)?;
     let reader = StreamReader::try_new(input, None).context("invalid Arrow IPC stream")?;
     register(manager, id, name, source, &reader.schema(), reader)
@@ -146,6 +156,16 @@ pub fn register_from_file(
     source: String,
     path: &Path,
 ) -> Result<DatasetInfo> {
+    register_from_file_with_warnings(manager, id, name, source, path).map(|(info, _)| info)
+}
+
+pub fn register_from_file_with_warnings(
+    manager: &DataManager,
+    id: &str,
+    name: Option<String>,
+    source: String,
+    path: &Path,
+) -> Result<(DatasetInfo, Vec<String>)> {
     validate_id(id)?;
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     match path.extension().and_then(|ext| ext.to_str()) {
@@ -154,7 +174,7 @@ pub fn register_from_file(
             let schema = reader.schema().clone();
             register(manager, id, name, source, &schema, reader.build()?)
         }
-        Some("arrow" | "ipc") => register_from_ipc(manager, id, name, source, file),
+        Some("arrow" | "ipc") => register_from_ipc_with_warnings(manager, id, name, source, file),
         _ => anyhow::bail!("expected a .parquet, .arrow or .ipc dataset file"),
     }
 }
@@ -272,7 +292,7 @@ fn register(
     source: String,
     schema: &Schema,
     batches: impl Iterator<Item = Result<RecordBatch, ArrowError>>,
-) -> Result<DatasetInfo> {
+) -> Result<(DatasetInfo, Vec<String>)> {
     let root = manager
         .datasets_dir()
         .context("dataset storage is not configured")?;
@@ -293,8 +313,9 @@ fn register(
         }
     }
     let rows: Vec<LabelRow> = rows.into_iter().collect();
-    for source_id in manager.registry().sources.keys() {
-        match manager.describe(source_id) {
+    let mut warnings = Vec::new();
+    for (source_id, description) in manager.dataset_registration_descriptions() {
+        match description {
             Ok(desc) => {
                 for field in desc.fields.iter().chain(&desc.categorical_fields) {
                     ensure!(
@@ -304,7 +325,8 @@ fn register(
                 }
             }
             Err(error) => {
-                tracing::warn!(source_id, %error, "skipping unavailable source during dataset field validation")
+                tracing::warn!(source_id, %error, "skipping unavailable source during dataset field validation");
+                warnings.push(format!("source '{source_id}' could not be described and was skipped during dataset field validation"));
             }
         }
     }
@@ -359,7 +381,7 @@ fn register(
     if let Err(error) = recover(&dir) {
         tracing::warn!(dataset_id = id, %error, "could not clean up dataset publication");
     }
-    result
+    result.map(|info| (info, warnings))
 }
 
 /// Renaming the metadata commits the replacement. An interrupted writer leaves
@@ -670,6 +692,7 @@ mod tests {
             DataManager::open(&self.0.join("registry.toml"))
                 .unwrap()
                 .with_datasets_dir(self.0.join("datasets"))
+                .unwrap()
         }
     }
 

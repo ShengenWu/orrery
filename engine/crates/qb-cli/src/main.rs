@@ -332,7 +332,8 @@ fn main() -> Result<()> {
             let config = WorkspaceConfig::load(&workspace)?;
             let datasets = config.state_dir_path(&workspace).join("datasets");
             let data = DataManager::open_for_workspace(&default_registry_path(), &workspace, datasets)?;
-            let info = qb_data::dataset::register_from_file(&data, &id, name, source, &file)?;
+            let (info, warnings) = qb_data::dataset::register_from_file_with_warnings(&data, &id, name, source, &file)?;
+            print_registry_warnings(&warnings);
             println!("{}", serde_json::to_string_pretty(&info)?);
             Ok(())
         }
@@ -1044,26 +1045,14 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
             }
             let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter, field_aggregations: Default::default(), bars_per_year: Default::default(), adapter_args };
             let dm = open_registry_for_write(&reg_path)?;
-            let previous = dm.global_registry();
-            let (_, warnings) = dm.update_registry_with_warnings(|r| {
-                r.sources.insert(id.clone(), entry.clone());
-                if primary {
-                    r.markets.entry(market.clone()).or_default().primary_source = Some(id.clone());
-                }
-                Ok(())
-            })?;
+            let (registration, warnings) = dm.register_source_entry(&id, &entry, primary)?;
             print_registry_warnings(&warnings);
-            let report = if dm.is_source_shadowed(&id) {
-                dm.validate_source_entry(&id, &entry, None)
-            } else {
-                dm.validate_source(&id, None)
-            };
+            let report = dm.validate_source_registration(&registration);
             print_report(&report);
             if !report.ok && !force {
-                dm.update_registry(|r| {
-                    *r = previous;
-                    Ok(())
-                })?;
+                if !dm.rollback_source_registration(registration)? {
+                    bail!("回滚跳过：该源已被并发修改");
+                }
                 bail!("sample check failed; '{}' was not registered (fix the problems above, or pass --force)", id);
             }
             println!("registered '{}' in {}", id, reg_path.display());

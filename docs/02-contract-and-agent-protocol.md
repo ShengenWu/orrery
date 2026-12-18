@@ -38,6 +38,10 @@
 
 HTTP 和 CLI 注册或删除数据源、标的池，以及设置市场主数据源时，始终写全局文件。工作区内的 CLI 写操作读取本地层以识别遮蔽。全局变更被本地同名条目遮蔽时，HTTP 响应返回 `X-QB-Warning`，CLI 在 `stderr` 提示。修改本地条目需编辑文件后重载，v1 无 `--local` 写回方式。
 
+`GET /api/v1/sources` 和 `GET /api/v1/workspace` 保留当前工作区的所有数据源。`SourceInfo.status` 可为 `active`、`conflict` 或 `unavailable`。可用源省略 `status`。停用源的 `status_detail` 给出原因及处理办法，`conflicting_fields` 在有冲突时给出按字母排列、去重的字段名。无说明或冲突字段时省略相应字段。
+
+配置了至少一个 Dataset 的工作区在启动与 `POST /api/v1/registry/reload` 时，在注册表锁外并行探测两层合并后的数据源。探测使用独立进程，超时默认 5 秒，可通过 `QB_ADAPTER_PROBE_TIMEOUT_MS` 设置。没有 Dataset 时保持适配器懒启动。全局和本地数据源与 Dataset 字段冲突时，仅在此工作区停用。探测失败时标记 `unavailable`，首次实际使用会在锁外重新探测一次，列表与登记校验不会消耗这次机会。重载会重新探测。使用停用源读取数据或标的池、评估因子、计算相关性、回测与重放时返回 HTTP `409`，`error` 原样使用 `status_detail`。
+
 #### 分类型 `Dataset`
 
 分类型 Dataset 是工作区内独立注册的标签表，按全局标的 ID（如 `US:AAPL`）和标签生效时间对齐到行情面板。例如，`my_sector` 可以供 `group_rank(close, my_sector)`、`cs_neutralize(close, my_sector)`、`filters`、`select.rank.group_by` 和 `budget.max_group_weight` 使用，后者也适用于 `select.rule`。回测、因子评估和因子相关性请求会自动加载所需标签。
@@ -46,7 +50,7 @@ HTTP 和 CLI 注册或删除数据源、标的池，以及设置市场主数据�
 - `GET /api/v1/datasets` 返回工作区的 Dataset 列表。`GET /api/v1/datasets/{id}` 返回单个 `DatasetInfo`，合法 ID 未注册时返回 `404`。
 - `qb dataset register --workspace . --id sectors --file labels.parquet --source vendor --name "行业标签"` 使用相同校验和归档逻辑，可读取 Parquet 或 Arrow IPC stream（`.arrow`、`.ipc`），输出 `DatasetInfo` JSON。`--source` 缺省为 `cli`，`--workspace` 缺省为当前目录。CLI 直接写入配置的工作区状态目录，运行中的服务下一次请求即可读取。
 
-Arrow 表须含非空值的 `symbol: Utf8` 和 `ts: Date32` 或 `ts: Timestamp(Millisecond, UTC)`，以及至少一个可空的 `Utf8` 标签列。`Date32` 以当天 00:00 UTC 生效。标签列名须非空且互异，键列、标准或派生 bar 字段及 `member` 为保留名。其他 Dataset 和注册数据源声明的数值、分类字段一并参与查重。注册只通过适配器 `describe` 查询声明。无法描述的数据源会记警告并跳过，此时唯一性检查覆盖可描述的数据源。任何字段冲突、无效 schema、键空值或重复的 `(symbol, ts)` 均返回 `400`。
+Arrow 表须含非空值的 `symbol: Utf8` 和 `ts: Date32` 或 `ts: Timestamp(Millisecond, UTC)`，以及至少一个可空的 `Utf8` 标签列。`Date32` 以当天 00:00 UTC 生效。标签列名须非空且互异，键列、标准或派生 bar 字段及 `member` 为保留名。其他 Dataset 和所有可描述的数据源（包括因冲突停用的源）声明的数值、分类字段一并参与查重。注册复用已知声明，必要时用有界 `describe` 探测。无法描述的数据源会跳过，告警随 HTTP `X-QB-Warning` 或 CLI `stderr` 返回。后续健康检查发现冲突时会停用该源。主动注册数据源或 Dataset 发现字段冲突仍返回 HTTP `400` 或 CLI 错误，拒绝写入。无效 schema、键空值或重复的 `(symbol, ts)` 也返回 `400`。
 
 引擎按 `(symbol, ts)` 排序并归档到 `<storage.state_dir>/datasets/<id>/data.parquet`，同目录下的 `dataset.toml` 记录按字母序排列的字段、行数、来源、时间和 Parquet 原始字节的 SHA-256。覆盖同一 ID 保留 `created_at`，并提交带有新 `updated_at` 的版本。
 
