@@ -10,6 +10,7 @@ use qb_adapter_sdk::{
 
 fn description() -> SourceDescription {
     SourceDescription {
+        kind: Default::default(),
         market: "US".into(),
         frequency: "1d".into(),
         timezone: "America/New_York".into(),

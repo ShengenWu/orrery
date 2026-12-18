@@ -2,7 +2,7 @@
 //! and the engine's per-batch checks.
 
 use crate::{
-    Adapter, InstrumentEntry, MARKETS, REQUIRED_FIELDS, ReadRequest, SourceDescription, date_from_days, is_reserved_field,
+    Adapter, InstrumentEntry, MARKETS, REQUIRED_FIELDS, ReadRequest, SourceDescription, SourceKind, date_from_days, is_reserved_field,
     read_collect, split_symbol,
 };
 use anyhow::Result;
@@ -54,6 +54,7 @@ mod tests {
     #[test]
     fn native_four_hour_is_intraday_and_weekly_is_rejected() {
         let mut desc = SourceDescription {
+            kind: Default::default(),
             market: "CRYPTO".into(),
             frequency: "4h".into(),
             timezone: "UTC".into(),
@@ -71,6 +72,22 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].rule, "frequency");
         assert_eq!(issues[0].expected, "1d / 4h / 1h / 5m / 1m");
+    }
+
+    #[test]
+    fn event_declarations_are_nonempty_disjoint_and_use_unreserved_names() {
+        let mut desc: SourceDescription = serde_json::from_value(serde_json::json!({
+            "kind": "events", "market": "US", "timezone": "UTC", "currency": "USD",
+            "adjustment": "raw", "fields": [], "categorical_fields": ["rating"], "natural_order": "by_time"
+        })).unwrap();
+        assert!(validate_description(&desc).is_empty());
+        for field in ["rating", "rating_count", "available_at", "event_time", "close", "member", "symbol"] {
+            desc.fields = vec![field.into()];
+            assert_eq!(validate_description(&desc)[0].rule, "event_field", "{field}");
+        }
+        desc.fields.clear();
+        desc.categorical_fields.clear();
+        assert_eq!(validate_description(&desc)[0].rule, "event_field");
     }
 }
 
@@ -91,11 +108,30 @@ pub fn validate_description(desc: &SourceDescription) -> Vec<Issue> {
     if !MARKETS.contains(&desc.market.as_str()) {
         out.push(issue("market", None, None, None, format!("one of {:?}", MARKETS), desc.market.clone()));
     }
-    if !["1d", "4h", "1h", "5m", "1m"].contains(&desc.frequency.as_str()) {
-        out.push(issue("frequency", None, None, None, "1d / 4h / 1h / 5m / 1m", desc.frequency.clone()));
+    let frequencies: &[&str] = match desc.kind {
+        SourceKind::Bars => &["1d", "4h", "1h", "5m", "1m"],
+        SourceKind::Events => &["events", ""],
+    };
+    if !frequencies.contains(&desc.frequency.as_str()) {
+        let expected = if desc.kind.is_bars() { "1d / 4h / 1h / 5m / 1m" } else { "events or empty" };
+        out.push(issue("frequency", None, None, None, expected, desc.frequency.clone()));
     }
     if !["raw", "split", "total_return"].contains(&desc.adjustment.as_str()) {
         out.push(issue("adjustment", None, None, None, "raw / split / total_return", desc.adjustment.clone()));
+    }
+    if desc.kind == SourceKind::Events {
+        let mut names = HashSet::new();
+        for name in desc.fields.iter().chain(&desc.categorical_fields) {
+            if name.is_empty() || is_reserved_field(name) || matches!(name.as_str(), "event_time" | "available_at" | "member") || name.ends_with("_count") {
+                out.push(issue("event_field", None, None, Some(name), "a non-reserved event field without a _count suffix", "invalid name"));
+            } else if !names.insert(name) {
+                out.push(issue("event_field", None, None, Some(name), "a unique event field", "a duplicate declaration"));
+            }
+        }
+        if desc.fields.is_empty() && desc.categorical_fields.is_empty() {
+            out.push(issue("event_field", None, None, None, "at least one event field", "none declared"));
+        }
+        return out;
     }
     for f in REQUIRED_FIELDS {
         if !desc.fields.iter().any(|x| x == f) {

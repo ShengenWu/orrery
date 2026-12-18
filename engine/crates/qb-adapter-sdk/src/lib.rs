@@ -61,19 +61,37 @@ pub enum NaturalOrder {
     ByTime,
 }
 
+/// Row layout and time semantics of a source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    #[default]
+    Bars,
+    Events,
+}
+
+impl SourceKind {
+    pub fn is_bars(&self) -> bool {
+        *self == Self::Bars
+    }
+}
+
 /// Static facts about a source, returned by `describe`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceDescription {
     /// `US` / `CN` / `HK` / `CRYPTO`.
     pub market: String,
-    /// `1d` / `1h` / `5m` / `1m`.
+    /// `1d` / `4h` / `1h` / `5m` / `1m` for bars, `events` or empty for events.
+    #[serde(default)]
     pub frequency: String,
+    #[serde(default, skip_serializing_if = "SourceKind::is_bars")]
+    pub kind: SourceKind,
     /// IANA timezone of the exchange, e.g. `America/New_York`.
     pub timezone: String,
     pub currency: String,
     /// `raw` / `split` / `total_return`.
     pub adjustment: String,
-    /// Bar fields this source can provide (must include the five required fields).
+    /// Numeric fields this source can provide (including the five required fields for bars).
     pub fields: Vec<String>,
     /// Categorical (string) fields this source can provide (disjoint from `fields` and bar/reserved columns).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

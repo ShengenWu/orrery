@@ -22,6 +22,7 @@
 //! ```
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use qb_adapter_sdk::SourceKind;
 use qb_schema::{ExecutionConfig, MarketInfo, UniverseInfo, default_benchmark};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,12 +47,19 @@ pub struct Registry {
 pub struct SourceEntry {
     pub name: String,
     pub market: String,
+    #[serde(default)]
     pub frequency: String,
+    #[serde(default, skip_serializing_if = "SourceKind::is_bars")]
+    pub kind: SourceKind,
     pub timezone: String,
     pub currency: String,
     pub adjustment: String,
     pub path: String,
     pub adapter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffill_max_age: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub field_aggregations: BTreeMap<String, FieldAgg>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -383,8 +391,22 @@ impl Registry {
             if !MARKETS.contains(&s.market.as_str()) {
                 bail!("source '{}': market must be one of {:?}, got '{}'", id, MARKETS, s.market);
             }
-            if !["1d", "4h", "1h", "5m", "1m"].contains(&s.frequency.as_str()) {
-                bail!("source '{}': frequency must be 1d / 4h / 1h / 5m / 1m, got '{}'", id, s.frequency);
+            match s.kind {
+                SourceKind::Bars => {
+                    ensure!(["1d", "4h", "1h", "5m", "1m"].contains(&s.frequency.as_str()),
+                        "source '{id}': frequency must be 1d / 4h / 1h / 5m / 1m, got '{}'", s.frequency);
+                    ensure!(s.delay.is_none() && s.ffill_max_age.is_none(),
+                        "source '{id}': delay and ffill_max_age require kind = 'events'");
+                }
+                SourceKind::Events => {
+                    ensure!(matches!(s.frequency.as_str(), "events" | ""),
+                        "source '{id}': event frequency must be 'events' or omitted");
+                    s.delay_ms().with_context(|| format!("source '{id}'"))?;
+                    if let Some(age) = &s.ffill_max_age {
+                        qb_schema::Timeframe::D1.parse_window_bars(age, &s.market)
+                            .map_err(|error| anyhow!("source '{id}': invalid ffill_max_age: {error}"))?;
+                    }
+                }
             }
             for (timeframe, value) in &s.bars_per_year {
                 if !value.is_finite() || *value <= 0.0 {
@@ -438,9 +460,9 @@ impl Registry {
         }
         for (m, e) in &self.markets {
             if let Some(p) = &e.primary_source {
-                if !self.sources.contains_key(p) {
-                    bail!("[markets.{}]: primary_source '{}' is not registered", m, p);
-                }
+                let source = self.sources.get(p)
+                    .with_context(|| format!("[markets.{m}]: primary_source '{p}' is not registered"))?;
+                ensure!(source.kind.is_bars(), "[markets.{m}]: primary_source '{p}' must be a bars source");
             }
         }
         Ok(())
@@ -471,7 +493,7 @@ impl Registry {
         if let Some(p) = self.markets.get(market).and_then(|m| m.primary_source.clone()) {
             return Ok(p);
         }
-        let candidates: Vec<&String> = self.sources.iter().filter(|(_, s)| s.market == market && s.frequency == "1d").map(|(id, _)| id).collect();
+        let candidates: Vec<&String> = self.sources.iter().filter(|(_, s)| s.kind.is_bars() && s.market == market && s.frequency == "1d").map(|(id, _)| id).collect();
         match candidates.as_slice() {
             [only] => Ok((*only).clone()),
             [] => bail!("no daily data source is registered for market {}", market),
@@ -532,6 +554,24 @@ fn check_id(id: &str) -> Result<()> {
 }
 
 impl SourceEntry {
+    pub(crate) fn delay_ms(&self) -> Result<Option<i64>> {
+        self.delay.as_deref().map(|delay| {
+            let invalid = || anyhow!("invalid delay '{delay}': expected a positive integer with m, h, d or w");
+            let millis = match delay.as_bytes().last() {
+                Some(b'm') => 60_000,
+                Some(b'h') => 3_600_000,
+                Some(b'd') => 86_400_000,
+                Some(b'w') => 604_800_000,
+                _ => return Err(invalid()),
+            };
+            let digits = &delay[..delay.len() - 1];
+            digits.parse::<i64>().ok()
+                .filter(|&value| value > 0 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|value| value.checked_mul(millis))
+                .ok_or_else(invalid)
+        }).transpose()
+    }
+
     fn resolve_workspace_paths(&mut self, workspace_root: &Path) -> Result<()> {
         self.path = resolve_workspace_path(workspace_root, &self.path)?;
         if self.adapter != "standard" {
@@ -759,6 +799,32 @@ symbols = ["US:AAA", "US:BBB"]
         let registry = Registry::load(&path).unwrap();
         assert_eq!(registry.source("test_us").unwrap().frequency, "4h");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn event_entries_validate_delay_and_cannot_be_primary() {
+        let mut registry: Registry = toml::from_str(ONE_SOURCE).unwrap();
+        assert!(redact_source_entry(&registry.sources["test_us"]).0.get("kind").is_none());
+        let entry = registry.sources.get_mut("test_us").unwrap();
+        entry.delay = Some("1d".into());
+        assert!(registry.validate().unwrap_err().to_string().contains("require kind"));
+        let entry = registry.sources.get_mut("test_us").unwrap();
+        entry.kind = SourceKind::Events;
+        entry.frequency.clear();
+        for (delay, millis) in [("30m", 1_800_000), ("4h", 14_400_000), ("1d", 86_400_000), ("2w", 1_209_600_000)] {
+            entry.delay = Some(delay.into());
+            assert_eq!(entry.delay_ms().unwrap(), Some(millis));
+        }
+        for delay in ["0d", "1", "-3h", "+1d", "1 d", "9223372036854775807w"] {
+            entry.delay = Some(delay.into());
+            assert!(entry.delay_ms().is_err(), "{delay}");
+        }
+        entry.delay = Some("0d".into());
+        assert!(registry.validate().is_err());
+        registry.sources.get_mut("test_us").unwrap().delay = Some("1d".into());
+        registry.validate().unwrap();
+        registry.markets.entry("US".into()).or_default().primary_source = Some("test_us".into());
+        assert!(registry.validate().unwrap_err().to_string().contains("must be a bars source"));
     }
 
     #[test]

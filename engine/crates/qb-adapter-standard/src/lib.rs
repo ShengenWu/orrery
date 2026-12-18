@@ -83,6 +83,7 @@ impl StandardAdapter {
             layout,
             index: Mutex::new(None),
             desc: SourceDescription {
+                kind: Default::default(),
                 market: need("market")?,
                 frequency: need("frequency")?,
                 timezone: need("timezone")?,
