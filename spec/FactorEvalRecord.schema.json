@@ -1,0 +1,89 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Actor": {
+      "enum": [
+        "agent",
+        "human"
+      ],
+      "type": "string"
+    },
+    "RunPurpose": {
+      "enum": [
+        "research",
+        "robustness",
+        "replay"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "created_at": {
+      "type": "string"
+    },
+    "eval_id": {
+      "type": "string"
+    },
+    "expr_hash": {
+      "type": "string"
+    },
+    "factor_id": {
+      "type": "string"
+    },
+    "hypothesis_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "metrics": true,
+    "origin": {
+      "$ref": "#/definitions/Actor"
+    },
+    "param_count": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "purpose": {
+      "$ref": "#/definitions/RunPurpose"
+    },
+    "source_id": {
+      "type": "string"
+    },
+    "timeframe": {
+      "type": "string"
+    },
+    "universe_id": {
+      "type": "string"
+    },
+    "window": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "created_at",
+    "eval_id",
+    "expr_hash",
+    "factor_id",
+    "metrics",
+    "origin",
+    "purpose",
+    "source_id",
+    "timeframe",
+    "universe_id"
+  ],
+  "title": "FactorEvalRecord",
+  "type": "object"
+}

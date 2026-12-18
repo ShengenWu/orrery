@@ -741,6 +741,7 @@ impl EngineState {
                 requires: analysis.requires,
                 scope: Some(if analysis.cross_sectional { FactorScope::CrossSectional } else { FactorScope::TimeSeries }),
                 coverage: None,
+                parent_factor_id: None,
             });
         }
         extra_symbols.sort_unstable();
@@ -1815,6 +1816,7 @@ done
                 window: None,
                 forward_days: 1,
                 quantiles: 2,
+                hypothesis_id: None,
             }).unwrap();
             assert_eq!(evaluated.factor_id, "scaled");
             assert_eq!(evaluated.ic_series.len(), BARS as usize - 2);

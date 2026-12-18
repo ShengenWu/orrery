@@ -1,0 +1,63 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "FindingVerdict": {
+      "enum": [
+        "supported",
+        "rejected",
+        "inconclusive"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "created_at": {
+      "type": "string"
+    },
+    "created_by": {
+      "type": "string"
+    },
+    "eval_ids": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "hypothesis_id": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "run_ids": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "supersedes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "verdict": {
+      "$ref": "#/definitions/FindingVerdict"
+    }
+  },
+  "required": [
+    "created_at",
+    "created_by",
+    "hypothesis_id",
+    "id",
+    "summary",
+    "verdict"
+  ],
+  "title": "Finding",
+  "type": "object"
+}

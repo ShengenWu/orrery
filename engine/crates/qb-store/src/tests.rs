@@ -1018,3 +1018,288 @@ fn verified_backup_requires_migration_provenance() {
     assert_eq!(backups(dir.path()).len(), 2);
     assert_eq!(fs::read(fake).unwrap(), before);
 }
+
+#[test]
+fn research_migration_preserves_pre_m81_sqlite_and_parquet() {
+    let dir = TempDir::new();
+    let db = dir.path().join("state.sqlite");
+    let run = summary("old_run");
+    let json = serde_json::to_string_pretty(&run).unwrap();
+    let factor =
+        r#"{"id":"old_factor","name":"Old Factor","source":{"type":"dsl","expression":"close"}}"#;
+    let points = [equity(1.25)];
+    let trades = [trade(
+        "old_run",
+        "trade-1",
+        "2024-01-02",
+        "US:A",
+        Some(0.25),
+    )];
+    let root = run_files::create_root(dir.path()).unwrap();
+    let mut publication = Publication::stage(&root, "old_run", &points, &trades).unwrap();
+    publication.publish(|| Ok(())).unwrap();
+    publication.finish();
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE runs (
+                 run_id TEXT PRIMARY KEY, strategy_id TEXT NOT NULL, parent_run_id TEXT,
+                 created_at TEXT NOT NULL, summary_json TEXT NOT NULL,
+                 storage TEXT NOT NULL DEFAULT 'sqlite', publication TEXT
+             );
+             CREATE TABLE factors (id TEXT PRIMARY KEY, spec_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE oos_access_v2 (
+                 universe_id TEXT NOT NULL, source_id TEXT NOT NULL, oos_start TEXT NOT NULL,
+                 oos_end TEXT NOT NULL, access_count INTEGER NOT NULL,
+                 PRIMARY KEY (universe_id, source_id, oos_start, oos_end)
+             );
+             INSERT INTO oos_access_v2 VALUES ('us', 'us_daily', '2024-01-02', '2024-01-05', 7);",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO runs VALUES (?1, ?2, ?3, ?4, ?5, 'parquet', ?6)",
+            params![
+                run.run_id,
+                run.strategy_id,
+                run.parent_run_id,
+                run.created_at,
+                json,
+                publication.generation
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO factors VALUES ('old_factor', ?1, '2024-01-01')",
+            [factor],
+        )
+        .unwrap();
+    }
+
+    for _ in 0..2 {
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            encode(store.get_run("old_run").unwrap().unwrap()),
+            encode(&run)
+        );
+        assert_eq!(
+            encode(store.get_equity_curve("old_run").unwrap()),
+            encode(points.clone())
+        );
+        assert_eq!(
+            encode(store.query_trades("old_run", None, None, None, 10).unwrap()),
+            encode(trades.clone())
+        );
+        assert!(
+            store
+                .get_factor("old_factor")
+                .unwrap()
+                .unwrap()
+                .parent_factor_id
+                .is_none()
+        );
+        let counts = store.trial_counts().unwrap();
+        assert_eq!(
+            (counts.total_trials, counts.total_runs, counts.total_evals),
+            (1, 1, 0)
+        );
+        let conn = store.readers.borrow();
+        let saved = conn.query_row(
+            "SELECT run_id, strategy_id, parent_run_id, created_at, summary_json, storage, publication
+             FROM runs",
+            [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?,
+                          row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, String>(6)?)),
+        ).unwrap();
+        assert_eq!(
+            saved,
+            (
+                run.run_id.clone(),
+                run.strategy_id.clone(),
+                run.parent_run_id.clone(),
+                run.created_at.clone(),
+                json.clone(),
+                "parquet".into(),
+                publication.generation.clone()
+            )
+        );
+        assert_eq!(
+            conn.query_row("SELECT spec_json FROM factors", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            factor
+        );
+        assert_eq!(scalar(&conn, "SELECT access_count FROM oos_access_v2"), 7);
+        assert_eq!(scalar(&conn, "SELECT count(*) FROM oos_accesses"), 0);
+        assert_eq!(scalar(&conn,
+            "SELECT count(*) FROM runs WHERE hypothesis_id IS NULL AND actor IS NULL AND purpose IS NULL
+             AND subprocess_code_hash IS NULL AND subprocess_deps_hash IS NULL AND subprocess_params_json IS NULL"
+        ), 1);
+    }
+}
+
+fn research_hypothesis(store: &Store, id: &str) {
+    store
+        .create_hypothesis(
+            qb_schema::CreateHypothesisRequest {
+                id: Some(id.into()),
+                title: id.into(),
+                statement: "fixture".into(),
+                family: Some("family".into()),
+                created_by: None,
+            },
+            qb_schema::Actor::Human,
+        )
+        .unwrap();
+}
+
+#[test]
+fn research_attachment_rolls_back_with_parquet_publication_and_respects_archive() {
+    use qb_schema::{Actor, HypothesisStatus, OosGrantRequest, RunPurpose};
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    research_hypothesis(&store, "first");
+    research_hypothesis(&store, "second");
+    let mut run = summary("research-run");
+    run.hypothesis_id = Some("first".into());
+    run.actor = Some(Actor::Agent);
+    run.purpose = Some(RunPurpose::Research);
+    let points = [equity(1.0)];
+    store
+        .grant_oos_budget(
+            "first",
+            OosGrantRequest {
+                delta: 1,
+                reason: "approved".into(),
+                granted_by: None,
+            },
+        )
+        .unwrap();
+    let access = store
+        .consume_oos_budget(
+            "first",
+            OosAccessKind::Run,
+            &["2024-01-02".into(), "2024-01-05".into()],
+        )
+        .unwrap();
+    store.writer.lock().unwrap().execute_batch(
+        "CREATE TEMP TRIGGER reject_run BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'test failure'); END;"
+    ).unwrap();
+    assert!(
+        store
+            .save_run_with_oos_access(&run, &points, &[], Some(access))
+            .is_err()
+    );
+    assert!(store.get_run(&run.run_id).unwrap().is_none());
+    assert_eq!(fs::read_dir(&store.runs).unwrap().count(), 0);
+    let detail = store.hypothesis_detail("first").unwrap();
+    assert_eq!(detail.hypothesis.status, HypothesisStatus::Draft);
+    assert_eq!(detail.hypothesis.oos_used, 1);
+    assert_eq!(
+        scalar(
+            &store.readers.borrow(),
+            "SELECT count(*) FROM oos_accesses WHERE run_id IS NULL"
+        ),
+        1
+    );
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_run")
+        .unwrap();
+
+    store
+        .save_run_with_oos_access(&run, &points, &[], Some(access))
+        .unwrap();
+    {
+        let conn = store.readers.borrow();
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT count(*) FROM oos_accesses AS a JOIN runs AS r ON r.run_id = a.run_id
+             WHERE a.kind = 'run' AND a.origin = r.actor AND r.purpose = 'research'
+             AND a.hypothesis_id = r.hypothesis_id"
+            ),
+            1
+        );
+    }
+    run.hypothesis_id = Some("second".into());
+    assert!(store.save_run(&run, &[equity(2.0)], &[]).is_err());
+    assert_eq!(
+        store.hypothesis_detail("second").unwrap().hypothesis.status,
+        HypothesisStatus::Draft
+    );
+    run.hypothesis_id = Some("first".into());
+    store.archive_hypothesis("first").unwrap();
+    assert!(store.save_run(&run, &[equity(3.0)], &[]).is_err());
+    assert_eq!(
+        encode(store.get_run(&run.run_id).unwrap()),
+        encode(Some(run))
+    );
+    assert_eq!(
+        encode(store.get_equity_curve("research-run").unwrap()),
+        encode(points)
+    );
+    assert_eq!(fs::read_dir(&store.runs).unwrap().count(), 1);
+}
+
+#[test]
+fn research_counts_exclude_other_purposes_and_budget_cannot_overflow() {
+    use qb_schema::{Actor, FactorEvalRecord, OosGrantRequest, RunPurpose};
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    research_hypothesis(&store, "a");
+    research_hypothesis(&store, "b");
+    for (index, purpose) in [
+        RunPurpose::Research,
+        RunPurpose::Robustness,
+        RunPurpose::Replay,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut run = summary(&format!("r{index}"));
+        run.hypothesis_id = Some("a".into());
+        run.purpose = Some(purpose);
+        store.save_run(&run, &[], &[]).unwrap();
+        store
+            .save_factor_eval(&FactorEvalRecord {
+                eval_id: format!("e{index}"),
+                factor_id: "factor".into(),
+                hypothesis_id: Some("b".into()),
+                expr_hash: "hash".into(),
+                param_count: None,
+                source_id: "s".into(),
+                universe_id: "u".into(),
+                timeframe: "1d".into(),
+                window: None,
+                metrics: json!({}),
+                origin: Actor::Human,
+                purpose,
+                created_at: "2024-01-01".into(),
+            })
+            .unwrap();
+    }
+    let counts = store.trial_counts().unwrap();
+    assert_eq!(
+        (counts.total_trials, counts.total_runs, counts.total_evals),
+        (2, 1, 1)
+    );
+    assert_eq!(store.hypothesis_detail("a").unwrap().family_trials, 2);
+    let grant = |delta| OosGrantRequest {
+        delta,
+        reason: "approved".into(),
+        granted_by: None,
+    };
+    assert!(store.grant_oos_budget("a", grant(u64::MAX)).is_err());
+    assert_eq!(
+        store
+            .grant_oos_budget("a", grant(i64::MAX as u64))
+            .unwrap()
+            .new_budget,
+        i64::MAX as u64
+    );
+    assert!(store.grant_oos_budget("a", grant(1)).is_err());
+    let detail = store.hypothesis_detail("a").unwrap();
+    assert_eq!(detail.hypothesis.oos_budget, i64::MAX as u64);
+    assert_eq!(detail.oos_grants.len(), 1);
+}

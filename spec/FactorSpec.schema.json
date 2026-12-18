@@ -118,6 +118,12 @@
     "name": {
       "type": "string"
     },
+    "parent_factor_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "requires": {
       "default": [],
       "description": "Derived by the engine for DSL factors: standard fields the expression reads.",
