@@ -1,6 +1,7 @@
 mod bars;
 mod import;
 mod panel;
+mod research;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Datelike, Days, NaiveDate};
@@ -22,12 +23,13 @@ use qb_data::panel::{bar_window_bounds, bar_window_start_date};
 use qb_data::sources::{DividendWarning, FactorPanel, builder_for_source};
 use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
-    AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
+    Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
-    ImpactModel,
+    FactorEvalRecord, ImpactModel, RunPurpose,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
 };
-use qb_store::Store;
+use qb_store::{OosAccessKind, OosBudgetExceeded, Store};
+use research::RequestActor;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -119,6 +121,7 @@ struct PreparedBacktest {
     binding: Binding,
     timeframe: Timeframe,
     strategy: ResolvedStrategy,
+    actor: Option<Actor>,
 }
 
 fn shift_date(date: &str, days: i64) -> Result<String> {
@@ -350,8 +353,12 @@ impl EngineState {
         Ok(Binding { universe_id, source_id, market })
     }
 
+    fn registered_factor(&self, id: &str) -> Result<FactorSpec> {
+        self.store.get_factor(id)?.ok_or_else(|| anyhow!("factor '{}' is not registered", id))
+    }
+
     fn factor(&self, id: &str) -> Result<FactorSpec> {
-        let mut f = self.store.get_factor(id)?.ok_or_else(|| anyhow!("factor '{}' is not registered", id))?;
+        let mut f = self.registered_factor(id)?;
         if f.scope.is_none() {
             let _ = qb_factor::enrich_factor(&mut f, &self.workspace_root);
         }
@@ -376,6 +383,11 @@ impl EngineState {
     }
 
     pub fn evaluate_factor(&self, factor_id: &str, req: &FactorEvalRequest) -> Result<FactorEvaluation> {
+        self.evaluate_factor_as(factor_id, req, Actor::Human)
+    }
+
+    fn evaluate_factor_as(&self, factor_id: &str, req: &FactorEvalRequest, actor: Actor) -> Result<FactorEvaluation> {
+        research::check_trial(&self.store, actor, req.hypothesis_id.as_deref(), false)?;
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let universe = UniverseSel::Registered(b.universe_id);
         let factor = self.factor(factor_id)?;
@@ -390,13 +402,36 @@ impl EngineState {
             &factor.requires, req.timeframe, &mut dividend_warning,
         )?;
         let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
-        let mat = self.compute_factor(&panel, &factor, &universe, request_window, &mut dividend_warning)?;
+        let (mat, expr_hash) = match &factor.source {
+            qb_schema::FactorSource::Dsl { expression } => {
+                let normalized = expression.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mat = self.compute_factor(&panel, &factor, &universe, request_window, &mut dividend_warning)?;
+                (mat, qb_schema::sha256_hex(normalized.as_bytes()))
+            }
+            qb_schema::FactorSource::Artifact { .. } => research::compute_artifact_eval(self, &panel, factor)?,
+        };
         let window = match &req.window {
             Some(w) => w.clone(),
             None if panel.n_dates() > 0 => [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)],
             None => Default::default(),
         };
-        qb_factor::evaluate_factor(&panel, &mat, factor_id, req.forward_days, req.quantiles, [&window[0], &window[1]])
+        let evaluation = qb_factor::evaluate_factor(&panel, &mat, factor_id, req.forward_days, req.quantiles, [&window[0], &window[1]])?;
+        self.store.save_factor_eval(&FactorEvalRecord {
+            eval_id: format!("eval_{}", uuid::Uuid::new_v4().simple()),
+            factor_id: factor_id.to_owned(),
+            hypothesis_id: req.hypothesis_id.clone(),
+            expr_hash,
+            param_count: None,
+            source_id: evaluation.source_id.clone(),
+            universe_id: evaluation.universe_id.clone(),
+            timeframe: panel.timeframe.to_string(),
+            window: (!window[0].is_empty()).then_some(window),
+            metrics: serde_json::to_value(&evaluation)?,
+            origin: actor,
+            purpose: RunPurpose::Research,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })?;
+        Ok(evaluation)
     }
 
     pub fn factor_correlation(&self, req: &FactorCorrelationRequest) -> Result<FactorCorrelation> {
@@ -457,11 +492,8 @@ impl EngineState {
             return qb_factor::compute_factor_cached(cache, panel, factor, &self.workspace_root);
         };
         let analysis = qb_dsl::analyze(expression)?;
-        self.validate_intraday_source(&panel.source_id, &analysis.intraday_refs)?;
+        self.validate_factor_analysis(&panel.source_id, panel.timeframe, &analysis)?;
         let coarse_refs = analysis.coarse_refs;
-        for coarse_ref in &coarse_refs {
-            qb_dsl::validate_tf_target(panel.timeframe, coarse_ref.timeframe)?;
-        }
         let mut coarse = Vec::with_capacity(coarse_refs.len());
         for coarse_ref in coarse_refs {
             let timeframe = coarse_ref.timeframe;
@@ -494,6 +526,14 @@ impl EngineState {
             &self.workspace_root,
             || self.compute_intraday(panel, &analysis.intraday_refs, dividend_warning),
         )
+    }
+
+    fn validate_factor_analysis(&self, source_id: &str, timeframe: Timeframe, analysis: &qb_dsl::Analysis) -> Result<()> {
+        self.validate_intraday_source(source_id, &analysis.intraday_refs)?;
+        for coarse in &analysis.coarse_refs {
+            qb_dsl::validate_tf_target(timeframe, coarse.timeframe)?;
+        }
+        Ok(())
     }
 
     fn validate_intraday_source(&self, source_id: &str, references: &[IntradayRef]) -> Result<()> {
@@ -624,23 +664,22 @@ impl EngineState {
         Ok(results)
     }
 
-    fn factor_matrices(
+    fn factor_matrices<'a>(
         &self,
         panel: &FactorPanel,
         universe: &UniverseSel,
         window: Option<[&str; 2]>,
-        ids: impl Iterator<Item = String>,
+        factors: impl Iterator<Item = &'a FactorSpec>,
         is_cancelled: &(dyn Fn() -> bool + Sync),
         dividend_warning: &mut DividendWarning,
     ) -> Result<HashMap<String, Arc<Vec<f64>>>> {
         let mut out = HashMap::new();
-        for id in ids {
-            if out.contains_key(&id) {
+        for factor in factors {
+            if out.contains_key(&factor.id) {
                 continue;
             }
             ensure!(!is_cancelled(), BacktestCancelled);
-            let f = self.factor(&id)?;
-            out.insert(id, self.compute_factor(panel, &f, universe, window, dividend_warning)?);
+            out.insert(factor.id.clone(), self.compute_factor(panel, factor, universe, window, dividend_warning)?);
         }
         Ok(out)
     }
@@ -680,7 +719,7 @@ impl EngineState {
         validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
         validate_execution_costs(execution)?;
         qb_backtest::validate_account_config(execution.account.as_ref(), &binding.market)?;
-        Ok(PreparedBacktest { binding, timeframe, strategy })
+        Ok(PreparedBacktest { binding, timeframe, strategy, actor: None })
     }
 
     fn simulate_request(
@@ -690,9 +729,9 @@ impl EngineState {
         run_id: &str,
         persist_oos_count: bool,
         is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<qb_backtest::BacktestOutput> {
+    ) -> Result<(qb_backtest::BacktestOutput, Option<i64>)> {
         ensure!(!is_cancelled(), BacktestCancelled);
-        let PreparedBacktest { binding: b, timeframe, strategy } = prepared;
+        let PreparedBacktest { binding: b, timeframe, strategy, actor } = prepared;
         let execution = strategy.execution();
         let reg = self.data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
@@ -707,6 +746,8 @@ impl EngineState {
         }
         let start = shift_date(w.start(), WARMUP_DAYS)?;
         let mut fields: Vec<String> = Vec::new();
+        let agent_oos = actor == Some(Actor::Agent) && w.has_oos();
+        let mut auxiliary_fields = BTreeSet::new();
         if execution.max_participation.is_some() {
             let desc = self.data.describe(&b.source_id)?;
             ensure!(
@@ -718,15 +759,33 @@ impl EngineState {
             }
         }
         let mut extra_symbols = vec![benchmark.clone()];
+        let mut signal_factors = Vec::new();
         for sig in &req.strategy.signals {
-            let factor = self.factor(&sig.factor_id)?;
-            extra_symbols.extend(self.factor_extra_symbols(&factor, &b.source_id)?);
-            fields.extend(factor.requires);
+            // An artifact can itself contain OOS values. Resolve the stored
+            // definition here and leave opening its file to computation.
+            let factor = self.registered_factor(&sig.factor_id)?;
+            if let qb_schema::FactorSource::Dsl { expression } = &factor.source {
+                let analysis = qb_dsl::analyze(expression)?;
+                self.validate_factor_analysis(&b.source_id, timeframe, &analysis)?;
+                if agent_oos {
+                    auxiliary_fields.extend(analysis.coarse_refs.into_iter().flat_map(|coarse| coarse.requires));
+                    auxiliary_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
+                }
+                extra_symbols.extend(analysis.extra_symbols);
+                fields.extend(analysis.requires);
+            } else {
+                fields.extend(factor.requires.iter().cloned());
+            }
+            signal_factors.push(factor);
         }
         let mut filter_specs = Vec::new();
         for expression in strategy.filters() {
             let analysis = qb_dsl::analyze(expression)?;
-            self.validate_intraday_source(&b.source_id, &analysis.intraday_refs)?;
+            self.validate_factor_analysis(&b.source_id, timeframe, &analysis)?;
+            if agent_oos {
+                auxiliary_fields.extend(analysis.coarse_refs.into_iter().flat_map(|coarse| coarse.requires));
+                auxiliary_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
+            }
             extra_symbols.extend(analysis.extra_symbols);
             fields.extend(analysis.requires.iter().cloned());
             filter_specs.push(FactorSpec {
@@ -763,6 +822,15 @@ impl EngineState {
             }
         }
         let mut dividend_warning = DividendWarning::default();
+        let oos_access = if agent_oos {
+            research::check_oos_source(self, &b.source_id, timeframe, fields.iter().chain(&auxiliary_fields))?;
+            ensure!(!is_cancelled(), BacktestCancelled);
+            let hypothesis = req.hypothesis_id.as_deref().ok_or_else(|| anyhow!("缺少 hypothesis_id"))?;
+            let kind = if persist_oos_count { OosAccessKind::Run } else { OosAccessKind::Preview };
+            Some(self.store.consume_oos_budget(hypothesis, kind, &w.out_of_sample)?)
+        } else {
+            None
+        };
         let panel = self.data.factor_panel_at_with_dividend_warning(
             &b.source_id,
             &universe,
@@ -806,7 +874,7 @@ impl EngineState {
         };
         let window = Some([w.start(), w.end()]);
         let factor_mats = self.factor_matrices(
-            &panel, &universe, window, req.strategy.signals.iter().map(|s| s.factor_id.clone()),
+            &panel, &universe, window, signal_factors.iter(),
             is_cancelled, &mut dividend_warning,
         )?;
         let filter_mats = filter_specs.iter().map(|filter| {
@@ -831,10 +899,11 @@ impl EngineState {
             &panel, &factor_mats, &filter_mats, &strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
         )?;
         output.summary.snooping_guard.compliance_warnings.extend(instrument_warning);
-        Ok(output)
+        Ok((output, oos_access))
     }
 
     pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
+        research::check_trial(&self.store, Actor::Human, req.hypothesis_id.as_deref(), false)?;
         let prepared = self.prepare_backtest(&req)?;
         self.execute_prepared_backtest(req, prepared)
     }
@@ -845,14 +914,19 @@ impl EngineState {
             chrono::Utc::now().format("%Y%m%d_%H%M%S"),
             &uuid::Uuid::new_v4().simple().to_string()[..6]
         );
-        let output = self.simulate_request(&req, prepared, &run_id, true, &|| false)?;
-        self.store.save_run(&output.summary, &output.equity_curve, &output.trades)?;
+        let actor = prepared.actor;
+        let (mut output, oos_access) = self.simulate_request(&req, prepared, &run_id, true, &|| false)?;
+        output.summary.hypothesis_id = req.hypothesis_id;
+        output.summary.actor = actor;
+        output.summary.purpose = actor.map(|_| RunPurpose::Research);
+        self.store.save_run_with_oos_access(&output.summary, &output.equity_curve, &output.trades, oos_access)?;
         let _ = self.events_tx.send(EngineEvent::RunCompleted { run: output.summary.clone() });
         Ok(output.summary)
     }
 
-    /// Run a backtest in memory without saving to SQLite or incrementing counters (for UI Live Sandbox).
+    /// Run an in-memory human preview for UI Live Sandbox.
     pub fn preview_backtest(&self, req: BacktestRequest) -> Result<BacktestPreview> {
+        research::check_trial(&self.store, Actor::Human, req.hypothesis_id.as_deref(), false)?;
         let prepared = self.prepare_backtest(&req)?;
         self.preview_backtest_cancellable(req, prepared, &|| false)
     }
@@ -863,7 +937,7 @@ impl EngineState {
         prepared: PreparedBacktest,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<BacktestPreview> {
-        let output = self.simulate_request(&req, prepared, "preview", false, is_cancelled)?;
+        let (output, _) = self.simulate_request(&req, prepared, "preview", false, is_cancelled)?;
         Ok(BacktestPreview {
             summary: output.summary,
             equity_curve: output.equity_curve,
@@ -1008,17 +1082,22 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&st))
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .map_err(|e| {
-            if e.is::<BacktestCancelled>() {
-                preview_superseded()
-            } else {
-                err_resp(StatusCode::BAD_REQUEST, format!("{:#}", e))
-            }
-        })
+        .map_err(operation_error)
+}
+
+fn operation_error(error: anyhow::Error) -> ApiError {
+    if error.is::<BacktestCancelled>() {
+        preview_superseded()
+    } else if error.is::<OosBudgetExceeded>() {
+        err_resp(StatusCode::FORBIDDEN, error)
+    } else {
+        err_resp(StatusCode::BAD_REQUEST, format!("{error:#}"))
+    }
 }
 
 pub fn build_router(state: Arc<EngineState>) -> Router {
     Router::new()
+        .merge(research::router())
         .route("/api/v1/health", get(health))
         .route("/api/v1/workspace", get(get_workspace))
         .route("/api/v1/schemas", get(get_schemas))
@@ -1259,6 +1338,7 @@ async fn factor_correlation_handler(
 async fn evaluate_factor_handler(
     State(st): State<Arc<EngineState>>,
     AxPath(id): AxPath<String>,
+    RequestActor(actor): RequestActor,
     body: Option<Json<FactorEvalRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
@@ -1267,7 +1347,7 @@ async fn evaluate_factor_handler(
         quantiles: if req.quantiles == 0 { 5 } else { req.quantiles },
         ..req
     };
-    Ok(Json(blocking(&st, move |st| st.evaluate_factor(&id, &req)).await?))
+    Ok(Json(blocking(&st, move |st| st.evaluate_factor_as(&id, &req, actor)).await?))
 }
 
 async fn list_runs(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
@@ -1328,6 +1408,7 @@ fn validate_raw_strategy(raw: &Value) -> Result<()> {
 
 fn validated_backtest_request(
     st: &EngineState,
+    actor: Actor,
     body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<(BacktestRequest, PreparedBacktest), Response> {
     // Preserve the submitted number tokens and Serde field paths for the typed pass.
@@ -1348,15 +1429,19 @@ fn validated_backtest_request(
         }
         rejection.into_response()
     })?;
-    let prepared = st.prepare_backtest(&req).map_err(bad_request)?;
+    research::check_trial(&st.store, actor, req.hypothesis_id.as_deref(), req.window.has_oos())
+        .map_err(|error| operation_error(error).into_response())?;
+    let mut prepared = st.prepare_backtest(&req).map_err(bad_request)?;
+    prepared.actor = Some(actor);
     Ok((req, prepared))
 }
 
 async fn run_backtest_handler(
     State(st): State<Arc<EngineState>>,
+    RequestActor(actor): RequestActor,
     body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<impl IntoResponse, Response> {
-    let (req, prepared) = validated_backtest_request(&st, body)?;
+    let (req, prepared) = validated_backtest_request(&st, actor, body)?;
     let summary = blocking(&st, move |st| st.execute_prepared_backtest(req, prepared)).await.map_err(IntoResponse::into_response)?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
@@ -1385,10 +1470,11 @@ fn begin_preview(st: &EngineState, headers: &HeaderMap) -> Result<Option<Preview
 
 async fn preview_backtest_handler(
     State(st): State<Arc<EngineState>>,
+    RequestActor(actor): RequestActor,
     headers: HeaderMap,
     body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Response, Response> {
-    let (req, prepared) = validated_backtest_request(&st, body)?;
+    let (req, prepared) = validated_backtest_request(&st, actor, body)?;
     let ticket = begin_preview(&st, &headers).map_err(IntoResponse::into_response)?;
     let running = ticket.clone();
     let preview = blocking(&st, move |st| {
@@ -1854,7 +1940,7 @@ done
                     }
                 }
             })).unwrap();
-            let plain = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "signal-ref", false, &|| false).unwrap();
+            let (plain, _) = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "signal-ref", false, &|| false).unwrap();
             let first_buys = |trades: &[TradeRecord]| -> Vec<String> {
                 trades.iter()
                     .filter(|t| t.date == "2024-01-02" && t.side == TradeSide::Buy)
@@ -1867,7 +1953,7 @@ done
 
             req.strategy.portfolio.filters = vec![r#"close < ref("US:QQQ", close)"#.into()];
             let start = shift_date(START, WARMUP_DAYS).unwrap();
-            let filtered = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "filter-ref", false, &|| false).unwrap();
+            let (filtered, _) = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "filter-ref", false, &|| false).unwrap();
             assert_eq!(first_buys(&filtered.trades), MEMBERS[..2]);
             assert!(filtered.trades.iter().all(|trade| MEMBERS.contains(&trade.symbol.as_str())));
             let panel = state.data.factor_panel(
@@ -2414,11 +2500,12 @@ done
         let wait = Mutex::new(wait);
         let work_panel = panel.clone();
         let work_state = state.clone();
+        let factors = [close.clone(), open.clone()];
         let work = tokio::spawn(async move {
             blocking(&work_state, move |state| {
                 let checks = std::sync::atomic::AtomicUsize::new(0);
                 let universe = UniverseSel::Symbols(work_panel.symbols.clone());
-                state.factor_matrices(&work_panel, &universe, None, ["close".into(), "open".into()].into_iter(), &|| {
+                state.factor_matrices(&work_panel, &universe, None, factors.iter(), &|| {
                     if checks.fetch_add(1, Ordering::Relaxed) == 1 {
                         gate.lock().unwrap().take().unwrap().send(()).unwrap();
                         wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3045,7 +3132,7 @@ done
             req.strategy.execution_overrides.account = Some(qb_schema::AccountConfig {
                 initial_capital: 1000.0, initial_margin_rate: None, maintenance_margin_rate: None,
             });
-            let output = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "account-defaults", false, &|| false).unwrap();
+            let (output, _) = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "account-defaults", false, &|| false).unwrap();
             let first = output.trades.first().unwrap();
             assert_eq!(first.symbol, BENCHMARK);
             assert!((first.quantity.unwrap() - 1000.0 / 11.0).abs() < 1e-9);
@@ -3055,7 +3142,7 @@ done
         #[test]
         fn filter_projects_its_own_field_and_excludes_the_top_scoring_symbol() {
             let (_workspace, state, req) = fixture();
-            let out = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "filtered", false, &|| false).unwrap();
+            let (out, _) = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "filtered", false, &|| false).unwrap();
             // Both scores exist on the first decision bar. AAA outranks SPY but fails the filter.
             assert_eq!(&out.composite_signal[..2], &[100.0, 10.0]);
             let trades: Vec<_> = out.trades.iter().map(|trade| {
@@ -3072,7 +3159,7 @@ done
         fn filtered_buffer_preview_and_saved_run_have_identical_equity_and_trades() {
             let (_workspace, state, req) = fixture();
             let preview = state.preview_backtest(req.clone()).unwrap();
-            let preview_run = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "preview", false, &|| false).unwrap();
+            let (preview_run, _) = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "preview", false, &|| false).unwrap();
             assert!(state.store.list_runs().unwrap().is_empty());
             assert_eq!(preview.summary.run_id, preview_run.summary.run_id);
             assert_eq!(
@@ -3155,7 +3242,7 @@ done
             headers.insert(PREVIEW_SESSION_HEADER, HeaderValue::from_static("filtered"));
             headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("1"));
             let raw = serde_json::value::to_raw_value(&req).unwrap();
-            let mut in_flight = tokio::spawn(preview_backtest_handler(State(state.clone()), headers.clone(), Ok(Json(raw))));
+            let mut in_flight = tokio::spawn(preview_backtest_handler(State(state.clone()), RequestActor(Actor::Human), headers.clone(), Ok(Json(raw))));
             let mut mark = [0];
             tokio::select! {
                 signal = tokio::time::timeout(Duration::from_secs(5), ready.read_exact(&mut mark)) => {
