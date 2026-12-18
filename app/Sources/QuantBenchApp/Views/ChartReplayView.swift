@@ -107,7 +107,8 @@ struct ChartReplayView: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 14) {
+        let recentBarsOnly = intraday && appState.chartBundle?.frequency != "4h"
+        return HStack(spacing: 14) {
             Button {
                 appState.showSymbolSearch = true
             } label: {
@@ -143,7 +144,7 @@ struct ChartReplayView: View {
                 }
             }
             .frame(maxWidth: 300)
-            .disabled(intraday)
+            .disabled(recentBarsOnly)
 
             Picker("副图因子", selection: $appState.chartFactorId) {
                 Text("无").tag(String?.none)
@@ -153,7 +154,7 @@ struct ChartReplayView: View {
                 }
             }
             .frame(maxWidth: 240)
-            .disabled(intraday)
+            .disabled(recentBarsOnly)
 
             Spacer()
 
@@ -199,11 +200,19 @@ struct ChartReplayView: View {
 
     private var intraday: Bool { appState.chartBundle?.isIntraday ?? false }
 
+    private var chartTimezone: String {
+        appState.chartBundle?.timezone ?? appState.sourceTimezone(appState.chartSourceId ?? defaultSource)
+    }
+
     /// Trades inside the selected range, or all of them.
     private var visibleTrades: [TradeRecord]? {
         guard let trades = appState.chartBundle?.trades else { return nil }
         guard let b = appState.brushedRange, b.count == 2 else { return trades }
-        return trades.filter { $0.date >= b[0] && $0.date <= b[1] }
+        let timezone = chartTimezone
+        return trades.filter {
+            let time = intraday ? QB.formatBarTime($0.date, timezone: timezone) : $0.date
+            return time >= b[0] && time <= b[1]
+        }
     }
 
     private func clearBrush() {
@@ -224,6 +233,7 @@ struct ChartReplayView: View {
 
     private var tradesTable: some View {
         let trades = visibleTrades ?? []
+        let timezone = chartTimezone
         let currentIndex = trades.firstIndex(where: { $0.id == appState.selectedTradeId })
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
@@ -262,8 +272,10 @@ struct ChartReplayView: View {
 
             if !trades.isEmpty, appState.selectedTab == .chart {
                 Table(trades, selection: tradeSelection) {
-                    TableColumn("日期") { tr in Text(tr.date).monospacedDigit() }
-                        .width(min: 86, ideal: 90)
+                    TableColumn("日期") { tr in
+                        Text(QB.formatBarTime(tr.date, timezone: timezone)).monospacedDigit()
+                    }
+                    .width(min: intraday ? 118 : 86, ideal: intraday ? 128 : 90)
                     TableColumn("方向") { tr in
                         Text(tr.side == "buy" ? "买入" : "卖出")
                             .foregroundStyle(tr.side == "buy" ? QB.gain : QB.loss)
@@ -307,7 +319,7 @@ struct ChartReplayView: View {
               let firstStr = candles.first?.time else { return }
         if let years = r.years, let lastDate = QB.date(lastStr),
            let fromDate = Calendar.current.date(byAdding: .year, value: -years, to: lastDate) {
-            appState.chartFocusRange = [QB.dateParser.string(from: fromDate), lastStr]
+            appState.chartFocusRange = [QB.dateParser.string(from: fromDate), QB.dateParser.string(from: lastDate)]
         } else {
             appState.chartFocusRange = [firstStr, lastStr]
         }

@@ -144,7 +144,7 @@
   let lastRangeTimer = null;
   let bundleGen = 0, focusGen = -1;
 
-  // Intraday bundles carry UTC epoch seconds; display wall-clock time in the source's declared IANA timezone.
+  // Intraday bundles carry UTC epoch seconds or RFC3339 timestamps; display source wall-clock time.
   let intraday = false;
   let sourceTz = 'America/New_York';
   function makeTzFormatter(tz) {
@@ -166,23 +166,33 @@
   }
   let tzFmt = makeTzFormatter(sourceTz);
   const tzOffsetByDay = new Map();
+  function sourceOffset(sec) {
+    const p = Object.fromEntries(tzFmt.formatToParts(new Date(sec * 1000)).map(x => [x.type, x.value]));
+    return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) / 1000 - sec;
+  }
   function sourceWall(sec) {
     const day = Math.floor(sec / 86400);
     let off = tzOffsetByDay.get(day);
     if (off === undefined) {
-      const probe = day * 86400 + 12 * 3600;
-      const p = Object.fromEntries(tzFmt.formatToParts(new Date(probe * 1000)).map(x => [x.type, x.value]));
-      off = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) / 1000 - probe;
+      const start = day * 86400;
+      const first = sourceOffset(start);
+      off = first === sourceOffset(start + 86399) ? first : null;
       tzOffsetByDay.set(day, off);
     }
-    return sec + off;
+    return sec + (off ?? sourceOffset(sec));
   }
   /// Bundle time -> chart time.
   function tv(t) {
     if (!intraday) return t;
-    if (/^\d+$/.test(String(t))) return sourceWall(Number(t));
-    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(t));
-    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) / 1000 : t;
+    const str = String(t);
+    if (typeof t === 'number' || /^\d+$/.test(str)) return sourceWall(Number(t));
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(str)) {
+      const ms = Date.parse(str);
+      if (Number.isFinite(ms)) return sourceWall(Math.floor(ms / 1000));
+    }
+    // Date bounds and the wall-clock labels returned by the range and brush callbacks.
+    const m = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2})$)?/.exec(str);
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], Number(m[4] || 0), Number(m[5] || 0)) / 1000 : t;
   }
   /// Chart time -> label ("2026-12-15" or "2026-12-15 09:35").
   function label(t) {
@@ -260,7 +270,7 @@
       const isSel = selectedTradeId && tr.id === selectedTradeId;
       const isBuy = tr.side === 'buy';
       return {
-        time: tr.date,
+        time: tv(tr.date),
         position: isBuy ? 'belowBar' : 'aboveBar',
         color: isBuy ? upColor : downColor,
         shape: isBuy ? 'arrowUp' : 'arrowDown',
@@ -271,7 +281,7 @@
 
     allAnnotations.forEach(ann => {
       markers.push({
-        time: ann.time,
+        time: tv(ann.time),
         position: 'aboveBar',
         color: ann.severity === 'critical' || ann.severity === 'warning' ? '#ffb74d' : '#64b5f6',
         shape: 'circle',
@@ -280,7 +290,10 @@
       });
     });
 
-    markers.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+    markers.sort((a, b) => {
+      if (typeof a.time === 'number' && typeof b.time === 'number') return a.time - b.time;
+      return a.time < b.time ? -1 : a.time > b.time ? 1 : 0;
+    });
     candleSeries.setMarkers(markers);
   }
 
@@ -331,11 +344,11 @@
 
     mainChart.subscribeClick(param => {
       if (!param || !param.time) return;
-      const t = label(param.time);
-      const sameDay = allTrades.filter(tr => tr.date === t);
-      if (!sameDay.length) return;
-      const curIdx = sameDay.findIndex(tr => tr.id === selectedTradeId);
-      const hit = sameDay[(curIdx + 1) % sameDay.length];
+      const t = intraday ? param.time : label(param.time);
+      const sameBar = allTrades.filter(tr => tv(tr.date) === t);
+      if (!sameBar.length) return;
+      const curIdx = sameBar.findIndex(tr => tr.id === selectedTradeId);
+      const hit = sameBar[(curIdx + 1) % sameBar.length];
       selectedTradeId = hit.id;
       refreshMarkers();
       postSwift('onMarkerSelected', { tradeId: hit.id, time: hit.date });
@@ -459,7 +472,7 @@
         tzFmt = makeTzFormatter(sourceTz);
         tzOffsetByDay.clear();
       }
-      intraday = !!bundle.frequency && bundle.frequency !== '1d';
+      intraday = !!bundle.frequency && bundle.frequency !== '1d' && bundle.frequency !== '1w';
       currentSymbol = bundle.symbol || '';
       mainChart.applyOptions({ timeScale: { timeVisible: intraday, secondsVisible: false } });
 
@@ -559,13 +572,13 @@
         }
         const spts = sub.points || [];
         const byTime = new Map();
-        spts.forEach(p => byTime.set(p.date, p.value));
+        spts.forEach(p => byTime.set(label(tv(p.date)), p.value));
         subMeta = {
           name: sub.name || sub.id,
           byTime,
           lastVal: spts.length ? spts[spts.length - 1].value : NaN,
         };
-        subLineSeries.setData(spts.map(p => ({ time: p.date, value: p.value })));
+        subLineSeries.setData(spts.map(p => ({ time: tv(p.date), value: p.value })));
       } else {
         subMeta = null;
         subLegendEl.textContent = '';
@@ -591,7 +604,9 @@
       if (!mainChart) { pendingFocus = [fromDate, toDate]; return; }
       focusGen = bundleGen;
       try {
-        mainChart.timeScale().setVisibleRange({ from: tv(fromDate), to: tv(toDate) });
+        const to = tv(toDate);
+        const end = intraday && /^\d{4}-\d{2}-\d{2}$/.test(toDate) ? to + 86399 : to;
+        mainChart.timeScale().setVisibleRange({ from: tv(fromDate), to: end });
       } catch (e) {}
     },
 

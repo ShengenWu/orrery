@@ -69,6 +69,7 @@ struct OverviewView: View {
                         let previewPts = showPreview ? cachedPreviewPoints : nil
                         EquityChartSection(
                             run: activeSummary,
+                            timezone: appState.sourceTimezone(activeSummary.sourceId),
                             basePoints: cachedBasePoints,
                             previewPoints: previewPts
                         )
@@ -125,6 +126,7 @@ struct OverviewView: View {
     private func header(_ run: BacktestRunSummary) -> some View {
         let parentRun = run.parentRunId.flatMap { pid in appState.runs.first(where: { $0.runId == pid }) }
         let childRuns = appState.runs.filter { $0.parentRunId == run.runId }
+        let timezone = run.timeframe == "4h" ? appState.sourceTimezone(run.sourceId) : nil
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
@@ -176,15 +178,16 @@ struct OverviewView: View {
                     HStack(spacing: 8) {
                         if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
                         if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
+                        if let tf = run.timeframe, tf != "1d" { FactTag(text: tf) }
                         if let w = run.window {
                             if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
-                                FactTag(text: "样本内 \(span(w.inSample))")
-                                FactTag(text: "样本外 \(span(w.outOfSample))")
+                                FactTag(text: "样本内 \(span(w.inSample, timezone: timezone))")
+                                FactTag(text: "样本外 \(span(w.outOfSample, timezone: timezone))")
                             } else {
-                                FactTag(text: "区间 \(span(w.inSample))")
+                                FactTag(text: "区间 \(span(w.inSample, timezone: timezone))")
                             }
                         } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
-                            FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow))")
+                            FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow, timezone: timezone))")
                         }
                         if let origin = run.origin {
                             FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
@@ -313,8 +316,9 @@ struct OverviewView: View {
         return tags
     }
 
-    private func span(_ w: [String]) -> String {
-        w.count == 2 ? "\(w[0]) – \(w[1])" : w.joined(separator: " – ")
+    private func span(_ w: [String], timezone: String?) -> String {
+        let labels = timezone.map { zone in w.map { QB.formatBarTime($0, timezone: zone) } } ?? w
+        return labels.joined(separator: " – ")
     }
 
     private func keyNumbers(_ run: BacktestRunSummary) -> some View {
@@ -642,7 +646,7 @@ struct OverviewView: View {
                 )
                 guard isCurrentPreview(gen, runId: baseRun.runId) else { return }
                 sandboxPreview = res
-                cachedPreviewPoints = Self.dated(res.equityCurve, maxPoints: 500)
+                cachedPreviewPoints = Self.dated(res.equityCurve, timeframe: res.summary.timeframe)
             } catch {
                 guard isCurrentPreview(gen, runId: baseRun.runId), !(error is CancellationError) else { return }
                 let failure = error as NSError
@@ -687,7 +691,7 @@ struct OverviewView: View {
         let key = "\(run.runId)|\(raw.count)|\(raw.last?.date ?? "")"
         guard key != cachedBaseKey else { return }
         cachedBaseKey = key
-        cachedBasePoints = Self.dated(raw, maxPoints: 500)
+        cachedBasePoints = Self.dated(raw, timeframe: run.timeframe)
     }
 
     // MARK: Detail grid
@@ -853,8 +857,8 @@ struct OverviewView: View {
 
     // MARK: Helpers
 
-    private static func dated(_ raw: [EquityPoint], maxPoints: Int) -> [DatedEquity] {
-        let step = max(1, raw.count / maxPoints)
+    private static func dated(_ raw: [EquityPoint], timeframe: String?) -> [DatedEquity] {
+        let step = timeframe == "4h" ? 1 : max(1, raw.count / 500)
         var out: [DatedEquity] = []
         out.reserveCapacity(raw.count / step + 1)
         var i = 0
@@ -889,6 +893,7 @@ struct OverviewView: View {
 /// so 120Hz cursor movement never rebuilds `Chart` marks or invalidates `OverviewView`.
 private struct EquityChartSection: View {
     let run: BacktestRunSummary
+    let timezone: String
     let basePoints: [DatedEquity]
     let previewPoints: [DatedEquity]?
     @State private var hovered: DatedEquity?
@@ -906,7 +911,10 @@ private struct EquityChartSection: View {
 
         Panel(
             title: "净值曲线",
-            detail: shown.map { "\($0.label)  策略 \(QB.num($0.equity))  基准 \(QB.num($0.benchmark))" }
+            detail: shown.map { point in
+                let label = run.timeframe == "4h" ? QB.formatBarTime(point.label, timezone: timezone) : point.label
+                return "\(label)  策略 \(QB.num(point.equity))  基准 \(QB.num(point.benchmark))"
+            }
         ) {
             HStack(spacing: 14) {
                 if previewPoints != nil {
