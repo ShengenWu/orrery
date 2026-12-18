@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, UInt64Type};
-use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch, StringArray, UInt64Array};
+use arrow_array::{Array, ArrayRef, BooleanArray, Float64Array, RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
@@ -45,6 +45,7 @@ fn trades_schema() -> SchemaRef {
         Field::new("holding_days", DataType::UInt64, true),
         Field::new("reason", DataType::Utf8, false),
         Field::new("quantity", DataType::Float64, true),
+        Field::new("partial", DataType::Boolean, true),
     ]))
 }
 
@@ -121,6 +122,7 @@ pub(crate) fn write(
                 ),
                 string(|r| &r.reason),
                 Arc::new(rows.iter().map(|r| r.quantity).collect::<Float64Array>()),
+                Arc::new(rows.iter().map(|r| r.partial).collect::<BooleanArray>()),
             ]
         },
     )
@@ -221,6 +223,7 @@ pub(crate) fn read_trades(file: File, run_id: &str) -> Result<(Vec<TradeRecord>,
         let pnl = numeric(8);
         let holding = batch.column(9).as_primitive::<UInt64Type>();
         let quantity = nullable_float(&batch, "quantity");
+        let partial = batch.column_by_name("partial").map(|col| col.as_boolean());
         for i in 0..batch.num_rows() {
             rows.push(TradeRecord {
                 id: string(0).value(i).into(),
@@ -243,6 +246,7 @@ pub(crate) fn read_trades(file: File, run_id: &str) -> Result<(Vec<TradeRecord>,
                     .transpose()?,
                 reason: string(10).value(i).into(),
                 quantity: quantity(i),
+                partial: partial.filter(|col| col.is_valid(i)).map(|col| col.value(i)),
             });
         }
     }

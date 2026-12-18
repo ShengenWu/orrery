@@ -23,6 +23,7 @@ use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
+    ExecutionOverrides, ImpactModel,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
 };
 use qb_store::Store;
@@ -645,6 +646,7 @@ impl EngineState {
     ) -> Result<qb_backtest::BacktestOutput> {
         ensure!(!is_cancelled(), BacktestCancelled);
         qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())?;
+        validate_execution_costs(&req.strategy.execution_overrides)?;
         if let qb_schema::SelectionRule::TopNBuffer { entry_n, keep_n } = req.strategy.portfolio.selection {
             ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
             ensure!(matches!(req.strategy.portfolio.direction, qb_schema::Direction::LongOnly), "top_n_buffer requires long_only direction");
@@ -666,6 +668,16 @@ impl EngineState {
         }
         let start = shift_date(w.start(), WARMUP_DAYS)?;
         let mut fields: Vec<String> = Vec::new();
+        if execution.max_participation.is_some() {
+            let desc = self.data.describe(&b.source_id)?;
+            ensure!(
+                desc.fields.iter().any(|field| field == "volume"),
+                "max_participation 需要数据源提供 volume"
+            );
+            if desc.fields.iter().any(|field| field == "amount") {
+                fields.push("amount".into());
+            }
+        }
         let mut extra_symbols = vec![benchmark.clone()];
         for sig in &req.strategy.signals {
             let factor = self.factor(&sig.factor_id)?;
@@ -1209,6 +1221,22 @@ fn validate_borrow_rate(rate: Option<f64>, has_account: bool) -> Result<()> {
     Ok(())
 }
 
+fn validate_execution_costs(execution: &ExecutionOverrides) -> Result<()> {
+    if execution.min_commission.is_some() || execution.impact.is_some() || execution.max_participation.is_some() {
+        ensure!(execution.account.is_some(), "交易成本配置须启用 execution.account");
+    }
+    if let Some(v) = execution.min_commission {
+        ensure!(v.is_finite() && v >= 0.0, "min_commission must be finite and nonnegative");
+    }
+    if let Some(ImpactModel::Sqrt { k }) = &execution.impact {
+        ensure!(k.is_finite() && *k >= 0.0, "impact.k must be finite and nonnegative");
+    }
+    if let Some(v) = execution.max_participation {
+        ensure!(v.is_finite() && 0.0 < v && v <= 1.0, "max_participation must be finite and within (0, 1]");
+    }
+    Ok(())
+}
+
 fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestRequest>, JsonRejection>) -> Result<BacktestRequest, Response> {
     let Json(req) = body.map_err(|rejection| {
         // Axum's JSON data errors include the Serde path of the first invalid field.
@@ -1217,9 +1245,11 @@ fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestReques
             if let Some((_, field)) = message.split_once(": ")
                 && (field.starts_with("strategy.portfolio.rebalance_config.")
                     || field.starts_with("strategy.portfolio.rebalance_config:")
-                    || field.starts_with("strategy.execution_overrides.account.")
-                    || field.starts_with("strategy.execution_overrides.account:")
-                    || field.starts_with("strategy.execution_overrides.borrow_rate_annual:"))
+                    || field.strip_prefix("strategy.execution_overrides.").is_some_and(|path| {
+                        ["account", "borrow_rate_annual", "min_commission", "impact", "max_participation"]
+                            .iter().any(|name| path.strip_prefix(name)
+                                .is_some_and(|suffix| suffix.starts_with(['.', ':'])))
+                    }))
             {
                 return err_resp(StatusCode::BAD_REQUEST, field).into_response();
             }
@@ -1231,6 +1261,7 @@ fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestReques
     let bad_request = |error| err_resp(StatusCode::BAD_REQUEST, error).into_response();
     let overrides = &req.strategy.execution_overrides;
     validate_borrow_rate(overrides.borrow_rate_annual, overrides.account.is_some()).map_err(bad_request)?;
+    validate_execution_costs(overrides).map_err(bad_request)?;
     if let Some(account) = &overrides.account {
         let binding = st.bind(req.universe_id.as_deref(), req.source_id.as_deref()).map_err(bad_request)?;
         qb_backtest::validate_account_config(Some(account), &binding.market).map_err(bad_request)?;
@@ -2130,6 +2161,7 @@ done
             holding_days: Some(1),
             reason: String::new(),
             quantity: None,
+            partial: None,
         }).collect();
         state.store.save_run(&run, &[], &trades).unwrap();
 

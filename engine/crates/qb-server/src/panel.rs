@@ -539,6 +539,7 @@ mod tests {
             holding_days: None,
             reason: String::new(),
             quantity: None,
+            partial: None,
         };
         state.store.save_run(&summary, &[], &[trade]).unwrap();
         fs::copy(

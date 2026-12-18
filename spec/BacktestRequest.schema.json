@@ -89,6 +89,32 @@
             }
           ]
         },
+        "impact": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ImpactModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_participation": {
+          "description": "Maximum share of a symbol’s traded amount per fill bar.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_commission": {
+          "description": "Minimum commission per fill, in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "signal_lag_bars": {
           "format": "uint",
           "minimum": 0.0,
@@ -121,6 +147,29 @@
         "vwap_next"
       ],
       "type": "string"
+    },
+    "ImpactModel": {
+      "oneOf": [
+        {
+          "properties": {
+            "k": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "sqrt"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "k",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "PortfolioConfig": {
       "properties": {
