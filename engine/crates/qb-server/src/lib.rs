@@ -14,7 +14,7 @@ use axum::{
         rejection::JsonRejection,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
@@ -326,7 +326,7 @@ impl EngineState {
         let config = WorkspaceConfig::load(workspace_root)?;
         let state_dir = config.state_dir_path(workspace_root);
         let store = Store::open(&state_dir)?;
-        let data = DataManager::open(registry_path)?.with_datasets_dir(state_dir.join("datasets"));
+        let data = DataManager::open_for_workspace(registry_path, workspace_root, state_dir.join("datasets"))?;
         if let Some(u) = &config.workspace.default_universe {
             if data.registry().universes.get(u).is_none() {
                 tracing::warn!("default_universe '{}' is not registered in {}", u, registry_path.display());
@@ -1355,34 +1355,58 @@ struct RegisterSourceReq {
 }
 
 async fn register_source(State(st): State<Arc<EngineState>>, Json(req): Json<RegisterSourceReq>) -> Result<impl IntoResponse, ApiError> {
-    let report = blocking(&st, move |st| {
-        let previous = st.data.registry().sources.get(&req.id).cloned();
-        let id = req.id.clone();
-        st.data.update_registry(|r| {
-            r.sources.insert(id.clone(), req.entry.clone());
+    let (report, warnings) = blocking(&st, move |st| {
+        let id = req.id;
+        let mut previous = st.data.global_registry().sources.get(&id).cloned();
+        let (_, warnings) = st.data.update_registry_with_warnings(|global| {
+            let replaced = global.sources.insert(id.clone(), req.entry.clone());
+            // Use the actual replaced value if another writer changed it after the snapshot.
+            if replaced != previous {
+                previous = replaced;
+            }
             Ok(())
         })?;
-        let report = st.data.validate_source(&id, None);
+        let report = if st.data.is_source_shadowed(&id) {
+            st.data.validate_source_entry(&id, &req.entry, None)
+        } else {
+            st.data.validate_source(&id, None)
+        };
         if !report.ok && !req.force {
-            st.data.update_registry(|r| {
-                match previous {
-                    Some(p) => r.sources.insert(id.clone(), p),
-                    None => r.sources.remove(&id),
-                };
+            st.data.update_registry(|global| {
+                if global.sources.get(&id) == Some(&req.entry) {
+                    match previous {
+                        Some(entry) => global.sources.insert(id, entry),
+                        None => global.sources.remove(&id),
+                    };
+                }
                 Ok(())
             })?;
         }
-        Ok(report)
+        Ok((report, warnings))
     })
     .await?;
     let code = if report.ok { StatusCode::CREATED } else { StatusCode::UNPROCESSABLE_ENTITY };
-    Ok((code, Json(report)))
+    Ok((code, registry_warning_headers(&warnings), Json(report)))
+}
+
+fn registry_warning_headers(warnings: &[String]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if !warnings.is_empty() {
+        // The warning template and registry IDs are ASCII.
+        let value = HeaderValue::from_str(&warnings.join("; ")).expect("valid registry warning header");
+        headers.insert("x-qb-warning", value);
+    }
+    headers
 }
 
 async fn remove_source(State(st): State<Arc<EngineState>>, AxPath(id): AxPath<String>) -> Result<impl IntoResponse, ApiError> {
-    blocking(&st, move |st| {
-        st.data.update_registry(|r| {
+    let (_, warnings) = blocking(&st, move |st| {
+        let local = st.data.is_source_shadowed(&id);
+        st.data.update_registry_with_warnings(|r| {
             if r.sources.remove(&id).is_none() {
+                if local {
+                    bail!("source '{id}' is defined in read-only workspace-local registry.toml and has no global registration");
+                }
                 bail!("source '{}' is not registered", id);
             }
             r.markets.values_mut().for_each(|m| {
@@ -1394,7 +1418,7 @@ async fn remove_source(State(st): State<Arc<EngineState>>, AxPath(id): AxPath<St
         })
     })
     .await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok((registry_warning_headers(&warnings), Json(serde_json::json!({ "ok": true }))))
 }
 
 #[derive(Deserialize, Default)]
@@ -1439,28 +1463,32 @@ struct RegisterUniverseReq {
 }
 
 async fn register_universe(State(st): State<Arc<EngineState>>, Json(req): Json<RegisterUniverseReq>) -> Result<impl IntoResponse, ApiError> {
-    let info = blocking(&st, move |st| {
-        let reg = st.data.update_registry(|r| {
+    let (info, warnings) = blocking(&st, move |st| {
+        let (reg, warnings) = st.data.update_registry_with_warnings(|r| {
             r.universes.insert(req.id.clone(), req.entry.clone());
             Ok(())
         })?;
-        Ok(reg.universe_info(&req.id, &req.entry))
+        Ok((reg.universe_info(&req.id, &req.entry), warnings))
     })
     .await?;
-    Ok((StatusCode::CREATED, Json(info)))
+    Ok((StatusCode::CREATED, registry_warning_headers(&warnings), Json(info)))
 }
 
 async fn remove_universe(State(st): State<Arc<EngineState>>, AxPath(id): AxPath<String>) -> Result<impl IntoResponse, ApiError> {
-    blocking(&st, move |st| {
-        st.data.update_registry(|r| {
+    let (_, warnings) = blocking(&st, move |st| {
+        let local = st.data.is_universe_shadowed(&id);
+        st.data.update_registry_with_warnings(|r| {
             if r.universes.remove(&id).is_none() {
+                if local {
+                    bail!("universe '{id}' is defined in read-only workspace-local registry.toml and has no global registration");
+                }
                 bail!("universe '{}' is not registered", id);
             }
             Ok(())
         })
     })
     .await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok((registry_warning_headers(&warnings), Json(serde_json::json!({ "ok": true }))))
 }
 
 async fn reload_registry(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {

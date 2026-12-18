@@ -30,6 +30,14 @@
 
 `shortable` 默认在 US 和 HK 为 `true`，在 CN、CRYPTO 及其他市场为 `false`。适配器可覆盖该值。标的列表不可用或缺少相应字段时，账户使用市场预设。
 
+#### 工作区本地注册表
+
+工作区可在 `quant-bench.toml` 同级放置可选的 `registry.toml`。引擎按 ID 整条替换 `[sources]`、`[universes]` 和 `[markets]` 中的同名全局条目，其余条目从全局继承。两层可以互相引用数据源，引用在合并后校验。内置全市场池由生效的数据源生成。全局和本地路径指向同一文件时，该文件按全局层处理。
+
+`$QB_REGISTRY` 指定全局注册表路径，工作区覆盖照常生效。v1 的本地文件为只读层，只允许 `adapter = "standard"`。本地相对数据路径以工作区为基准解析为规范化绝对路径。磁盘 ReadCache 和 M8.2 冻结证据使用该绝对路径，M7.2c 的 Dataset 字段查重使用生效的数据源。
+
+HTTP 和 CLI 注册或删除数据源、标的池，以及设置市场主数据源时，始终写全局文件。工作区内的 CLI 写操作读取本地层以识别遮蔽。全局变更被本地同名条目遮蔽时，HTTP 响应返回 `X-QB-Warning`，CLI 在 `stderr` 提示。修改本地条目需编辑文件后重载，v1 无 `--local` 写回方式。
+
 #### 分类型 `Dataset`
 
 分类型 Dataset 是工作区内独立注册的标签表，按全局标的 ID（如 `US:AAPL`）和标签生效时间对齐到行情面板。例如，`my_sector` 可以供 `group_rank(close, my_sector)`、`cs_neutralize(close, my_sector)`、`filters`、`select.rank.group_by` 和 `budget.max_group_weight` 使用，后者也适用于 `select.rule`。回测、因子评估和因子相关性请求会自动加载所需标签。
