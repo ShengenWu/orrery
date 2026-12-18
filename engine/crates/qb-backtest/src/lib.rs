@@ -1,9 +1,13 @@
+mod account;
+
+pub use account::validate_account_config;
+
 use anyhow::{Result, anyhow, ensure};
 use chrono::Datelike;
 use qb_data::MarketPanel;
 use qb_data::panel::bar_window_bounds;
 use qb_schema::{
-    BacktestRunSummary, CalendarPeriod, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice,
+    BacktestRunSummary, CalendarPeriod, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice, InstrumentInfo,
     PerformanceMetrics, PortfolioConfig, RebalanceConfig, RebalanceSchedule, RebalanceTrigger, RunMetricsBundle,
     RunOrigin, RunWindow, SelectionRule, SnoopingGuard, StrategySpec, Timeframe, TradeRecord, TradeSide, Verdict,
     WeightingScheme, YearlyReturnRow, bars_per_year,
@@ -146,6 +150,23 @@ pub fn run_backtest_with_filters(
     filter_matrices: &[&[f64]],
     spec: &StrategySpec,
     ctx: &RunContext,
+    run_id: &str,
+    oos_access_count: u64,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<BacktestOutput> {
+    run_backtest_with_filters_and_meta(
+        panel, factor_matrices, filter_matrices, spec, ctx, &HashMap::new(), run_id, oos_access_count, is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_backtest_with_filters_and_meta(
+    panel: &MarketPanel,
+    factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
+    filter_matrices: &[&[f64]],
+    spec: &StrategySpec,
+    ctx: &RunContext,
+    instruments: &HashMap<String, InstrumentInfo>,
     run_id: &str,
     oos_access_count: u64,
     is_cancelled: &(dyn Fn() -> bool + Sync),
@@ -402,6 +423,7 @@ pub fn run_backtest_with_filters(
         oos_access_count,
         warnings,
         None,
+        instruments,
         is_cancelled,
     )?;
     out.composite_signal = composite;
@@ -437,7 +459,7 @@ pub fn run_from_weights_with_reason(
     warnings: Vec<String>,
     origin: Option<RunOrigin>,
 ) -> Result<BacktestOutput> {
-    run_from_weights_inner(panel, SignalTargets::Precomputed(signal_weights), None, reason_at, spec, ctx, run_id, oos_access_count, warnings, origin, &|| false)
+    run_from_weights_inner(panel, SignalTargets::Precomputed(signal_weights), None, reason_at, spec, ctx, run_id, oos_access_count, warnings, origin, &HashMap::new(), &|| false)
 }
 
 /// Like `run_from_weights`, with an explicit `signal_rebalance` mask indicating on which signal dates
@@ -469,6 +491,7 @@ pub fn run_from_weights_scheduled(
         oos_access_count,
         warnings,
         origin,
+        &HashMap::new(),
         &|| false,
     )
 }
@@ -485,6 +508,7 @@ fn run_from_weights_inner(
     oos_access_count: u64,
     mut warnings: Vec<String>,
     origin: Option<RunOrigin>,
+    instruments: &HashMap<String, InstrumentInfo>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
     let config = spec.portfolio.rebalance_config.as_ref();
@@ -525,20 +549,24 @@ fn run_from_weights_inner(
     } else {
         0.0
     };
-    let sim = simulate_with_cost(
-        panel,
-        signal_targets,
-        &rebalance,
-        reason_at,
-        &exec.fill_price,
-        total_bps,
-        cash_daily_rate,
-        bench_idx,
-        run_id,
-        true,
-        range,
-        is_cancelled,
-    )?;
+    let account = exec.account.as_ref()
+        .map(|config| account::Settings::resolve(config, panel, instruments))
+        .transpose()?;
+    let simulate = |bps, record_trades| {
+        if let Some(account) = &account {
+            account::simulate(
+                account, panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
+                bps, cash_daily_rate, bench_idx, run_id, record_trades, range, is_cancelled,
+            )
+        } else {
+            simulate_with_cost(
+                panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
+                bps, cash_daily_rate, bench_idx, run_id, record_trades, range, is_cancelled,
+            )
+        }
+    };
+    let sim = simulate(total_bps, true)?;
+    warnings.extend(sim.warnings);
 
     // Cost sensitivity grid
     let mut cost_sensitivity = Vec::new();
@@ -551,20 +579,7 @@ fn run_from_weights_inner(
     };
     for &bps in &ctx.cost_sensitivity_bps {
         ensure!(!is_cancelled(), BacktestCancelled);
-        let s_run = simulate_with_cost(
-            panel,
-            signal_targets,
-            &rebalance,
-            reason_at,
-            &exec.fill_price,
-            bps,
-            cash_daily_rate,
-            bench_idx,
-            run_id,
-            false,
-            range,
-            is_cancelled,
-        )?;
+        let s_run = simulate(bps, false)?;
         let full_m = compute_metrics(&s_run.equity_curve, None, None, &s_run.trades, false, annual_days, rf_annual);
         let oos_m = if has_oos {
             compute_metrics(
@@ -885,6 +900,7 @@ struct SimResult {
     equity_curve: Vec<EquityPoint>,
     trades: Vec<TradeRecord>,
     realized_weights: Vec<f64>,
+    warnings: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -929,6 +945,23 @@ impl PendingRebalance {
             }
             SignalTargets::Buffered(_) => &self.buffered.as_ref().unwrap().weights,
         }
+    }
+}
+
+fn trade_reason(order: &PendingRebalance, reason_at: &dyn Fn(usize, usize) -> String, s: usize, w_old: f64, w_new: f64) -> String {
+    if let Some(buffer) = &order.buffered {
+        if w_old > 0.0 && w_new <= 0.0 {
+            "rebalance_exit"
+        } else if w_old <= 0.0 && w_new > 0.0 {
+            "entry"
+        } else if buffer.retained[s] {
+            "buffer_keep"
+        } else {
+            // An intervening fill may have opened this name after the decision bar.
+            "rebalance"
+        }.to_owned()
+    } else {
+        reason_at(order.decision_bar, s)
     }
 }
 
@@ -977,6 +1010,28 @@ impl BufferPlan<'_> {
 fn open_price(panel: &MarketPanel, i: usize) -> f64 {
     let open = panel.open[i];
     if open.is_finite() && open > 0.0 { open } else { panel.close[i] }
+}
+
+fn benchmark_return(panel: &MarketPanel, t: usize, fill_price: &FillPrice, bench_idx: Option<usize>) -> f64 {
+    if let Some(bi) = bench_idx {
+        let i = panel.idx(t, bi);
+        let r = match fill_price {
+            FillPrice::NextOpen => panel.open_to_next_open_ret[i],
+            FillPrice::NextClose => panel.close_to_next_close_ret[i],
+        };
+        if r.is_finite() { r } else { 0.0 }
+    } else {
+        let mut s_ret = 0.0;
+        let mut cnt = 0usize;
+        for s in 0..panel.n_symbols() {
+            let r = panel.open_to_next_open_ret[panel.idx(t, s)];
+            if r.is_finite() && panel.is_member(t, s) {
+                s_ret += r;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 { s_ret / cnt as f64 } else { 0.0 }
+    }
 }
 
 /// Mark weights held after an opening fill through this bar's close.
@@ -1093,20 +1148,7 @@ fn simulate_with_cost(
                 trade_seq += 1;
                 let side = if dw > 0.0 { TradeSide::Buy } else { TradeSide::Sell };
                 let (realized_pnl_pct, holding_days) = update_basis_on_trade(&mut basis[s], t, px, w_old, w_new, trade_epsilon);
-                let reason = if let Some(order) = order.as_ref().and_then(|order| order.buffered.as_ref()) {
-                    if w_old > 0.0 && w_new <= 0.0 {
-                        "rebalance_exit"
-                    } else if w_old <= 0.0 && w_new > 0.0 {
-                        "entry"
-                    } else if order.retained[s] {
-                        "buffer_keep"
-                    } else {
-                        // An intervening fill may have opened this name after the decision bar.
-                        "rebalance"
-                    }.to_owned()
-                } else {
-                    order.as_ref().map(|order| reason_at(order.decision_bar, s)).unwrap_or_default()
-                };
+                let reason = order.as_ref().map(|order| trade_reason(order, reason_at, s, w_old, w_new)).unwrap_or_default();
                 trades.push(TradeRecord {
                     id: format!("tr_{:05}", trade_seq),
                     run_id: run_id.to_string(),
@@ -1183,24 +1225,7 @@ fn simulate_with_cost(
             }
         }
 
-        let b_ret = if let Some(bi) = bench_idx {
-            let r = match fill_price {
-                FillPrice::NextOpen => panel.open_to_next_open_ret[t * n_len + bi],
-                FillPrice::NextClose => panel.close_to_next_close_ret[t * n_len + bi],
-            };
-            if r.is_finite() { r } else { 0.0 }
-        } else {
-            let mut s_ret = 0.0;
-            let mut cnt = 0usize;
-            for s in 0..n_len {
-                let r = panel.open_to_next_open_ret[t * n_len + s];
-                if r.is_finite() && panel.is_member(t, s) {
-                    s_ret += r;
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 { s_ret / cnt as f64 } else { 0.0 }
-        };
+        let b_ret = benchmark_return(panel, t, fill_price, bench_idx);
         bench_eq *= 1.0 + b_ret;
         bench_peak = bench_peak.max(bench_eq);
         let bench_dd = bench_eq / bench_peak - 1.0;
@@ -1223,6 +1248,7 @@ fn simulate_with_cost(
         equity_curve,
         trades,
         realized_weights,
+        warnings: Vec::new(),
     })
 }
 
@@ -1320,7 +1346,11 @@ fn compute_metrics(
         .map(|w| if w[0] > 0.0 { w[1] / w[0] - 1.0 } else { 0.0 })
         .collect();
 
-    let total_return = eqs.last().unwrap() / eqs.first().unwrap() - 1.0;
+    // An account can already be insolvent at the start of a metric window.
+    // Use its original normalized capital when there is no positive starting NAV.
+    let account_below_water = !use_benchmark && slice[0].cash.is_some() && eqs[0] <= 0.0;
+    let return_base = if account_below_water { 1.0 } else { eqs[0] };
+    let total_return = eqs.last().unwrap() / return_base - 1.0;
     let ann = annual_days;
     let years = (rets.len() as f64 / ann).max(1.0 / ann);
     let cagr = (1.0 + total_return).max(1e-9).powf(1.0 / years) - 1.0;
@@ -1344,7 +1374,7 @@ fn compute_metrics(
     let down_vol = down_var.sqrt() * ann.sqrt();
     let sortino = if down_vol > 1e-12 { (mean_ex_r * ann) / down_vol } else { 0.0 };
 
-    let mut peak = eqs[0];
+    let mut peak = return_base;
     let mut max_dd = 0.0_f64;
     for &e in &eqs {
         peak = peak.max(e);
@@ -1395,9 +1425,11 @@ fn compute_yearly_returns(curve: &[EquityPoint]) -> Vec<YearlyReturnRow> {
         if pts.len() < 2 {
             continue;
         }
-        let s_ret = pts.last().unwrap().equity / pts.first().unwrap().equity - 1.0;
+        let start = pts[0];
+        let return_base = if start.cash.is_some() && start.equity <= 0.0 { 1.0 } else { start.equity };
+        let s_ret = pts.last().unwrap().equity / return_base - 1.0;
         let b_ret = pts.last().unwrap().benchmark_equity / pts.first().unwrap().benchmark_equity - 1.0;
-        let mut peak = pts[0].equity;
+        let mut peak = return_base;
         let mut mdd = 0.0_f64;
         for p in &pts {
             peak = peak.max(p.equity);
@@ -1607,6 +1639,483 @@ mod tests {
             ..Default::default()
         };
         ctx
+    }
+
+    fn share_account() -> qb_schema::AccountConfig {
+        qb_schema::AccountConfig {
+            initial_capital: 1000.0,
+            initial_margin_rate: None,
+            maintenance_margin_rate: None,
+        }
+    }
+
+    fn account_context(panel: &MarketPanel) -> RunContext {
+        let mut ctx = full_panel_context(panel);
+        ctx.benchmark = panel.symbols[0].clone();
+        ctx.execution.slippage_bps = 0.0;
+        ctx.execution.spread_bps = 0.0;
+        ctx.execution.account = Some(share_account());
+        ctx
+    }
+
+    fn replay_account(
+        panel: &MarketPanel,
+        weights: &[f64],
+        schedule: &[bool],
+        ctx: &RunContext,
+    ) -> BacktestOutput {
+        run_from_weights_scheduled(
+            panel, weights, Some(schedule), &[], &spec_top1("replay"), ctx, "replay", 0, vec![], None,
+        ).unwrap()
+    }
+
+    fn assert_near(actual: f64, expected: f64, label: &str) -> f64 {
+        let difference = (actual - expected).abs() / if expected == 0.0 { 1.0 } else { expected.abs() };
+        assert!(difference < 1e-9, "{label}: {actual:.17} vs {expected:.17} (error {difference:e})");
+        difference
+    }
+
+    fn assert_weight(actual: f64, expected: f64, label: &str) -> f64 {
+        let difference = (actual - expected).abs();
+        assert!(difference < 1e-9, "{label}: {actual:.17} vs {expected:.17} (error {difference:e})");
+        difference
+    }
+
+    fn metric_values(m: &PerformanceMetrics) -> [f64; 9] {
+        [m.total_return, m.cagr, m.annual_vol, m.sharpe, m.sortino, m.max_dd, m.calmar, m.turnover_annual, m.win_rate]
+    }
+
+    fn account_matrix_fixture() -> (MarketPanel, HashMap<String, Vec<f64>>) {
+        let dates = (1..=24).map(|d| format!("2024-01-{d:02}")).collect();
+        let symbols = ["US:A", "US:B", "US:C", "US:D"].map(str::to_owned).to_vec();
+        let opens: Vec<_> = (0..24).flat_map(|t| {
+            (0..4).map(move |s| 100.0 + 10.0 * s as f64 + (1 + 2 * s) as f64 * t as f64 + ((3 * t + s) % 5) as f64)
+        }).collect();
+        let closes = opens.iter().enumerate().map(|(i, &price)| price + (i % 7) as f64 - 3.0).collect();
+        let signal = (0..24).flat_map(|t| (0..4).map(move |s| ((s + t / 3) % 4) as f64)).collect();
+        let panel = MarketPanel::from_prices(dates, symbols, opens, closes, vec![0.0; 96], vec![true; 96]);
+        (panel, HashMap::from([("f".into(), signal)]))
+    }
+
+    #[test]
+    fn account_equivalence_matrix_checks_zero_cost_and_self_financing_with_fees() {
+        let (panel, factors) = account_matrix_fixture();
+        let mut max_zero_error = 0.0_f64;
+        let (mut max_fee_nav_error, mut spend_at_max_error, mut max_spend) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let mut saw_extra_drift_fill = false;
+        for fill in [FillPrice::NextOpen, FillPrice::NextClose] {
+            for (direction, selection) in [
+                (Direction::LongOnly, SelectionRule::TopN { n: 2 }),
+                (Direction::LongOnly, SelectionRule::TopNBuffer { entry_n: 2, keep_n: 3 }),
+                (Direction::LongShort, SelectionRule::TopN { n: 2 }),
+            ] {
+                for drift in [None, Some(0.009)] {
+                    let mut spec = spec_top1("matrix");
+                    spec.portfolio.direction = direction.clone();
+                    spec.portfolio.selection = selection.clone();
+                    spec.portfolio.max_position_weight = 0.42;
+                    spec.portfolio.rebalance_config = Some(RebalanceConfig {
+                        schedule: RebalanceTrigger::EveryNBars { n: 6 },
+                        drift_trigger: drift,
+                        min_trade_weight: Some(0.0001),
+                    });
+                    let mut ctx = account_context(&panel);
+                    ctx.window.in_sample[1] = panel.bar_label(11);
+                    ctx.window.out_of_sample = [panel.bar_label(12), panel.bar_label(23)];
+                    ctx.execution.fill_price = fill.clone();
+                    ctx.execution.signal_lag_bars = if drift.is_some() { 2 } else { 1 };
+                    ctx.execution.cash_rate_annual = 0.05;
+                    ctx.execution.account = Some(qb_schema::AccountConfig {
+                        initial_margin_rate: Some(0.1),
+                        maintenance_margin_rate: Some(0.05),
+                        ..share_account()
+                    });
+                    let mut legacy = ctx.clone();
+                    legacy.execution.account = None;
+                    let a = run_backtest(&panel, &factors, &spec, &ctx, "account", 0).unwrap();
+                    let v1 = run_backtest(&panel, &factors, &spec, &legacy, "legacy", 0).unwrap();
+                    assert!(v1.trades.len() > 4);
+                    if drift.is_some() {
+                        let scheduled: Vec<_> = (0..panel.n_dates()).step_by(6)
+                            .filter_map(|t| panel.bars.get(t + 2).map(|_| panel.bar_label(t + 2))).collect();
+                        saw_extra_drift_fill |= a.trades.iter().any(|trade| !scheduled.contains(&trade.date));
+                    }
+                    for (actual, expected) in a.equity_curve.iter().zip(&v1.equity_curve) {
+                        assert_eq!(actual.date, expected.date);
+                        assert_eq!((expected.cash, expected.margin_used, expected.net_exposure), (None, None, None));
+                        max_zero_error = max_zero_error.max(assert_near(actual.equity, expected.equity, "NAV"));
+                        max_zero_error = max_zero_error.max(assert_near(actual.gross_exposure, expected.gross_exposure, "gross"));
+                    }
+                    for (&actual, &expected) in a.realized_weights.iter().zip(&v1.realized_weights) {
+                        max_zero_error = max_zero_error.max(assert_weight(actual, expected, "realized weight"));
+                    }
+                    assert_eq!(a.trades.len(), v1.trades.len());
+                    for (actual, expected) in a.trades.iter().zip(&v1.trades) {
+                        assert_eq!((&actual.date, &actual.symbol, actual.side, actual.price, &actual.reason),
+                            (&expected.date, &expected.symbol, expected.side, expected.price, &expected.reason));
+                        max_zero_error = max_zero_error.max(assert_weight(actual.weight_before, expected.weight_before, "trade weight before"));
+                        max_zero_error = max_zero_error.max(assert_weight(actual.weight_after, expected.weight_after, "trade weight after"));
+                        assert_eq!(expected.quantity, None);
+                    }
+                    let am = &a.summary.metrics;
+                    let vm = &v1.summary.metrics;
+                    for (actual, expected) in [
+                        (&am.full, &vm.full), (&am.in_sample, &vm.in_sample), (&am.out_of_sample, &vm.out_of_sample),
+                        (&am.benchmark_full, &vm.benchmark_full), (&am.benchmark_oos, &vm.benchmark_oos),
+                    ] {
+                        assert_eq!(actual.trade_count, expected.trade_count);
+                        for (actual, expected) in metric_values(actual).into_iter().zip(metric_values(expected)) {
+                            max_zero_error = max_zero_error.max(assert_near(actual, expected, "performance metric"));
+                        }
+                    }
+
+                    for execution in [&mut ctx.execution, &mut legacy.execution] {
+                        execution.commission_bps = 5.0;
+                        execution.slippage_bps = 3.0;
+                        execution.spread_bps = 2.0;
+                    }
+                    let a = run_backtest(&panel, &factors, &spec, &ctx, "account-cost", 0).unwrap();
+                    let v1 = run_backtest(&panel, &factors, &spec, &legacy, "legacy-cost", 0).unwrap();
+                    let prices = match fill {
+                        FillPrice::NextOpen => &panel.open,
+                        FillPrice::NextClose => &panel.close,
+                    };
+                    let daily_rate = 1.05_f64.powf(1.0 / 252.0) - 1.0;
+                    let (mut cash, mut shares, mut cumulative_fee_rate) = (1000.0, [0.0; 4], 0.0);
+                    let mut first_filled = false;
+                    for (t, (actual, expected)) in a.equity_curve.iter().zip(&v1.equity_curve).enumerate() {
+                        let fill_marks = &prices[t * 4..(t + 1) * 4];
+                        let fill_nav = cash + shares.iter().zip(fill_marks).map(|(q, px)| q * px).sum::<f64>();
+                        let mut fee = 0.0;
+                        let mut pre_fee_cash = cash;
+                        let legacy_turnover = v1.trades.iter().filter(|trade| trade.date == actual.date)
+                            .map(|trade| trade.weight_delta.abs()).sum::<f64>();
+                        for trade in a.trades.iter().filter(|trade| trade.date == actual.date) {
+                            let s = panel.symbol_to_idx[&trade.symbol];
+                            let px = fill_marks[s];
+                            assert_eq!(trade.price, px);
+                            assert_weight(trade.weight_before, shares[s] * px / fill_nav, "fill weight before");
+                            let delta = trade.quantity.unwrap();
+                            shares[s] += delta;
+                            assert_weight(trade.weight_after, shares[s] * px / fill_nav, "fill weight after");
+                            pre_fee_cash -= delta * px;
+                            fee += (delta * px).abs() * 0.001;
+                        }
+                        let interest = pre_fee_cash * daily_rate;
+                        let output_cash = actual.cash.unwrap();
+                        assert!(
+                            ((pre_fee_cash + interest - output_cash) - fee).abs() < 1e-9,
+                            "bar {t}: notional fee and cash debit"
+                        );
+                        assert!(
+                            ((output_cash + fee - pre_fee_cash) - interest).abs() < 1e-9,
+                            "bar {t}: interest on post-fill pre-fee cash"
+                        );
+                        cash = pre_fee_cash - fee + interest;
+                        let end_t = (t + 1).min(panel.n_dates() - 1);
+                        let marked = shares.iter().zip(&prices[end_t * 4..(end_t + 1) * 4])
+                            .map(|(q, px)| q * px).sum::<f64>();
+                        assert_near(output_cash, actual.equity * 1000.0 - marked, "cash / NAV identity");
+                        assert_near(actual.equity, (cash + marked) / 1000.0, "independent settled NAV");
+                        let mut gross = 0.0;
+                        let mut net = 0.0;
+                        let mut margin = 0.0;
+                        for (s, (&q, &px)) in shares.iter().zip(fill_marks).enumerate() {
+                            let weight = q * px / fill_nav;
+                            assert_weight(a.realized_weights[t * 4 + s], weight, "weight / NAV identity");
+                            gross += weight.abs();
+                            net += weight;
+                            margin += q.abs() * panel.close[t * 4 + s] * 0.1;
+                        }
+                        assert_weight(actual.gross_exposure, gross, "gross exposure");
+                        assert_weight(actual.net_exposure.unwrap(), net, "net exposure");
+                        assert_near(actual.margin_used.unwrap(), margin, "close initial margin");
+                        if !first_filled {
+                            assert_near(actual.equity, expected.equity, "NAV through first fill");
+                            assert_weight(actual.gross_exposure, expected.gross_exposure, "gross through first fill");
+                            assert_near(fee, fill_nav * legacy_turnover * 0.001, "fee through first fill");
+                            for s in 0..4 {
+                                assert_weight(a.realized_weights[t * 4 + s], v1.realized_weights[t * 4 + s], "first fill realized weight");
+                            }
+                            for (actual, expected) in a.trades.iter().filter(|trade| trade.date == actual.date)
+                                .zip(v1.trades.iter().filter(|trade| trade.date == actual.date))
+                            {
+                                assert_eq!((&actual.date, &actual.symbol, actual.side, actual.price),
+                                    (&expected.date, &expected.symbol, expected.side, expected.price));
+                                assert_weight(actual.weight_before, expected.weight_before, "first trade weight before");
+                                assert_weight(actual.weight_after, expected.weight_after, "first trade weight after");
+                            }
+                            first_filled = fee > 0.0;
+                        }
+                        // Empirical guard for this synthetic price matrix, with roundoff allowance.
+                        cumulative_fee_rate += legacy_turnover * 0.001;
+                        let nav_error = (actual.equity / expected.equity - 1.0).abs();
+                        assert!(nav_error <= cumulative_fee_rate + 1e-9, "bar {t}: relative NAV gap {nav_error:e} > fees {cumulative_fee_rate:e}");
+                        if nav_error > max_fee_nav_error {
+                            max_fee_nav_error = nav_error;
+                            spend_at_max_error = cumulative_fee_rate;
+                        }
+                    }
+                    assert!(first_filled);
+                    max_spend = max_spend.max(cumulative_fee_rate);
+                    assert!(a.summary.snooping_guard.compliance_warnings.is_empty(), "{:?}",
+                        a.summary.snooping_guard.compliance_warnings);
+                }
+            }
+        }
+        assert!(saw_extra_drift_fill);
+        assert!(max_fee_nav_error > 1e-9);
+        println!("account matrix (12 scenarios per fee mode): max zero-fee error {max_zero_error:.12e}, max fee NAV gap {max_fee_nav_error:.12e}, cumulative cost there {spend_at_max_error:.12e}, max cumulative cost {max_spend:.12e}");
+    }
+
+    #[test]
+    fn account_fee_drift_matches_hand_calculation_and_reprices_the_next_order() {
+        let panel = panel_from_prices(&[[100.0], [110.0]]);
+        let mut ctx = account_context(&panel);
+        ctx.execution.signal_lag_bars = 0;
+        ctx.execution.commission_bps = 5.0;
+        ctx.execution.slippage_bps = 3.0;
+        ctx.execution.spread_bps = 2.0;
+        ctx.execution.cash_rate_annual = 0.05;
+        let mut legacy = ctx.clone();
+        legacy.execution.account = None;
+        let held = replay_account(&panel, &[0.5, 0.4], &[true, false], &ctx);
+        let v1 = replay_account(&panel, &[0.5, 0.4], &[true, false], &legacy);
+        assert_eq!(held.trades[0].quantity, Some(5.0));
+        assert_eq!(held.trades[0].price, 100.0);
+        assert_near(held.equity_curve[0].cash.unwrap(), 499.596_815_253_272, "500 cash - 0.50 fee + interest");
+        assert_near(held.equity_curve[0].equity, 1.049_596_815_253_272, "550 market value plus settled cash");
+        assert_near(v1.equity_curve[0].equity, 1.049_596_815_253_272, "first legacy NAV");
+        assert_near(held.realized_weights[1], 0.524_010_736_320_005_7, "550 divided by fee-adjusted NAV");
+        assert_near(v1.realized_weights[1], 0.523_761_230_403_642_4, "550 divided by the gross NAV");
+        assert_near(held.equity_curve[1].cash.unwrap(), 499.693_552_437_677_2, "interest on surviving cash");
+        assert_near(held.equity_curve[1].equity, 1.049_693_552_437_677_1, "NAV after second interest settlement");
+
+        let adjusted = replay_account(&panel, &[0.5, 0.4], &[true, true], &ctx);
+        assert_near(adjusted.trades[1].quantity.unwrap(), -1.183_284_308_169_920_3, "40% target uses fee-adjusted NAV");
+        assert_near(adjusted.trades[1].weight_before, 0.524_010_736_320_005_7, "actual weight before resizing");
+        assert_near(adjusted.trades[1].weight_after, 0.4, "target weight");
+        let final_cash = adjusted.equity_curve[1].cash.unwrap();
+        assert_near(629.758_089_151_963_2 + 0.121_940_377_802_659_54 - final_cash, 0.130_161_273_898_691_23, "second fee");
+        assert_near(final_cash, 629.749_868_255_867_1, "cash after the second rebalance");
+        assert_near(adjusted.equity_curve[1].equity, 1.049_588_594_357_175_9, "NAV after the second rebalance");
+    }
+
+    #[test]
+    fn account_shortability_uses_market_presets_and_adapter_overrides() {
+        let mut spec = spec_top1("shortability");
+        spec.portfolio.direction = Direction::LongShort;
+        let prices = [[100.0, 100.0], [105.0, 95.0], [115.0, 85.0], [120.0, 80.0]];
+        let factors = HashMap::from([("f".into(), vec![2.0, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0, 1.0])]);
+        for (market, shortable) in [("US", true), ("HK", true), ("CN", false), ("CRYPTO", false), ("OTHER", false)] {
+            let mut panel = panel_from_prices(&prices);
+            panel.market = market.into();
+            panel.symbols = ["A", "B"].map(|s| format!("{market}:{s}")).to_vec();
+            panel.symbol_to_idx = panel.symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();
+            let ctx = account_context(&panel);
+            let out = run_backtest(&panel, &factors, &spec, &ctx, "shortability", 0).unwrap();
+            let opening = out.trades.iter().find(|tr| tr.symbol == panel.symbols[1] && tr.date == panel.bar_label(1));
+            if shortable {
+                let sell = opening.unwrap();
+                assert_eq!(sell.side, TradeSide::Sell);
+                assert!(sell.quantity.unwrap() < 0.0 && sell.weight_after < 0.0);
+                let cover = out.trades.iter().find(|tr| tr.symbol == panel.symbols[1] && tr.date == panel.bar_label(2)).unwrap();
+                assert_eq!(cover.side, TradeSide::Buy);
+                assert!(cover.quantity.unwrap() > 0.0);
+                assert_eq!(cover.holding_days, Some(1));
+                assert_near(cover.realized_pnl_pct.unwrap(), 1.0 - 85.0 / 95.0, "short cover return");
+            } else {
+                assert!(opening.is_none());
+                assert!(out.realized_weights.iter().all(|&w| w >= 0.0));
+                assert_eq!(out.summary.snooping_guard.compliance_warnings.iter()
+                    .filter(|w| w.contains(&panel.symbols[1]) && w.contains("不可卖空")).count(), 1);
+            }
+        }
+        let panel = panel_from_prices(&prices);
+        let mut info = instrument_info(&panel.symbols[1]);
+        info.shortable = Some(false);
+        let instruments = HashMap::from([(info.id.clone(), info)]);
+        let out = run_backtest_with_filters_and_meta(
+            &panel, &factors, &[], &spec, &account_context(&panel), &instruments, "metadata", 0, &|| false,
+        ).unwrap();
+        assert_eq!(out.realized_weights[3], 0.0);
+    }
+
+    fn instrument_info(symbol: &str) -> InstrumentInfo {
+        InstrumentInfo {
+            id: symbol.into(), source_id: "synthetic".into(),
+            start: "2024-01-01".into(), end: "2024-01-31".into(), name: None, kind: None,
+            lot_size: None, tick_size: None, multiplier: None, margin_rate: None, shortable: None,
+        }
+    }
+
+    #[test]
+    fn account_short_accumulates_basis_by_shares_and_keeps_age_on_partial_cover() {
+        let panel = panel_from_prices(&[[100.0], [80.0], [60.0], [75.0]]);
+        let mut ctx = account_context(&panel);
+        ctx.execution.signal_lag_bars = 0;
+        // -4 shares at 100, add 3 shares at 80, cover 2 at 60 and the other 5 at 75.
+        let out = replay_account(&panel, &[-0.4, -560.0 / 1080.0, -300.0 / 1220.0, 0.0], &[true; 4], &ctx);
+        let avg = (4.0 * 100.0 + 3.0 * 80.0) / 7.0;
+        for (trade, expected) in out.trades.iter().zip([-4.0, -3.0, 2.0, 5.0]) {
+            assert_near(trade.quantity.unwrap(), expected, "signed quantity");
+        }
+        assert_eq!(out.trades[2].holding_days, Some(2));
+        assert_eq!(out.trades[3].holding_days, Some(3));
+        assert_near(out.trades[2].realized_pnl_pct.unwrap(), 1.0 - 60.0 / avg, "partial short cover");
+        assert_near(out.trades[3].realized_pnl_pct.unwrap(), 1.0 - 75.0 / avg, "remaining short cover");
+    }
+
+    #[test]
+    fn account_close_margin_liquidates_at_next_fill_and_discards_a_lagged_rebalance() {
+        let mut panel = panel_from_prices(&[[100.0, 100.0], [100.0, 100.0], [100.0, 100.0],
+            [100.0, 100.0], [60.0, 70.0], [60.0, 70.0]]);
+        let trigger = panel.idx(3, 0);
+        panel.low[trigger..trigger + 2].fill(1.0);
+        panel.close[trigger..trigger + 2].fill(55.0);
+        let mut ctx = account_context(&panel);
+        ctx.execution.signal_lag_bars = 3;
+        ctx.execution.commission_bps = 5.0;
+        ctx.execution.slippage_bps = 3.0;
+        ctx.execution.spread_bps = 2.0;
+        let mut targets = vec![0.0; 12];
+        targets[..4].copy_from_slice(&[0.9, 0.9, 0.0, 1.0]);
+        let mask = [true, true, false, false, false, false];
+        let out = replay_account(&panel, &targets, &mask, &ctx);
+        assert_eq!(out.trades.len(), 4);
+        let close_nav = 1000.0 - 1800.0 - 1.8 + 18.0 * 55.0;
+        let close_initial_margin = 18.0 * 55.0 * 0.5;
+        let keep = close_nav / close_initial_margin;
+        let mut close_cash = -801.8;
+        for (s, price) in [60.0, 70.0].into_iter().enumerate() {
+            let opened = &out.trades[s];
+            assert_eq!(opened.date, panel.bar_label(3));
+            assert_eq!(opened.quantity, Some(9.0));
+            let forced = &out.trades[s + 2];
+            assert_eq!(forced.date, panel.bar_label(4));
+            assert_eq!(forced.symbol, panel.symbols[s]);
+            assert_eq!(forced.reason, "liquidation");
+            assert_eq!(forced.price, price);
+            assert_eq!(forced.side, TradeSide::Sell);
+            assert_near(forced.quantity.unwrap(), 9.0 * (keep - 1.0), "liquidation delta");
+            close_cash += 9.0 * (1.0 - keep) * price * (1.0 - 0.001);
+        }
+        assert_near(18.0 * keep * 55.0 * 0.5, close_nav, "remaining initial margin at trigger marks");
+        assert_near(out.equity_curve[4].cash.unwrap(), close_cash, "liquidation fees deducted");
+        assert!(out.summary.snooping_guard.compliance_warnings.iter().any(|w| w.contains("维持保证金不足")));
+
+        panel.close[trigger..trigger + 2].fill(100.0);
+        let later_drop = replay_account(&panel, &targets, &mask, &ctx);
+        assert!(later_drop.trades.iter().all(|tr| tr.reason != "liquidation"));
+    }
+
+    #[test]
+    fn account_liquidation_overrides_a_drift_order_due_on_the_same_bar() {
+        let mut panel = panel_from_prices(&[[100.0, 100.0], [100.0, 100.0], [60.0, 70.0], [60.0, 70.0]]);
+        panel.close[2..4].fill(55.0);
+        let mut spec = spec_top1("forced-drift");
+        spec.portfolio.rebalance_config = Some(RebalanceConfig {
+            schedule: RebalanceTrigger::EveryNBars { n: 10 },
+            drift_trigger: Some(0.02),
+            min_trade_weight: None,
+        });
+        let ctx = account_context(&panel);
+        let targets = [0.9, 0.9, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+        let mask = [true, false, false, false];
+        let run = |ctx| run_from_weights_scheduled(
+            &panel, &targets, Some(&mask), &[], &spec, ctx, "forced-drift", 0, vec![], None,
+        ).unwrap();
+
+        let mut relaxed = ctx.clone();
+        relaxed.execution.account.as_mut().unwrap().maintenance_margin_rate = Some(0.1);
+        let drift = run(&relaxed);
+        let due = drift.trades.iter().find(|tr| tr.date == panel.bar_label(2) && tr.symbol == "US:A").unwrap();
+        assert_eq!(due.weight_after, 0.0);
+        assert_near(due.quantity.unwrap(), -9.0, "drift order closes the first holding");
+
+        let out = run(&ctx);
+        let same_bar: Vec<_> = out.trades.iter().filter(|tr| tr.date == panel.bar_label(2)).collect();
+        assert_eq!(same_bar.len(), 2);
+        assert!(same_bar.iter().all(|tr| tr.reason == "liquidation" && tr.weight_after > 0.0));
+    }
+
+    #[test]
+    fn account_bankruptcy_closes_all_positions_and_preserves_negative_nav() {
+        let panel = panel_from_prices(&[[100.0, 100.0], [220.0, 100.0], [250.0, 100.0],
+            [300.0, 100.0], [320.0, 100.0]]);
+        let mut ctx = account_context(&panel);
+        ctx.execution.signal_lag_bars = 0;
+        let out = replay_account(&panel, &[-1.0, 0.3, 0.5, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0], &[true; 5], &ctx);
+        assert_eq!(out.trades.len(), 4);
+        for (trade, qty) in out.trades[2..].iter().zip([10.0, -3.0]) {
+            assert_eq!(trade.reason, "liquidation");
+            assert_eq!(trade.date, panel.bar_label(2));
+            assert_eq!(trade.quantity, Some(qty));
+        }
+        assert_near(out.equity_curve[0].equity, -0.2, "gap NAV");
+        for point in &out.equity_curve[2..] {
+            assert_near(point.equity, -0.5, "settled insolvency");
+            assert_eq!(point.cash, Some(-500.0));
+            assert_eq!(point.margin_used, Some(0.0));
+            assert_eq!(point.net_exposure, Some(0.0));
+            assert_eq!(point.gross_exposure, 0.0);
+            assert!(point.drawdown.is_finite() && point.daily_return.is_finite());
+        }
+        assert!(metric_values(&out.summary.metrics.full).into_iter().all(f64::is_finite));
+        assert!(out.summary.yearly_returns[0].strategy_return.is_finite());
+        assert!(out.summary.snooping_guard.compliance_warnings.iter().any(|w| w.contains("账户穿仓")));
+    }
+
+    #[test]
+    fn account_bankruptcy_at_zero_uses_last_tradable_price_when_the_next_bar_is_halted() {
+        // At 199.90 the short is worth -1999, exactly offsetting the cash after its opening fee.
+        let panel = panel_from_prices(&[[100.0], [199.9], [f64::NAN], [250.0]]);
+        let mut ctx = account_context(&panel);
+        ctx.execution.signal_lag_bars = 0;
+        ctx.execution.commission_bps = 10.0;
+        let out = replay_account(&panel, &[-1.0, 1.0, 1.0, 1.0], &[true; 4], &ctx);
+        assert_eq!(out.equity_curve[0].equity, 0.0);
+        assert_eq!(out.trades.len(), 2);
+        let forced = &out.trades[1];
+        assert_eq!(forced.reason, "liquidation");
+        assert_eq!(forced.date, panel.bar_label(2));
+        assert_eq!(forced.price, 199.9);
+        assert_eq!(forced.quantity, Some(10.0));
+        assert_near(out.equity_curve[3].equity, -0.001_999, "negative NAV after stale-price close fee");
+        assert!(metric_values(&out.summary.metrics.full).into_iter().all(f64::is_finite));
+    }
+
+    #[test]
+    fn account_multiplier_and_opening_margin_limit_use_contract_notional() {
+        let panel = panel_from_prices(&[[100.0], [120.0], [120.0]]);
+        let mut ctx = account_context(&panel);
+        ctx.execution.signal_lag_bars = 0;
+        let mut spec = spec_top1("contracts");
+        spec.portfolio.max_position_weight = 0.6;
+        spec.portfolio.rebalance = RebalanceSchedule::WeeklyMon;
+        let factors = HashMap::from([("f".into(), vec![1.0; 3])]);
+        let mut info = instrument_info("US:A");
+        info.multiplier = Some(10.0);
+        info.margin_rate = Some(0.4);
+        let instruments = HashMap::from([(info.id.clone(), info)]);
+        let out = run_backtest_with_filters_and_meta(&panel, &factors, &[], &spec, &ctx, &instruments, "contracts", 0, &|| false).unwrap();
+        assert_eq!(out.trades[0].quantity, Some(0.6));
+        assert_near(out.equity_curve[0].equity, 1.12, "contract NAV");
+        assert_near(out.equity_curve[0].cash.unwrap(), 400.0, "cash paid for contracts");
+        assert_near(out.equity_curve[0].margin_used.unwrap(), 240.0, "instrument-specific initial margin");
+        assert_near(out.equity_curve[1].gross_exposure, 720.0 / 1120.0, "gross at fill reference");
+        assert_near(out.equity_curve[1].net_exposure.unwrap(), 720.0 / 1120.0, "net at fill reference");
+
+        let capped = replay_account(&panel, &[3.0, 0.0, 0.0], &[true, false, false], &ctx);
+        assert_eq!(capped.trades[0].quantity, Some(20.0));
+        assert_eq!(capped.equity_curve[0].margin_used, Some(1000.0));
+        assert!(capped.summary.snooping_guard.compliance_warnings.iter().any(|w| w.contains("初始保证金不足")));
+
+        let mut invalid = instrument_info("US:A");
+        invalid.multiplier = Some(f64::NAN);
+        assert!(run_backtest_with_filters_and_meta(
+            &panel, &factors, &[], &spec, &ctx, &HashMap::from([(invalid.id.clone(), invalid)]), "bad", 0, &|| false,
+        ).err().unwrap().to_string().contains("multiplier"));
     }
 
     fn decision_bars(panel: &MarketPanel, spec: &StrategySpec, t_start: usize) -> Vec<usize> {
