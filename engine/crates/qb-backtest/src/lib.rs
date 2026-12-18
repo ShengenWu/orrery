@@ -1,12 +1,18 @@
 mod account;
+mod budget;
 pub mod constraints;
 pub mod costs;
 pub mod financing;
 pub mod orders;
+mod select;
+mod sizing;
 
 pub use account::validate_account_config;
 
 use anyhow::{Result, anyhow, ensure};
+use budget::weight_budget;
+use select::{BufferOrder, BufferPlan, rank_candidates, select_long, select_matched_short};
+use sizing::{assign_weights, vol20};
 use chrono::Datelike;
 use orders::{IntrabarMode, OrderSchedule, OrderSpec};
 use qb_data::MarketPanel;
@@ -231,36 +237,7 @@ pub fn run_backtest_with_filters_and_meta(
 
     // 2. Rolling 20-day volatility for InvVol20d weighting
     let vol20 = if matches!(spec.portfolio.weighting, WeightingScheme::InvVol20d) {
-        let mut vol20 = vec![f64::NAN; total];
-        for s in 0..n_len {
-            for t in 19..t_len {
-                let mut sum = 0.0;
-                let mut cnt = 0usize;
-                for k in (t - 19)..=t {
-                    let r = panel.ret[k * n_len + s];
-                    if r.is_finite() {
-                        sum += r;
-                        cnt += 1;
-                    }
-                }
-                if cnt >= 10 {
-                    let m = sum / cnt as f64;
-                    let mut var = 0.0;
-                    for k in (t - 19)..=t {
-                        let r = panel.ret[k * n_len + s];
-                        if r.is_finite() {
-                            let d = r - m;
-                            var += d * d;
-                        }
-                    }
-                    let sd = (var / (cnt as f64 - 1.0)).sqrt();
-                    if sd > 1e-8 {
-                        vol20[t * n_len + s] = sd;
-                    }
-                }
-            }
-        }
-        vol20
+        vol20(panel)
     } else {
         Vec::new()
     };
@@ -273,11 +250,9 @@ pub fn run_backtest_with_filters_and_meta(
     // Per rebalance day t: (candidate_count, rank_1based_per_symbol (0 = not ranked))
     let mut day_ranks: HashMap<usize, (usize, Vec<u32>)> = HashMap::new();
 
-    let leg_budget = match (&spec.portfolio.direction, spec.portfolio.allow_leverage) {
-        (Direction::LongShort, false) => 0.5,
-        _ => 1.0,
-    };
-    let effective_cap = spec.portfolio.max_position_weight.clamp(1e-4, 1.0).min(leg_budget);
+    let (leg_budget, effective_cap) = weight_budget(
+        &spec.portfolio.direction, spec.portfolio.allow_leverage, spec.portfolio.max_position_weight,
+    );
     let mut buffer = match spec.portfolio.selection {
         SelectionRule::TopNBuffer { entry_n, keep_n } => Some(BufferPlan {
             entry_n,
@@ -299,21 +274,7 @@ pub fn run_backtest_with_filters_and_meta(
         if !signal_rebalance[t] && drift_trigger.is_none() {
             continue;
         }
-        let mut candidates: Vec<(usize, f64)> = Vec::new();
-        for s in 0..n_len {
-            if !panel.is_member(t, s) {
-                continue;
-            }
-            let i = t * n_len + s;
-            let v = composite[i];
-            if v.is_finite() && panel.close[i].is_finite() && filter_matrices.iter().all(|fm| {
-                let fv = fm[i];
-                fv.is_finite() && fv > 0.0
-            }) {
-                candidates.push((s, v));
-            }
-        }
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let candidates = rank_candidates(panel, &composite, filter_matrices, t);
 
         if let Some(buffer) = &mut buffer {
             buffer.candidates[t] = candidates;
@@ -323,30 +284,7 @@ pub fn run_backtest_with_filters_and_meta(
         let mut target = vec![0.0_f64; n_len];
         let m = candidates.len();
         if m > 0 {
-            let selected_long: Vec<(usize, f64, usize)> = match &spec.portfolio.selection {
-                SelectionRule::TopN { n } => candidates
-                    .iter()
-                    .take((*n).min(m))
-                    .enumerate()
-                    .map(|(r, &(s, v))| (s, v, r + 1))
-                    .collect(),
-                SelectionRule::TopPct { pct } => {
-                    let k = ((m as f64 * pct.clamp(0.01, 1.0)).ceil() as usize).max(1).min(m);
-                    candidates
-                        .iter()
-                        .take(k)
-                        .enumerate()
-                        .map(|(r, &(s, v))| (s, v, r + 1))
-                        .collect()
-                }
-                SelectionRule::Threshold { min_score } => candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, v))| *v >= *min_score)
-                    .map(|(r, &(s, v))| (s, v, r + 1))
-                    .collect(),
-                SelectionRule::TopNBuffer { .. } => unreachable!("buffered candidates are resolved in simulation"),
-            };
+            let selected_long = select_long(&candidates, &spec.portfolio.selection);
 
             assign_weights(
                 &selected_long,
@@ -361,14 +299,7 @@ pub fn run_backtest_with_filters_and_meta(
             );
 
             if matches!(spec.portfolio.direction, Direction::LongShort) && m >= 2 {
-                let k = selected_long.len().min(m / 2).max(1);
-                let selected_short: Vec<(usize, f64, usize)> = candidates
-                    .iter()
-                    .rev()
-                    .take(k)
-                    .enumerate()
-                    .map(|(r, &(s, v))| (s, v, m - r))
-                    .collect();
+                let selected_short = select_matched_short(&candidates, selected_long.len());
                 assign_weights(
                     &selected_short,
                     -1.0,
@@ -748,77 +679,6 @@ fn run_from_weights_inner(
     })
 }
 
-/// Assign target weights across `selected` assets totaling up to `leg_budget` (with `sign` +1 or -1),
-/// iteratively redistributing excess weight from capped positions (`max_w`) onto remaining uncapped assets.
-#[allow(clippy::too_many_arguments)]
-fn assign_weights(
-    selected: &[(usize, f64, usize)],
-    sign: f64,
-    leg_budget: f64,
-    scheme: &WeightingScheme,
-    max_w: f64,
-    vol20: &[f64],
-    t: usize,
-    n_len: usize,
-    target: &mut [f64],
-) {
-    if selected.is_empty() || leg_budget <= 0.0 || max_w <= 0.0 {
-        return;
-    }
-    let raw: Vec<f64> = selected
-        .iter()
-        .map(|&(s, score, _)| match scheme {
-            WeightingScheme::Equal => 1.0,
-            WeightingScheme::InvVol20d => {
-                let v = vol20[t * n_len + s];
-                if v.is_finite() && v > 1e-8 { 1.0 / v } else { 1.0 }
-            }
-            WeightingScheme::SignalProportional => score.abs().max(1e-4),
-        })
-        .collect();
-
-    let k = selected.len();
-    let mut alloc = vec![0.0_f64; k];
-    let mut capped = vec![false; k];
-    let mut remaining = leg_budget;
-
-    for _ in 0..k {
-        let uncapped_sum: f64 = raw
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !capped[*i])
-            .map(|(_, r)| *r)
-            .sum();
-        if uncapped_sum <= 1e-12 || remaining <= 1e-12 {
-            break;
-        }
-        let mut any_exceeded = false;
-        for i in 0..k {
-            if !capped[i] {
-                let proposed = remaining * (raw[i] / uncapped_sum);
-                if proposed > max_w + 1e-12 {
-                    alloc[i] = max_w;
-                    capped[i] = true;
-                    remaining = (remaining - max_w).max(0.0);
-                    any_exceeded = true;
-                }
-            }
-        }
-        if !any_exceeded {
-            for i in 0..k {
-                if !capped[i] {
-                    alloc[i] = remaining * (raw[i] / uncapped_sum);
-                }
-            }
-            break;
-        }
-    }
-
-    for (i, &(s, _, _)) in selected.iter().enumerate() {
-        target[s] = sign * alloc[i];
-    }
-}
-
 /// First and last panel index inside the run window.
 pub fn window_range(panel: &MarketPanel, window: &RunWindow) -> Result<(usize, usize)> {
     let range = window_bar_indices(panel, window.start(), window.end())?;
@@ -1013,48 +873,6 @@ fn trade_reason(order: &PendingRebalance, reason_at: &dyn Fn(usize, usize) -> St
         }.to_owned()
     } else {
         reason_at(order.decision_bar, s)
-    }
-}
-
-struct BufferPlan<'a> {
-    entry_n: usize,
-    keep_n: usize,
-    candidates: Vec<Vec<(usize, f64)>>,
-    weighting: &'a WeightingScheme,
-    leg_budget: f64,
-    effective_cap: f64,
-    vol20: &'a [f64],
-}
-
-struct BufferOrder {
-    weights: Vec<f64>,
-    retained: Vec<bool>,
-}
-
-impl BufferPlan<'_> {
-    fn order(&self, src_t: usize, drifted: &[f64]) -> BufferOrder {
-        let candidates = &self.candidates[src_t];
-        let mut selected = Vec::new();
-        let mut retained = vec![false; drifted.len()];
-        for (rank, &(s, score)) in candidates.iter().take(self.keep_n).enumerate() {
-            if drifted[s] > 0.0 {
-                retained[s] = true;
-                selected.push((s, score, rank + 1));
-                if selected.len() == self.entry_n {
-                    break;
-                }
-            }
-        }
-        let vacancies = self.entry_n - selected.len();
-        selected.extend(candidates.iter().enumerate()
-            .filter(|(_, (s, _))| !retained[*s])
-            .take(vacancies)
-            .map(|(rank, &(s, score))| (s, score, rank + 1)));
-
-        let mut weights = vec![0.0; drifted.len()];
-        assign_weights(&selected, 1.0, self.leg_budget, self.weighting, self.effective_cap,
-            self.vol20, src_t, drifted.len(), &mut weights);
-        BufferOrder { weights, retained }
     }
 }
 
