@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "scaffold.rs"]
+mod strategy_scaffold;
+
 #[derive(Parser)]
 #[command(name = "qb", about = "quant-bench: Agent-native quantitative research engine CLI")]
 struct Cli {
@@ -82,6 +85,51 @@ enum Commands {
     /// Manage registered universes (global registry).
     #[command(subcommand)]
     Universe(UniverseCmd),
+    /// Generate a subprocess strategy from an official template.
+    Strategy {
+        #[command(subcommand)]
+        command: StrategyCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum StrategyCommands {
+    /// Generate strategy.py, strategy.toml and README.md.
+    Scaffold {
+        #[arg(long, value_enum, default_value = "python")]
+        lang: StrategyLanguage,
+        #[arg(long, value_enum, default_value = "pairs")]
+        template: StrategyTemplate,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StrategyLanguage {
+    Python,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StrategyTemplate {
+    Pairs,
+    #[value(alias = "rolling_ml")]
+    RollingMl,
+    Mvo,
+}
+
+impl StrategyTemplate {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pairs => "pairs",
+            Self::RollingMl => "rolling-ml",
+            Self::Mvo => "mvo",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -256,6 +304,13 @@ fn main() -> Result<()> {
         Commands::ImportRun(args) => import_run(args),
         Commands::Source(cmd) => source_cmd(cmd),
         Commands::Universe(cmd) => universe_cmd(cmd),
+        Commands::Strategy {
+            command: StrategyCommands::Scaffold { lang: StrategyLanguage::Python, template, name, out, force },
+        } => {
+            let dir = strategy_scaffold::generate(&name, template.name(), out.as_deref(), force)?;
+            println!("Generated Python strategy in {}", dir.display());
+            Ok(())
+        }
     }
 }
 
