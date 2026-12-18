@@ -859,6 +859,7 @@ fn slice_panel(data: &DataManager, panel: &FactorPanel, rows: Range<usize>) -> F
         price_adjusted: panel.price_adjusted,
         has_dividends: panel.has_dividends,
         has_vwap: panel.has_vwap,
+        vwap_filled: if panel.vwap_filled.is_empty() || !panel.vwap_filled[cells.clone()].iter().any(|&v| v) { Vec::new() } else { panel.vwap_filled[cells.clone()].to_vec() },
         quality_warnings: panel.quality_warnings,
         bars,
         bar_ends: panel.bar_ends[rows].to_vec(),

@@ -94,7 +94,7 @@
 ## M7：策略子进程与 Python SDK
 详见 [13](13-strategy-spec-v2-blueprint.md) §6（原 M7 中的子进程协议提前至 v1）。
 - [ ] **M7.1** 逐决策 bar 回调协议与 Rust 宿主：握手、Arrow IPC、超时、代码哈希。
-- [ ] **M7.2** Python `Strategy` 基类、`qb strategy scaffold` 与三个模板（配对交易、滚动训练、均值方差优化），含原生字段（如 vwap）逐格缺失掩码。
+- [x] **M7.2** Python `Strategy` 基类、`qb strategy scaffold` 与三个模板（配对交易、滚动训练、均值方差优化），含原生字段（如 vwap）逐格缺失掩码。
   - [x] Python 桥通过 HTTP 接口与 `bars()` 分块流式读取原始 `1m / 5m / 1h` bar：复用 M5.3b-intraday 引擎侧绕开磁盘缓存的分块读取器，以长表 Arrow 批次返回，不物化 `MarketPanel`。
   - [x] 分类型 `Dataset` 使用用户提供的分类标签字段，直接并入面板并以 `CategoricalColumn` 字典编码，供 `group_*`、`cs_neutralize` 与 `filters` 使用；不纳入 `FactorSpec` / `FactorCache`，`PanelKey` 纳入 Dataset 字段。
 - [ ] **M7.3** Python 数据适配器 SDK（原 M5.1b）。

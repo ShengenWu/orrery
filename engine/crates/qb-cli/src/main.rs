@@ -573,6 +573,7 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
         price_adjusted: true,
         has_dividends: false,
         has_vwap: false,
+        vwap_filled: Vec::new(),
         quality_warnings: 0,
         bar_to_idx: bars
             .iter()

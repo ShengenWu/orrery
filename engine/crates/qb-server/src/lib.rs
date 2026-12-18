@@ -2638,15 +2638,21 @@ done
         }
 
         #[tokio::test]
+        async fn vwap_next_native_equal_close_uses_native_price() {
+            let vwap = [Some(101.0), Some(110.0), None, None, Some(130.0), Some(132.0)];
+            assert_saved_fill(Some(vwap), "1d", "2024-01-03", 110.0).await;
+        }
+
+        #[tokio::test]
         async fn vwap_next_resampled_missing_cell_uses_aggregated_typical_price() {
             let vwap = [Some(101.0), Some(107.0), None, None, Some(130.0), Some(132.0)];
             assert_saved_fill(Some(vwap), "1w", "2024-01-08", 124.0).await;
         }
 
         #[tokio::test]
-        async fn vwap_next_native_missing_cell_keeps_panel_close_imputation() {
+        async fn vwap_next_native_missing_cell_uses_typical_price() {
             let vwap = [Some(101.0), None, None, None, Some(130.0), Some(132.0)];
-            assert_saved_fill(Some(vwap), "1d", "2024-01-03", 110.0).await;
+            assert_saved_fill(Some(vwap), "1d", "2024-01-03", 112.0).await;
         }
     }
 
