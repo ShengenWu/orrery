@@ -217,6 +217,24 @@
 - `POST /api/v1/runs/preview` 可同时携带 `X-QB-Preview-Session`（1–128 字节）和 `X-QB-Preview-Gen`（无符号 64 位整数）。首次请求可从 0 开始。同会话中新一代到达时立即使旧一代过期，相同或更低代数和计算中被取代的请求均返回 `409 {"error":"preview_superseded"}`。仅提供一个头或值无效时返回 `400`。省略两个头时照常执行预览。引擎最多追踪最近使用的 256 个会话。
 - MCP 的 `get_run_symbols` 和 `query_trades` 均从 `X-Total-Count` 读取返回对象中的 `total`。
 
+#### 面板导出 HTTP 接口
+
+`POST /api/v1/panel` 接收 [`PanelRequest`](../spec/PanelRequest.schema.json) JSON 请求体。省略 `universe_id` 时使用工作区默认标的池，省略 `source_id` 时使用该标的池所在市场的主数据源。可用 `start` 和 `end`（含边界，`YYYY-MM-DD`）限制时间窗，并通过 `extra_symbols` 补充标的。省略 `fields` 或传入空数组时导出 `open`、`high`、`low`、`close`、`volume`。字段按首次出现的顺序去重。未知字段、保留列名 `symbol`、`ts`、`member` 以及无效的数据源或标的池返回 HTTP 400。
+
+成功响应的 `Content-Type` 为 `application/vnd.apache.arrow.stream`。Arrow IPC 长表先输出三个非空列，再按请求顺序输出字段列。
+
+| 列 | Arrow 类型 | 可空 |
+|---|---|---|
+| `symbol` | `Utf8`，全局标的 ID | 否 |
+| `ts` | `Date32`，距 1970-01-01 的天数 | 否 |
+| `member` | `Boolean`，该日 PIT 成分标记 | 否 |
+| 数值字段 | `Float64`，非有限值写为 `null` | 是 |
+| 分类字段 | `Utf8`，缺失值写为 `null`，保留空字符串 | 是 |
+
+Schema metadata 包含 `source_id`、`universe_id` 和 `timezone`（来自数据源，回退到 `UTC`）。行按 `(ts, symbol)` 升序排列，仅输出满足 `member || close.is_finite()` 的格子。响应按最多 64 个交易日一批输出，零行的 IPC 流同样包含 schema 和结束标记。
+
+流开始前，引擎检查 `交易日数 × 标的数 × (3 + 字段数)`。超过 5000 万格时返回 HTTP 413 和 JSON `{"error": "..."}`，错误体给出格子数并提示缩小时间窗或减少字段。面板导出通过 HTTP 流式提供，大体积表格不进入 MCP 工具响应。
+
 ### 2.3 双向联动典型场景
 
 1. **Agent 主动引导人类复盘（Agent → UI）**
