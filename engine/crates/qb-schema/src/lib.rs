@@ -467,6 +467,39 @@ pub fn bars_per_year(market: &str, timeframe: Timeframe) -> f64 {
     }
 }
 
+/// Trading bars per calendar/trading day for duration-literal conversion.
+/// Returns `None` for weekly (`1w`) panels where day-level durations are finer than one bar.
+pub fn bars_per_day(market: &str, timeframe: Timeframe) -> Option<usize> {
+    match timeframe {
+        Timeframe::D1 => Some(1),
+        Timeframe::H4 => Some(match market {
+            "CRYPTO" => 6,
+            _ => 2, // US, CN, HK: 2 session-anchored 4h bars per trading day
+        }),
+        Timeframe::W1 => None,
+    }
+}
+
+#[test]
+fn bars_per_day_matches_market_calendars() {
+    for (market, h4, annual_h4) in [
+        ("US", 2, 504.0),
+        ("CN", 2, 484.0),
+        ("HK", 2, 492.0),
+        ("CRYPTO", 6, 2190.0),
+    ] {
+        assert_eq!(bars_per_day(market, Timeframe::D1), Some(1), "{market}");
+        assert_eq!(bars_per_day(market, Timeframe::H4), Some(h4), "{market}");
+        assert_eq!(bars_per_day(market, Timeframe::W1), None, "{market}");
+        assert_eq!(bars_per_year(market, Timeframe::H4), annual_h4, "{market}");
+        assert_eq!(
+            bars_per_year(market, Timeframe::H4),
+            bars_per_day(market, Timeframe::H4).unwrap() as f64 * trading_days_per_year(market),
+            "{market}"
+        );
+    }
+}
+
 /// Strategy-level changes to the market's execution preset. Unset fields keep the preset.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionOverrides {
