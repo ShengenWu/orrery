@@ -70,7 +70,8 @@
 详见 [13](13-strategy-spec-v2-blueprint.md) §3、§5。
 - [ ] **M5.1 面板时间轴**：`bars` 时间戳、`timeframe`、`bars_per_year`；日线结果逐位不变。
 - [ ] **M5.2 重采样**：1m / 5m / 1h 按交易时段锚定生成 4h 与周线面板。
-- [ ] **M5.3 DSL**：时长字面量、`x[k]`、多周期 `tf(...)`、跨标的 `ref(...)`、盘中聚合 `intraday(...)`。
+- [x] **M5.3a DSL**：时长字面量、`x[k]`、跨标的 `ref(...)`。
+- [ ] **M5.3b DSL**：多周期 `tf(...)`、盘中聚合 `intraday(...)`（待 M5.2）。
 - [ ] **M5.4 调仓触发**：`every_n_bars`、`calendar`、`drift_trigger`、`min_trade_weight`。
 - [ ] **M5.5 账户 v2**：股数记账、空头、保证金与强平。
 - [ ] **M5.6 订单**：止损单、限价单、`vwap_next`、同一 bar 内成交顺序。
