@@ -57,6 +57,7 @@
 - [x] 存储扩展：`StandardAdapter` Parquet RowGroup 谓词下推与轻量索引；`qb-store` 净值与成交迁移为 Parquet 列式落盘。
 - [x] 因子纵深：支持分类字段（Parquet 适配、面板字典编码与 v2 缓存）、`let` 绑定、`group_demean / group_zscore / group_rank` 与 `cs_neutralize` 行业市值中性化。
 - [ ] 因子纵深（后续）：支持日内分钟线聚合因子与市场冲击成本模型。
+- [ ] **分红与总回报口径**：数据源声明复权口径（仅拆股 / 含分红），引擎按除息日与派息日把现金分红入账；债券 ETF 不再漏计收益（[12](12-quantdinger-hands-on-comparison.md) §4）。
 
 ---
 
@@ -71,7 +72,9 @@
 - [ ] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
 - [ ] 多重检验校正：按假设族统计试验次数与参数个数，自动给出 Deflated Sharpe。
 - [ ] `Hypothesis` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
-- [ ] 每个 `Run` 记录数据快照哈希与引擎版本。
+- [ ] **冻结证据**：每个 `Run` 记录引擎版本、策略与参数哈希，以及逐标的数据快照内容哈希；可按证据原样重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
+- [ ] **执行假设显式披露**：运行结果列出信号时点、成交价、复权口径、分红政策、费用模型与已知局限（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
+- [ ] **结论稳定性检验**：同一规则在不同信号时点、价格口径、成本假设下重跑并比较持仓重合度与绩效区间；以 QuantDinger 对照为首个案例（[12](12-quantdinger-hands-on-comparison.md) §4、[11](11-agent-native-criteria-and-research-gaps.md) §3.6）。
 
 ## M7：组合构建、归因与开放策略协议
 - [ ] 风险模型、组合优化器与风格归因。
