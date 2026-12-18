@@ -106,6 +106,18 @@ struct PendingWorkspaceSwitch {
     let counts: InFlightTaskCounts
 }
 
+struct WorkspaceTrustReview: Equatable {
+    struct Key: Equatable {
+        let path: String
+        let sha256: String?
+    }
+
+    let path: String
+    let info: WorkspaceTrustInfo
+
+    var key: Key { Key(path: path, sha256: info.registrySha256) }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     private var factorEvalGen: UInt64 = 0
@@ -136,6 +148,14 @@ final class AppState: ObservableObject {
     @Published private(set) var recentWorkspaces: [RecentWorkspace] = []
     @Published private(set) var recentWorkspaceValidity: [String: Bool] = [:]
     @Published var pendingWorkspaceSwitch: PendingWorkspaceSwitch?
+    @Published private(set) var workspaceTrust: WorkspaceTrustInfo?
+    @Published private(set) var trustReview: WorkspaceTrustReview?
+    @Published private(set) var trustError: String?
+    @Published private(set) var isChangingTrust = false
+    @Published var showTrustSheet = false
+    @Published var showSettingsTrustSheet = false
+    private var declinedTrustReview: WorkspaceTrustReview.Key?
+    private var isShowingTrustReview: Bool { showTrustSheet || showSettingsTrustSheet }
 
     var isExternalEngine: Bool { engineMode == .external || explicitExternalEngineURL != nil }
     var inFlightTasks: InFlightTaskCounts { InFlightTaskCounts(backtests: backtests.count, agentCalls: agentCalls) }
@@ -304,7 +324,7 @@ final class AppState: ObservableObject {
             statusBanner = "外连引擎模式不支持热切换工作区"
             return
         }
-        guard !isSwitchingWorkspace, !isShuttingDown, pendingWorkspaceSwitch == nil,
+        guard !isSwitchingWorkspace, !isChangingTrust, !isShuttingDown, pendingWorkspaceSwitch == nil,
               !isCurrentWorkspace(url) else { return }
         let scoped = accessWorkspace(url)
         defer { scoped?.stopAccessingSecurityScopedResource() }
@@ -327,7 +347,8 @@ final class AppState: ObservableObject {
     }
 
     func performWorkspaceSwitch(to target: URL, recentPath: String? = nil, confirmed: Bool = false) async {
-        guard !isExternalEngine, !isSwitchingWorkspace, !isShuttingDown, !isCurrentWorkspace(target) else { return }
+        guard !isExternalEngine, !isSwitchingWorkspace, !isChangingTrust,
+              !isShuttingDown, !isCurrentWorkspace(target) else { return }
         let counts = inFlightTasks
         if !confirmed, counts.total > 0 {
             pendingWorkspaceSwitch = PendingWorkspaceSwitch(url: target, recentPath: recentPath, counts: counts)
@@ -406,6 +427,11 @@ final class AppState: ObservableObject {
 
     private func resetWorkspaceState() {
         workspace = nil
+        workspaceTrust = nil
+        trustReview = nil
+        declinedTrustReview = nil
+        trustError = nil
+        closeTrustReview()
         sources = []
         isLoadingSources = false
         isReloadingRegistry = false
@@ -692,6 +718,7 @@ final class AppState: ObservableObject {
             let priorEval = evalSourceId ?? defaultEvalSourceId
             let priorChart = chartSourceId ?? defaultChartSourceId
             self.workspace = ws
+            syncWorkspaceTrust(ws)
             sourceLoadGeneration &+= 1
             sources = []
             isLoadingSources = false
@@ -848,6 +875,85 @@ final class AppState: ObservableObject {
             if isCurrentGeneration(generation), selectedTab != .data { await loadSources() }
         } catch {
             if isCurrentGeneration(generation) { statusBanner = error.localizedDescription }
+        }
+    }
+
+    private func syncWorkspaceTrust(_ workspace: WorkspaceInfo) {
+        workspaceTrust = workspace.trust
+        guard let trust = workspace.trust, !trust.trusted, !isExternalEngine else {
+            if !isChangingTrust { closeTrustReview() }
+            return
+        }
+        let review = WorkspaceTrustReview(path: workspace.rootDir, info: trust)
+        if declinedTrustReview != review.key { declinedTrustReview = nil }
+        if !isShowingTrustReview, !isChangingTrust, declinedTrustReview == nil, !trust.customAdapters.isEmpty {
+            trustError = nil
+            trustReview = review
+            showTrustSheet = true
+        }
+    }
+
+    func openWorkspaceTrustSheet(inSettings: Bool = false) {
+        guard !isExternalEngine, !isSwitchingWorkspace, !isChangingTrust, !isShowingTrustReview,
+              let workspace, let trust = workspaceTrust, !trust.trusted else { return }
+        trustError = nil
+        trustReview = WorkspaceTrustReview(path: workspace.rootDir, info: trust)
+        if inSettings {
+            showSettingsTrustSheet = true
+        } else {
+            showTrustSheet = true
+        }
+    }
+
+    private func closeTrustReview() {
+        showTrustSheet = false
+        showSettingsTrustSheet = false
+    }
+
+    func declineWorkspaceTrust(_ review: WorkspaceTrustReview) {
+        guard !isChangingTrust, trustReview == review else { return }
+        declinedTrustReview = review.key
+        closeTrustReview()
+    }
+
+    func trustCurrentWorkspace(_ review: WorkspaceTrustReview) async {
+        guard !isExternalEngine, !isSwitchingWorkspace, !isChangingTrust, !isReloadingRegistry,
+              isShowingTrustReview, trustReview == review, workspace?.rootDir == review.path else { return }
+        let generation = workspaceGeneration
+        isChangingTrust = true
+        trustError = nil
+        defer { isChangingTrust = false }
+        let result = await engineManager.runWorkspaceTrust(.trust(expectedSha256: review.info.registrySha256),
+                                                           workspacePath: review.path)
+        guard isCurrentGeneration(generation) else { return }
+        if result.exitCode == 0 {
+            await reloadRegistry()
+            if isCurrentGeneration(generation) { closeTrustReview() }
+        } else if result.stderr.contains("registry.toml changed") {
+            await reloadRegistry()
+            guard isCurrentGeneration(generation) else { return }
+            if let workspace, let trust = workspaceTrust, workspace.rootDir == review.path {
+                trustReview = WorkspaceTrustReview(path: workspace.rootDir, info: trust)
+            }
+            trustError = "registry.toml 已变更，请重新核对命令后再确认"
+        } else {
+            trustError = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    func untrustCurrentWorkspace() async {
+        guard !isExternalEngine, !isSwitchingWorkspace, !isChangingTrust, !isReloadingRegistry,
+              let workspace, let trust = workspaceTrust, trust.trusted else { return }
+        let generation = workspaceGeneration
+        isChangingTrust = true
+        defer { isChangingTrust = false }
+        let result = await engineManager.runWorkspaceTrust(.untrust, workspacePath: workspace.rootDir)
+        guard isCurrentGeneration(generation) else { return }
+        if result.exitCode == 0 {
+            declinedTrustReview = WorkspaceTrustReview(path: workspace.rootDir, info: trust).key
+            await reloadRegistry()
+        } else {
+            statusBanner = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
