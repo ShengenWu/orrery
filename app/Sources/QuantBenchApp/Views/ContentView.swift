@@ -148,6 +148,11 @@ struct ContentView: View {
         .sheet(isPresented: $appState.showSymbolSearch) {
             InstrumentSearchSheet().id(appState.workspaceGeneration)
         }
+        .sheet(isPresented: $appState.showTrustSheet) {
+            if let review = appState.trustReview {
+                WorkspaceTrustSheet(review: review)
+            }
+        }
         .alert("取消在途任务并切换工作区？", isPresented: Binding(
             get: { appState.pendingWorkspaceSwitch != nil },
             set: { if !$0 { appState.pendingWorkspaceSwitch = nil } }

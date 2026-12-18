@@ -10,6 +10,7 @@ pub mod registry;
 pub mod resample;
 pub mod sessions;
 pub mod sources;
+pub mod trust;
 
 pub use panel::{CategoricalColumn, MISSING_CATEGORY, MarketPanel, PanelBuilder, field_requirements};
 pub use registry::{FieldAgg, MarketEntry, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
@@ -65,7 +66,7 @@ fn default_state_dir() -> String {
 }
 
 impl WorkspaceConfig {
-    pub fn init_if_missing(workspace_root: &Path) -> Result<()> {
+    pub fn init_if_missing(workspace_root: &Path) -> Result<bool> {
         #[derive(Serialize)]
         struct InitialConfig<'a> {
             workspace: InitialWorkspace<'a>,
@@ -85,8 +86,8 @@ impl WorkspaceConfig {
         })?;
         let path = workspace_root.join("quant-bench.toml");
         match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => file.write_all(config.as_bytes()),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(()),
+            Ok(mut file) => file.write_all(config.as_bytes()).map(|()| true),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
             Err(err) => Err(err),
         }.with_context(|| format!("failed to initialize {}", path.display()))
     }
@@ -117,7 +118,7 @@ mod tests {
     fn init_creates_loadable_config_and_preserves_edits() {
         let root = std::env::temp_dir().join(format!("qb-init-{}", std::process::id()));
         let workspace = root.join("Research \"alpha\" 中文");
-        WorkspaceConfig::init_if_missing(&workspace).unwrap();
+        assert!(WorkspaceConfig::init_if_missing(&workspace).unwrap());
         let config = WorkspaceConfig::load(&workspace).unwrap();
         assert_eq!(config.workspace.name, "Research \"alpha\" 中文");
         assert_eq!(config.workspace.base_currency, "USD");
@@ -125,7 +126,7 @@ mod tests {
         let path = workspace.join("quant-bench.toml");
         let edited = "# User edits\n[workspace]\nname = 'Custom'\n";
         fs::write(&path, edited).unwrap();
-        WorkspaceConfig::init_if_missing(&workspace).unwrap();
+        assert!(!WorkspaceConfig::init_if_missing(&workspace).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
         fs::remove_dir_all(root).unwrap();
     }

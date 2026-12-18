@@ -29,6 +29,21 @@ struct DataView: View {
             Divider()
             detailCanvas
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let trust = appState.workspaceTrust, !trust.trusted {
+                HStack {
+                    if appState.isExternalEngine {
+                        Text("在运行 qb 的终端执行 qb workspace trust")
+                    } else {
+                        Button("信任此工作区") { appState.openWorkspaceTrustSheet() }
+                            .disabled(appState.isChangingTrust)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .background(.background)
+            }
+        }
         .sheet(isPresented: $appState.showRegisterSource) {
             RegisterSourceSheet(isPresented: $appState.showRegisterSource) { newId in
                 selection = .source(newId)

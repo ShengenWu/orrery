@@ -10,9 +10,10 @@ struct WorkspaceInfo: Codable, Hashable {
     var sources: [SourceInfo]
     let universes: [UniverseInfo]
     let markets: [MarketInfo]
+    var trust: WorkspaceTrustInfo? = nil
 
     enum CodingKeys: String, CodingKey {
-        case name, sources, universes, markets
+        case name, sources, universes, markets, trust
         case rootDir = "root_dir"
         case baseCurrency = "base_currency"
         case defaultUniverse = "default_universe"
@@ -31,6 +32,56 @@ struct WorkspaceInfo: Codable, Hashable {
 
     func market(_ m: String?) -> MarketInfo? {
         markets.first(where: { $0.market == m })
+    }
+}
+
+enum WorkspaceTrustReason: String, Codable, Hashable {
+    case neverTrusted = "never_trusted"
+    case registryChanged = "registry_changed"
+}
+
+struct CustomAdapterCommand: Codable, Hashable, Identifiable {
+    let sourceId: String
+    let adapterPath: String
+    let argv: [String]
+    let dataPath: String
+
+    var id: String { sourceId }
+
+    enum CodingKeys: String, CodingKey {
+        case argv
+        case sourceId = "source_id"
+        case adapterPath = "adapter_path"
+        case dataPath = "data_path"
+    }
+}
+
+struct WorkspaceTrustInfo: Codable, Hashable {
+    let trusted: Bool
+    let hasLocalRegistry: Bool
+    let registrySha256: String?
+    let reason: WorkspaceTrustReason?
+    let customAdapters: [CustomAdapterCommand]
+
+    var statusLabel: String {
+        if trusted { return "已信任" }
+        return reason == .registryChanged ? "注册表已变更" : "未信任"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case trusted, reason
+        case hasLocalRegistry = "has_local_registry"
+        case registrySha256 = "registry_sha256"
+        case customAdapters = "custom_adapters"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        trusted = try fields.decode(Bool.self, forKey: .trusted)
+        hasLocalRegistry = try fields.decode(Bool.self, forKey: .hasLocalRegistry)
+        registrySha256 = try fields.decodeIfPresent(String.self, forKey: .registrySha256)
+        reason = try fields.decodeIfPresent(WorkspaceTrustReason.self, forKey: .reason)
+        customAdapters = try fields.decodeIfPresent([CustomAdapterCommand].self, forKey: .customAdapters) ?? []
     }
 }
 

@@ -368,6 +368,8 @@ impl EngineState {
     }
 
     pub fn load_with_registry(workspace_root: &Path, registry_path: &Path) -> Result<Arc<Self>> {
+        let root = qb_data::trust::canonical_workspace_path(workspace_root)?;
+        let workspace_root = root.as_path();
         let config = WorkspaceConfig::load(workspace_root)?;
         let state_dir = config.state_dir_path(workspace_root);
         let store = Store::open(&state_dir)?;
@@ -416,6 +418,7 @@ impl EngineState {
             sources: reg.sources.keys().filter_map(|id| self.data.source_info(id, false).ok()).collect(),
             universes: self.universes(&reg),
             markets: reg.market_infos(),
+            trust: self.data.workspace_trust_info(),
         }
     }
 
@@ -1311,9 +1314,13 @@ impl EngineState {
         )?;
         output.summary.snooping_guard.compliance_warnings.extend(instrument_warning);
         let capture = if persist_oos_count {
+            let universe = reg.universe(&b.universe_id)?;
+            let universe_source = universe.source.as_deref()
+                .filter(|id| *id != b.source_id && universe.kind != qb_data::UniverseKind::Static)
+                .and_then(|id| reg.sources.get(id));
             Some(evidence::RunCapture::new(
                 req, &output.summary, &panel, reg.source(&b.source_id)?,
-                reg.universe(&b.universe_id)?.clone(), signal_factors, &filter_specs, &expressions,
+                universe.clone(), universe_source, signal_factors, &filter_specs, &expressions,
                 panels, artifacts, artifact_drifts, shared.as_deref(), cut,
                 if shared.is_none() { warmup.frozen() } else { None },
             )?)
@@ -1700,7 +1707,7 @@ async fn validate_source(
     body: Option<Json<ValidateReq>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let syms = body.map(|b| b.0).unwrap_or_default().symbols;
-    Ok(Json(blocking(&st, move |st| Ok(st.data.validate_source(&id, syms.as_deref()))).await?))
+    Ok(Json(blocking(&st, move |st| st.data.validate_source(&id, syms.as_deref())).await?))
 }
 
 #[derive(Deserialize)]

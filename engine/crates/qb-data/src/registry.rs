@@ -222,7 +222,7 @@ pub fn default_registry_path() -> PathBuf {
         .join("registry.toml")
 }
 
-fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)?;
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
@@ -247,7 +247,7 @@ pub fn same_registry_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Resolve a local data path (or an adapter path if local custom adapters are supported later).
+/// Resolve a local data or adapter path without inspecting or running the adapter.
 fn resolve_workspace_path(workspace_root: &Path, raw: &str) -> Result<String> {
     ensure!(!raw.is_empty(), "a path is required");
     let path = if raw == "~" || raw.starts_with("~/") {
@@ -283,33 +283,35 @@ impl Registry {
 
     /// Read only declared entries. References between layers are checked against the effective view.
     pub(crate) fn read_layer(path: &Path) -> Result<Option<Self>> {
-        let raw = match fs::read_to_string(path) {
+        Self::read_bytes(path)?.map(|raw| Self::parse_layer(path, &raw)).transpose()
+    }
+
+    pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+        match fs::read(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            result => result.with_context(|| format!("failed to read {}", path.display()))?,
-        };
-        let reg = toml::from_str(&raw).map_err(|error: toml::de::Error| {
+            result => result.map(Some).with_context(|| format!("failed to read {}", path.display())),
+        }
+    }
+
+    fn parse_layer(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))?;
+        toml::from_str(raw).map_err(|error: toml::de::Error| {
             let line = error.span().map(|span| raw.as_bytes()[..span.start].iter().copied().filter(|&byte| byte == b'\n').count() + 1);
             match line {
                 Some(line) => anyhow!("failed to parse {} at line {line}", path.display()),
                 None => anyhow!("failed to parse {}", path.display()),
             }
-        })?;
-        Ok(Some(reg))
+        })
     }
 
-    pub(crate) fn load_local(workspace_root: &Path, path: &Path) -> Result<Option<Self>> {
-        let Some(mut local) = Self::read_layer(path)? else { return Ok(None) };
-        for (id, source) in &local.sources {
-            ensure!(
-                source.adapter == "standard",
-                "source '{id}': 本地 registry.toml 仅允许内置标准适配器 standard"
-            );
-        }
+    pub(crate) fn load_local(workspace_root: &Path, path: &Path) -> Result<Option<(Self, Vec<u8>)>> {
+        let Some(bytes) = Self::read_bytes(path)? else { return Ok(None) };
+        let mut local = Self::parse_layer(path, &bytes)?;
         for (id, source) in &mut local.sources {
             source.resolve_workspace_paths(workspace_root)
                 .with_context(|| format!("source '{id}': invalid workspace-local path"))?;
         }
-        Ok(Some(local))
+        Ok(Some((local, bytes)))
     }
 
     /// Local declarations replace whole entries. Derive built-ins after resolving the effective sources.
@@ -567,20 +569,10 @@ impl SourceEntry {
             return Ok((exe, vec!["adapter-standard".to_string()]));
         }
         let p = PathBuf::from(&self.adapter);
-        if p.is_dir() {
-            let manifest = fs::read_to_string(p.join("Cargo.toml"))
-                .with_context(|| format!("adapter '{}' is a directory without Cargo.toml", p.display()))?;
-            let parsed: toml::Value = toml::from_str(&manifest)?;
-            let name = parsed
-                .get("package")
-                .and_then(|pk| pk.get("name"))
-                .and_then(|n| n.as_str())
-                .ok_or_else(|| anyhow!("{}/Cargo.toml has no [package] name", p.display()))?;
-            let exe = p.join("target").join("release").join(name);
+        if let Some(exe) = self.cargo_adapter_executable()? {
             if !exe.exists() {
                 bail!(
-                    "adapter '{}' is not built yet: run `cargo build --release` in {} (expected {})",
-                    name,
+                    "adapter is not built yet: run `cargo build --release` in {} (expected {})",
                     p.display(),
                     exe.display()
                 );
@@ -591,6 +583,23 @@ impl SourceEntry {
             bail!("adapter executable not found: {}", p.display());
         }
         Ok((p, Vec::new()))
+    }
+
+    /// Derive the release binary path without invoking Cargo or requiring a built executable.
+    pub(crate) fn cargo_adapter_executable(&self) -> Result<Option<PathBuf>> {
+        let dir = Path::new(&self.adapter);
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let manifest = fs::read_to_string(dir.join("Cargo.toml"))
+            .with_context(|| format!("adapter '{}' is a directory without a readable Cargo.toml", dir.display()))?;
+        let parsed: toml::Value = toml::from_str(&manifest)
+            .map_err(|_| anyhow!("cannot parse {}/Cargo.toml", dir.display()))?;
+        let name = parsed.get("package").and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str)
+            .filter(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
+            .ok_or_else(|| anyhow!("{}/Cargo.toml has no valid [package] name", dir.display()))?;
+        Ok(Some(dir.join("target/release").join(name)))
     }
 }
 

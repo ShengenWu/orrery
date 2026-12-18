@@ -72,7 +72,7 @@ private struct EngineSettings: View {
         Form {
             Section("工作区") {
                 LabeledContent("当前工作区") {
-                    Text(appState.workspaceURL.path)
+                    Text(appState.workspace?.rootDir ?? appState.workspaceURL.path)
                         .font(.callout.monospaced())
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -80,11 +80,30 @@ private struct EngineSettings: View {
                 }
                 HStack {
                     Button("打开工作区…") { appState.openWorkspacePanel() }
-                        .disabled(appState.isExternalEngine || appState.isSwitchingWorkspace)
+                        .disabled(appState.isExternalEngine || appState.isSwitchingWorkspace || appState.isChangingTrust)
                     Button("在 Finder 中显示") { appState.revealWorkspaceInFinder() }
                 }
                 if appState.isExternalEngine {
                     Label("外连引擎模式无法热切换", systemImage: "lock.fill")
+                }
+                if let trust = appState.workspaceTrust {
+                    LabeledContent("工作区信任", value: trust.statusLabel)
+                    if let sha256 = trust.registrySha256 {
+                        LabeledContent("SHA-256") {
+                            Text(sha256).monospaced().monospacedDigit().textSelection(.enabled)
+                        }
+                    }
+                    if appState.isExternalEngine {
+                        Text("在运行 qb 的终端执行 qb workspace trust")
+                    } else if trust.trusted {
+                        Button("撤销信任", role: .destructive) {
+                            Task { await appState.untrustCurrentWorkspace() }
+                        }
+                        .disabled(appState.isChangingTrust || appState.isReloadingRegistry)
+                    } else {
+                        Button("信任此工作区") { appState.openWorkspaceTrustSheet(inSettings: true) }
+                            .disabled(appState.isChangingTrust)
+                    }
                 }
             }
 
@@ -176,6 +195,11 @@ private struct EngineSettings: View {
                             .textSelection(.enabled)
                     }
                 }
+            }
+        }
+        .sheet(isPresented: $appState.showSettingsTrustSheet) {
+            if let review = appState.trustReview {
+                WorkspaceTrustSheet(review: review)
             }
         }
         .formStyle(.grouped)

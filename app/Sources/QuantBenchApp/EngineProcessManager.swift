@@ -50,6 +50,40 @@ final class EngineProcessManager {
     }
 
     private var resolvedBinary: URL? { binaryURL ?? Self.resolveQbBinary() }
+    var resolvedQbBinary: URL? { resolvedBinary }
+
+    enum WorkspaceTrustAction: Sendable {
+        case trust(expectedSha256: String?)
+        case untrust
+    }
+
+    func runWorkspaceTrust(_ action: WorkspaceTrustAction, workspacePath: String) async -> (exitCode: Int32, stderr: String) {
+        guard let binary = resolvedQbBinary else { return (1, Self.missingBinary.message) }
+        let arguments: [String]
+        switch action {
+        case .trust(let sha256):
+            arguments = ["workspace", "trust", "--workspace", workspacePath, "--yes", "--expect-sha256", sha256 ?? "none"]
+        case .untrust:
+            arguments = ["workspace", "untrust", "--workspace", workspacePath]
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            let errors = Pipe()
+            process.executableURL = binary
+            process.arguments = arguments
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errors
+            do {
+                try process.run()
+                let stderr = errors.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                return (process.terminationStatus, String(decoding: stderr, as: UTF8.self))
+            } catch {
+                return (1, error.localizedDescription)
+            }
+        }.value
+    }
 
     func syncStableQbSymlink() {
         guard let target = resolvedBinary else { return }
