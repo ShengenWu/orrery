@@ -35,7 +35,11 @@ struct ContentView: View {
             FloatingRailOverlay(openSettingsAt: openSettings(at:))
 
             if let banner = appState.statusBanner {
-                StatusBanner(text: banner) {
+                StatusBanner(
+                    text: banner,
+                    actionTitle: appState.engineStartError == nil ? nil : "打开日志",
+                    onAction: appState.engineStartError == nil ? nil : { appState.openEngineLog() }
+                ) {
                     withAnimation(.snappy) { appState.statusBanner = nil }
                 }
                 .padding(.top, 10)
@@ -89,7 +93,8 @@ struct ContentView: View {
                     Button {
                         openSettings(at: .engine)
                     } label: {
-                        Label("引擎未连接", systemImage: "exclamationmark.triangle.fill")
+                        Label(appState.engineStartError == nil ? "引擎未连接" : "引擎启动失败",
+                              systemImage: "exclamationmark.triangle.fill")
                             .labelStyle(.titleAndIcon)
                             .foregroundStyle(QB.statusError)
                     }
@@ -416,6 +421,8 @@ private struct RailTooltip: View {
 
 struct StatusBanner: View {
     let text: String
+    var actionTitle: String? = nil
+    var onAction: (() -> Void)? = nil
     let onClose: () -> Void
 
     var body: some View {
@@ -423,6 +430,10 @@ struct StatusBanner: View {
             Text(text)
                 .font(.callout)
                 .lineLimit(2)
+            if let actionTitle, let onAction {
+                Button(actionTitle, action: onAction)
+                    .buttonStyle(.borderless)
+            }
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))

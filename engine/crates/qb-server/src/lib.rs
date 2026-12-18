@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tower_http::cors::CorsLayer;
 
 /// Calendar days of history loaded before a window so rolling factors (up to ~250 bars) are warm on day one.
@@ -94,6 +94,7 @@ pub struct EngineState {
     pub store: Store,
     pub ui_context: RwLock<UiContext>,
     pub events_tx: broadcast::Sender<EngineEvent>,
+    shutdown_tx: watch::Sender<bool>,
     preview_sessions: Mutex<PreviewSessions>,
 }
 
@@ -126,6 +127,7 @@ impl EngineState {
             }
         }
         let (events_tx, _) = broadcast::channel(256);
+        let (shutdown_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
             workspace_root: workspace_root.to_path_buf(),
             config,
@@ -137,8 +139,17 @@ impl EngineState {
                 ..Default::default()
             }),
             events_tx,
+            shutdown_tx,
             preview_sessions: Mutex::default(),
         }))
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub fn workspace_info(&self) -> WorkspaceInfo {
@@ -1000,6 +1011,10 @@ async fn ws_events_handler(
 }
 
 async fn handle_ws(socket: WebSocket, st: Arc<EngineState>) {
+    let mut shutdown_rx = st.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let (mut sender, mut receiver) = socket.split();
     let mut rx = st.events_tx.subscribe();
 
@@ -1013,7 +1028,18 @@ async fn handle_ws(socket: WebSocket, st: Arc<EngineState>) {
         }
     });
 
-    while let Some(Ok(msg)) = receiver.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            next = receiver.next() => next,
+        };
+        let Some(Ok(msg)) = next else { break };
         if let Message::Text(txt) = msg {
             if let Ok(mut ctx) = serde_json::from_str::<UiContext>(&txt) {
                 ctx.updated_at = chrono::Utc::now().to_rfc3339();
@@ -1051,6 +1077,13 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn shutdown_is_visible_to_late_websocket_subscribers() {
+        let (_workspace, state) = TestWorkspace::open();
+        state.request_shutdown();
+        assert!(*state.subscribe_shutdown().borrow());
     }
 
     fn panel() -> Arc<MarketPanel> {

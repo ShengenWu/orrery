@@ -80,6 +80,7 @@
 ---
 
 ## M8：开源打磨与开箱即用生态
-- [ ] 支持 macOS App 内多工作区（Workspace）直接打开与热切换，以及 App 自动拉起/托管本地 Engine 子进程。
+- [x] macOS Release App 内嵌 arm64 引擎，自动拉起并托管引擎子进程，支持打开工作区并在重启后切换。
+- [ ] 支持 macOS App 内多工作区（Workspace）热切换。
 - [ ] 提供含公开样本数据与演示策略的 `examples/demo-workspace`，做到 `clone` 后 1 分钟开箱体验。
 - [ ] 补全中英文文档与自定义适配器 / 自定义策略子进程示例。

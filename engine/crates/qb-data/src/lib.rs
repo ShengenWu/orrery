@@ -12,8 +12,9 @@ pub use disk_cache::CacheStats;
 pub use sources::{DataManager, UniverseSel};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// A research project's `quant-bench.toml`. It references registered universes; it never declares data paths.
@@ -57,6 +58,32 @@ fn default_state_dir() -> String {
 }
 
 impl WorkspaceConfig {
+    pub fn init_if_missing(workspace_root: &Path) -> Result<()> {
+        #[derive(Serialize)]
+        struct InitialConfig<'a> {
+            workspace: InitialWorkspace<'a>,
+        }
+
+        #[derive(Serialize)]
+        struct InitialWorkspace<'a> {
+            name: &'a str,
+            base_currency: String,
+        }
+
+        fs::create_dir_all(workspace_root)?;
+        let name = workspace_root.file_name().and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty()).unwrap_or("default");
+        let config = toml::to_string_pretty(&InitialConfig {
+            workspace: InitialWorkspace { name, base_currency: default_currency() },
+        })?;
+        let path = workspace_root.join("quant-bench.toml");
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => file.write_all(config.as_bytes()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(()),
+            Err(err) => Err(err),
+        }.with_context(|| format!("failed to initialize {}", path.display()))
+    }
+
     pub fn load(workspace_root: &Path) -> Result<Self> {
         let cfg_path = workspace_root.join("quant-bench.toml");
         let raw = fs::read_to_string(&cfg_path).with_context(|| format!("failed to read {}", cfg_path.display()))?;
@@ -72,5 +99,27 @@ impl WorkspaceConfig {
 
     pub fn state_dir_path(&self, workspace_root: &Path) -> PathBuf {
         workspace_root.join(&self.storage.state_dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_creates_loadable_config_and_preserves_edits() {
+        let root = std::env::temp_dir().join(format!("qb-init-{}", std::process::id()));
+        let workspace = root.join("Research \"alpha\" 中文");
+        WorkspaceConfig::init_if_missing(&workspace).unwrap();
+        let config = WorkspaceConfig::load(&workspace).unwrap();
+        assert_eq!(config.workspace.name, "Research \"alpha\" 中文");
+        assert_eq!(config.workspace.base_currency, "USD");
+
+        let path = workspace.join("quant-bench.toml");
+        let edited = "# User edits\n[workspace]\nname = 'Custom'\n";
+        fs::write(&path, edited).unwrap();
+        WorkspaceConfig::init_if_missing(&workspace).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        fs::remove_dir_all(root).unwrap();
     }
 }

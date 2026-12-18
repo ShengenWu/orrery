@@ -6,7 +6,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// The Settings window (⌘,): appearance, palette, and engine / cache configuration.
+/// Appearance, workspace, Agent, and cache settings.
 struct SettingsView: View {
     @AppStorage("settingsTab") private var tab: String = SettingsTab.general.rawValue
 
@@ -16,7 +16,7 @@ struct SettingsView: View {
                 .tabItem { Label("通用", systemImage: "gearshape") }
                 .tag(SettingsTab.general.rawValue)
             EngineSettings()
-                .tabItem { Label("引擎与缓存", systemImage: "point.3.connected.trianglepath.dotted") }
+                .tabItem { Label("工作区", systemImage: "folder") }
                 .tag(SettingsTab.engine.rawValue)
         }
         // One size for every tab: switching tabs must not make the window jump.
@@ -60,32 +60,39 @@ private struct EngineSettings: View {
     @State private var copied = false
     @State private var cache: ReadCacheStats?
     @State private var clearing = false
+    @State private var showAdvanced = false
 
     private var effectiveURL: String { appState.client.baseURL.absoluteString }
-    private var mcpCommand: String { "qb mcp --engine-url \(effectiveURL)" }
+    private var mcpCommand: String {
+        let target = appState.mcpTarget
+        return AgentMCPManager.launchCommand(workspacePath: target.workspacePath, engineURL: target.engineURL)
+    }
 
     var body: some View {
         Form {
-            Section("连接") {
-                LabeledContent("引擎") {
-                    StatusDot(ok: appState.isConnected, text: appState.isConnected ? "已连接" : "未连接")
+            Section("工作区") {
+                LabeledContent("当前工作区") {
+                    Text(appState.workspaceURL.path)
+                        .font(.callout.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
                 }
-                LabeledContent("Agent 通道") {
-                    StatusDot(ok: appState.isAgentLive, text: appState.isAgentLive ? "已连接" : "未连接",
-                              idleColor: QB.caution)
+                HStack {
+                    Button("打开工作区…") { appState.openWorkspacePanel() }
+                    Button("在 Finder 中显示") { appState.revealWorkspaceInFinder() }
                 }
-                LabeledContent("当前地址") {
-                    Text(effectiveURL).font(.callout.monospaced()).textSelection(.enabled)
-                }
-                TextField("引擎地址（重启生效）", text: $engineURL, prompt: Text("http://127.0.0.1:17321"))
-                    .font(.body.monospaced())
             }
 
             Section("Agent") {
                 Toggle("允许 Agent 操控界面", isOn: $appState.allowAgentControl)
                 LabeledContent("MCP 启动命令") {
                     HStack {
-                        Text(mcpCommand).font(.callout.monospaced()).textSelection(.enabled)
+                        Text(mcpCommand)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Button(copied ? "已复制" : "复制") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(mcpCommand, forType: .string)
@@ -126,9 +133,45 @@ private struct EngineSettings: View {
                     }
                 }
             }
+
+            Section {
+                DisclosureGroup("高级", isExpanded: $showAdvanced) {
+                    LabeledContent("引擎") {
+                        StatusDot(ok: appState.isConnected, text: appState.isConnected ? "已连接" : "未连接")
+                    }
+                    LabeledContent("Agent 通道") {
+                        StatusDot(ok: appState.isAgentLive, text: appState.isAgentLive ? "已连接" : "未连接",
+                                  idleColor: QB.caution)
+                    }
+                    LabeledContent("当前地址") {
+                        Text(appState.isConnected || appState.engineMode == .external ? effectiveURL : "—")
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                    }
+                    TextField("外部引擎地址", text: $engineURL, prompt: Text("留空自动托管（重启生效）"))
+                        .font(.body.monospaced())
+                    LabeledContent("引擎日志") {
+                        Button("打开日志") { appState.openEngineLog() }
+                    }
+                    if let error = appState.engineStartError {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(QB.statusError)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
-        .task { cache = try? await appState.client.readCacheStats() }
+        .task(id: appState.isConnected) {
+            cache = appState.isConnected ? try? await appState.client.readCacheStats() : nil
+        }
+        .onChange(of: engineURL, initial: true) { _, value in
+            if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { showAdvanced = true }
+        }
+        .onChange(of: appState.engineStartError, initial: true) { _, error in
+            if error != nil { showAdvanced = true }
+        }
     }
 
     private func bytes(_ n: Int64) -> String {

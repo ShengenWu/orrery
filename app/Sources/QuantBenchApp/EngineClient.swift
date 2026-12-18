@@ -1,7 +1,7 @@
 import Foundation
 
 final class EngineClient {
-    let baseURL: URL
+    var baseURL: URL
     private let session: URLSession
     private var wsTask: URLSessionWebSocketTask?
 
@@ -166,7 +166,7 @@ final class EngineClient {
     }
 
     func connectEvents(onEvent: @escaping @Sendable (Data) -> Void, onStatus: @escaping @Sendable (Bool) -> Void) {
-        wsTask?.cancel(with: .goingAway, reason: nil)
+        disconnectEvents()
         var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
         comps.scheme = baseURL.scheme == "https" ? "wss" : "ws"
         comps.path = "/ws/events"
@@ -176,6 +176,11 @@ final class EngineClient {
         task.resume()
         onStatus(true)
         receiveLoop(task: task, onEvent: onEvent, onStatus: onStatus)
+    }
+
+    func disconnectEvents() {
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
     }
 
     private func receiveLoop(

@@ -174,7 +174,6 @@ struct AgentFloatingCard: View {
     @State private var copiedAgent: CodingAgentKind?
     @State private var errorMsg: String?
 
-    private var engineURL: String { appState.client.baseURL.absoluteString }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -339,7 +338,8 @@ struct AgentFloatingCard: View {
 
     private func install(_ kind: CodingAgentKind) {
         do {
-            try AgentMCPManager.install(kind, engineURL: engineURL)
+            let target = appState.mcpTarget
+            try AgentMCPManager.install(kind, workspacePath: target.workspacePath, engineURL: target.engineURL)
             errorMsg = nil
             appState.refreshAgentMCPStatuses()
         } catch {
@@ -348,7 +348,8 @@ struct AgentFloatingCard: View {
     }
 
     private func copySnippet(_ kind: CodingAgentKind) {
-        let text = AgentMCPManager.snippet(for: kind, engineURL: engineURL)
+        let target = appState.mcpTarget
+        let text = AgentMCPManager.snippet(for: kind, workspacePath: target.workspacePath, engineURL: target.engineURL)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         copiedAgent = kind

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 const GUIDE_DATA_FORMAT: &str = include_str!("../../../../docs/guides/data-format.md");
 const GUIDE_WRITE_ADAPTER: &str = include_str!("../../../../docs/guides/write-adapter.md");
@@ -17,10 +17,38 @@ const INSTRUCTIONS: &str = "quant-bench: agent-native quant research. Data is re
 
 /// Run a lightweight MCP JSON-RPC 2.0 stdio server proxying to a running quant-bench-engine HTTP server.
 pub async fn run_stdio_mcp(base_url: String) -> Result<()> {
-    let client = reqwest::Client::new();
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+    run_stdio_mcp_with_resolver(|| std::future::ready(Ok(base_url.clone()))).await
+}
+
+/// Resolve the HTTP engine when first needed and after a connection failure.
+pub async fn run_stdio_mcp_with_resolver<F, Fut>(resolve: F) -> Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    run_mcp(tokio::io::stdin(), tokio::io::stdout(), &resolve).await
+}
+
+fn engine_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?)
+}
+
+async fn run_mcp<F, Fut>(
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    resolve: &F,
+) -> Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let client = engine_client()?;
+    let mut cached_url = None;
+    let mut lines = BufReader::new(input).lines();
 
     while let Some(line) = lines.next_line().await? {
         let line = line.trim();
@@ -49,7 +77,7 @@ pub async fn run_stdio_mcp(base_url: String) -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let result = match dispatch_tool(&client, &base_url, name, args).await {
+                let result = match dispatch_with_resolver(&client, &mut cached_url, resolve, name, args).await {
                     Ok(Value::String(text)) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
                     Ok(v) => json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }],
@@ -90,11 +118,52 @@ pub async fn run_stdio_mcp(base_url: String) -> Result<()> {
         if let Some(r) = resp {
             let mut s = serde_json::to_string(&r)?;
             s.push('\n');
-            stdout.write_all(s.as_bytes()).await?;
-            stdout.flush().await?;
+            output.write_all(s.as_bytes()).await?;
+            output.flush().await?;
         }
     }
     Ok(())
+}
+
+async fn dispatch_with_resolver<F, Fut>(
+    client: &reqwest::Client,
+    cached_url: &mut Option<String>,
+    resolve: &F,
+    name: &str,
+    args: Value,
+) -> Result<Value>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    if matches!(name, "scaffold_adapter" | "test_adapter") {
+        return dispatch_tool(client, "", name, args).await;
+    }
+    if cached_url.is_none() {
+        *cached_url = Some(resolve().await.context("could not locate the QuantBench engine")?);
+    }
+    let base = cached_url.as_deref().unwrap();
+    let result = dispatch_tool(client, base, name, args.clone()).await;
+    let Err(error) = result else { return result };
+    if !is_connect_error(&error) {
+        return Err(error);
+    }
+
+    let previous = cached_url.take().unwrap();
+    let current = resolve().await.context("lost connection to the QuantBench engine and could not locate it again")?;
+    if current == previous {
+        return Err(error).context("could not connect to the QuantBench engine at its current address");
+    }
+    let result = dispatch_tool(client, &current, name, args).await;
+    if !result.as_ref().is_err_and(|error| is_connect_error(error)) {
+        *cached_url = Some(current);
+    }
+    result.context("tool call to the QuantBench engine at its new address failed")
+}
+
+fn is_connect_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<reqwest::Error>()
+        .is_some_and(|error| error.is_connect() && !error.is_timeout()))
 }
 
 fn prompt_definitions() -> Value {
@@ -999,6 +1068,100 @@ fn slice_chart_bundle(bundle: &mut Value, start: Option<&str>, end: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn stdio_answers_local_requests_and_stays_alive_without_an_engine() {
+        let messages = [
+            json!({"id":1,"method":"initialize"}),
+            json!({"method":"notifications/initialized"}),
+            json!({"id":2,"method":"tools/list"}),
+            json!({"id":3,"method":"resources/list"}),
+            json!({"id":4,"method":"resources/read","params":{"uri":GUIDES[0].0}}),
+            json!({"id":5,"method":"prompts/list"}),
+            json!({"id":6,"method":"prompts/get","params":{"name":"register_data_source","arguments":{"path":"/sample"}}}),
+            json!({"id":7,"method":"tools/call","params":{"name":"get_workspace"}}),
+            json!({"id":8,"method":"tools/list"}),
+        ];
+        let input = messages.map(|message| message.to_string()).join("\n");
+        let mut output = Vec::new();
+        let calls = Cell::new(0);
+        run_mcp(input.as_bytes(), &mut output, &|| {
+            calls.set(calls.get() + 1);
+            std::future::ready(Err(anyhow!("open QuantBench to start the engine")))
+        }).await.unwrap();
+        let responses: Vec<Value> = std::str::from_utf8(&output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(responses.len(), 8);
+        for (i, response) in responses.iter().enumerate() {
+            assert_eq!(response["id"], i + 1);
+            assert!(response.get("result").is_some(), "{response}");
+        }
+        assert_eq!(responses[6]["result"]["isError"], true);
+        assert!(responses[6]["result"]["content"][0]["text"].as_str().unwrap().contains("open QuantBench"));
+        assert_eq!(calls.get(), 1);
+    }
+
+    async fn respond_once(listener: &tokio::net::TcpListener, method: &str, status: &str) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with(method), "{line}");
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" { break; }
+        }
+        let body = r#"{"engine":"fixture"}"#;
+        let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_error_resolves_and_retries_once_at_the_new_address() {
+        let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_url = format!("http://{}", old.local_addr().unwrap());
+        let new_url = format!("http://{}", new.local_addr().unwrap());
+        let calls = Cell::new(0);
+        let resolve = || {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(new_url.clone()))
+        };
+        let old_server = tokio::spawn(async move { respond_once(&old, "GET ", "200 OK").await });
+        let new_server = tokio::spawn(async move { respond_once(&new, "POST ", "200 OK").await });
+        let client = engine_client().unwrap();
+        let mut cached = None;
+        dispatch_with_resolver(&client, &mut cached, &|| std::future::ready(Ok(old_url.clone())), "get_workspace", json!({})).await.unwrap();
+        old_server.await.unwrap();
+
+        let value = dispatch_with_resolver(&client, &mut cached, &resolve, "run_backtest", json!({})).await.unwrap();
+        assert_eq!(value, json!({"engine":"fixture"}));
+        assert_eq!(cached, Some(new_url));
+        assert_eq!(calls.get(), 1);
+        new_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_errors_do_not_retry_or_invalidate_the_cached_address() {
+        for (status, code) in [("500 Internal Server Error", "500"), ("422 Unprocessable Entity", "422")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { respond_once(&listener, "POST ", status).await });
+            let calls = Cell::new(0);
+            let resolve = || {
+                calls.set(calls.get() + 1);
+                std::future::ready(Ok(url.clone()))
+            };
+            let mut cached = None;
+            let error = dispatch_with_resolver(&engine_client().unwrap(), &mut cached, &resolve, "import_run", json!({})).await.unwrap_err();
+            assert!(error.to_string().contains(code), "{error}");
+            assert_eq!(cached, Some(url));
+            assert_eq!(calls.get(), 1);
+            server.await.unwrap();
+        }
+    }
 
     fn assert_mcp_safe(node: &Value, path: &str) {
         if let Value::Object(map) = node {
