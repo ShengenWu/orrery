@@ -1,4 +1,5 @@
 mod account;
+pub mod costs;
 pub mod financing;
 pub mod orders;
 
@@ -571,7 +572,7 @@ fn run_from_weights_inner(
     } else if rebalance.lag == 0 {
         warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
     }
-    if total_bps <= 0.0 {
+    if total_bps <= 0.0 && exec.min_commission.unwrap_or(0.0) == 0.0 && exec.impact.is_none() {
         warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
     }
 
@@ -592,9 +593,19 @@ fn run_from_weights_inner(
     let account = account::Settings::resolve(exec, panel, instruments)?;
     let simulate = |bps, record_trades| {
         if let Some(account) = &account {
+            let spread_and_slippage = exec.slippage_bps + exec.spread_bps;
+            let (commission, spread_and_slippage) = if record_trades {
+                (exec.commission_bps, spread_and_slippage)
+            } else if total_bps == 0.0 {
+                (bps, 0.0)
+            } else {
+                let scale = bps / total_bps;
+                (exec.commission_bps * scale, spread_and_slippage * scale)
+            };
             account::simulate(
                 account, panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
-                bps, cash_daily_rate, bench_idx, run_id, record_trades, range, is_cancelled,
+                account.costs(bps, commission, spread_and_slippage),
+                cash_daily_rate, bench_idx, run_id, record_trades, range, is_cancelled,
                 orders,
             )
         } else {
@@ -1752,6 +1763,66 @@ mod tests {
         run_from_weights_scheduled(
             panel, weights, Some(schedule), &[], &spec_top1("replay"), ctx, "replay", 0, vec![], None,
         ).unwrap()
+    }
+
+
+    #[test]
+    fn account_grid_uses_commission_for_a_zero_base_bps_mix() {
+        let panel = panel_from_prices(&[[100.0], [100.0], [105.0], [105.0], [105.0]]);
+        let weights = [0.5, 0.5, 0.0, 0.0, 0.0];
+        let schedule = [true, false, true, false, false];
+        let mut ctx = account_context(&panel);
+        ctx.cost_sensitivity_bps = vec![10.0];
+        let grid = replay_account(&panel, &weights, &schedule, &ctx);
+        ctx.cost_sensitivity_bps.clear();
+        ctx.execution.commission_bps = 10.0;
+        let replay = replay_account(&panel, &weights, &schedule, &ctx);
+        let [point] = grid.summary.cost_sensitivity.as_slice() else {
+            panic!("expected one cost sensitivity point");
+        };
+        assert_eq!(point.full_cagr.to_bits(), replay.summary.metrics.full.cagr.to_bits());
+        assert_eq!(point.full_sharpe.to_bits(), replay.summary.metrics.full.sharpe.to_bits());
+        assert_eq!(replay.trades.len(), 2);
+        assert!(replay.trades.iter().all(|trade| trade.partial.is_none()));
+        // Buy 5 at 100 and sell 5 at 105. Legacy fees are 0.50 and 0.525.
+        assert_near(replay.equity_curve[4].cash.unwrap(), 1023.975, "legacy account cash");
+    }
+
+    #[test]
+    fn zero_bps_grid_still_charges_minimum_commission_per_trade() {
+        let panel = panel_from_prices(&[[100.0], [100.0], [105.0], [105.0], [105.0]]);
+        let weights = [0.5, 0.5, 0.0, 0.0, 0.0];
+        let schedule = [true, false, true, false, false];
+        let mut ctx = account_context(&panel);
+        ctx.execution.min_commission = Some(4.0);
+        ctx.execution.commission_bps = 5.0;
+        ctx.execution.slippage_bps = 15.0;
+        ctx.execution.spread_bps = 20.0;
+        ctx.cost_sensitivity_bps = vec![0.0, 80.0];
+        let grid = replay_account(&panel, &weights, &schedule, &ctx);
+        ctx.cost_sensitivity_bps.clear();
+        ctx.execution.commission_bps = 0.0;
+        ctx.execution.slippage_bps = 0.0;
+        ctx.execution.spread_bps = 0.0;
+        let replay = replay_account(&panel, &weights, &schedule, &ctx);
+        let [zero, doubled] = grid.summary.cost_sensitivity.as_slice() else {
+            panic!("expected two cost sensitivity points");
+        };
+        assert_eq!(zero.full_cagr.to_bits(), replay.summary.metrics.full.cagr.to_bits());
+        assert_eq!(zero.full_sharpe.to_bits(), replay.summary.metrics.full.sharpe.to_bits());
+        assert_eq!(replay.trades.len(), 2);
+        assert_near(
+            1025.0 - replay.equity_curve[4].cash.unwrap(),
+            replay.trades.len() as f64 * 4.0,
+            "minimum commissions at zero bps",
+        );
+
+        ctx.execution.commission_bps = 10.0;
+        ctx.execution.slippage_bps = 30.0;
+        ctx.execution.spread_bps = 40.0;
+        let scaled = replay_account(&panel, &weights, &schedule, &ctx);
+        assert_eq!(doubled.full_cagr.to_bits(), scaled.summary.metrics.full.cagr.to_bits());
+        assert_eq!(doubled.full_sharpe.to_bits(), scaled.summary.metrics.full.sharpe.to_bits());
     }
 
     fn assert_near(actual: f64, expected: f64, label: &str) -> f64 {
