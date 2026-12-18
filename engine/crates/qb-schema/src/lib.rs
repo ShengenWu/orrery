@@ -1026,12 +1026,26 @@ pub struct StrategySpec {
     pub change_note: String,
     #[serde(default)]
     pub signals: Vec<SignalWeight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subprocess: Option<SubprocessSpec>,
     pub portfolio: PortfolioConfig,
     /// Changes to the market's execution preset; data, universe and window are given per run.
     #[serde(default)]
     pub execution_overrides: ExecutionOverrides,
     #[serde(default = "default_creator")]
     pub created_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubprocessSpec {
+    #[schemars(regex(pattern = "^[a-z0-9_-]{1,64}$"))]
+    pub strategy_id: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 600000))]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Research evidence verdict matching strict scientific discipline.
@@ -1452,6 +1466,7 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("FactorCorrelationRequest".into(), serde_json::to_value(schema_for!(FactorCorrelationRequest)).unwrap());
     map.insert("FactorCorrelation".into(), serde_json::to_value(schema_for!(FactorCorrelation)).unwrap());
     map.insert("StrategySpec".into(), serde_json::to_value(schema_for!(StrategySpec)).unwrap());
+    map.insert("SubprocessSpec".into(), serde_json::to_value(schema_for!(SubprocessSpec)).unwrap());
     map.insert("BacktestRunSummary".into(), serde_json::to_value(schema_for!(BacktestRunSummary)).unwrap());
     map.insert("BacktestPreview".into(), serde_json::to_value(schema_for!(BacktestPreview)).unwrap());
     map.insert("TradeRecord".into(), serde_json::to_value(schema_for!(TradeRecord)).unwrap());
@@ -1489,6 +1504,8 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("ArtifactSnapshot".into(), serde_json::to_value(schema_for!(ArtifactSnapshot)).unwrap());
     map.insert("DatasetSnapshot".into(), serde_json::to_value(schema_for!(DatasetSnapshot)).unwrap());
     map.insert("RunEvidence".into(), serde_json::to_value(schema_for!(RunEvidence)).unwrap());
+    map.insert("SubprocessSnapshot".into(), serde_json::to_value(schema_for!(SubprocessSnapshot)).unwrap());
+    map.insert("LocalStrategyInfo".into(), serde_json::to_value(schema_for!(LocalStrategyInfo)).unwrap());
     map.insert("ReplayRequest".into(), serde_json::to_value(schema_for!(ReplayRequest)).unwrap());
     map.insert("ReplayResult".into(), serde_json::to_value(schema_for!(ReplayResult)).unwrap());
     map.insert("SweepAxis".into(), serde_json::to_value(schema_for!(SweepAxis)).unwrap());
@@ -1841,7 +1858,20 @@ pub struct RunEvidence {
     pub datasets: Vec<DatasetSnapshot>,
     pub execution_assumptions: ExecutionAssumptionsFull,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subprocess: Option<serde_json::Value>,
+    pub subprocess: Option<SubprocessSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SubprocessSnapshot {
+    pub strategy_id: String,
+    pub code_hash: String,
+    pub config_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_version: Option<String>,
+    pub deps_hash: String,
+    pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -1850,6 +1880,8 @@ pub struct ReplayRequest {
     pub allow_artifact_drift: bool,
     #[serde(default)]
     pub allow_dataset_drift: bool,
+    #[serde(default)]
+    pub allow_strategy_drift: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1862,9 +1894,20 @@ pub struct ReplayResult {
     pub artifact_drifts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drifted_datasets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strategy_drift: Vec<String>,
     pub restored_redacted_keys: Vec<String>,
     pub warnings: Vec<String>,
     pub summary: BacktestRunSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LocalStrategyInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub valid: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

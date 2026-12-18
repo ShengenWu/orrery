@@ -452,6 +452,7 @@ fn bench(
             parent_factor_id: None,
         };
         let strategy = StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: id.into(),

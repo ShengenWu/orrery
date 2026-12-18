@@ -128,6 +128,7 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
                 vec![]
             };
             let spec = StrategySpec {
+                subprocess: None,
                 spec_version: None,
                 timeframe: None,
                 id: case.into(),

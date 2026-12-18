@@ -90,6 +90,7 @@ mod tests {
         execution: ExecutionConfig,
     ) -> BacktestOutput {
         let spec = StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: "financing".into(),

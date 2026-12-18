@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "params": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "strategy_id": {
+      "pattern": "^[a-z0-9_-]{1,64}$",
+      "type": "string"
+    },
+    "timeout_ms": {
+      "format": "uint64",
+      "maximum": 600000.0,
+      "minimum": 1.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "strategy_id"
+  ],
+  "title": "SubprocessSpec",
+  "type": "object"
+}

@@ -765,6 +765,7 @@ pub(super) fn replay(
         mismatched_symbols: mismatched_symbols.into_iter().collect(),
         artifact_drifts,
         drifted_datasets,
+        strategy_drift: Vec::new(),
         restored_redacted_keys,
         warnings,
         summary: output.summary,

@@ -3077,6 +3077,7 @@ mod tests {
         fm2.insert("f".into(), f2);
 
         let spec = StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: "audit".into(),
@@ -3129,6 +3130,7 @@ mod tests {
 
     pub(super) fn spec_top1(id: &str) -> StrategySpec {
         StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: id.into(),
@@ -4414,6 +4416,7 @@ mod tests {
         let panel = MarketPanel::from_prices(dates, symbols, open.clone(), open, vec![0.0; 8], vec![true; 8]);
         let fm = HashMap::from([("f".to_string(), vec![1.0; 8])]);
         let spec = StrategySpec {
+            subprocess: None,
             spec_version: None,
             timeframe: None,
             id: "drift".into(),
