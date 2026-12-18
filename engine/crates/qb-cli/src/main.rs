@@ -28,13 +28,22 @@ enum Commands {
     Serve {
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
-        #[arg(long, default_value_t = 17321)]
-        port: u16,
+        /// Loopback port (defaults to 17321 with a fallback to a free port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Create a minimal workspace if it has not been initialized yet.
+        #[arg(long)]
+        init_if_missing: bool,
+        /// Shut down when the parent closes the engine's stdin.
+        #[arg(long)]
+        exit_on_stdin_eof: bool,
     },
     /// Start the MCP stdio server connected to a running engine daemon.
     Mcp {
-        #[arg(long, default_value = "http://127.0.0.1:17321")]
-        engine_url: String,
+        #[arg(long, conflicts_with = "workspace")]
+        engine_url: Option<String>,
+        #[arg(long, conflicts_with = "engine_url")]
+        workspace: Option<PathBuf>,
     },
     /// Export all core JSON Schemas to a directory (for Swift / Agent tooling).
     ExportSchemas {
@@ -189,10 +198,16 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Serve { workspace, port } => serve(workspace, port),
-        Commands::Mcp { engine_url } => {
-            tokio::runtime::Runtime::new()?.block_on(qb_mcp::run_stdio_mcp(engine_url))
+        Commands::Serve { workspace, port, init_if_missing, exit_on_stdin_eof } => {
+            serve(workspace, port, init_if_missing, exit_on_stdin_eof)
         }
+        Commands::Mcp { engine_url, workspace } => tokio::runtime::Runtime::new()?.block_on(async {
+            if let Some(workspace) = &workspace {
+                qb_mcp::run_stdio_mcp_with_resolver(|| resolve_workspace_engine(workspace)).await
+            } else {
+                qb_mcp::run_stdio_mcp(engine_url.unwrap_or_else(|| format!("http://127.0.0.1:{DEFAULT_PORT}"))).await
+            }
+        }),
         Commands::ExportSchemas { out } => {
             fs::create_dir_all(&out)?;
             let schemas = qb_schema::export_all_schemas();
@@ -558,29 +573,100 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
     Ok(panel)
 }
 
-fn serve(workspace: PathBuf, port: u16) -> Result<()> {
+const DEFAULT_PORT: u16 = 17321;
+
+async fn bind_engine(port: Option<u16>, default_port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    let address = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    match tokio::net::TcpListener::bind(address(port.unwrap_or(default_port))).await {
+        Err(err) if port.is_none() && err.kind() == ErrorKind::AddrInUse => {
+            tokio::net::TcpListener::bind(address(0)).await
+        }
+        result => result,
+    }
+}
+
+fn serve(workspace: PathBuf, port: Option<u16>, init_if_missing: bool, exit_on_stdin_eof: bool) -> Result<()> {
+    if init_if_missing {
+        WorkspaceConfig::init_if_missing(&workspace)?;
+    }
     let ws_abs = fs::canonicalize(&workspace).with_context(|| format!("workspace not found: {}", workspace.display()))?;
     let state = EngineState::load(&ws_abs)?;
     let info = state.workspace_info();
     tracing::info!(
+        target: "qb_cli",
         "Loaded workspace '{}': {} source(s), {} universe(s) from {}",
         info.name,
         info.sources.len(),
         info.universes.len(),
         info.registry_path
     );
-    tokio::runtime::Runtime::new()?.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let result = rt.block_on(async {
+        let listener = bind_engine(port, DEFAULT_PORT).await?;
         let addr = listener.local_addr()?;
         let shutdown = shutdown_signal()?;
         let daemon_meta = state.config.state_dir_path(&ws_abs).join("daemon.json");
-        let _daemon_file = DaemonFile::publish(daemon_meta, &ws_abs, addr.port())?;
-        // Keep the workspace lock through daemon metadata cleanup.
+        let daemon_file = DaemonFile::publish(daemon_meta, &ws_abs, addr.port())?;
+        {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{}", serde_json::json!({"event": "listening", "port": addr.port()}))?;
+            stdout.flush()?;
+        }
         let app = qb_server::build_router(state.clone());
-        tracing::info!("quant-bench-engine listening on http://{}", addr);
-        axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
-        Ok(())
-    })
+        tracing::info!(target: "qb_cli", "quant-bench-engine listening on http://{}", addr);
+        let mut eof = exit_on_stdin_eof.then(stdin_eof);
+        let shutdown = async {
+            tokio::select! {
+                _ = shutdown => {},
+                _ = async {
+                    match &mut eof {
+                        Some(eof) => { let _ = eof.await; }
+                        None => std::future::pending().await,
+                    }
+                } => {},
+            }
+            state.request_shutdown();
+        };
+        let result = serve_until_shutdown(listener, app, shutdown).await;
+        // Keep the workspace lock through daemon metadata cleanup, including after a timeout.
+        drop(daemon_file);
+        result
+    });
+    drop(state);
+    rt.shutdown_timeout(Duration::from_millis(200));
+    result
+}
+
+fn stdin_eof() -> tokio::sync::oneshot::Receiver<()> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buffer = [0; 1024];
+        while matches!(stdin.read(&mut buffer), Ok(n) if n > 0) {}
+        let _ = send.send(());
+    });
+    receive
+}
+
+async fn serve_until_shutdown(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let (signal, wait) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = wait.await;
+    }).into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => return Ok(result?),
+        _ = shutdown => { let _ = signal.send(()); }
+    }
+    match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
+        Ok(result) => result?,
+        Err(_) => tracing::warn!(target: "qb_cli", "engine shutdown exceeded the 5-second drain deadline"),
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -653,6 +739,13 @@ fn read_daemon_metadata(path: &Path) -> Result<Option<serde_json::Value>> {
 struct LocalDaemon {
     client: reqwest::Client,
     base: String,
+}
+
+async fn resolve_workspace_engine(workspace: &Path) -> Result<String> {
+    let absolute = fs::canonicalize(workspace)
+        .with_context(|| format!("workspace not found: {}; open it in QuantBench to start the engine", workspace.display()))?;
+    LocalDaemon::for_workspace(&absolute).await?.map(|daemon| daemon.base)
+        .ok_or_else(|| anyhow!("no running engine for {}; open it in QuantBench or run qb serve", absolute.display()))
 }
 
 impl LocalDaemon {
@@ -1118,6 +1211,24 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn only_implicit_port_selection_falls_back() {
+        let default = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = default.local_addr().unwrap().port();
+        assert_eq!(bind_engine(Some(port), port).await.unwrap_err().kind(), ErrorKind::AddrInUse);
+        for selected in [None, Some(0)] {
+            let bound = bind_engine(selected, port).await.unwrap().local_addr().unwrap();
+            assert!(bound.ip().is_loopback());
+            assert_ne!(bound.port(), 0);
+            assert_ne!(bound.port(), port);
+        }
+    }
+
+    #[test]
+    fn mcp_workspace_and_explicit_engine_url_conflict() {
+        assert!(Cli::try_parse_from(["qb", "mcp", "--workspace", ".", "--engine-url", "http://127.0.0.1"]).is_err());
     }
 
     #[test]
