@@ -51,41 +51,68 @@
 
 ---
 
-## M4：全市场性能扩展与因子纵深（进行中）
+## M4：全市场性能扩展与因子纵深（已完成）
 详见 [08-quant-depth-and-extensibility.md](08-quant-depth-and-extensibility.md) §2、§3.1。
 - [x] 全市场 `< 400ms` 性能优化：DSL 标量广播 + AST 公共子表达式消除（CSE）+ $O(T \cdot N)$ 行主序流式滑窗；回测 `trigger_reasons` 延迟格式化；因子矩阵 LRU 缓存。
 - [x] 存储扩展：`StandardAdapter` Parquet RowGroup 谓词下推与轻量索引；`qb-store` 净值与成交迁移为 Parquet 列式落盘。
 - [x] 因子纵深：支持分类字段（Parquet 适配、面板字典编码与 v2 缓存）、`let` 绑定、`group_demean / group_zscore / group_rank` 与 `cs_neutralize` 行业市值中性化。
-- [ ] 因子纵深（后续）：支持日内分钟线聚合因子与市场冲击成本模型。
-- [ ] **分红与总回报口径**：数据源声明复权口径（仅拆股 / 含分红），引擎按除息日与派息日把现金分红入账；债券 ETF 不再漏计收益（[12](12-quantdinger-hands-on-comparison.md) §4）。
+- [x] **Python 桥（`quant-bench-py`）**：`POST /api/v1/panel` Arrow IPC 流式读取引擎面板（同一数据源、标的池、时间窗与 PIT 规则）；分析结果一键保存为 `Factor` / `Run`。
+- [x] **分阶段 StrategySpec（一）**：`filters` 筛选链（双重排序）与 `TopNBuffer { entry_n, keep_n }` 换手缓冲。
+- 原 M4「日内分钟线聚合因子与冲击成本」、「分红与总回报口径」并入 M5；原 M5「分阶段 StrategySpec（二）」（M5.3a，`overlay` 与 `exit`）**暂停**，并入 M6.5。
 
 ---
 
-## M5：探索层与策略表达力
-详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §4。
-- [x] **Python 桥（`quant-bench-py`）**：`POST /api/v1/panel` Arrow IPC 流式读取引擎面板（同一数据源、标的池、时间窗与 PIT 规则）；分析结果一键保存为 `Factor` / `Run`。
-- [ ] **Python 数据适配器 SDK（M5.1b）**：复用 stdin JSON + stdout Arrow IPC 协议支持用 Python 编写数据适配器（含分类字段）。
-- [x] **分阶段 StrategySpec（一）**包含 `filters` 筛选链（双重排序）与 `TopNBuffer { entry_n, keep_n }` 换手缓冲。
-- [ ] **分阶段 StrategySpec（二）**：组合状态变量（`portfolio.*`、`pos.*`、`ref(...)`）；`overlay` 仓位调节与 `exit` 逐日离场规则；每笔交易记录触发原因并在 K 线复盘展示。
+## v1 上线范围：M5–M9
 
-## M6：研究纪律与自主研究
+目标：覆盖 4 小时、日、周频率的 99% 策略，所有策略进入同一套账务、证据与研究纪律。设计见 [13-strategy-spec-v2-blueprint.md](13-strategy-spec-v2-blueprint.md)，PR 切分见其 §9。
+
+## M5：时间轴与执行账务
+详见 [13](13-strategy-spec-v2-blueprint.md) §3、§5。
+- [ ] **M5.1 面板时间轴**：`bars` 时间戳、`timeframe`、`bars_per_year`；日线结果逐位不变。
+- [ ] **M5.2 重采样**：1m / 5m / 1h 按交易时段锚定生成 4h 与周线面板。
+- [ ] **M5.3 DSL**：时长字面量、`x[k]`、多周期 `tf(...)`、跨标的 `ref(...)`、盘中聚合 `intraday(...)`。
+- [ ] **M5.4 调仓触发**：`every_n_bars`、`calendar`、`drift_trigger`、`min_trade_weight`。
+- [ ] **M5.5 账户 v2**：股数记账、空头、保证金与强平。
+- [ ] **M5.6 订单**：止损单、限价单、`vwap_next`、同一 bar 内成交顺序。
+- [ ] **M5.7 成本与融资**：最低佣金、冲击成本、成交额占比上限、资金费率、融券费、**分红与总回报口径**（[12](12-quantdinger-hands-on-comparison.md) §4）、期货换月。
+- [ ] **M5.8 市场约束**：涨跌停、A 股 T+1、整手、最小成交额、可卖空。
+- [ ] **M5.9 App**：4h K 线与时间显示。
+
+## M6：StrategySpec v2
+详见 [13](13-strategy-spec-v2-blueprint.md) §4。
+- [ ] **M6.1** v2 schema 与旧 Spec 自动升级；现有运行重放结果一致。
+- [ ] **M6.2** `select.rank` 多空双边与分组选股；`budget`（总敞口、净敞口、目标波动率、单票与分组上限、换手上限）。
+- [ ] **M6.3** `sizing`：等权、得分比例、波动率倒数、风险平价、固定配比、单票目标波动率、ATR 定仓。
+- [ ] **M6.4** `select.rule` 逐标的状态机（入场、持有、离场、反手）。
+- [ ] **M6.5** `scale` 加减仓、`exit` 离场、`overlay` 敞口调节与状态变量（吸收原 M5.3a）。
+- [ ] **M6.6** 交易原因写入成交记录与 K 线复盘。
+
+## M7：策略子进程与 Python SDK
+详见 [13](13-strategy-spec-v2-blueprint.md) §6（原 M7 中的子进程协议提前至 v1）。
+- [ ] **M7.1** 逐决策 bar 回调协议与 Rust 宿主：握手、Arrow IPC、超时、代码哈希。
+- [ ] **M7.2** Python `Strategy` 基类、`qb strategy scaffold` 与三个模板（配对交易、滚动训练、均值方差优化）。
+- [ ] **M7.3** Python 数据适配器 SDK（原 M5.1b）。
+
+## M8：研究纪律与自主研究
 详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §6。
 - [ ] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
-- [ ] 多重检验校正：按假设族统计试验次数与参数个数，自动给出 Deflated Sharpe。
-- [ ] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。原 M5 的 `Finding` 移至 M6，与假设和研究日志一并设计。
+- [ ] 多重检验校正：按假设族统计试验次数与参数个数（含 [13](13-strategy-spec-v2-blueprint.md) §7 的计数规则），自动给出 Deflated Sharpe。
+- [ ] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
 - [ ] **冻结证据**：每个 `Run` 记录引擎版本、策略与参数哈希，以及逐标的数据快照内容哈希；可按证据原样重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
-- [ ] **执行假设显式披露**：运行结果列出信号时点、成交价、复权口径、分红政策、费用模型与已知局限（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
+- [ ] **执行假设显式披露**：运行结果列出 `execution_assumptions` 与已知局限（[13](13-strategy-spec-v2-blueprint.md) §5.6）。
 - [ ] **结论稳定性检验**：同一规则在不同信号时点、价格口径、成本假设下重跑并比较持仓重合度与绩效区间；以 QuantDinger 对照为首个案例（[12](12-quantdinger-hands-on-comparison.md) §4、[11](11-agent-native-criteria-and-research-gaps.md) §3.6）。
 
-## M7：组合构建、归因与开放策略协议
-- [ ] 风险模型、组合优化器与风格归因。
-- [ ] **Strategy Subprocess（Arrow IPC）逐调仓日回调协议**（[09](09-agent-native-research-coverage.md) §4.2）。
-- [ ] 模拟盘与实盘对照回测、因子衰减监控。
-
----
-
-## M8：开源打磨与开箱即用生态
+## M9：开源打磨与上线
 - [x] macOS Release App 内嵌 arm64 引擎，自动拉起并托管引擎子进程，支持打开工作区并在重启后切换。
 - [ ] 支持 macOS App 内多工作区（Workspace）热切换。
 - [ ] 提供含公开样本数据与演示策略的 `examples/demo-workspace`，做到 `clone` 后 1 分钟开箱体验。
 - [ ] 补全中英文文档与自定义适配器 / 自定义策略子进程示例。
+
+---
+
+## v1 之后
+
+## M10：组合构建、归因与实盘对照
+- [ ] 风险模型与风格归因。
+- [ ] 引擎内置二次规划优化器（v1 由子进程模板提供）。
+- [ ] 模拟盘与实盘对照回测、因子衰减监控。
