@@ -1,15 +1,42 @@
 import Foundation
 
+@MainActor
 final class EngineClient {
-    var baseURL: URL
-    private let session: URLSession
+    private(set) var baseURL: URL
+    private(set) var isReady = false
+    private let configuration: URLSessionConfiguration
+    private var session: URLSession
+    private var requests = DispatchGroup()
+    private var requestGeneration: UInt64 = 0
+    private var eventGeneration: UInt64 = 0
     private var wsTask: URLSessionWebSocketTask?
+    private var eventReceiver: Task<Void, Never>?
 
-    init(baseURLString: String = "http://127.0.0.1:17321") {
-        self.baseURL = URL(string: baseURLString)!
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        self.session = URLSession(configuration: config)
+    init(baseURLString: String = "http://127.0.0.1:17321",
+         configuration: URLSessionConfiguration = .ephemeral) {
+        baseURL = URL(string: baseURLString)!
+        configuration.timeoutIntervalForRequest = 30
+        self.configuration = configuration
+        session = URLSession(configuration: configuration)
+    }
+
+    func connect(to baseURL: URL) {
+        self.baseURL = baseURL
+        isReady = true
+    }
+
+    func cancelInFlightRequests() async {
+        isReady = false
+        requestGeneration &+= 1
+        disconnectEvents()
+        let previous = session
+        let previousRequests = requests
+        session = URLSession(configuration: configuration)
+        requests = DispatchGroup()
+        previous.invalidateAndCancel()
+        await withCheckedContinuation { continuation in
+            previousRequests.notify(queue: .main) { continuation.resume() }
+        }
     }
 
     func fetchWorkspace() async throws -> WorkspaceInfo {
@@ -69,12 +96,10 @@ final class EngineClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await session.data(for: req)
-        if let http = resp as? HTTPURLResponse, http.statusCode == 422 || (200..<300).contains(http.statusCode) {
+        return try await request(req) { data, response in
+            if (response as? HTTPURLResponse)?.statusCode != 422 { try validate(resp: response, data: data) }
             return try JSONDecoder().decode(ValidationReport.self, from: data)
         }
-        try validate(resp: resp, data: data)
-        return try JSONDecoder().decode(ValidationReport.self, from: data)
     }
 
     func registerUniverse(_ body: [String: Any]) async throws -> UniverseInfo {
@@ -131,11 +156,12 @@ final class EngineClient {
         ]
         if let symbol { items.append(URLQueryItem(name: "symbol", value: symbol)) }
         comps.queryItems = items
-        let (data, resp) = try await session.data(from: comps.url!)
-        try validate(resp: resp, data: data)
-        let trades = try await decodeOffMain([TradeRecord].self, from: data)
-        let total = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Total-Count").flatMap(Int.init)
-        return (trades, total ?? trades.count)
+        return try await request(URLRequest(url: comps.url!)) { data, response in
+            try validate(resp: response, data: data)
+            let trades = try await decodeOffMain([TradeRecord].self, from: data)
+            let total = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Total-Count").flatMap(Int.init)
+            return (trades, total ?? trades.count)
+        }
     }
 
     func updateVerdict(runId: String, verdict: String, reason: String = "") async throws -> BacktestRunSummary {
@@ -147,9 +173,7 @@ final class EngineClient {
         req.httpMethod = "PATCH"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(Req(verdict: verdict, reason: reason))
-        let (data, resp) = try await session.data(for: req)
-        try validate(resp: resp, data: data)
-        return try JSONDecoder().decode(BacktestRunSummary.self, from: data)
+        return try await request(req)
     }
 
     func fetchChartBundle(instrumentId: String, sourceId: String?, universeId: String?, runId: String?, factorId: String?) async throws -> ChartBundle {
@@ -165,60 +189,54 @@ final class EngineClient {
         let _: UiContext? = try? await post("/api/v1/ui/context", body: ctx)
     }
 
-    func connectEvents(onEvent: @escaping @Sendable (Data) -> Void, onStatus: @escaping @Sendable (Bool) -> Void) {
+    func connectEvents(onEvent: @escaping (Data) -> Void, onStatus: @escaping (Bool) -> Void) {
         disconnectEvents()
+        guard isReady else { return }
+        let generation = eventGeneration
         var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
         comps.scheme = baseURL.scheme == "https" ? "wss" : "ws"
         comps.path = "/ws/events"
         guard let wsURL = comps.url else { return }
         let task = session.webSocketTask(with: wsURL)
-        self.wsTask = task
+        wsTask = task
         task.resume()
+        eventReceiver = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let message = try await task.receive()
+                    guard self?.eventGeneration == generation, !Task.isCancelled else { return }
+                    switch message {
+                    case .string(let text): onEvent(Data(text.utf8))
+                    case .data(let data): onEvent(data)
+                    @unknown default: break
+                    }
+                } catch {
+                    guard self?.eventGeneration == generation, !Task.isCancelled else { return }
+                    onStatus(false)
+                    return
+                }
+            }
+        }
         onStatus(true)
-        receiveLoop(task: task, onEvent: onEvent, onStatus: onStatus)
     }
 
     func disconnectEvents() {
+        eventGeneration &+= 1
+        eventReceiver?.cancel()
+        eventReceiver = nil
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
-    }
-
-    private func receiveLoop(
-        task: URLSessionWebSocketTask,
-        onEvent: @escaping @Sendable (Data) -> Void,
-        onStatus: @escaping @Sendable (Bool) -> Void
-    ) {
-        task.receive { [weak self] result in
-            switch result {
-            case .success(let message):
-                switch message {
-                case .string(let txt):
-                    if let d = txt.data(using: .utf8) { onEvent(d) }
-                case .data(let d):
-                    onEvent(d)
-                @unknown default:
-                    break
-                }
-                self?.receiveLoop(task: task, onEvent: onEvent, onStatus: onStatus)
-            case .failure:
-                onStatus(false)
-            }
-        }
     }
 
     private func getQuery<T: Decodable>(_ path: String, _ items: [URLQueryItem]) async throws -> T {
         var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !items.isEmpty { comps.queryItems = items }
-        let (data, resp) = try await session.data(from: comps.url!)
-        try validate(resp: resp, data: data)
-        return try await decodeOffMain(T.self, from: data)
+        return try await request(URLRequest(url: comps.url!))
     }
 
     private func get<T: Decodable>(_ path: String) async throws -> T {
         let url = baseURL.appendingPathComponent(path)
-        let (data, resp) = try await session.data(from: url)
-        try validate(resp: resp, data: data)
-        return try await decodeOffMain(T.self, from: data)
+        return try await request(URLRequest(url: url))
     }
 
     private func post<Req: Encodable, Res: Decodable>(_ path: String, body: Req) async throws -> Res {
@@ -232,9 +250,34 @@ final class EngineClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
         req.httpBody = data
-        let (respData, resp) = try await session.data(for: req)
-        try validate(resp: resp, data: respData)
-        return try await decodeOffMain(Res.self, from: respData)
+        return try await request(req)
+    }
+
+    private func request<T: Decodable>(_ request: URLRequest) async throws -> T {
+        try await self.request(request) { data, response in
+            try validate(resp: response, data: data)
+            return try await decodeOffMain(T.self, from: data)
+        }
+    }
+
+    private func request<T>(
+        _ request: URLRequest, decode: (Data, URLResponse) async throws -> T
+    ) async throws -> T {
+        let generation = requestGeneration
+        guard isReady, !Task.isCancelled else { throw CancellationError() }
+        let pending = requests
+        pending.enter()
+        defer { pending.leave() }
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard requestGeneration == generation else { throw CancellationError() }
+            let result = try await decode(data, response)
+            guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+            return result
+        } catch {
+            guard requestGeneration == generation else { throw CancellationError() }
+            throw error
+        }
     }
 
     private func decodeOffMain<T: Decodable>(_ type: T.Type, from data: Data) async throws -> T {
@@ -250,9 +293,7 @@ final class EngineClient {
     func clearReadCache() async throws -> ReadCacheStats {
         var req = URLRequest(url: baseURL.appendingPathComponent("/api/v1/cache"))
         req.httpMethod = "DELETE"
-        let (data, resp) = try await session.data(for: req)
-        try validate(resp: resp, data: data)
-        return try JSONDecoder().decode(ReadCacheStats.self, from: data)
+        return try await request(req)
     }
 
     private func validate(resp: URLResponse, data: Data) throws {

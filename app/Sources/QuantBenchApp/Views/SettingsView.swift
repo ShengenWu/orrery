@@ -80,7 +80,19 @@ private struct EngineSettings: View {
                 }
                 HStack {
                     Button("打开工作区…") { appState.openWorkspacePanel() }
+                        .disabled(appState.isExternalEngine || appState.isSwitchingWorkspace)
                     Button("在 Finder 中显示") { appState.revealWorkspaceInFinder() }
+                }
+                if appState.isExternalEngine {
+                    Label("外连引擎模式无法热切换", systemImage: "lock.fill")
+                }
+            }
+
+            if !appState.recentWorkspaces.isEmpty {
+                Section("最近工作区") {
+                    ForEach(appState.recentWorkspaces) { entry in
+                        recentWorkspaceRow(entry)
+                    }
                 }
             }
 
@@ -108,13 +120,17 @@ private struct EngineSettings: View {
                         Text(cache.map { "\(bytes($0.bytes)) / \(bytes($0.maxBytes))" } ?? "—")
                             .monospacedDigit()
                         Button("清除") {
+                            let generation = appState.workspaceGeneration
                             clearing = true
                             Task {
-                                cache = try? await appState.client.clearReadCache()
+                                guard appState.isCurrentGeneration(generation) else { return }
+                                let result = try? await appState.client.clearReadCache()
+                                guard appState.isCurrentGeneration(generation) else { return }
+                                cache = result
                                 clearing = false
                             }
                         }
-                        .disabled(clearing || (cache?.files ?? 0) == 0)
+                        .disabled(appState.isSwitchingWorkspace || clearing || (cache?.files ?? 0) == 0)
                     }
                 }
                 if let c = cache, !c.path.isEmpty {
@@ -163,14 +179,54 @@ private struct EngineSettings: View {
             }
         }
         .formStyle(.grouped)
-        .task(id: appState.isConnected) {
-            cache = appState.isConnected ? try? await appState.client.readCacheStats() : nil
+        .task(id: appState.isConnected ? appState.workspaceGeneration : nil) {
+            cache = nil
+            clearing = false
+            guard appState.isConnected else { return }
+            let generation = appState.workspaceGeneration
+            let result = try? await appState.client.readCacheStats()
+            if appState.isCurrentGeneration(generation) { cache = result }
         }
         .onChange(of: engineURL, initial: true) { _, value in
             if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { showAdvanced = true }
         }
         .onChange(of: appState.engineStartError, initial: true) { _, error in
             if error != nil { showAdvanced = true }
+        }
+    }
+
+    @ViewBuilder
+    private func recentWorkspaceRow(_ entry: RecentWorkspace) -> some View {
+        if appState.isExternalEngine {
+            recentWorkspaceLabel(entry).foregroundStyle(.secondary).disabled(true)
+        } else {
+            let isValid = appState.recentWorkspaceValidity[entry.path] == true
+            let isCurrent = isValid && appState.isCurrentWorkspace(entry.url)
+            HStack {
+                if isValid {
+                    Button { appState.openRecentWorkspace(entry) } label: { recentWorkspaceLabel(entry) }
+                        .buttonStyle(.plain)
+                        .disabled(isCurrent || appState.isSwitchingWorkspace)
+                    Spacer()
+                    if isCurrent { Image(systemName: "checkmark").accessibilityLabel("当前工作区") }
+                } else {
+                    recentWorkspaceLabel(entry).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("移除") { appState.removeRecentWorkspace(entry.path) }
+                        .disabled(appState.isSwitchingWorkspace)
+                }
+            }
+        }
+    }
+
+    private func recentWorkspaceLabel(_ entry: RecentWorkspace) -> some View {
+        VStack(alignment: .leading) {
+            Text(entry.name)
+            Text((entry.path as NSString).abbreviatingWithTildeInPath)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
     }
 

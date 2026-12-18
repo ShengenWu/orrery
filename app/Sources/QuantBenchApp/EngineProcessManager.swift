@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import os
 
 enum EngineMode {
     case external, reused, managed
@@ -18,7 +17,7 @@ struct EngineStartError: Error {
 @MainActor
 final class EngineProcessManager {
     private nonisolated static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
-    private nonisolated static var support: URL {
+    nonisolated static var support: URL {
         home.appendingPathComponent("Library/Application Support/quant-bench", isDirectory: true)
     }
 
@@ -28,14 +27,34 @@ final class EngineProcessManager {
         support.appendingPathComponent("workspaces/default", isDirectory: true)
     }
 
-    private var managedProcess: Process?
-    private var stdinPipe: Pipe?
+    private let binaryURL: URL?
+    let engineLogURL: URL
+    private let symlinkURL: URL
+    private var managedProcess: ManagedEngineChild?
+    private var managedWorkspace: URL?
     private var managedConnection: EngineConnection?
     private var startup: CheckedContinuation<Result<EngineConnection, EngineStartError>, Never>?
     private var startupTimer: Task<Void, Never>?
+    private var startupFailure: EngineStartError?
     private var isStarting = false
+    private var isSwitching = false
     private var isStopping = false
+    private var isShuttingDown = false
     var onManagedExit: ((Int32) -> Void)?
+
+    init(binaryURL: URL? = nil, logURL: URL = EngineProcessManager.logURL,
+         symlinkURL: URL = EngineProcessManager.stableSymlinkURL) {
+        self.binaryURL = binaryURL
+        self.engineLogURL = logURL
+        self.symlinkURL = symlinkURL
+    }
+
+    private var resolvedBinary: URL? { binaryURL ?? Self.resolveQbBinary() }
+
+    func syncStableQbSymlink() {
+        guard let target = resolvedBinary else { return }
+        _ = Self.syncStableQbSymlink(target: target, link: symlinkURL)
+    }
 
     private nonisolated static func isExecutableFile(_ url: URL) -> Bool {
         let fm = FileManager.default
@@ -79,8 +98,11 @@ final class EngineProcessManager {
 
     nonisolated static func syncStableQbSymlink() -> String {
         guard let target = resolveQbBinary() else { return mcpQbCommandPath() }
+        return syncStableQbSymlink(target: target, link: stableSymlinkURL)
+    }
+
+    private nonisolated static func syncStableQbSymlink(target: URL, link: URL) -> String {
         let fm = FileManager.default
-        let link = stableSymlinkURL
         if (try? fm.destinationOfSymbolicLink(atPath: link.path)) == target.path { return link.path }
         let directory = link.deletingLastPathComponent()
         let temporary = directory.appendingPathComponent(".qb.tmp-\(UUID().uuidString)")
@@ -100,93 +122,175 @@ final class EngineProcessManager {
         return resolveQbBinary()?.path ?? "qb"
     }
 
-    func startIfNeeded(workspace: URL, explicitURL: URL?) async -> Result<EngineConnection, EngineStartError> {
+    func startIfNeeded(workspace: URL, explicitURL: URL?, allowReuse: Bool = true,
+                       initIfMissing: Bool = true) async -> Result<EngineConnection, EngineStartError> {
         if let explicitURL { return .success(EngineConnection(baseURL: explicitURL, mode: .external)) }
-        guard !isStopping, !isStarting else {
-            return .failure(EngineStartError(message: "引擎启动已取消"))
+        guard !isShuttingDown, !isStopping, !isStarting, !isSwitching else { return .failure(Self.cancelled) }
+        let workspace = Self.canonical(workspace)
+        if let managedConnection, managedProcess?.isRunning == true {
+            guard managedWorkspace == workspace else {
+                return .failure(EngineStartError(message: "已有托管工作区，请使用切换工作区"))
+            }
+            return .success(managedConnection)
         }
-        if let managedConnection, managedProcess?.isRunning == true { return .success(managedConnection) }
 
         isStarting = true
         defer { isStarting = false }
-        let reusableURL = await Self.findRunningEngine(workspace: workspace)
-        guard !isStopping, !Task.isCancelled else {
-            return .failure(EngineStartError(message: "引擎启动已取消"))
+        // A disconnected child may still be releasing its group and workspace lock.
+        await stopManagedEngineAsync()
+        guard !isShuttingDown, !isStopping, !Task.isCancelled else { return .failure(Self.cancelled) }
+        if allowReuse, let url = await Self.findRunningEngine(workspace: workspace) {
+            guard !isShuttingDown, !isStopping, !Task.isCancelled else { return .failure(Self.cancelled) }
+            return .success(EngineConnection(baseURL: url, mode: .reused))
         }
-        if let reusableURL { return .success(EngineConnection(baseURL: reusableURL, mode: .reused)) }
-        guard let binary = Self.resolveQbBinary() else {
-            return .failure(EngineStartError(message: "未找到内置引擎"))
+        guard !isShuttingDown, !isStopping, !Task.isCancelled else { return .failure(Self.cancelled) }
+        if !initIfMissing, let error = preflightSwitch(to: workspace) { return .failure(error) }
+        guard let binary = resolvedBinary else { return .failure(Self.missingBinary) }
+        return await launch(binary: binary, workspace: workspace, initIfMissing: initIfMissing)
+    }
+
+    func preflightSwitch(to workspace: URL, initIfMissing: Bool = false) -> EngineStartError? {
+        let workspace = Self.canonical(workspace)
+        let config = workspace.appendingPathComponent("quant-bench.toml")
+        guard RecentWorkspacesStore.isValidWorkspace(at: workspace) else {
+            if initIfMissing, !FileManager.default.fileExists(atPath: config.path) { return nil }
+            return EngineStartError(message: "工作区目录或 quant-bench.toml 不存在")
         }
-        return await launch(binary: binary, workspace: workspace)
+        if managedWorkspace == workspace, managedProcess?.isRunning == true, managedConnection != nil {
+            return nil
+        }
+        let lock: URL
+        do {
+            lock = try Self.stateDirectory(in: workspace).appendingPathComponent("state.lock")
+        } catch {
+            return EngineStartError(message: "无法读取工作区配置：\(config.path)")
+        }
+        let fd = open(lock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            return EngineStartError(message: "无法读取工作区锁：\(lock.path)")
+        }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return EngineStartError(message: "工作区锁必须是普通文件：\(lock.path)")
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK || errno == EAGAIN { return Self.inUse }
+            return EngineStartError(message: "无法检查工作区锁：\(lock.path)")
+        }
+        flock(fd, LOCK_UN)
+        return nil
+    }
+
+    func switchWorkspace(to workspace: URL, initIfMissing: Bool = false,
+                         willStop: @MainActor () async -> Void = {}) async -> Result<EngineConnection, EngineStartError> {
+        guard !isShuttingDown, !isStopping, !isSwitching, !Task.isCancelled else {
+            return .failure(Self.cancelled)
+        }
+        let workspace = Self.canonical(workspace)
+        if let error = preflightSwitch(to: workspace, initIfMissing: initIfMissing) { return .failure(error) }
+        if managedWorkspace == workspace, managedProcess?.isRunning == true, let managedConnection {
+            return .success(managedConnection)
+        }
+        guard !isStarting else {
+            return .failure(EngineStartError(message: "引擎正在启动，请稍后重试"))
+        }
+        guard let binary = resolvedBinary else { return .failure(Self.missingBinary) }
+        isSwitching = true
+        defer { isSwitching = false }
+        await willStop()
+        await stopManagedEngineAsync()
+        guard !isShuttingDown, !Task.isCancelled else { return .failure(Self.cancelled) }
+        // The engine acquires the lock atomically. It can lose a race after preflight.
+        return await launch(binary: binary, workspace: workspace, initIfMissing: initIfMissing)
+    }
+
+    func stopManagedEngineAsync() async {
+        guard let child = managedProcess else { return }
+        isStopping = true
+        finishStartup(.failure(Self.cancelled))
+        child.stop()
+        await child.waitForExit()
+        if managedProcess === child {
+            clearManagedProcess()
+            isStopping = isShuttingDown
+        }
     }
 
     func stopManagedEngine() {
+        isShuttingDown = true
         isStopping = true
-        finishStartup(.failure(EngineStartError(message: "引擎启动已取消")))
-        stopChild()
+        finishStartup(.failure(Self.cancelled))
+        if let child = managedProcess {
+            child.stop()
+            child.waitForExitSynchronously()
+        }
+        clearManagedProcess()
     }
 
-    private func launch(binary: URL, workspace: URL) async -> Result<EngineConnection, EngineStartError> {
+    private static let cancelled = EngineStartError(message: "引擎启动已取消")
+    private static let inUse = EngineStartError(message: "该工作区已被其他 Quant-Bench 引擎打开")
+    private static let missingBinary = EngineStartError(message: "未找到内置引擎")
+
+    nonisolated static func canonical(_ workspace: URL) -> URL {
+        workspace.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    private func launch(binary: URL, workspace: URL, initIfMissing: Bool)
+        async -> Result<EngineConnection, EngineStartError> {
         let log: FileHandle
         do {
-            log = try Self.openStartupLog()
+            log = try Self.openStartupLog(at: engineLogURL)
         } catch {
             return .failure(EngineStartError(message: "无法写入引擎日志：\(error.localizedDescription)"))
         }
         return await withCheckedContinuation { continuation in
             defer { try? log.close() }
             startup = continuation
-            let process = Process()
-            let input = Pipe()
-            let output = Pipe()
-            process.executableURL = binary
-            process.arguments = ["serve", "--workspace", workspace.path, "--init-if-missing", "--exit-on-stdin-eof"]
-            process.standardInput = input
-            process.standardOutput = output
-            process.standardError = log
-
-            let identity = ObjectIdentifier(process)
-            process.terminationHandler = { [weak self] exited in
-                let status = exited.terminationStatus
-                Task { @MainActor in
-                    self?.didExit(identity, status: status)
-                }
-            }
-            Self.readHandshake(from: output.fileHandleForReading) { [weak self] result in
-                Task { @MainActor in
-                    guard let self, let child = self.managedProcess, ObjectIdentifier(child) == identity else { return }
-                    switch result {
-                    case .success(let port):
-                        guard child.isRunning else { return }
-                        let connection = EngineConnection(baseURL: Self.loopbackURL(port), mode: .managed)
-                        self.managedConnection = connection
-                        self.finishStartup(.success(connection))
-                    case .failure(let error):
-                        self.finishStartup(.failure(error))
-                        self.stopChildAsync()
-                    }
-                }
-            }
+            let id = UUID()
             do {
-                try process.run()
+                var arguments = ["serve", "--workspace", workspace.path, "--exit-on-stdin-eof"]
+                if initIfMissing { arguments.append("--init-if-missing") }
+                managedProcess = try ManagedEngineChild(
+                    id: id, binary: binary, arguments: arguments, logFD: log.fileDescriptor,
+                    onHandshake: { [weak self] result in
+                        Task { @MainActor in self?.receivedHandshake(result, from: id) }
+                    },
+                    onExit: { [weak self] status in
+                        Task { @MainActor in self?.didExit(id, status: status) }
+                    }
+                )
+                managedWorkspace = workspace
             } catch {
-                output.fileHandleForReading.readabilityHandler = nil
                 finishStartup(.failure(EngineStartError(message: "无法启动内置引擎：\(error.localizedDescription)")))
                 return
             }
-            managedProcess = process
-            stdinPipe = input
             startupTimer = Task { [weak self] in
-                do {
-                    try await Task.sleep(for: .seconds(15))
-                } catch {
-                    return
-                }
-                guard let self else { return }
-                self.finishStartup(.failure(EngineStartError(message: "引擎启动超时")))
-                self.stopChildAsync()
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                self?.failStartup("引擎启动超时", from: id)
             }
         }
+    }
+
+    private func receivedHandshake(_ result: Result<UInt16, EngineStartError>, from id: UUID) {
+        guard let child = managedProcess, child.id == id, startup != nil,
+              startupFailure == nil, !isStopping else { return }
+        switch result {
+        case .success(let port):
+            guard child.isRunning else { return }
+            let connection = EngineConnection(baseURL: Self.loopbackURL(port), mode: .managed)
+            managedConnection = connection
+            finishStartup(.success(connection))
+        case .failure(let error):
+            failStartup(error.message, from: id)
+        }
+    }
+
+    private func failStartup(_ message: String, from id: UUID) {
+        guard let child = managedProcess, child.id == id, startup != nil, startupFailure == nil else { return }
+        startupFailure = EngineStartError(message: message)
+        child.stop()
     }
 
     private func finishStartup(_ result: Result<EngineConnection, EngineStartError>) {
@@ -194,57 +298,34 @@ final class EngineProcessManager {
         startupTimer = nil
         startup?.resume(returning: result)
         startup = nil
+        startupFailure = nil
     }
 
-    private func didExit(_ identity: ObjectIdentifier, status: Int32) {
-        guard let managedProcess, ObjectIdentifier(managedProcess) == identity else { return }
-        let shouldNotify = startup == nil && !isStopping
+    private func didExit(_ id: UUID, status: Int32) {
+        guard managedProcess?.id == id, !isStopping else { return }
+        let shouldNotify = startup == nil
         if startup != nil {
-            let reason = Self.lastLogLine() ?? "引擎提前退出（退出码 \(status)）"
+            let line = Self.lastLogLine(at: engineLogURL)
+            let message = startupFailure?.message ?? "引擎提前退出（退出码 \(status)）"
+            let reason: String
+            if let line, line.contains("in use by another quant-bench process") {
+                reason = "\(Self.inUse.message)：\(line)"
+            } else {
+                reason = line.map { "\(message)：\($0)" } ?? message
+            }
             finishStartup(.failure(EngineStartError(message: reason)))
         }
-        try? stdinPipe?.fileHandleForWriting.close()
-        stdinPipe = nil
-        self.managedProcess = nil
-        managedConnection = nil
+        clearManagedProcess()
         if shouldNotify { onManagedExit?(status) }
     }
 
-    private func stopChild() {
-        guard let process = managedProcess else { return }
-        try? stdinPipe?.fileHandleForWriting.close()
-        if process.isRunning { process.terminate() }
-        Self.waitForChildExit(process)
+    private func clearManagedProcess() {
         managedProcess = nil
-        stdinPipe = nil
+        managedWorkspace = nil
         managedConnection = nil
     }
 
-    private func stopChildAsync() {
-        let process = managedProcess
-        let input = stdinPipe
-        managedProcess = nil
-        stdinPipe = nil
-        managedConnection = nil
-        try? input?.fileHandleForWriting.close()
-        guard let process else { return }
-        if process.isRunning { process.terminate() }
-        DispatchQueue.global(qos: .utility).async {
-            Self.waitForChildExit(process)
-        }
-    }
-
-    private nonisolated static func waitForChildExit(_ process: Process) {
-        let deadline = DispatchTime.now() + .seconds(5)
-        while process.isRunning && DispatchTime.now() < deadline {
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        process.waitUntilExit()
-    }
-
-    private nonisolated static func openStartupLog() throws -> FileHandle {
-        let url = logURL
+    private nonisolated static func openStartupLog(at url: URL) throws -> FileHandle {
         let fm = FileManager.default
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
@@ -255,8 +336,8 @@ final class EngineProcessManager {
         return handle
     }
 
-    private nonisolated static func lastLogLine() -> String? {
-        guard let log = try? FileHandle(forReadingFrom: logURL) else { return nil }
+    private nonisolated static func lastLogLine(at url: URL) -> String? {
+        guard let log = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? log.close() }
         guard let size = try? log.seekToEnd(),
               (try? log.seek(toOffset: size - min(size, 8192))) != nil,
@@ -265,46 +346,6 @@ final class EngineProcessManager {
             .reversed().lazy.map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
         guard let line, !line.hasPrefix("===") else { return nil }
         return String(line.prefix(240))
-    }
-
-    private nonisolated static func readHandshake(
-        from handle: FileHandle,
-        completion: @escaping @Sendable (Result<UInt16, EngineStartError>) -> Void
-    ) {
-        struct Handshake: Decodable {
-            let event: String
-            let port: UInt16
-        }
-
-        let pending = OSAllocatedUnfairLock<Data?>(initialState: Data())
-        handle.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty else {
-                handle.readabilityHandler = nil
-                return
-            }
-            // Keep draining the pipe after the first line without buffering more output.
-            let result = pending.withLock { buffer -> Result<UInt16, EngineStartError>? in
-                guard var line = buffer else { return nil }
-                let newline = chunk.firstIndex(of: 0x0a)
-                let bytes = chunk.prefix(upTo: newline ?? chunk.endIndex)
-                let invalid = EngineStartError(message: "引擎返回了无效的启动握手")
-                guard line.count + bytes.count <= 4096 else {
-                    buffer = nil
-                    return .failure(invalid)
-                }
-                line.append(bytes)
-                guard newline != nil else {
-                    buffer = line
-                    return nil
-                }
-                buffer = nil
-                guard let handshake = try? JSONDecoder().decode(Handshake.self, from: line),
-                      handshake.event == "listening", handshake.port > 0 else { return .failure(invalid) }
-                return .success(handshake.port)
-            }
-            if let result { completion(result) }
-        }
     }
 
     private nonisolated static func loopbackURL(_ port: UInt16) -> URL {
@@ -323,8 +364,8 @@ final class EngineProcessManager {
     }
 
     private nonisolated static func findRunningEngine(workspace: URL) async -> URL? {
-        let metadata = stateDirectory(in: workspace).appendingPathComponent("daemon.json")
-        guard let data = try? Data(contentsOf: metadata),
+        guard let directory = try? stateDirectory(in: workspace),
+              let data = try? Data(contentsOf: directory.appendingPathComponent("daemon.json")),
               let record = try? JSONDecoder().decode(DaemonRecord.self, from: data),
               record.port > 0 else { return nil }
 
@@ -344,29 +385,269 @@ final class EngineProcessManager {
         return base
     }
 
-    private nonisolated static func stateDirectory(in workspace: URL) -> URL {
-        let fallback = workspace.appendingPathComponent(".quant-bench", isDirectory: true)
-        let config = workspace.appendingPathComponent("quant-bench.toml")
-        guard let contents = try? String(contentsOf: config, encoding: .utf8) else { return fallback }
-        let header = #/^\[\s*(?:storage|"storage"|'storage')\s*\]\s*(?:#.*)?$/#
-        let setting = #/^(?:state_dir|"state_dir"|'state_dir')\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/#
-        var inStorage = false
-        for raw in contents.split(whereSeparator: \.isNewline) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("[") {
-                inStorage = line.wholeMatch(of: header) != nil
-                continue
-            }
-            guard inStorage, let match = line.wholeMatch(of: setting) else { continue }
-            let literal = match.1
-            let value = literal.hasPrefix("'")
-                ? String(literal.dropFirst().dropLast())
-                : try? JSONDecoder().decode(String.self, from: Data(literal.utf8))
-            guard let value else { return fallback }
-            if value.hasPrefix("/") { return URL(fileURLWithPath: value, isDirectory: true) }
-            if value.isEmpty { return workspace }
-            return workspace.appendingPathComponent(value, isDirectory: true)
+    private nonisolated static func stateDirectory(in workspace: URL) throws -> URL {
+        let path = try WorkspaceTOML.read(at: workspace).stateDir ?? ".quant-bench"
+        if path.hasPrefix("/") { return URL(fileURLWithPath: path, isDirectory: true) }
+        if path.isEmpty { return workspace }
+        return workspace.appendingPathComponent(path, isDirectory: true)
+    }
+}
+
+private final class ManagedEngineChild: @unchecked Sendable {
+    let id: UUID
+    private let pid: pid_t
+    private let queue = DispatchQueue(label: "QuantBench.EngineChild", qos: .utility)
+    private let stopped = DispatchGroup()
+    private let inputFD: Int32
+    private let outputFD: Int32
+    private let onHandshake: @Sendable (Result<UInt16, EngineStartError>) -> Void
+    private let onExit: @Sendable (Int32) -> Void
+    private var outputSource: DispatchSourceRead?
+    private var exitSource: DispatchSourceProcess?
+    private var stopTimer: DispatchSourceTimer?
+    private var stopDeadline: DispatchTime?
+    private var sentKill = false
+    private var handshake: Data? = Data()
+    private var finished = false
+
+    init(id: UUID, binary: URL, arguments: [String], logFD: Int32,
+         onHandshake: @escaping @Sendable (Result<UInt16, EngineStartError>) -> Void,
+         onExit: @escaping @Sendable (Int32) -> Void) throws {
+        self.id = id
+        self.onHandshake = onHandshake
+        self.onExit = onExit
+        let input = try Self.makePipe()
+        let output: (read: Int32, write: Int32)
+        do {
+            output = try Self.makePipe()
+        } catch {
+            close(input.read)
+            close(input.write)
+            throw error
         }
-        return fallback
+        defer {
+            close(input.read)
+            close(output.write)
+        }
+        do {
+            try Self.check(fcntl(output.read, F_SETFL, O_NONBLOCK) == 0 ? 0 : errno)
+            pid = try Self.spawn(binary: binary, arguments: arguments, input: input.read,
+                                 output: output.write, log: logFD)
+        } catch {
+            close(input.write)
+            close(output.read)
+            throw error
+        }
+        inputFD = input.write
+        outputFD = output.read
+        stopped.enter()
+
+        let reader = DispatchSource.makeReadSource(fileDescriptor: output.read, queue: queue)
+        reader.setEventHandler { [weak self] in self?.drainOutput() }
+        stopped.enter()
+        reader.setCancelHandler { [stopped] in
+            close(output.read)
+            stopped.leave()
+        }
+        outputSource = reader
+        let process = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+        process.setEventHandler { [weak self] in self?.beginStopping() }
+        exitSource = process
+        reader.activate()
+        process.activate()
+        // An immediate failure can exit before the process source registers with the kernel.
+        queue.async { [self] in
+            if leaderState().exited { beginStopping() }
+        }
+    }
+
+    var isRunning: Bool {
+        queue.sync { !finished && stopDeadline == nil && !leaderState().exited }
+    }
+
+    func stop() {
+        queue.async { [self] in beginStopping() }
+    }
+
+    func waitForExit() async {
+        await withCheckedContinuation { continuation in
+            stopped.notify(queue: .global(qos: .utility)) { continuation.resume() }
+        }
+    }
+
+    func waitForExitSynchronously() {
+        stopped.wait()
+    }
+
+    private func beginStopping() {
+        guard !finished, stopDeadline == nil else { return }
+        stopDeadline = .now() + .seconds(5)
+        close(inputFD)
+        signalGroup(SIGTERM)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(25), leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in self?.checkStopped() }
+        stopTimer = timer
+        timer.activate()
+    }
+
+    private func signalGroup(_ signal: Int32) {
+        // posix_spawn created this group. Keep its leader waitable until the last signal.
+        if pid > 0, !finished, leaderState().owned { _ = kill(-pid, signal) }
+    }
+
+    private func leaderState() -> (owned: Bool, exited: Bool) {
+        var info = siginfo_t()
+        while waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == -1 {
+            if errno != EINTR { return (false, errno == ECHILD) }
+        }
+        return (true, info.si_pid == pid)
+    }
+
+    private func checkStopped() {
+        guard let stopDeadline, !finished else { return }
+        if !sentKill, DispatchTime.now() >= stopDeadline {
+            signalGroup(SIGKILL)
+            sentKill = true
+        }
+        let leader = leaderState()
+        guard leader.exited else { return }
+        let liveMembers = leader.owned ? Self.groupHasLiveMembers(pid) : false
+        guard liveMembers == false || (sentKill && liveMembers == nil) else { return }
+
+        var status: Int32 = 0
+        var reaped: pid_t
+        repeat { reaped = waitpid(pid, &status, 0) } while reaped == -1 && errno == EINTR
+        finished = true
+        stopTimer?.cancel()
+        exitSource?.cancel()
+        outputSource?.cancel()
+        let signal = status & 0x7f
+        let exitStatus = reaped == pid ? (signal == 0 ? (status >> 8) & 0xff : signal) : -1
+        stopped.leave()
+        stopped.notify(queue: queue) { [onExit] in onExit(exitStatus) }
+    }
+
+    private static func groupHasLiveMembers(_ group: pid_t) -> Bool? {
+        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PGRP, group]
+        var size = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0 else { return nil }
+        guard size != 0 else { return false }
+        let stride = MemoryLayout<kinfo_proc>.stride
+        var members = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 8)
+        size = members.count * stride
+        let result = members.withUnsafeMutableBytes { buffer in
+            sysctl(&mib, u_int(mib.count), buffer.baseAddress, &size, nil, 0)
+        }
+        guard result == 0 else { return nil }
+        return members.prefix(size / stride).contains { Int32($0.kp_proc.p_stat) != SZOMB }
+    }
+
+    private func drainOutput() {
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        // Bound each drain so noisy descendants cannot starve the stop timer.
+        for _ in 0..<4 {
+            let count = read(outputFD, &chunk, chunk.count)
+            if count == 0 {
+                outputSource?.cancel()
+                return
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno != EAGAIN && errno != EWOULDBLOCK { outputSource?.cancel() }
+                return
+            }
+            if let result = parseHandshake(chunk.prefix(count)) { onHandshake(result) }
+        }
+    }
+
+    private func parseHandshake(_ chunk: ArraySlice<UInt8>) -> Result<UInt16, EngineStartError>? {
+        struct Handshake: Decodable {
+            let event: String
+            let port: UInt16
+        }
+        guard var line = handshake else { return nil }
+        let newline = chunk.firstIndex(of: 0x0a)
+        let bytes = chunk.prefix(upTo: newline ?? chunk.endIndex)
+        let invalid = EngineStartError(message: "引擎返回了无效的启动握手")
+        guard line.count + bytes.count <= 4096 else {
+            handshake = nil
+            return .failure(invalid)
+        }
+        line.append(contentsOf: bytes)
+        guard newline != nil else {
+            handshake = line
+            return nil
+        }
+        handshake = nil
+        guard let payload = try? JSONDecoder().decode(Handshake.self, from: line),
+              payload.event == "listening", payload.port > 0 else { return .failure(invalid) }
+        return .success(payload.port)
+    }
+
+    private static func check(_ result: Int32) throws {
+        if result != 0 { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
+    }
+
+    private static func moveAboveStdio(_ fd: Int32) throws -> Int32 {
+        if fd > STDERR_FILENO {
+            try check(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 ? 0 : errno)
+            return fd
+        }
+        let moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)
+        try check(moved < 0 ? errno : 0)
+        close(fd)
+        return moved
+    }
+
+    private static func makePipe() throws -> (read: Int32, write: Int32) {
+        var fds = [Int32](repeating: -1, count: 2)
+        try check(pipe(&fds) == 0 ? 0 : errno)
+        do {
+            fds[0] = try moveAboveStdio(fds[0])
+            fds[1] = try moveAboveStdio(fds[1])
+            return (fds[0], fds[1])
+        } catch {
+            close(fds[0])
+            close(fds[1])
+            throw error
+        }
+    }
+
+    private static func spawn(binary: URL, arguments: [String], input: Int32, output: Int32, log: Int32)
+        throws -> pid_t {
+        var attributes: posix_spawnattr_t?
+        try check(posix_spawnattr_init(&attributes))
+        defer { posix_spawnattr_destroy(&attributes) }
+        var actions: posix_spawn_file_actions_t?
+        try check(posix_spawn_file_actions_init(&actions))
+        defer { posix_spawn_file_actions_destroy(&actions) }
+
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        sigaddset(&defaults, SIGTERM)
+        sigaddset(&defaults, SIGINT)
+        var mask = sigset_t()
+        sigemptyset(&mask)
+        let flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+        try check(posix_spawnattr_setflags(&attributes, Int16(flags)))
+        try check(posix_spawnattr_setpgroup(&attributes, 0))
+        try check(posix_spawnattr_setsigdefault(&attributes, &defaults))
+        try check(posix_spawnattr_setsigmask(&attributes, &mask))
+
+        let logSource = log <= STDERR_FILENO ? fcntl(log, F_DUPFD_CLOEXEC, STDERR_FILENO + 1) : log
+        try check(logSource < 0 ? errno : 0)
+        defer { if logSource != log { close(logSource) } }
+        try check(posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO))
+        try check(posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO))
+        try check(posix_spawn_file_actions_adddup2(&actions, logSource, STDERR_FILENO))
+
+        var argv = ([binary.path] + arguments).map { strdup($0) }
+        defer { argv.forEach { free($0) } }
+        guard argv.allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }
+        argv.append(nil)
+        var child: pid_t = 0
+        try check(posix_spawn(&child, binary.path, &actions, &attributes, &argv, _NSGetEnviron().pointee))
+        return child
     }
 }

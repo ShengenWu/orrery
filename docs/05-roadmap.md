@@ -114,7 +114,8 @@
 
 ## M9：开源打磨与上线
 - [x] macOS Release App 内嵌 arm64 引擎，自动拉起并托管引擎子进程，支持打开工作区并在重启后切换。
-- [ ] 支持 macOS App 内多工作区（Workspace）热切换。
+- [x] 支持 macOS App 内多工作区（Workspace）热切换。
+- [ ] 为原生 App 补充 Swift `testTarget`，将仓外 App 逻辑回归纳入 `swift test`。
 - [ ] 提供含公开样本数据与演示策略的 `examples/demo-workspace`，做到 `clone` 后 1 分钟开箱体验。
   - [ ] 支持工作区可选的本地 `registry.toml` 覆盖全局注册表，保障 `demo-workspace` clone 即跑。
 - [ ] 补全中英文文档与自定义适配器 / 自定义策略子进程示例。
