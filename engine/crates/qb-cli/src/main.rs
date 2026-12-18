@@ -1045,14 +1045,13 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
             }
             let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter, field_aggregations: Default::default(), bars_per_year: Default::default(), adapter_args };
             let dm = open_registry_for_write(&reg_path)?;
-            let (registration, warnings) = dm.register_source_entry(&id, &entry, primary)?;
-            print_registry_warnings(&warnings);
-            let report = dm.validate_source_registration(&registration);
-            print_report(&report);
-            if !report.ok && !force {
-                if !dm.rollback_source_registration(registration)? {
-                    bail!("回滚跳过：该源已被并发修改");
-                }
+            let registration = dm.register_source_entry(&id, &entry, primary, force)?;
+            print_registry_warnings(&registration.warnings);
+            print_report(&registration.report);
+            if registration.skipped {
+                bail!("登记跳过：同 ID 已被并发修改");
+            }
+            if !registration.report.ok && !force {
                 bail!("sample check failed; '{}' was not registered (fix the problems above, or pass --force)", id);
             }
             println!("registered '{}' in {}", id, reg_path.display());

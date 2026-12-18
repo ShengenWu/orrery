@@ -38,6 +38,8 @@
 
 HTTP 和 CLI 注册或删除数据源、标的池，以及设置市场主数据源时，始终写全局文件。工作区内的 CLI 写操作读取本地层以识别遮蔽。全局变更被本地同名条目遮蔽时，HTTP 响应返回 `X-QB-Warning`，CLI 在 `stderr` 提示。修改本地条目需编辑文件后重载，v1 无 `--local` 写回方式。
 
+成功写入会重新序列化全局 `registry.toml`，手写注释与格式可能丢失，常规数据源登记在抽样失败时保留原文件的所有字节，强制登记仍可写入抽样失败的源。
+
 `GET /api/v1/sources` 和 `GET /api/v1/workspace` 保留当前工作区的所有数据源。`SourceInfo.status` 可为 `active`、`conflict` 或 `unavailable`。可用源省略 `status`。停用源的 `status_detail` 给出原因及处理办法，`conflicting_fields` 在有冲突时给出按字母排列、去重的字段名。无说明或冲突字段时省略相应字段。
 
 配置了至少一个 Dataset 的工作区在启动与 `POST /api/v1/registry/reload` 时，在注册表锁外并行探测两层合并后的数据源。探测使用独立进程，超时默认 5 秒，可通过 `QB_ADAPTER_PROBE_TIMEOUT_MS` 设置。没有 Dataset 时保持适配器懒启动。全局和本地数据源与 Dataset 字段冲突时，仅在此工作区停用。探测失败时标记 `unavailable`，首次实际使用会在锁外重新探测一次，列表与登记校验不会消耗这次机会。重载会重新探测。使用停用源读取数据或标的池、评估因子、计算相关性、回测与重放时返回 HTTP `409`，`error` 原样使用 `status_detail`。

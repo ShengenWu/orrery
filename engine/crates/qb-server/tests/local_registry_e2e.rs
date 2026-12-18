@@ -738,9 +738,15 @@ async fn check_datasets(
     // A different workspace can add a global definition with no conflict in that workspace.
     let b = EngineState::load(ws_b).unwrap();
     let mut outside = b.data.global_registry();
+    outside.sources.insert("independent".into(), vendor);
     outside.sources.get_mut("vendor").unwrap().path = ws_a.join("data/categories").display().to_string();
     outside.save(global_path).unwrap();
-    let global_conflicting = fs::read(global_path).unwrap();
+    let global_conflicting = format!(
+        "# Preserve the operator's annotated registry.\n\n{}",
+        fs::read_to_string(global_path).unwrap().replace("[sources.independent]", "# Another source\n[sources.independent]"),
+    ).into_bytes();
+    let original_sha = qb_schema::sha256_hex(&global_conflicting);
+    fs::write(global_path, &global_conflicting).unwrap();
     let local_conflicting = fs::read(ws_a.join("registry.toml")).unwrap();
     json_request(
         router,
@@ -818,6 +824,29 @@ async fn check_datasets(
     ], false);
     assert!(String::from_utf8_lossy(&output.stderr).contains("sample check failed"));
     assert_eq!(fs::read(global_path).unwrap(), global_conflicting);
+    assert_eq!(qb_schema::sha256_hex(&fs::read(global_path).unwrap()), original_sha);
+    println!("HTTP 422 and CLI --primary preserved annotated registry SHA-256 {original_sha}");
+
+    let mut force_conflict = source_json("vendor", &ws_a.join("data/categories"));
+    force_conflict["force"] = json!(true);
+    json_request(router, Method::POST, "/api/v1/sources", force_conflict, StatusCode::BAD_REQUEST).await;
+    assert_eq!(fs::read(global_path).unwrap(), global_conflicting);
+    let mut force_failure = source_json("forced_http", &empty);
+    force_failure["force"] = json!(true);
+    let (_, report) = json_request(router, Method::POST, "/api/v1/sources", force_failure, StatusCode::UNPROCESSABLE_ENTITY).await;
+    assert_eq!(report["ok"], false);
+    assert!(Registry::load(global_path).unwrap().sources.contains_key("forced_http"));
+
+    fs::write(ws_a.join(".quant-bench/daemon.json"), br#"{"port":0}"#).unwrap();
+    let output = cli(ws_a, &[
+        "source", "register", "forced_cli", "--name", "invalid", "--market", "US",
+        "--timezone", "America/New_York", "--currency", "USD", "--adjustment", "raw",
+        "--path", empty.to_str().unwrap(), "--adapter", "standard", "--primary", "--force",
+    ], true);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("RESULT: FAIL"));
+    let forced = Registry::load(global_path).unwrap();
+    assert!(forced.sources.contains_key("forced_cli") && forced.sources.contains_key("independent"));
+    assert_eq!(forced.markets["US"].primary_source.as_deref(), Some("forced_cli"));
 
     // The second workspace has no conflicting Dataset yet, so the local source can load.
     b.data.reload().unwrap();
@@ -1011,22 +1040,35 @@ while IFS= read -r request; do
             case "$(cat "$dir/mode")" in
                 error) printf '%s\n' '{"ok":false,"error":"fixture unavailable"}'; continue ;;
                 changed_error) printf '%s\n' '{"ok":false,"error":"still unavailable"}'; continue ;;
-                hang) /bin/sleep 2 & wait; continue ;;
+                hang|orphan_success|orphan_error)
+                    ( /bin/sleep 2; printf '%s\n' "$$" > "$dir/late"; printf '%s\n' inherited_stdout ) &
+                    printf '%s\n' "$!" >> "$dir/descendants"
+                    case "$(cat "$dir/mode")" in
+                        hang) wait; continue ;;
+                        orphan_error) printf '%s\n' '{"ok":false,"error":"completed probe error"}'; exit 0 ;;
+                    esac
+                    ;;
                 gate|gate_conflict)
                     while [ ! -f "$dir/allow.$$" ]; do /bin/sleep 0.01; done
                     if [ "$(cat "$dir/mode")" = gate_conflict ]; then fields=',"categorical_fields":["sector"]'; fi
                     ;;
                 conflict) fields=',"categorical_fields":["sector","region"]' ;;
+                conflict_sample_failure) fields=',"categorical_fields":["sector"]' ;;
             esac
             printf '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"America/New_York","currency":"USD","adjustment":"raw","fields":["open","high","low","close","volume"],"natural_order":"by_time"%s}}\n' "$fields"
+            if [ "$(cat "$dir/mode")" = orphan_success ]; then exit 0; fi
             ;;
         *'"op":"instruments"'*)
-            if [ "$(cat "$dir/mode")" = sample_failure ]; then
-                printf '%s\n' "$$" >> "$dir/samples"
-                while [ ! -f "$dir/allow.$$" ]; do /bin/sleep 0.01; done
-                printf '%s\n' '{"ok":false,"error":"fixture sample rejected"}'
-                continue
-            fi
+            case "$(cat "$dir/mode")" in
+                sample_success|sample_failure|conflict_sample_failure)
+                    printf '%s\n' "$$" >> "$dir/samples"
+                    while [ ! -f "$dir/allow.$$" ]; do /bin/sleep 0.01; done
+                    if [ "$(cat "$dir/mode")" != sample_success ]; then
+                        printf '%s\n' '{"ok":false,"error":"fixture sample rejected"}'
+                        continue
+                    fi
+                    ;;
+            esac
             printf '%s\n' '{"ok":true,"result":[{"symbol":"US:A","start":"2024-01-02","end":"2024-01-12"}]}'
             ;;
         *'"op":"read"'*)
@@ -1094,10 +1136,13 @@ async fn check_probe_health(root: &Path) {
     let warm = ProbeFixture::new(&ws, "warm", "active");
     let hung_a = ProbeFixture::new(&ws, "hung_a", "hang");
     let hung_b = ProbeFixture::new(&ws, "hung_b", "hang");
+    let orphan_success = ProbeFixture::new(&ws, "orphan_success", "orphan_success");
+    let orphan_error = ProbeFixture::new(&ws, "orphan_error", "orphan_error");
     let cold = ProbeFixture::new(&ws, "cold", "error");
     let conflicting = ProbeFixture::new(&ws, "conflicting", "error");
     let still_bad = ProbeFixture::new(&ws, "still_bad", "error");
     let fixtures = [("warm", &warm), ("hung_a", &hung_a), ("hung_b", &hung_b),
+        ("orphan_success", &orphan_success), ("orphan_error", &orphan_error),
         ("cold", &cold), ("conflicting", &conflicting), ("still_bad", &still_bad)];
     let registry = Registry {
         sources: fixtures.iter().map(|(id, fixture)| (id.to_string(), fixture.entry())).collect(),
@@ -1118,10 +1163,16 @@ async fn check_probe_health(root: &Path) {
         let health = state.data.source_info(id, false).unwrap();
         assert_eq!(health.status, qb_schema::SourceStatus::Unavailable);
         assert!(health.status_detail.unwrap().contains("describe 超过 0.9 秒未响应"));
-        let pids = hung.pids("starts");
+        assert_eq!(hung.pids("descendants").len(), 1);
+    }
+    assert!(state.data.source_info("orphan_success", false).unwrap().status.is_active());
+    assert!(state.data.source_info("orphan_error", false).unwrap().status_detail.unwrap().contains("completed probe error"));
+    for fixture in [&hung_a, &hung_b, &orphan_success, &orphan_error] {
+        let pids = fixture.pids("starts");
         assert_eq!(pids.len(), 1);
         let status = Command::new("/bin/ps").args(["-p", &pids[0], "-o", "pid="]).stdout(Stdio::null()).status().unwrap();
-        assert!(!status.success(), "timed-out adapter PID {} was not reaped", pids[0]);
+        assert!(!status.success(), "probe leader {} was not reaped", pids[0]);
+        assert_eq!(fixture.pids("descendants").len(), 1);
     }
     println!("zero adapter starts without Dataset; timed-out adapters reaped after parallel startup {elapsed:?}");
 
@@ -1152,6 +1203,12 @@ async fn check_probe_health(root: &Path) {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(String::from_utf8_lossy(&output.stderr).contains("warning: source 'cold' could not be described"));
     assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["id"], "desks");
+    // The subsequent bounded probes above take us past the original descendants' marker deadline.
+    assert!(start.elapsed() > Duration::from_secs(2));
+    for fixture in [&hung_a, &hung_b, &orphan_success, &orphan_error] {
+        assert!(!fixture.dir.join("late").exists(), "{} left a descendant running", fixture.dir.display());
+    }
+    println!("successful, failed, and timed-out probe groups left no late marker");
 
     let probe_count = cold.pids("describes").len();
     cold.mode("active");
@@ -1260,9 +1317,10 @@ fn check_registry_races(root: &Path) {
 
 #[cfg(unix)]
 async fn check_registration_overlap(root: &Path) {
-    let ws = workspace(root, "rollback-workspace", 101.0);
-    let global = root.join("rollback-global.toml");
-    let broken = ProbeFixture::new(&ws, "broken", "sample_failure");
+    let ws = workspace(root, "registration-workspace", 101.0);
+    let global = root.join("registration-global.toml");
+    let fixture = ProbeFixture::new(&ws, "registration", "conflict_sample_failure");
+    fs::copy(ws.join("data/bars/prices.csv"), fixture.dir.join("prices.csv")).unwrap();
     fixture_dataset(&ws, &global);
     let state = EngineState::load_with_registry(&ws, &global).unwrap();
     let router = build_router(state.clone());
@@ -1271,28 +1329,55 @@ async fn check_registration_overlap(root: &Path) {
         next.sources.insert("vendor".into(), old.clone());
         Ok(())
     }).unwrap();
-    for (count, edit, skip) in [(1, "unrelated", false), (2, "vendor", true)] {
+    let mut body = source_json("vendor", &fixture.dir);
+    body["adapter"] = json!(fixture.executable);
+    let before_conflict = fs::read(&global).unwrap();
+    let (_, error) = json_request(&router, Method::POST, "/api/v1/sources", body, StatusCode::BAD_REQUEST).await;
+    assert!(error["error"].as_str().unwrap().contains("dataset field 'sector'"));
+    assert!(fixture.pids("samples").is_empty());
+    assert_eq!(fs::read(&global).unwrap(), before_conflict);
+
+    let competing = DataManager::open(&global).unwrap();
+    for (count, mode, edit, skip, expected) in [
+        (1, "sample_failure", "unrelated", false, StatusCode::UNPROCESSABLE_ENTITY),
+        (2, "sample_failure", "vendor", true, StatusCode::UNPROCESSABLE_ENTITY),
+        (3, "sample_success", "unrelated", false, StatusCode::CREATED),
+        (4, "sample_success", "vendor", true, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        fixture.mode(mode);
+        let before = fs::read(&global).unwrap();
+        let previous_vendor = Registry::load(&global).unwrap().sources["vendor"].name.clone();
         let router = router.clone();
-        let mut body = source_json("vendor", &broken.dir);
-        body["adapter"] = json!(broken.executable);
+        let mut body = source_json("vendor", &fixture.dir);
+        body["adapter"] = json!(fixture.executable);
+        let registered_name = format!("candidate {count}");
+        body["name"] = json!(registered_name);
         let request = tokio::spawn(async move {
-            json_request(&router, Method::POST, "/api/v1/sources", body, StatusCode::UNPROCESSABLE_ENTITY).await
+            json_request(&router, Method::POST, "/api/v1/sources", body, expected).await
         });
-        let pid = broken.wait_for_request("samples", count);
-        state.data.update_registry(|next| {
-            next.sources.insert(edit.into(), qb_data::SourceEntry { name: edit.into(), ..old.clone() });
+        let pid = fixture.wait_for_request("samples", count);
+        assert_eq!(fs::read(&global).unwrap(), before, "candidate appeared before sampling completed");
+        let editor = if count % 2 == 0 { &competing } else { &state.data };
+        let concurrent_name = format!("edit {count}");
+        editor.update_registry(|next| {
+            next.sources.insert(edit.into(), qb_data::SourceEntry { name: concurrent_name.clone(), ..old.clone() });
             Ok(())
         }).unwrap();
-        broken.release(&pid);
+        let concurrent_bytes = fs::read(&global).unwrap();
+        fixture.release(&pid);
         let (_, report) = request.await.unwrap();
         let errors = report["errors"].to_string();
-        assert!(errors.contains("fixture sample rejected"), "{report}");
-        assert_eq!(errors.contains("回滚跳过：该源已被并发修改"), skip, "{report}");
+        assert_eq!(errors.contains("fixture sample rejected"), mode == "sample_failure", "{report}");
+        assert_eq!(errors.contains("登记跳过：同 ID 已被并发修改"), skip, "{report}");
         let persisted = Registry::load(&global).unwrap();
-        assert_eq!(persisted.sources["unrelated"].name, "unrelated");
-        assert_eq!(persisted.sources["vendor"].name, if skip { "vendor" } else { &old.name });
+        assert_eq!(persisted.sources["unrelated"].name, if count < 3 { "edit 1" } else { "edit 3" });
+        let winner = if skip { &concurrent_name } else if expected == StatusCode::CREATED { &registered_name } else { &previous_vendor };
+        assert_eq!(&persisted.sources["vendor"].name, winner);
+        if expected != StatusCode::CREATED {
+            assert_eq!(fs::read(&global).unwrap(), concurrent_bytes);
+        }
     }
-    println!("HTTP failed sample rolls back with an unrelated write and reports a skipped rollback after a same-ID write");
+    println!("samples used private candidates; same-ID edits skipped publication and unrelated edits survived successful publication");
 }
 
 fn category_prices_fixture() -> Vec<u8> {

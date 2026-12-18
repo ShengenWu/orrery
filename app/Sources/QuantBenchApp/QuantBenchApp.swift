@@ -851,11 +851,15 @@ final class AppState: ObservableObject {
         }
     }
 
+    func backtestSource(_ id: String?, market: String?) -> SourceInfo? {
+        latestSources.first { $0.id == id && (market == nil || $0.market == market) }
+    }
+
     func recheckBacktestSource(_ id: String, market: String?) async throws -> Bool {
         let generation = workspaceGeneration
         let list = try await client.fetchSources(probe: false)
         guard isCurrentGeneration(generation) else { return false }
-        let active = list.contains { $0.id == id && $0.market == market && $0.isActive }
+        let active = list.contains { $0.id == id && (market == nil || $0.market == market) && $0.isActive }
         if !active { applySources(list) }
         return active
     }

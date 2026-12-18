@@ -575,9 +575,14 @@ impl SourceHealth {
 
     fn probe(id: &str, entry: &SourceEntry, local: bool, fields: &DatasetFields, first_probe: bool) -> Self {
         let description = match probe_description(id, entry) {
-            Ok(description) => Arc::new(description),
+            Ok(description) => description,
             Err(error) => return Self::unavailable(id, error, first_probe),
         };
+        Self::from_description(id, description, local, fields)
+    }
+
+    fn from_description(id: &str, description: SourceDescription, local: bool, fields: &DatasetFields) -> Self {
+        let description = Arc::new(description);
         let conflicting: BTreeMap<_, _> = description.fields.iter().chain(&description.categorical_fields)
             .filter_map(|field| fields.get(field).map(|owners| (field.clone(), owners)))
             .collect();
@@ -662,15 +667,50 @@ fn same_declared_registry(left: &Registry, right: &Registry) -> bool {
     left.sources == right.sources && left.universes == right.universes && left.markets == right.markets
 }
 
-/// The global entry and primary-source change made by one source registration.
 pub struct SourceRegistration {
-    id: String,
-    registered: SourceEntry,
-    previous: Option<SourceEntry>,
-    previous_health: Option<SourceHealth>,
-    unavailable: Option<SourceDisabledError>,
-    dataset_fields: Arc<DatasetFields>,
-    primary_before: Option<Option<crate::registry::MarketEntry>>,
+    pub report: ValidationReport,
+    pub warnings: Vec<String>,
+    pub skipped: bool,
+}
+
+struct PendingSourceRegistration<'a> {
+    id: &'a str,
+    entry: &'a SourceEntry,
+    primary: bool,
+    force: bool,
+    report: Option<ValidationReport>,
+    skipped: bool,
+}
+
+impl PendingSourceRegistration<'_> {
+    fn sample(&mut self, candidate: &RegistryLayers) {
+        self.sample_with_health(candidate.health.get(self.id).filter(|_| !candidate.source_is_local(self.id)));
+    }
+
+    fn sample_with_health(&mut self, health: Option<&SourceHealth>) {
+        if self.report.is_some() {
+            return;
+        }
+        let handle = health.map_or(Ok(()), |health| health.check(self.id))
+            .map(|()| Arc::new(SourceHandle::new(self.entry.clone())));
+        self.report = Some(validate_source_handle(self.id, handle, None));
+    }
+
+    fn skip(&mut self) {
+        let report = self.report.get_or_insert_with(|| ValidationReport::new(self.id));
+        report.ok = false;
+        report.errors.push("登记跳过：同 ID 已被并发修改".into());
+        self.skipped = true;
+    }
+}
+
+fn reject_source_conflict(id: &str, fields: &DatasetFields, health: Option<&SourceHealth>) -> Result<()> {
+    if let Some(health) = health.filter(|health| health.status == SourceStatus::Conflict) {
+        let field = &health.conflicting_fields[0];
+        let dataset = fields[field].iter().next().unwrap();
+        bail!("dataset field '{field}' from dataset '{dataset}' is already declared by source '{id}'");
+    }
+    Ok(())
 }
 
 fn apply_registry_changes<T: Clone + PartialEq>(
@@ -870,58 +910,83 @@ impl DataManager {
     pub fn update_registry_with_warnings(
         &self, f: impl FnOnce(&mut Registry) -> Result<()>,
     ) -> Result<(Registry, Vec<String>)> {
-        self.update_registry_recording(f, None, |_, _, _| ()).map(|(registry, warnings, ())| (registry, warnings))
-    }
-
-    fn update_registry_recording<T>(
-        &self,
-        f: impl FnOnce(&mut Registry) -> Result<()>,
-        registering_source: Option<&str>,
-        record: impl FnOnce(&Registry, &RegistryLayers, &RegistryLayers) -> T,
-    ) -> Result<(Registry, Vec<String>, T)> {
-        let mut snapshot = self.registry.read().unwrap().clone();
         let base = self.read_global_registry()?;
         let mut requested = base.clone();
         f(&mut requested)?;
+        self.update_registry_from(&base, &requested, None)
+    }
+
+    fn update_registry_from(
+        &self,
+        base: &Registry,
+        requested: &Registry,
+        mut registration: Option<&mut PendingSourceRegistration<'_>>,
+    ) -> Result<(Registry, Vec<String>)> {
         for _ in 0..REGISTRY_ATTEMPTS {
+            let snapshot = self.registry.read().unwrap().clone();
+            let disk_bytes = registration.as_ref().map(|_| self.read_registry_bytes()).transpose()?;
             let disk = self.read_global_registry()?;
+            if let Some(source) = registration.as_deref_mut()
+                && disk.sources.get(source.id) != base.sources.get(source.id)
+            {
+                source.skip();
+                return Ok((snapshot.effective, Vec::new()));
+            }
             let candidate = (|| -> Result<RegistryLayers> {
                 let mut global = disk.clone();
                 apply_registry_changes("source", &base.sources, &requested.sources, &mut global.sources)?;
                 apply_registry_changes("universe", &base.universes, &requested.universes, &mut global.universes)?;
                 apply_registry_changes("market", &base.markets, &requested.markets, &mut global.markets)?;
+                if let Some(source) = registration.as_deref().filter(|source| source.primary) {
+                    global.markets.entry(source.entry.market.clone()).or_default().primary_source = Some(source.id.into());
+                }
                 let mut next = RegistryLayers::new(global, snapshot.local.clone())?;
                 self.probe_registry(&mut next, Some(&snapshot))?;
                 for id in next.effective.sources.keys() {
+                    let is_registration = registration.as_deref().is_some_and(|source| source.id == id);
+                    if next.source_is_local(id) || (!is_registration && requested.sources.get(id) == base.sources.get(id)) {
+                        continue;
+                    }
                     let health = next.health.get(id).or_else(|| snapshot.health.get(id).filter(|_| {
                         next.dataset_fields == snapshot.dataset_fields && next.same_source(&snapshot, id)
                     }));
-                    if !next.source_is_local(id)
-                        && (Some(id.as_str()) == registering_source || requested.sources.get(id) != base.sources.get(id))
-                        && let Some(health) = health.filter(|health| health.status == SourceStatus::Conflict)
+                    reject_source_conflict(id, &next.dataset_fields, health)?;
+                }
+                if let Some(source) = registration.as_deref_mut().filter(|source| !source.force) {
+                    source.sample(&next);
+                    // The sample may have described a newer adapter than the health probe.
+                    if !next.source_is_local(source.id)
+                        && let Some(description) = source.report.as_ref().and_then(|report| report.description.clone())
                     {
-                        let field = &health.conflicting_fields[0];
-                        let dataset = next.dataset_fields[field].iter().next().unwrap();
-                        bail!("dataset field '{field}' from dataset '{dataset}' is already declared by source '{id}'");
+                        let health = SourceHealth::from_description(source.id, description, false, &next.dataset_fields);
+                        reject_source_conflict(source.id, &next.dataset_fields, Some(&health))?;
+                        if next.health.contains_key(source.id) {
+                            next.health.insert(source.id.into(), health);
+                        }
                     }
                 }
                 Ok(next)
             })();
-            // Independent CLI and server managers serialize their actual file writes.
-            // Acquire the file lock only after probing and before taking the registry lock.
+            // Serialize the actual file writes of independent CLI and server managers.
+            // Health checks and sampling finish before either lock is taken.
             let file_lock = self.lock_registry_file()?;
-            if !same_declared_registry(&disk, &self.read_global_registry()?) {
-                snapshot = self.registry.read().unwrap().clone();
-                continue;
-            }
             let mut layers = self.registry.write().unwrap();
             if layers.generation != snapshot.generation {
-                snapshot = layers.clone();
+                continue;
+            }
+            let current_disk = self.read_global_registry()?;
+            if let Some(source) = registration.as_deref_mut()
+                && current_disk.sources.get(source.id) != base.sources.get(source.id)
+            {
+                source.skip();
+                return Ok((snapshot.effective, Vec::new()));
+            }
+            if !same_declared_registry(&disk, &current_disk)
+                || matches!(disk_bytes, Some(bytes) if bytes != self.read_registry_bytes()?)
+            {
                 continue;
             }
             let next = candidate?;
-            next.global.write_layer(&self.registry_path)?;
-            let recorded = record(&disk, &layers, &next);
             let warnings: Vec<_> = match &layers.local {
                 Some(local) => shadowed_changes("source", &disk.sources, &next.global.sources, &local.sources)
                     .chain(shadowed_changes("universe", &disk.universes, &next.global.universes, &local.universes))
@@ -929,6 +994,14 @@ impl DataManager {
                     .collect(),
                 None => Vec::new(),
             };
+            if registration.as_deref().is_some_and(|source| {
+                !source.force && source.report.as_ref().is_some_and(|report| !report.ok)
+            }) {
+                return Ok((layers.effective.clone(), warnings));
+            }
+            next.global.write_layer(&self.registry_path)?;
+            let forced_health = registration.as_deref().filter(|source| source.force && !next.source_is_local(source.id))
+                .and_then(|source| next.health.get(source.id)).cloned();
             let retired = self.install_registry(&mut layers, next, false);
             let effective = layers.effective.clone();
             drop(layers);
@@ -937,103 +1010,31 @@ impl DataManager {
             for warning in &warnings {
                 tracing::warn!("{warning}");
             }
-            return Ok((effective, warnings, recorded));
+            if let Some(source) = registration.as_deref_mut().filter(|source| source.force) {
+                source.sample_with_health(forced_health.as_ref());
+            }
+            return Ok((effective, warnings));
         }
         bail!("registry changed during all {REGISTRY_ATTEMPTS} update attempts; retry the operation")
     }
 
     pub fn register_source_entry(
-        &self, id: &str, entry: &SourceEntry, primary: bool,
-    ) -> Result<(SourceRegistration, Vec<String>)> {
-        let (_, warnings, registration) = self.update_registry_recording(|global| {
-            global.sources.insert(id.into(), entry.clone());
-            if primary {
-                global.markets.entry(entry.market.clone()).or_default().primary_source = Some(id.into());
-            }
-            Ok(())
-        }, Some(id), |disk, old, next| {
-            let market = disk.markets.get(&entry.market);
-            let primary_changed = primary && market.and_then(|m| m.primary_source.as_deref()) != Some(id);
-            let unavailable = next.health.get(id).filter(|health| {
-                !next.source_is_local(id) && health.status == SourceStatus::Unavailable
-            }).and_then(|health| health.detail.as_ref()).map(|detail| SourceDisabledError {
-                source_id: id.into(), status: SourceStatus::Unavailable, detail: detail.clone(),
-            });
-            SourceRegistration {
-                id: id.into(),
-                registered: entry.clone(),
-                previous: disk.sources.get(id).cloned(),
-                previous_health: old.health.get(id).filter(|_| {
-                    !old.source_is_local(id) && old.global.sources.get(id) == disk.sources.get(id)
-                }).cloned(),
-                unavailable,
-                dataset_fields: old.dataset_fields.clone(),
-                primary_before: primary_changed.then(|| market.cloned()),
-            }
-        })?;
-        Ok((registration, warnings))
+        &self, id: &str, entry: &SourceEntry, primary: bool, force: bool,
+    ) -> Result<SourceRegistration> {
+        let base = self.read_global_registry()?;
+        let mut requested = base.clone();
+        requested.sources.insert(id.into(), entry.clone());
+        let mut registration = PendingSourceRegistration { id, entry, primary, force, report: None, skipped: false };
+        let (_, warnings) = self.update_registry_from(&base, &requested, Some(&mut registration))?;
+        let report = registration.report.expect("registration completed with a sample or a concurrent change");
+        Ok(SourceRegistration { report, warnings, skipped: registration.skipped })
     }
 
-    pub fn validate_source_registration(&self, registration: &SourceRegistration) -> ValidationReport {
-        let handle = match &registration.unavailable {
-            Some(disabled) => Err(anyhow!("{disabled}")),
-            None => Ok(Arc::new(SourceHandle::new(registration.registered.clone()))),
-        };
-        validate_source_handle(&registration.id, handle, None)
-    }
-
-    /// Undo only the entry and primary assignment made by a failed sample check.
-    /// A false result means another writer changed this source in the meantime.
-    pub fn rollback_source_registration(&self, registration: SourceRegistration) -> Result<bool> {
-        let SourceRegistration { id, registered, previous, previous_health, dataset_fields, primary_before, .. } = registration;
-        for _ in 0..REGISTRY_ATTEMPTS {
-            let snapshot = self.registry.read().unwrap().clone();
-            let disk = self.read_global_registry()?;
-            if disk.sources.get(&id) != Some(&registered) {
-                return Ok(false);
-            }
-            let candidate = (|| -> Result<RegistryLayers> {
-                let mut global = disk.clone();
-                if let Some(entry) = &previous {
-                    global.sources.insert(id.clone(), entry.clone());
-                } else {
-                    global.sources.remove(&id);
-                }
-                if let Some(previous_market) = &primary_before
-                    && let Some(market) = global.markets.get_mut(&registered.market)
-                    && market.primary_source.as_deref() == Some(id.as_str())
-                {
-                    market.primary_source = previous_market.as_ref().and_then(|m| m.primary_source.clone());
-                    if previous_market.is_none() && *market == crate::registry::MarketEntry::default() {
-                        global.markets.remove(&registered.market);
-                    }
-                }
-                let mut next = RegistryLayers::new(global, snapshot.local.clone())?;
-                next.dataset_fields = Arc::new(self.dataset_fields_by_owner()?);
-                let restore_health = (next.dataset_fields == dataset_fields && !next.source_is_local(&id))
-                    .then(|| previous_health.clone()).flatten();
-                self.probe_registry_sources(&mut next, Some(&snapshot), restore_health.as_ref().map(|_| id.as_str()));
-                if let Some(health) = restore_health {
-                    next.health.insert(id.clone(), health);
-                }
-                Ok(next)
-            })();
-            let file_lock = self.lock_registry_file()?;
-            if !same_declared_registry(&disk, &self.read_global_registry()?) {
-                continue;
-            }
-            let mut layers = self.registry.write().unwrap();
-            if layers.generation == snapshot.generation {
-                let next = candidate?;
-                next.global.write_layer(&self.registry_path)?;
-                let retired = self.install_registry(&mut layers, next, false);
-                drop(layers);
-                drop(file_lock);
-                drop(retired);
-                return Ok(true);
-            }
+    fn read_registry_bytes(&self) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(&self.registry_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some).with_context(|| format!("failed to read {}", self.registry_path.display())),
         }
-        bail!("registry changed during all {REGISTRY_ATTEMPTS} rollback attempts; retry the operation")
     }
 
     fn read_global_registry(&self) -> Result<Registry> {
@@ -1080,20 +1081,15 @@ impl DataManager {
 
     fn probe_registry(&self, next: &mut RegistryLayers, previous: Option<&RegistryLayers>) -> Result<()> {
         next.dataset_fields = Arc::new(self.dataset_fields_by_owner()?);
-        self.probe_registry_sources(next, previous, None);
-        Ok(())
-    }
-
-    fn probe_registry_sources(&self, next: &mut RegistryLayers, previous: Option<&RegistryLayers>, skip: Option<&str>) {
         if !next.dataset_fields.is_empty() {
             next.health = describe_sources(
                 next.effective.sources.iter().filter(|(id, _)| {
-                    Some(id.as_str()) != skip
-                        && previous.is_none_or(|old| old.dataset_fields != next.dataset_fields || !next.same_source(old, id))
+                    previous.is_none_or(|old| old.dataset_fields != next.dataset_fields || !next.same_source(old, id))
                 }).map(|(id, entry)| (id.clone(), entry)),
                 |id, entry| SourceHealth::probe(id, entry, next.source_is_local(id), &next.dataset_fields, true),
             );
         }
+        Ok(())
     }
 
     fn dataset_fields_by_owner(&self) -> Result<DatasetFields> {
@@ -2026,6 +2022,20 @@ pub struct ValidationReport {
     pub warnings: Vec<String>,
 }
 
+impl ValidationReport {
+    fn new(id: &str) -> Self {
+        Self {
+            source_id: id.into(),
+            ok: false,
+            description: None,
+            instruments: 0,
+            samples: Vec::new(),
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SampleRead {
     pub what: String,
@@ -2060,15 +2070,7 @@ impl DataManager {
 }
 
 fn validate_source_handle(id: &str, handle: Result<Arc<SourceHandle>>, symbols: Option<&[String]>) -> ValidationReport {
-    let mut r = ValidationReport {
-        source_id: id.to_string(),
-        ok: false,
-        description: None,
-        instruments: 0,
-        samples: Vec::new(),
-        errors: Vec::new(),
-        warnings: Vec::new(),
-    };
+    let mut r = ValidationReport::new(id);
     let (handle, desc) = match handle.and_then(|handle| handle.describe(id).map(|desc| (handle, desc))) {
         Ok(described) => described,
         Err(e) => {
@@ -2625,38 +2627,31 @@ mod factor_cache_tests {
     }
 
     #[test]
-    fn source_rollback_preserves_other_writes_and_only_restores_its_primary() {
-        let (root, manager) = read_cache_fixture("registration-rollback");
+    fn source_registration_only_publishes_a_failed_sample_when_forced() {
+        let (root, manager) = read_cache_fixture("registration-sampling");
         let old = manager.source_entry("test").unwrap();
         manager.update_registry(|next| {
             next.sources.insert("primary".into(), old.clone());
             next.markets.entry("US".into()).or_default().primary_source = Some("primary".into());
             Ok(())
         }).unwrap();
-        let alternate = SourceEntry { name: "new name".into(), ..old.clone() };
-        let (registration, _) = manager.register_source_entry("test", &alternate, true).unwrap();
-        let other = DataManager::open(manager.registry_path()).unwrap();
-        other.update_registry(|next| {
-            next.sources.insert("parallel".into(), old.clone());
-            next.markets.get_mut("US").unwrap().default_benchmark = Some("US:QQQ".into());
-            Ok(())
-        }).unwrap();
-        assert!(manager.rollback_source_registration(registration).unwrap());
-        let persisted = Registry::load(manager.registry_path()).unwrap();
-        assert_eq!(persisted.sources["test"], old);
-        assert!(persisted.sources.contains_key("parallel"));
-        assert_eq!(persisted.markets["US"].primary_source.as_deref(), Some("primary"));
-        assert_eq!(persisted.markets["US"].default_benchmark.as_deref(), Some("US:QQQ"));
+        let alternate = SourceEntry {
+            adapter: root.join("missing-adapter").display().to_string(),
+            ..old.clone()
+        };
+        let before = format!("# preserve this annotation\n\n{}", fs::read_to_string(manager.registry_path()).unwrap());
+        fs::write(manager.registry_path(), &before).unwrap();
+        let registration = manager.register_source_entry("test", &alternate, true, false).unwrap();
+        assert!(!registration.report.ok && !registration.skipped);
+        assert_eq!(manager.source_entry("test").unwrap(), old);
+        assert_eq!(fs::read_to_string(manager.registry_path()).unwrap(), before);
 
-        let (registration, _) = manager.register_source_entry("test", &alternate, true).unwrap();
-        other.reload().unwrap();
-        other.update_registry(|next| {
-            next.sources.get_mut("test").unwrap().name = "parallel edit".into();
-            Ok(())
-        }).unwrap();
-        let before = fs::read(manager.registry_path()).unwrap();
-        assert!(!manager.rollback_source_registration(registration).unwrap());
-        assert_eq!(fs::read(manager.registry_path()).unwrap(), before);
+        let forced = manager.register_source_entry("test", &alternate, true, true).unwrap();
+        assert!(!forced.report.ok && !forced.skipped);
+        let persisted = Registry::load(manager.registry_path()).unwrap();
+        assert_eq!(persisted.sources["test"], alternate);
+        assert_eq!(persisted.sources["primary"], old);
+        assert_eq!(persisted.markets["US"].primary_source.as_deref(), Some("test"));
         fs::remove_dir_all(root).unwrap();
     }
 

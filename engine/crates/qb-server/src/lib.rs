@@ -1640,20 +1640,15 @@ struct RegisterSourceReq {
     id: String,
     #[serde(flatten)]
     entry: SourceEntry,
-    /// Keep the registration even if the sample check fails (default false: roll back).
+    /// Publish the registration even if the sample check fails.
     #[serde(default)]
     force: bool,
 }
 
 async fn register_source(State(st): State<Arc<EngineState>>, Json(req): Json<RegisterSourceReq>) -> Result<impl IntoResponse, ApiError> {
     let (report, warnings) = blocking(&st, move |st| {
-        let id = req.id;
-        let (registration, warnings) = st.data.register_source_entry(&id, &req.entry, false)?;
-        let mut report = st.data.validate_source_registration(&registration);
-        if !report.ok && !req.force && !st.data.rollback_source_registration(registration)? {
-            report.errors.push("回滚跳过：该源已被并发修改".into());
-        }
-        Ok((report, warnings))
+        let registration = st.data.register_source_entry(&req.id, &req.entry, false, req.force)?;
+        Ok((registration.report, registration.warnings))
     })
     .await?;
     let code = if report.ok { StatusCode::CREATED } else { StatusCode::UNPROCESSABLE_ENTITY };
