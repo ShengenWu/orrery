@@ -4,7 +4,8 @@ use qb_data::{
     panel::{bar_window_bounds, scan_artifact_coverage},
     sources::{FactorCache, FactorPanel},
 };
-use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve};
+use qb_dsl::EvalContext;
+use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve, Timeframe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,13 +36,17 @@ pub fn enrich_factor(spec: &mut FactorSpec, workspace_root: &Path) -> Result<()>
 
 /// Refuse to run a factor on a panel that lacks a field it needs (never silently produce NaN).
 pub fn check_requirements(panel: &MarketPanel, spec: &FactorSpec) -> Result<()> {
+    check_fields(panel, &spec.id, &spec.requires)
+}
+
+fn check_fields(panel: &MarketPanel, factor_id: &str, requires: &[String]) -> Result<()> {
     let mut available = panel.available_fields();
     available.extend(panel.categorical_fields());
-    let missing: Vec<&String> = spec.requires.iter().filter(|f| !available.contains(*f)).collect();
+    let missing: Vec<&String> = requires.iter().filter(|f| !available.contains(*f)).collect();
     if !missing.is_empty() {
         bail!(
             "factor '{}' needs field(s) {} that source '{}' does not provide (it has: {})",
-            spec.id,
+            factor_id,
             missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
             panel.source_id,
             available.join(", ")
@@ -56,12 +61,25 @@ pub fn compute_factor(
     spec: &FactorSpec,
     workspace_root: &Path,
 ) -> Result<Vec<f64>> {
+    compute_factor_with_context(panel, spec, workspace_root, &EvalContext::default())
+}
+
+pub fn compute_factor_with_context(
+    panel: &MarketPanel,
+    spec: &FactorSpec,
+    workspace_root: &Path,
+    ctx: &EvalContext<'_>,
+) -> Result<Vec<f64>> {
     match &spec.source {
         FactorSource::Dsl { expression } => {
             let a = qb_dsl::analyze(expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))?;
-            let probe = FactorSpec { requires: a.requires, ..spec.clone() };
-            check_requirements(panel, &probe)?;
-            qb_dsl::eval(panel, expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))
+            check_fields(panel, &spec.id, &a.requires)?;
+            for coarse_ref in a.coarse_refs {
+                if let Some(coarse) = ctx.coarse_panels.get(&coarse_ref.timeframe) {
+                    check_fields(coarse, &spec.id, &coarse_ref.requires)?;
+                }
+            }
+            qb_dsl::eval_with_context(panel, expression, ctx).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))
         }
         FactorSource::Artifact {
             path,
@@ -92,12 +110,25 @@ pub fn compute_factor_cached(
     spec: &FactorSpec,
     workspace_root: &Path,
 ) -> Result<Arc<Vec<f64>>> {
+    compute_factor_cached_with_coarse(cache, panel, &[], spec, workspace_root)
+}
+
+pub fn compute_factor_cached_with_coarse(
+    cache: &FactorCache,
+    panel: &FactorPanel,
+    coarse: &[(Timeframe, &FactorPanel)],
+    spec: &FactorSpec,
+    workspace_root: &Path,
+) -> Result<Arc<Vec<f64>>> {
     let artifact = match &spec.source {
         FactorSource::Dsl { .. } => None,
         FactorSource::Artifact { path, .. } => Some(artifact_path(path, workspace_root)),
     };
-    cache.get_or_compute(panel, &spec.source, artifact.as_deref(), || {
-        compute_factor(panel, spec, workspace_root)
+    cache.get_or_compute_with_coarse(panel, coarse, &spec.source, artifact.as_deref(), || {
+        let ctx = EvalContext {
+            coarse_panels: coarse.iter().map(|&(tf, p)| (tf, &**p)).collect(),
+        };
+        compute_factor_with_context(panel, spec, workspace_root, &ctx)
     })
 }
 
@@ -563,6 +594,27 @@ mod tests {
             scope: None,
             coverage: None,
         }
+    }
+
+    #[test]
+    fn tf_requires_custom_fields_only_on_the_target_panel() {
+        let daily = panel(|_, _| true);
+        let mut weekly = daily.clone();
+        weekly.timeframe = Timeframe::W1;
+        let mut spec = test_factor(FactorSource::Dsl {
+            expression: "tf('1w', weekly_value)".into(),
+        });
+        let root = Path::new(".");
+        enrich_factor(&mut spec, root).unwrap();
+        assert!(spec.requires.is_empty());
+        let ctx = EvalContext { coarse_panels: [(Timeframe::W1, &weekly)].into() };
+        let err = compute_factor_with_context(&daily, &spec, root, &ctx).unwrap_err();
+        assert!(err.to_string().contains("needs field(s) weekly_value"));
+
+        weekly.extra.insert("weekly_value".into(), vec![17.0; weekly.close.len()]);
+        let ctx = EvalContext { coarse_panels: [(Timeframe::W1, &weekly)].into() };
+        let values = compute_factor_with_context(&daily, &spec, root, &ctx).unwrap();
+        assert_eq!(values, vec![17.0; daily.close.len()]);
     }
 
     #[test]

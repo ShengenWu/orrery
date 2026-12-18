@@ -20,7 +20,7 @@ use qb_data::panel::{bar_window_bounds, bar_window_start_date};
 use qb_schema::{
     AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
-    SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo,
+    SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
 };
 use qb_store::Store;
 use serde::Deserialize;
@@ -225,14 +225,16 @@ impl EngineState {
 
     pub fn evaluate_factor(&self, factor_id: &str, req: &FactorEvalRequest) -> Result<FactorEvaluation> {
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
+        let universe = UniverseSel::Registered(b.universe_id);
         let factor = self.factor(factor_id)?;
         let (start, end) = match &req.window {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
         let extra_symbols = Self::factor_extra_symbols(&factor)?;
-        let panel = self.data.factor_panel_at(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires, req.timeframe)?;
-        let mat = self.compute_factor(&panel, &factor)?;
+        let panel = self.data.factor_panel_at(&b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires, req.timeframe)?;
+        let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
+        let mat = self.compute_factor(&panel, &factor, &universe, request_window)?;
         let window = match &req.window {
             Some(w) => w.clone(),
             None if panel.n_dates() > 0 => [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)],
@@ -243,6 +245,7 @@ impl EngineState {
 
     pub fn factor_correlation(&self, req: &FactorCorrelationRequest) -> Result<FactorCorrelation> {
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
+        let universe = UniverseSel::Registered(b.universe_id.clone());
         let (start, end) = match &req.window {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
@@ -255,10 +258,11 @@ impl EngineState {
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
-        let panel = self.data.factor_panel_at(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &fields, req.timeframe)?;
+        let panel = self.data.factor_panel_at(&b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols, &fields, req.timeframe)?;
+        let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
         let mut mats = Vec::new();
         for f in &factors {
-            mats.push((f.id.clone(), self.compute_factor(&panel, f)?));
+            mats.push((f.id.clone(), self.compute_factor(&panel, f, &universe, request_window)?));
         }
         let window = match &req.window {
             Some(w) => w.clone(),
@@ -276,13 +280,58 @@ impl EngineState {
         }
     }
 
-    fn compute_factor(&self, panel: &FactorPanel, factor: &FactorSpec) -> Result<Arc<Vec<f64>>> {
-        qb_factor::compute_factor_cached(self.data.factor_cache(), panel, factor, &self.workspace_root)
+    fn compute_factor(
+        &self,
+        panel: &FactorPanel,
+        factor: &FactorSpec,
+        universe: &UniverseSel,
+        window: Option<[&str; 2]>,
+    ) -> Result<Arc<Vec<f64>>> {
+        let cache = self.data.factor_cache();
+        let qb_schema::FactorSource::Dsl { expression } = &factor.source else {
+            return qb_factor::compute_factor_cached(cache, panel, factor, &self.workspace_root);
+        };
+        let coarse_refs = qb_dsl::analyze(expression)?.coarse_refs;
+        for coarse_ref in &coarse_refs {
+            qb_dsl::validate_tf_target(panel.timeframe, coarse_ref.timeframe)?;
+        }
+        let mut coarse = Vec::with_capacity(coarse_refs.len());
+        for coarse_ref in coarse_refs {
+            let timeframe = coarse_ref.timeframe;
+            let (start, end) = if let Some([start, end]) = window {
+                let ratio = bars_per_year(&panel.market, panel.timeframe)
+                    / bars_per_year(&panel.market, timeframe);
+                let warmup = ((WARMUP_DAYS as f64 * ratio).ceil() as i64).max(WARMUP_DAYS);
+                (Some(shift_date(start, warmup)?), Some(end))
+            } else {
+                (None, None)
+            };
+            let coarse_panel = self.data.factor_panel_at(
+                &panel.source_id,
+                universe,
+                start.as_deref(),
+                end,
+                &coarse_ref.extra_symbols,
+                &coarse_ref.requires,
+                Some(timeframe),
+            )?;
+            coarse.push((timeframe, coarse_panel));
+        }
+        let coarse: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
+        qb_factor::compute_factor_cached_with_coarse(
+            cache,
+            panel,
+            &coarse,
+            factor,
+            &self.workspace_root,
+        )
     }
 
     fn factor_matrices(
         &self,
         panel: &FactorPanel,
+        universe: &UniverseSel,
+        window: Option<[&str; 2]>,
         ids: impl Iterator<Item = String>,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<HashMap<String, Arc<Vec<f64>>>> {
@@ -293,7 +342,7 @@ impl EngineState {
             }
             ensure!(!is_cancelled(), BacktestCancelled);
             let f = self.factor(&id)?;
-            out.insert(id, self.compute_factor(panel, &f)?);
+            out.insert(id, self.compute_factor(panel, &f, universe, window)?);
         }
         Ok(out)
     }
@@ -354,19 +403,21 @@ impl EngineState {
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
+        let universe = UniverseSel::Registered(b.universe_id.clone());
         let panel = self.data.factor_panel_at(
             &b.source_id,
-            &UniverseSel::Registered(b.universe_id.clone()),
+            &universe,
             Some(&start),
             Some(w.end()),
             &extra_symbols,
             &fields,
             req.timeframe,
         )?;
-        let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()), is_cancelled)?;
+        let window = Some([w.start(), w.end()]);
+        let factor_mats = self.factor_matrices(&panel, &universe, window, req.strategy.signals.iter().map(|s| s.factor_id.clone()), is_cancelled)?;
         let filter_mats = filter_specs.iter().map(|filter| {
             ensure!(!is_cancelled(), BacktestCancelled);
-            self.compute_factor(&panel, filter)
+            self.compute_factor(&panel, filter, &universe, window)
         }).collect::<Result<Vec<_>>>()?;
         let filter_mats: Vec<_> = filter_mats.iter().map(|mat| mat.as_slice()).collect();
         let ctx = qb_backtest::RunContext {
@@ -493,11 +544,12 @@ impl EngineState {
         if let (Some(fid), Some(panel)) = (factor_id, panel.as_ref()) {
             let f = self.factor(fid)?;
             let mut extra_symbols = Self::factor_extra_symbols(&f)?;
-            let fpanel = if f.scope == Some(FactorScope::TimeSeries) {
+            let (fpanel, universe) = if f.scope == Some(FactorScope::TimeSeries) {
+                let universe = UniverseSel::Symbols(vec![sym.clone()]);
                 if extra_symbols.is_empty() && f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
-                    panel.clone()
+                    (panel.clone(), universe)
                 } else {
-                    self.data.factor_panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &extra_symbols, &f.requires)?
+                    (self.data.factor_panel(&source_id, &universe, None, None, &extra_symbols, &f.requires)?, universe)
                 }
             } else {
                 let uid = universe_id
@@ -508,9 +560,10 @@ impl EngineState {
                 extra_symbols.push(sym.clone());
                 extra_symbols.sort_unstable();
                 extra_symbols.dedup();
-                self.data.factor_panel(&source_id, &UniverseSel::Registered(uid), None, None, &extra_symbols, &f.requires)?
+                let universe = UniverseSel::Registered(uid);
+                (self.data.factor_panel(&source_id, &universe, None, None, &extra_symbols, &f.requires)?, universe)
             };
-            let mat = self.compute_factor(&fpanel, &f)?;
+            let mat = self.compute_factor(&fpanel, &f, &universe, None)?;
             if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {
                 let n = fpanel.n_symbols();
                 let points = (0..fpanel.n_dates())
@@ -1696,7 +1749,8 @@ done
         let work = tokio::spawn(async move {
             blocking(&work_state, move |state| {
                 let checks = std::sync::atomic::AtomicUsize::new(0);
-                state.factor_matrices(&work_panel, ["close".into(), "open".into()].into_iter(), &|| {
+                let universe = UniverseSel::Symbols(work_panel.symbols.clone());
+                state.factor_matrices(&work_panel, &universe, None, ["close".into(), "open".into()].into_iter(), &|| {
                     if checks.fetch_add(1, Ordering::Relaxed) == 1 {
                         gate.lock().unwrap().take().unwrap().send(()).unwrap();
                         wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1722,7 +1776,8 @@ done
         assert!(filled, "superseded preview computed the next factor");
         assert_eq!(fresh.as_slice(), panel.open);
         // Check that the new request consumes the complete matrix inserted above.
-        assert!(Arc::ptr_eq(&fresh, &state.compute_factor(&panel, &open).unwrap()));
+        let universe = UniverseSel::Symbols(panel.symbols.clone());
+        assert!(Arc::ptr_eq(&fresh, &state.compute_factor(&panel, &open, &universe, None).unwrap()));
     }
 
     #[cfg(unix)]
