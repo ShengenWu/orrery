@@ -16,10 +16,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 /// Issue rules that mean the adapter is broken (the read is rejected). Others are data-quality warnings.
 const FATAL_RULES: [&str; 7] = ["column", "column_type", "symbol_format", "symbol_market", "order", "pushdown_symbol", "pushdown_range"];
+
+pub const DEFAULT_INTRADAY_CHUNK_TRADING_DAYS: usize = 20;
+pub const DEFAULT_INTRADAY_CHUNK_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 struct SourceHandle {
     entry: SourceEntry,
@@ -397,6 +401,8 @@ pub struct DataManager {
     cache: Mutex<PanelCache>,
     factors: FactorCache,
     reads: ReadCache,
+    intraday_chunk_trading_days: AtomicUsize,
+    intraday_chunk_max_bytes: AtomicUsize,
     #[cfg(test)]
     read_io_hook: Option<Box<dyn Fn(ReadIo) + Send + Sync>>,
 }
@@ -421,6 +427,8 @@ impl DataManager {
             cache: Mutex::new(PanelCache { capacity_bytes: cap_mb << 20, used_bytes: 0, tick: 0, entries: HashMap::new() }),
             factors: FactorCache::from_env(),
             reads: ReadCache::open(),
+            intraday_chunk_trading_days: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_TRADING_DAYS),
+            intraday_chunk_max_bytes: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_MAX_BYTES),
             #[cfg(test)]
             read_io_hook: None,
         })
@@ -546,6 +554,73 @@ impl DataManager {
             tracing::warn!("source '{}': {} data-quality warning(s), first: {}", id, warn.len(), warn[0]);
         }
         Ok((batches, warn))
+    }
+
+    pub fn source_frequency(&self, source_id: &str) -> Result<String> {
+        Ok(self.registry.read().unwrap().source(source_id)?.frequency.clone())
+    }
+
+    pub fn intraday_chunk_trading_days(&self) -> usize {
+        self.intraday_chunk_trading_days.load(Ordering::Relaxed)
+    }
+
+    pub fn set_intraday_chunk_trading_days(&self, days: usize) {
+        self.intraday_chunk_trading_days.store(days.max(1), Ordering::Relaxed);
+    }
+
+    pub fn intraday_chunk_max_bytes(&self) -> usize {
+        self.intraday_chunk_max_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_intraday_chunk_max_bytes(&self, bytes: usize) {
+        self.intraday_chunk_max_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Read one inclusive date range directly through the adapter, bypassing the disk read cache.
+    pub fn read_raw_chunk(
+        &self,
+        source_id: &str,
+        symbols: Option<Vec<String>>,
+        start: Option<String>,
+        end: Option<String>,
+        fields: Vec<String>,
+    ) -> Result<(Vec<RecordBatch>, usize)> {
+        let req = ReadRequest { symbols, start, end, fields };
+        let (batches, warnings) = self.read(source_id, &req)?;
+        Ok((batches, warnings.len()))
+    }
+
+    /// Read and consume each caller-supplied range before issuing the next adapter request.
+    pub fn for_each_raw_chunk(
+        &self,
+        source_id: &str,
+        symbols: Option<Vec<String>>,
+        fields: Vec<String>,
+        ranges: impl IntoIterator<Item = (Option<String>, Option<String>)>,
+        mut consume: impl FnMut(Vec<RecordBatch>, usize) -> Result<()>,
+    ) -> Result<()> {
+        for (start, end) in ranges {
+            let (batches, warnings) = self.read_raw_chunk(source_id, symbols.clone(), start, end, fields.clone())?;
+            consume(batches, warnings)?;
+        }
+        Ok(())
+    }
+
+    /// Load the timestamp range for a raw intraday panel, retaining columns for temporarily absent symbols.
+    pub fn add_raw_chunk_to_panel(
+        builder: &mut PanelBuilder,
+        batches: Vec<RecordBatch>,
+        symbols: &[String],
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<()> {
+        for symbol in symbols {
+            builder.rows.entry(symbol.clone()).or_default();
+        }
+        for batch in batches {
+            builder.add_batch_in_range(&batch, Some(start_ms), Some(end_ms))?;
+        }
+        Ok(())
     }
 
     /// `read`, through the on-disk cache. The key covers the source entry, the adapter binary, the

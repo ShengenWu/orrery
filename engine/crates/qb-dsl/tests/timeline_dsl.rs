@@ -378,8 +378,15 @@ fn unimplemented_timeline_functions_report_unknown_function_before_literal_error
         Err(DslError::InvalidArgs { func, msg })
             if func == "tf" && msg.contains("strictly coarser")
     ));
+    let intraday = r#"intraday("5m", close, "mean")"#;
+    assert!(matches!(parse(intraday), Ok(Expr::Intraday { .. })));
+    assert_eq!(analyze(intraday).unwrap().intraday_refs.len(), 1);
+    assert!(matches!(
+        eval(&panel, intraday),
+        Err(DslError::InvalidArgs { func, msg })
+            if func == "intraday" && msg.contains("调用方未提供盘中聚合结果")
+    ));
     for (expression, name) in [
-        (r#"intraday("5m", close, "mean")"#, "intraday"),
         ("unregistered('8h', close)", "unregistered"),
     ] {
         assert!(
