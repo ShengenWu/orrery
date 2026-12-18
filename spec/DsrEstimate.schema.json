@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "dsr": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "n_trials": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sr_zero": {
+      "format": "double",
+      "type": "number"
+    }
+  },
+  "required": [
+    "n_trials",
+    "sr_zero"
+  ],
+  "title": "DsrEstimate",
+  "type": "object"
+}

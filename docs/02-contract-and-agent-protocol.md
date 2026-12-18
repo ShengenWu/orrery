@@ -466,4 +466,13 @@ Agent 提交正式回测、回测预览或因子评估时须提供 `hypothesis_i
 
 预览仅返回内存中的结果，保持原有全局 `oos_access_count` 和课题状态。Human 预览不检查或消耗课题额度。Human 的正式样本外回测仍计入原有的全局访问计数。正式回测的 `actor` 与 `purpose` 随摘要保存，导入回测的 `origin` 继续描述导入来源。
 
-每次成功的因子评估都保存 FactorEval，包含绑定的数据源、标的池、周期、窗口、结果和因子哈希。DSL 表达式折叠空白后取 SHA-256，Artifact 以本次计算读取的原始文件字节取 SHA-256。`param_count` 留待参数计数功能填充。工作区和同一 `family` 的试验次数均实时统计研究用途的回测与因子评估，旧回测按 `research` 计入。课题关联的因子从回测信号及因子评估反推。用 `register_factor` 或 `POST /api/v1/factors` 写入 `parent_factor_id` 时，父因子必须已注册，派生链须无环。
+每次成功的因子评估都保存 FactorEval，包含绑定的数据源、标的池、周期、窗口、结果和因子哈希。DSL 表达式折叠空白后取 SHA-256，Artifact 以本次计算读取的原始文件字节取 SHA-256。新保存的 DSL 因子评估将展开 `let` 前的数值和时长字面量个数写入 `param_count`，没有字面量时写入 0。Artifact 因子评估的 `param_count` 在库中为 `NULL`，JSON 省略该键。工作区和同一 `family` 的试验次数均实时统计研究用途的回测与因子评估，旧回测按 `research` 计入。课题关联的因子从回测信号及因子评估反推。用 `register_factor` 或 `POST /api/v1/factors` 写入 `parent_factor_id` 时，父因子必须已注册，派生链须无环。
+
+### 2.6 多重检验校正（M8.4）
+
+通过 `GET /api/v1/runs/{id}/dsr` 或 MCP `get_run_dsr` 读取 `DsrReport`。可选 `segment` 接受 `full`（默认）、`in_sample` 和 `out_of_sample`。无效分段返回 HTTP 400，运行不存在返回 HTTP 404。读取报告不消耗样本外访问额度。
+
+- 分段先按闭区间选取净值，再用段内相邻净值计算逐 bar 收益，前一点净值不大于零时该期收益为零。`bars` 是实际收益数 \(T\)，因此有 \(k\) 个净值点的分段有 \(k-1\) 个收益（\(k\ge 1\)）。`bar_sharpe` 使用样本标准差，并按运行周期从 `cash_rate_annual` 复利折算逐 bar 无风险利率。年化频率使用运行的市场与周期，原生回测也读取数据源当前登记的频率覆盖值。`kurtosis` 是原始峰度 γ₄，正态分布的值为 3。
+- 家族与全局校正分别使用对应范围的研究回测与因子评估试验数。`replay` 和 `robustness` 既不增加试验数，也不参与估计方差。家族方差使用同一 `family` 至少两个有效逐 bar 夏普值的正样本方差，每个运行使用自己的分段边界、周期和利率。否则回退到 \(1/(T-1)\)。未关联课题的运行以一次试验计算家族 PSR，全局 DSR 仍使用工作区试验数。
+- `effective_dsr` 取家族与全局 DSR 的较小值。样本不足 30、波动率为零或统计量无效时，相关字段在逻辑上为 `null`，JSON 省略对应的可选键，并提供 `reason`。任一 DSR 未定义时也省略 `effective_dsr`。空段或仅一个收益时，未能估计回退方差的 `sharpe_variance` 记为 0。
+- 策略报告汇总当前注册的信号因子与过滤器中的 DSL 字面量。Artifact 因子计 0，组合参数计入 `select`、`sizing`、`budget`、`rebalance_config` 中的数值和非空窗口字符串，v1 也计入 `selection` 与 `max_position_weight`。两个及以上信号时，每个信号权重各计 1。子进程策略的预留计数规则使用握手参数的键数。[策略蓝图 §7](13-strategy-spec-v2-blueprint.md#7-研究纪律接入)

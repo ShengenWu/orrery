@@ -1,3 +1,6 @@
+#[path = "dsr.rs"]
+mod dsr;
+
 use super::{ApiError, EngineState, blocking, err_resp};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -7,14 +10,19 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use qb_data::sources::FactorPanel;
+use qb_data::{
+    Registry,
+    panel::{bar_window_bound, bar_window_bounds},
+    sources::FactorPanel,
+};
 use qb_schema::{
-    Actor, CreateFindingRequest, CreateHypothesisRequest, FactorSource, FactorSpec,
-    HypothesisStatus, OosGrantRequest, Timeframe, sha256_hex,
+    Actor, BacktestRunSummary, CreateFindingRequest, CreateHypothesisRequest, DsrReport,
+    DsrSegment, FactorSource, FactorSpec, HypothesisStatus, OosGrantRequest, Timeframe,
+    bars_per_year, sha256_hex,
 };
 use qb_store::Store;
 use serde::Deserialize;
-use std::{fs, io::Write, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, fs, io::Write, path::PathBuf, sync::Arc};
 
 pub(super) fn router() -> Router<Arc<EngineState>> {
     Router::new()
@@ -28,6 +36,7 @@ pub(super) fn router() -> Router<Arc<EngineState>> {
         .route("/api/v1/hypotheses/{id}/oos-grants", post(grant_oos))
         .route("/api/v1/factor-evals", get(list_factor_evals))
         .route("/api/v1/trials", get(get_trial_counts))
+        .route("/api/v1/runs/{id}/dsr", get(get_run_dsr))
 }
 
 fn actor(headers: &HeaderMap) -> Result<Actor, ApiError> {
@@ -199,6 +208,142 @@ async fn get_trial_counts(
     _actor: RequestActor,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(blocking(&st, |st| st.store.trial_counts()).await?))
+}
+
+#[derive(Deserialize)]
+struct DsrQuery {
+    #[serde(default)]
+    segment: DsrSegment,
+}
+
+async fn get_run_dsr(
+    State(st): State<Arc<EngineState>>,
+    Path(run_id): Path<String>,
+    _actor: RequestActor,
+    Query(query): Query<DsrQuery>,
+) -> Result<Json<DsrReport>, ApiError> {
+    blocking(&st, move |st| Ok(run_dsr(st, &run_id, query.segment)))
+        .await?
+        .map_err(|error| err_resp(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map(Json)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "run not found"))
+}
+
+fn run_dsr(st: &EngineState, run_id: &str, segment: DsrSegment) -> Result<Option<DsrReport>> {
+    let Some(run) = st.store.get_run(run_id)? else {
+        return Ok(None);
+    };
+    let registry = st.data.registry();
+    let (bars, stats) = run_stats(&st.store, &registry, &run, segment)?;
+    let (global_trials, family) = st.store.dsr_trial_scope(run.hypothesis_id.as_deref())?;
+    let mut family_sharpes = Vec::new();
+    if let Some(family) = &family {
+        for id in &family.run_ids {
+            let peer_stats = if id == run_id {
+                stats.as_ref().ok().map(|s| s.bar_sharpe)
+            } else {
+                let peer = st
+                    .store
+                    .get_run(id)?
+                    .with_context(|| format!("family run '{id}' is missing"))?;
+                let (_, peer_stats) = run_stats(&st.store, &registry, &peer, segment)?;
+                peer_stats.ok().map(|s| s.bar_sharpe)
+            };
+            family_sharpes.extend(peer_stats);
+        }
+    }
+    let (variance, variance_source) = dsr::sharpe_variance(&family_sharpes, bars);
+    let stats = stats.as_ref().map_err(|&reason| reason);
+    let family_trials = family.as_ref().map_or(1, |family| family.trials);
+    let mut family_dsr = dsr::estimate(stats, family_trials, variance);
+    let global_dsr = dsr::estimate(stats, global_trials, variance);
+    if family.is_none() {
+        let note = "run 未关联假设，家族 DSR 退化为 PSR";
+        family_dsr.reason = Some(match family_dsr.reason {
+            Some(reason) => format!("{reason}；{note}"),
+            None => note.into(),
+        });
+    }
+    let mut factor_literals = HashMap::new();
+    for signal in &run.spec.signals {
+        if let Some(factor) = st.store.get_factor(&signal.factor_id)?
+            && let FactorSource::Dsl { expression } = factor.source
+            && let Ok(analysis) = qb_dsl::analyze(&expression)
+        {
+            factor_literals.insert(signal.factor_id.clone(), analysis.literal_count);
+        }
+    }
+    Ok(Some(DsrReport {
+        run_id: run.run_id,
+        segment,
+        hypothesis_id: run.hypothesis_id,
+        family: family.map(|family| family.name),
+        bars,
+        bar_sharpe: stats.ok().map(|s| s.bar_sharpe),
+        skewness: stats.ok().map(|s| s.skewness),
+        kurtosis: stats.ok().map(|s| s.kurtosis),
+        sharpe_variance: variance,
+        variance_source,
+        effective_dsr: dsr::effective_dsr(&family_dsr, &global_dsr),
+        param_count: dsr::count_strategy_params(&run.spec, &factor_literals),
+        reason: global_dsr.reason.clone(),
+        family_dsr,
+        global_dsr,
+    }))
+}
+
+fn run_stats(
+    store: &Store,
+    registry: &Registry,
+    run: &BacktestRunSummary,
+    segment: DsrSegment,
+) -> Result<(usize, Result<dsr::ReturnStats, &'static str>)> {
+    let curve = store.get_equity_curve(&run.run_id)?;
+    let window = match segment {
+        DsrSegment::Full => None,
+        DsrSegment::InSample => Some(&run.window.in_sample),
+        DsrSegment::OutOfSample => Some(&run.window.out_of_sample),
+    };
+    let mut equities = Vec::with_capacity(curve.len());
+    match window {
+        None => equities.extend(curve.into_iter().map(|point| point.equity)),
+        Some([start, end]) if !start.is_empty() && !end.is_empty() => {
+            let bounds = bar_window_bounds(start, end)?;
+            for point in curve {
+                if bounds.contains(&bar_window_bound(&point.date, false)?) {
+                    equities.push(point.equity);
+                }
+            }
+        }
+        Some(_) => {}
+    }
+    // The first selected point anchors the segment and produces no return.
+    let returns: Vec<_> = equities
+        .windows(2)
+        .map(|pair| if pair[0] > 0.0 { pair[1] / pair[0] - 1.0 } else { 0.0 })
+        .collect();
+    let stats = dsr::return_stats(
+        &returns,
+        run_annualizer(registry, run),
+        run.execution.cash_rate_annual,
+    );
+    Ok((returns.len(), stats))
+}
+
+fn run_annualizer(registry: &Registry, run: &BacktestRunSummary) -> f64 {
+    let source = registry.sources.get(&run.source_id);
+    let market = run.benchmark.split_once(':').map(|(market, _)| market);
+    if run.origin.is_some() {
+        // run_from_equity uses a daily benchmark-market annualizer for imports.
+        return bars_per_year(market.unwrap_or("US"), Timeframe::D1);
+    }
+    let timeframe = run.timeframe.unwrap_or_default();
+    let market = market
+        .or_else(|| source.map(|source| source.market.as_str()))
+        .unwrap_or("US");
+    source
+        .and_then(|source| source.bars_per_year.get(&timeframe).copied())
+        .unwrap_or_else(|| bars_per_year(market, timeframe))
 }
 
 struct ArtifactSnapshot(PathBuf);

@@ -1345,6 +1345,8 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("OosGrantRequest".into(), serde_json::to_value(schema_for!(OosGrantRequest)).unwrap());
     map.insert("HypothesisDetail".into(), serde_json::to_value(schema_for!(HypothesisDetail)).unwrap());
     map.insert("TrialCounts".into(), serde_json::to_value(schema_for!(TrialCounts)).unwrap());
+    map.insert("DsrEstimate".into(), serde_json::to_value(schema_for!(DsrEstimate)).unwrap());
+    map.insert("DsrReport".into(), serde_json::to_value(schema_for!(DsrReport)).unwrap());
     map
 }
 
@@ -1535,4 +1537,57 @@ pub struct HypothesisDetail {
     pub eval_ids: Vec<String>,
     pub factor_ids: Vec<String>,
     pub family_trials: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DsrEstimate {
+    pub n_trials: u64,
+    pub sr_zero: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DsrVarianceSource {
+    FamilyRuns,
+    FallbackSingleTrial,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DsrSegment {
+    #[default]
+    Full,
+    InSample,
+    OutOfSample,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DsrReport {
+    pub run_id: String,
+    pub segment: DsrSegment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    pub bars: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_sharpe: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skewness: Option<f64>,
+    /// Raw kurtosis (3 for a normal distribution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kurtosis: Option<f64>,
+    pub sharpe_variance: f64,
+    pub variance_source: DsrVarianceSource,
+    pub family_dsr: DsrEstimate,
+    pub global_dsr: DsrEstimate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_dsr: Option<f64>,
+    pub param_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }

@@ -1,0 +1,141 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "DsrEstimate": {
+      "properties": {
+        "dsr": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "n_trials": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sr_zero": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "n_trials",
+        "sr_zero"
+      ],
+      "type": "object"
+    },
+    "DsrSegment": {
+      "enum": [
+        "full",
+        "in_sample",
+        "out_of_sample"
+      ],
+      "type": "string"
+    },
+    "DsrVarianceSource": {
+      "enum": [
+        "family_runs",
+        "fallback_single_trial"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "bar_sharpe": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "bars": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "effective_dsr": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "family": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "family_dsr": {
+      "$ref": "#/definitions/DsrEstimate"
+    },
+    "global_dsr": {
+      "$ref": "#/definitions/DsrEstimate"
+    },
+    "hypothesis_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kurtosis": {
+      "description": "Raw kurtosis (3 for a normal distribution).",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "param_count": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "segment": {
+      "$ref": "#/definitions/DsrSegment"
+    },
+    "sharpe_variance": {
+      "format": "double",
+      "type": "number"
+    },
+    "skewness": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "variance_source": {
+      "$ref": "#/definitions/DsrVarianceSource"
+    }
+  },
+  "required": [
+    "bars",
+    "family_dsr",
+    "global_dsr",
+    "param_count",
+    "run_id",
+    "segment",
+    "sharpe_variance",
+    "variance_source"
+  ],
+  "title": "DsrReport",
+  "type": "object"
+}

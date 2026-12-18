@@ -421,6 +421,18 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_run_dsr",
+            "description": "Read the family and global Deflated Sharpe Ratios and strategy parameter count for a saved run segment.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "segment": { "type": "string", "enum": ["full", "in_sample", "out_of_sample"], "default": "full" }
+                }
+            }
+        },
+        {
             "name": "compare_runs",
             "description": "Compare two or more backtest runs side by side: full run summaries (strategy spec, IS/OOS metrics, cost sensitivity) plus their pairwise daily return correlation matrix.",
             "inputSchema": {
@@ -946,6 +958,19 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             }
             return Ok(body);
         }
+        "get_run_dsr" => {
+            let id = s("run_id");
+            if id.trim().is_empty() {
+                bail!("{name} requires run_id");
+            }
+            let mut target = reqwest::Url::parse(&url("/api/v1/runs"))?;
+            target.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?.extend([id.as_str(), "dsr"]);
+            let mut req = request(reqwest::Method::GET, target.into());
+            if let Some(segment) = args.get("segment").and_then(Value::as_str) {
+                req = req.query(&[("segment", segment)]);
+            }
+            req.send().await?
+        }
         "compare_runs" => {
             let ids: Vec<String> = args
                 .get("run_ids")
@@ -1301,6 +1326,7 @@ mod tests {
             "get_chart_bundle", "get_run_symbols", "query_trades", "list_hypotheses",
             "create_hypothesis", "get_hypothesis", "archive_hypothesis", "create_finding",
             "list_factor_evals", "get_trial_counts",
+            "get_run_dsr",
         ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }
@@ -1345,6 +1371,8 @@ mod tests {
             ("create_finding", "POST /api/v1/hypotheses/study/findings", json!({"hypothesis_id":"study","summary":"evidence","verdict":"supported"}), Some(json!({"summary":"evidence","verdict":"supported"}))),
             ("list_factor_evals", "GET /api/v1/factor-evals?hypothesis_id=study&factor_id=child", json!({"hypothesis_id":"study","factor_id":"child"}), None),
             ("get_trial_counts", "GET /api/v1/trials", json!({}), None),
+            ("get_run_dsr", "GET /api/v1/runs/saved/dsr", json!({"run_id":"saved"}), None),
+            ("get_run_dsr", "GET /api/v1/runs/study%2F2024/dsr?segment=out_of_sample", json!({"run_id":"study/2024","segment":"out_of_sample"}), None),
             ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
             ("create_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
             ("set_verdict", "PATCH /api/v1/runs/saved/verdict", json!({"run_id":"saved","verdict":"unreviewed"}), Some(json!({"run_id":"saved","verdict":"unreviewed"}))),
