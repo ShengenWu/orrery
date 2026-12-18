@@ -57,7 +57,9 @@ struct QuantBenchApp: App {
                 Menu("最近工作区") {
                     ForEach(appState.recentWorkspaces) { entry in
                         let path = (entry.path as NSString).abbreviatingWithTildeInPath
-                        if appState.recentWorkspaceValidity[entry.path] == true {
+                        if appState.isExternalEngine {
+                            Text("\(entry.name) · \(path)").foregroundStyle(.secondary)
+                        } else if appState.recentWorkspaceValidity[entry.path] == true {
                             Button("\(entry.name) · \(path)") { appState.openRecentWorkspace(entry) }
                                 .disabled(appState.isCurrentWorkspace(entry.url))
                         } else {
@@ -268,17 +270,22 @@ final class AppState: ObservableObject {
     }
 
     func openRecentWorkspace(_ entry: RecentWorkspace) {
+        guard !isExternalEngine else {
+            statusBanner = "外连引擎模式不支持热切换工作区"
+            return
+        }
         requestSwitchWorkspace(to: entry.url, recentPath: entry.path)
     }
 
     func removeRecentWorkspace(_ path: String) {
+        guard !isExternalEngine else { return }
         recentWorkspaces = recentStore.remove(path: path)
         recentWorkspaceValidity = recentStore.validateAll()
     }
 
     private func refreshRecentWorkspaces() {
         recentWorkspaces = recentStore.load()
-        recentWorkspaceValidity = recentStore.validateAll()
+        recentWorkspaceValidity = isExternalEngine ? [:] : recentStore.validateAll()
     }
 
     private func accessWorkspace(_ url: URL) -> URL? {
@@ -514,12 +521,19 @@ final class AppState: ObservableObject {
                 self.refreshRecentWorkspaces()
             }
         }
+        if let explicitExternalEngineURL {
+            applyConnection(EngineConnection(baseURL: explicitExternalEngineURL, mode: .external))
+            await refreshAll()
+            if isCurrentGeneration(generation) { attachEvents() }
+            return
+        }
+
         let savedPath = workspaceURL.path
         let target = recentWorkspaces.first { $0.path == savedPath }?.url ?? workspaceURL
         var scoped = accessWorkspace(target)
         defer { scoped?.stopAccessingSecurityScopedResource() }
         let initialize = EngineProcessManager.canonical(target) == EngineProcessManager.canonical(defaultWorkspaceURL)
-        let result = await engineManager.startIfNeeded(workspace: target, explicitURL: explicitExternalEngineURL,
+        let result = await engineManager.startIfNeeded(workspace: target, explicitURL: nil,
                                                        initIfMissing: initialize)
         guard !isShuttingDown, workspaceGeneration == generation else { return }
         switch result {

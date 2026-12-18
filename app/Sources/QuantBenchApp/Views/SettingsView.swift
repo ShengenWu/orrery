@@ -195,21 +195,26 @@ private struct EngineSettings: View {
         }
     }
 
+    @ViewBuilder
     private func recentWorkspaceRow(_ entry: RecentWorkspace) -> some View {
-        let isValid = appState.recentWorkspaceValidity[entry.path] == true
-        let isCurrent = isValid && appState.isCurrentWorkspace(entry.url)
-        return HStack {
-            if isValid {
-                Button { appState.openRecentWorkspace(entry) } label: { recentWorkspaceLabel(entry) }
-                    .buttonStyle(.plain)
-                    .disabled(isCurrent || appState.isExternalEngine || appState.isSwitchingWorkspace)
-                Spacer()
-                if isCurrent { Image(systemName: "checkmark").accessibilityLabel("当前工作区") }
-            } else {
-                recentWorkspaceLabel(entry).foregroundStyle(.secondary)
-                Spacer()
-                Button("移除") { appState.removeRecentWorkspace(entry.path) }
-                    .disabled(appState.isSwitchingWorkspace)
+        if appState.isExternalEngine {
+            recentWorkspaceLabel(entry).foregroundStyle(.secondary).disabled(true)
+        } else {
+            let isValid = appState.recentWorkspaceValidity[entry.path] == true
+            let isCurrent = isValid && appState.isCurrentWorkspace(entry.url)
+            HStack {
+                if isValid {
+                    Button { appState.openRecentWorkspace(entry) } label: { recentWorkspaceLabel(entry) }
+                        .buttonStyle(.plain)
+                        .disabled(isCurrent || appState.isSwitchingWorkspace)
+                    Spacer()
+                    if isCurrent { Image(systemName: "checkmark").accessibilityLabel("当前工作区") }
+                } else {
+                    recentWorkspaceLabel(entry).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("移除") { appState.removeRecentWorkspace(entry.path) }
+                        .disabled(appState.isSwitchingWorkspace)
+                }
             }
         }
     }
