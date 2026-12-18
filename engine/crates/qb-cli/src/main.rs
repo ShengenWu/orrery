@@ -85,10 +85,32 @@ enum Commands {
     /// Manage registered universes (global registry).
     #[command(subcommand)]
     Universe(UniverseCmd),
+    /// Manage categorical datasets for a workspace.
+    Dataset {
+        #[command(subcommand)]
+        command: DatasetCommands,
+    },
     /// Generate a subprocess strategy from an official template.
     Strategy {
         #[command(subcommand)]
         command: StrategyCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum DatasetCommands {
+    /// Register categorical labels from a Parquet or Arrow IPC stream file.
+    Register {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value = "cli")]
+        source: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
     },
 }
 
@@ -304,6 +326,16 @@ fn main() -> Result<()> {
         Commands::ImportRun(args) => import_run(args),
         Commands::Source(cmd) => source_cmd(cmd),
         Commands::Universe(cmd) => universe_cmd(cmd),
+        Commands::Dataset {
+            command: DatasetCommands::Register { id, file, source, name, workspace },
+        } => {
+            let config = WorkspaceConfig::load(&workspace)?;
+            let datasets = config.state_dir_path(&workspace).join("datasets");
+            let data = DataManager::open(&default_registry_path())?.with_datasets_dir(datasets);
+            let info = qb_data::dataset::register_from_file(&data, &id, name, source, &file)?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
         Commands::Strategy {
             command: StrategyCommands::Scaffold { lang: StrategyLanguage::Python, template, name, out, force },
         } => {

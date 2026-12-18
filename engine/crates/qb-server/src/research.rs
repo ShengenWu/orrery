@@ -72,7 +72,9 @@ pub(super) fn check_oos_source<'a>(
     data: &DataManager,
     source: &str,
     target: Timeframe,
-    fields: impl Iterator<Item = &'a String>,
+    panel_fields: impl Iterator<Item = &'a String>,
+    intraday_fields: &'a std::collections::BTreeSet<String>,
+    datasets: &qb_data::dataset::PinnedDatasets,
 ) -> Result<()> {
     let desc = data.describe(source)?;
     match desc.frequency.as_str() {
@@ -89,11 +91,14 @@ pub(super) fn check_oos_source<'a>(
         "1m" | "5m" | "1h" => {}
         frequency => bail!("unsupported source frequency '{frequency}'"),
     }
-    for field in fields {
+    let fields = panel_fields.map(|field| (field, true))
+        .chain(intraday_fields.iter().map(|field| (field, false)));
+    for (field, panel_field) in fields {
         ensure!(
             qb_data::panel::is_bar_field(field)
                 || desc.fields.contains(field)
-                || desc.categorical_fields.contains(field),
+                || desc.categorical_fields.contains(field)
+                || (panel_field && datasets.contains_field(field)),
             "source '{source}' has no field {field}",
         );
     }

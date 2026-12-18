@@ -419,13 +419,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "replay_run",
-            "description": "Rebuild a backtest from verified evidence and save a new replay run under the original hypothesis. Agent replays with an out-of-sample window consume its OOS budget. Artifact drift blocks replay by default.",
+            "description": "Rebuild a backtest from verified evidence and save a new replay run under the original hypothesis. Agent replays with an out-of-sample window consume its OOS budget. Artifact and Dataset drift block replay by default.",
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id"],
                 "properties": {
                     "run_id": { "type": "string" },
-                    "allow_artifact_drift": { "type": "boolean", "default": false }
+                    "allow_artifact_drift": { "type": "boolean", "default": false },
+                    "allow_dataset_drift": { "type": "boolean", "default": false, "description": "Treat a Dataset checksum mismatch as a warning. The Dataset must still be readable and valid." }
                 }
             }
         },
@@ -971,9 +972,13 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
         }
         "list_runs" => get("/api/v1/runs").send().await?,
         "get_run_evidence" => get(&run_resource("evidence")?).send().await?,
-        "replay_run" => post(&run_resource("replay")?)
-            .json(&json!({"allow_artifact_drift": args.get("allow_artifact_drift").and_then(Value::as_bool).unwrap_or(false)}))
-            .send().await?,
+        "replay_run" => {
+            let mut body = json!({"allow_artifact_drift": args.get("allow_artifact_drift").and_then(Value::as_bool).unwrap_or(false)});
+            if let Some(flag) = args.get("allow_dataset_drift") {
+                body["allow_dataset_drift"] = flag.clone();
+            }
+            post(&run_resource("replay")?).json(&body).send().await?
+        }
         "get_run" => {
             let run_id = s("run_id");
             let resp = get(&format!("/api/v1/runs/{}", run_id)).send().await?;
@@ -1390,6 +1395,75 @@ mod tests {
 
         let symbols = arr.iter().find(|t| t["name"] == "get_run_symbols").unwrap();
         assert_eq!(symbols["inputSchema"]["properties"]["limit"]["minimum"], 1);
+        let replay = &arr.iter().find(|t| t["name"] == "replay_run").unwrap()["inputSchema"];
+        assert_eq!(replay["required"], json!(["run_id"]));
+        assert_eq!(replay["properties"]["allow_dataset_drift"]["type"], "boolean");
+        assert_eq!(replay["properties"]["allow_dataset_drift"]["default"], false);
+    }
+
+    #[tokio::test]
+    async fn replay_dataset_drift_is_explicit_and_independent() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let fixtures = [
+            (json!({"run_id":"saved"}), json!({"allow_artifact_drift":false}), false),
+            (json!({"run_id":"saved","allow_artifact_drift":true}), json!({"allow_artifact_drift":true}), false),
+            (json!({"run_id":"saved","allow_dataset_drift":false}), json!({"allow_artifact_drift":false,"allow_dataset_drift":false}), false),
+            (json!({"run_id":"saved","allow_dataset_drift":true}), json!({"allow_artifact_drift":false,"allow_dataset_drift":true}), true),
+        ];
+        let expected = fixtures.clone();
+        let server = tokio::spawn(async move {
+            for (_, body, allowed) in expected {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "POST /api/v1/runs/saved/replay HTTP/1.1\r\n");
+                let mut length = None;
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = Some(value.trim().parse().unwrap());
+                    }
+                }
+                let mut bytes = vec![0; length.unwrap()];
+                socket.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+                let (status, payload) = if allowed {
+                    ("201 Created", r#"{"warnings":["Dataset SHA-256 changed: sectors"],"drifted_datasets":["sectors"]}"#)
+                } else {
+                    ("409 Conflict", r#"{"error":"Dataset SHA-256 changed: sectors"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = engine_client().unwrap();
+        for (args, _, allowed) in fixtures {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5), dispatch_tool(&client, &base, "replay_run", args),
+            ).await.unwrap();
+            if allowed {
+                let body = result.unwrap();
+                assert_eq!(body["warnings"], json!(["Dataset SHA-256 changed: sectors"]));
+                assert_eq!(body["drifted_datasets"], json!(["sectors"]));
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("HTTP 409") && error.contains("sectors"), "{error}");
+            }
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]

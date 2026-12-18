@@ -1,6 +1,7 @@
 //! Data layer: the global source registry, adapter processes and aligned panels.
 //! See `docs/06-data-model.md`.
 
+pub mod dataset;
 pub mod disk_cache;
 pub mod hash;
 pub mod indicators;

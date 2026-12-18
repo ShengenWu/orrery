@@ -54,6 +54,21 @@
       ],
       "type": "object"
     },
+    "DatasetSnapshot": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sha256"
+      ],
+      "type": "object"
+    },
     "ExecutionAssumptionsFull": {
       "properties": {
         "accounting": {
@@ -385,6 +400,18 @@
     },
     "data_hash": {
       "$ref": "#/definitions/PanelSnapshotHash"
+    },
+    "dataset_coarse_hashes": {
+      "items": {
+        "$ref": "#/definitions/PanelSnapshotHash"
+      },
+      "type": "array"
+    },
+    "datasets": {
+      "items": {
+        "$ref": "#/definitions/DatasetSnapshot"
+      },
+      "type": "array"
     },
     "engine_version": {
       "type": "string"

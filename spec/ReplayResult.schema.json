@@ -1800,6 +1800,12 @@
       },
       "type": "array"
     },
+    "drifted_datasets": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "evidence_verified": {
       "type": "boolean"
     },
