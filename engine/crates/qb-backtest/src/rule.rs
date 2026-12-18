@@ -12,6 +12,7 @@ use crate::orders::{OrderBook, OrderKind, OrderSpec, POSITION_TOLERANCE, TimeInF
 use crate::resolve::ResolvedBudget;
 use crate::sizing::{Sizing, SizingContext, SizingWarnings, assign_weights};
 use crate::state::{Overlay, PositionTracker, StateExpression, StateExpressions};
+use crate::OrderSource;
 
 /// Precomputed [T × N] matrices keyed by each rule's `when` or `price` expression.
 pub type RuleMatrices<'a> = HashMap<String, &'a [f64]>;
@@ -339,9 +340,11 @@ impl<'a> RuleOrders<'a> {
         }
 
         let previous = *exposure;
-        if let Some(overlay) = overlay {
-            *exposure = overlay.exposure(t, panel.n_symbols(), account.state, previous);
-        }
+        let overlay_rule = overlay.and_then(|overlay| {
+            let next = overlay.exposure(t, panel.n_symbols(), account.state, previous);
+            *exposure = next.value;
+            next.rule
+        });
 
         let mut fresh_orders = Vec::new();
         if !entries.is_empty() && *exposure > 0.0 {
@@ -437,18 +440,27 @@ impl<'a> RuleOrders<'a> {
                 });
             }
         }
-        for order in exits.into_iter().chain(fresh_orders) {
+        let exits = exits.into_iter().map(|order| {
+            let source = OrderSource::SelectExit(order.kind);
+            let reversal = order.on_full_close.as_ref().map(|entry| OrderSource::SelectEntry(entry.kind));
+            (order, source, reversal)
+        });
+        let entries = fresh_orders.into_iter().map(|order| {
+            let source = OrderSource::SelectEntry(order.kind);
+            (order, source, None)
+        });
+        for (order, source, reversal) in exits.chain(entries) {
             if let Some((life, _)) = &mut lifecycle {
                 life.mark_rule(order.symbol_idx);
             }
-            book.submit(order)?;
+            book.submit_attributed(order, source, reversal)?;
         }
         if let Some((life, positions)) = &mut lifecycle {
             life.submit_adds(t, &account, positions, book, *exposure)?;
         }
         for order in adjustments {
             if lifecycle.as_ref().is_none_or(|(life, _)| !life.blocks_overlay(order.symbol_idx)) {
-                book.submit(order)?;
+                book.submit_attributed(order, OrderSource::Overlay(overlay_rule), None)?;
             }
         }
         Ok(())
@@ -630,9 +642,9 @@ mod tests {
                 ("level", &levels),
             ]);
             assert_eq!(out.trades.len(), 2, "{:?}", out.trades);
-            assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", side, sign * 4.0, 100.0, "entry_rule");
+            assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", side, sign * 4.0, 100.0, "limit");
             let closing = if side == TradeSide::Buy { TradeSide::Sell } else { TradeSide::Buy };
-            assert_fill(&out.trades[1], &panel.bar_label(2), "US:A", closing, -sign * 4.0, 100.0, "overlay");
+            assert_fill(&out.trades[1], &panel.bar_label(2), "US:A", closing, -sign * 4.0, 100.0, "overlay:0");
             assert_eq!(out.trades[1].weight_after, 0.0);
             let warnings: Vec<_> = out.summary.snooping_guard.compliance_warnings.iter()
                 .filter(|warning| warning.contains("overlay 缩减或取消")).collect();
@@ -679,7 +691,7 @@ mod tests {
         ]);
         assert_eq!(out.trades.len(), 3, "{:?}", out.trades);
         assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", side, sign * 4.0, 100.0, "entry_rule");
-        assert_fill(&out.trades[1], &panel.bar_label(3), "US:A", exit_side, -sign * 4.0, 100.0, "overlay");
+        assert_fill(&out.trades[1], &panel.bar_label(3), "US:A", exit_side, -sign * 4.0, 100.0, "overlay:0");
         assert_eq!(out.trades[1].weight_after, 0.0);
         assert_fill(&out.trades[2], &panel.bar_label(5), "US:A", side, sign * 4.0, 100.0, "entry_rule");
     }
@@ -714,8 +726,8 @@ mod tests {
             assert_eq!(out.trades.len(), 4, "{:?}", out.trades);
             assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", side, sign * 2., 100., "entry_rule");
             assert_fill(&out.trades[1], &panel.bar_label(2), "US:A", side, sign * 2., 100., "entry_rule");
-            assert_fill(&out.trades[2], &panel.bar_label(3), "US:A", close, -sign * 2., limit, "rule_exit");
-            assert_fill(&out.trades[3], &panel.bar_label(3), "US:A", close, -sign * 2., 100., "overlay");
+            assert_fill(&out.trades[2], &panel.bar_label(3), "US:A", close, -sign * 2., limit, "limit");
+            assert_fill(&out.trades[3], &panel.bar_label(3), "US:A", close, -sign * 2., 100., "overlay:0");
             assert_eq!(out.trades[3].weight_after, 0.);
         }
     }
@@ -802,12 +814,22 @@ mod tests {
         let market = (OrderKind::Market, TimeInForce::NextBar);
         let sell_limit = (OrderKind::Limit { limit_price: 120.0 }, TimeInForce::Gtc);
         let buy_stop = (OrderKind::Stop { stop_price: 110.0 }, TimeInForce::Gtc);
-        for (s, side) in [(0, TradeSide::Sell), (1, TradeSide::Buy)] {
-            book.submit(OrderSpec { reduce_only: true, ..order(0, s, side, 4., market, "rule_exit") }).unwrap();
+        let triggered_stop = (OrderKind::Stop { stop_price: 99.0 }, TimeInForce::Gtc);
+        for (s, side, kind) in [(0, TradeSide::Sell, market), (1, TradeSide::Buy, triggered_stop)] {
+            book.submit_attributed(
+                OrderSpec { reduce_only: true, ..order(0, s, side, 4., kind, "rule_exit") },
+                OrderSource::SelectExit(kind.0),
+                None,
+            ).unwrap();
         }
-        book.process_bar_with(&panel, 1, &qb_schema::FillPrice::NextOpen, |_, _| Some(OrderSettlement {
-            quantity: 0., remaining: 4., position_closed: false,
-        })).unwrap();
+        book.process_bar_prioritized(
+            &panel, 1, &qb_schema::FillPrice::NextOpen, |_| 0, |order, _, source| {
+                assert_eq!(order.reason, "rule_exit");
+                let filled = if order.symbol_idx == 1 { 1. } else { 0. };
+                assert_eq!(source.unwrap().trade_reason(), if filled == 1. { "stop" } else { "rule_exit" });
+                Some(OrderSettlement { quantity: filled, remaining: 4. - filled, position_closed: false })
+            },
+        ).unwrap();
         let mut inactive = order(1, 0, TradeSide::Sell, 4., sell_limit, "rule_exit");
         inactive.reduce_only = true;
         inactive.on_full_close = Some(Box::new(order(1, 0, TradeSide::Sell, 1., market, "reverse")));
@@ -862,7 +884,7 @@ mod tests {
             (2, "US:A", TradeSide::Sell, -2.0), (2, "US:B", TradeSide::Buy, 2.0),
             (4, "US:A", TradeSide::Buy, 2.0), (4, "US:B", TradeSide::Sell, -2.0),
         ]) {
-            assert_fill(trade, &panel.bar_label(bar), symbol, side, quantity, 100.0, "overlay");
+            assert_fill(trade, &panel.bar_label(bar), symbol, side, quantity, 100.0, if bar == 2 { "overlay:0" } else { "overlay" });
         }
     }
 
@@ -887,7 +909,7 @@ mod tests {
         let out = run_overlay(&panel, &spec, &ctx, &[("entry", &[1., 0., 0., 0., 0.])]);
         assert_eq!(out.trades.len(), 2, "{:?}", out.trades);
         assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", TradeSide::Buy, 4.0, 100.0, "entry_rule");
-        assert_fill(&out.trades[1], &panel.bar_label(3), "US:A", TradeSide::Sell, -4.0, 100.0, "overlay");
+        assert_fill(&out.trades[1], &panel.bar_label(3), "US:A", TradeSide::Sell, -4.0, 100.0, "overlay:0");
         assert_eq!(out.trades[1].weight_after, 0.0);
     }
 
@@ -1006,7 +1028,7 @@ mod tests {
                 exit_side,
                 -60.0 * sign,
                 limit,
-                "rule_exit",
+                "limit",
             );
             assert_eq!(exit.weight_after, 0.0);
             assert_eq!(&out.realized_weights[4..], &[0.0, 0.0]);
@@ -1091,7 +1113,7 @@ mod tests {
                 TradeSide::Buy,
                 100.0,
                 108.0,
-                "entry_rule",
+                "stop",
             ),
             (
                 "2024-01-22",
@@ -1099,7 +1121,7 @@ mod tests {
                 TradeSide::Buy,
                 50.0,
                 54.0,
-                "entry_rule",
+                "stop",
             ),
             (
                 "2024-01-24",
@@ -1277,7 +1299,7 @@ mod tests {
                 TradeSide::Buy,
                 2.0,
                 price,
-                "entry_rule",
+                "stop",
             );
         }
     }
@@ -1320,7 +1342,7 @@ mod tests {
             TradeSide::Buy,
             2.5,
             97.0,
-            "entry_rule",
+            "limit",
         );
         assert_eq!(
             out.summary
@@ -1390,7 +1412,7 @@ mod tests {
             TradeSide::Buy,
             4.0,
             100.0,
-            "entry_rule",
+            "stop",
         );
         assert_fill(
             exit_long,
@@ -1408,7 +1430,7 @@ mod tests {
             TradeSide::Sell,
             -4.0,
             95.0,
-            "entry_rule",
+            "stop",
         );
         assert_fill(
             exit_short,
@@ -1426,7 +1448,7 @@ mod tests {
             TradeSide::Buy,
             3.92,
             105.0,
-            "entry_rule",
+            "stop",
         );
         assert_eq!(exit_long.weight_after, 0.0);
         assert_eq!(exit_short.weight_after, 0.0);

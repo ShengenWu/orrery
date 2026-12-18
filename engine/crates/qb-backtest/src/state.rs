@@ -281,6 +281,11 @@ pub(super) struct Overlay<'a> {
     rules: Vec<(&'a StateExpression<'a>, Option<usize>, f64)>,
 }
 
+pub(super) struct OverlayExposure {
+    pub value: f64,
+    pub rule: Option<usize>,
+}
+
 impl<'a> Overlay<'a> {
     pub fn new(
         rules: &[OverlayRule],
@@ -319,19 +324,20 @@ impl<'a> Overlay<'a> {
         Ok(Some(Self { rules }))
     }
 
-    pub fn exposure(&self, t: usize, n: usize, state: &dyn StateVars, current: f64) -> f64 {
+    pub fn exposure(&self, t: usize, n: usize, state: &dyn StateVars, current: f64) -> OverlayExposure {
         let mut exposure = 1.0_f64;
-        for &(expr, s, target) in &self.rules {
+        let mut rule = None;
+        for (index, &(expr, s, target)) in self.rules.iter().enumerate() {
             let value = expr.eval(t, s, n, state);
             if value.is_finite() && value > 0.0 {
+                if target < exposure || (rule.is_none() && target == exposure) {
+                    rule = Some(index);
+                }
                 exposure = exposure.min(target);
             }
         }
-        if (exposure - current).abs() <= 1e-12 {
-            current
-        } else {
-            exposure
-        }
+        let value = if (exposure - current).abs() <= 1e-12 { current } else { exposure };
+        OverlayExposure { value, rule }
     }
 }
 

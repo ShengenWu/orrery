@@ -465,7 +465,7 @@ async fn select_rule_http_rejects_before_oos_and_previews_and_persists_turtle() 
             entry.price,
             entry.reason.as_str()
         ),
-        ("2024-01-22", A, TradeSide::Buy, 108.0, "entry_rule")
+        ("2024-01-22", A, TradeSide::Buy, 108.0, "stop")
     );
     assert_eq!(
         (

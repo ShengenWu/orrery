@@ -151,7 +151,7 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 
 `entry_long`、`entry_short`、`exit_long` 和 `exit_short` 各接收一条规则，至少提供一条入场规则。规则的 `when` 使用 DSL，有限且大于零时触发。`order` 可省略，默认市价单，也可指定 `{"type":"stop","price":"…"}` 或 `{"type":"limit","price":"…"}`。条件单的 `price` 使用决策 bar 收盘可得的数据，价格须有限且为正。订单从下一根 bar 起撮合。条件单默认 `tif: "next_bar"`，可设 `"gtc"` 持续挂单。同标的同方向有未成交挂单或可重试余单时，跳过新的同向订单。
 
-每根决策 bar 收盘时，按实际成交后的 `qty` 推导持仓状态，`abs(qty) <= 1e-12` 视为空仓。空仓时双向入场条件同时成立则保持空仓并汇总告警。持仓时先判断本侧离场，离场独立于池成员资格和 `filters`。同根决策 bar 上离场与反向入场同时成立时，反手单仅在下一根 bar 的平仓单全额成交且持仓归零后才参与撮合。平仓未触发、被拒、部分成交，或反手价未触及，均使本次反手作废，反手的 `gtc` 也只在该根 bar 有效。入场要求标的在池内、收盘价有效且通过全部过滤。成交原因分别记录为 `entry_rule` 和 `rule_exit`。
+每根决策 bar 收盘时，按实际成交后的 `qty` 推导持仓状态，`abs(qty) <= 1e-12` 视为空仓。空仓时双向入场条件同时成立则保持空仓并汇总告警。持仓时先判断本侧离场，离场独立于池成员资格和 `filters`。同根决策 bar 上离场与反向入场同时成立时，反手单仅在下一根 bar 的平仓单全额成交且持仓归零后才参与撮合。平仓未触发、被拒、部分成交，或反手价未触及，均使本次反手作废，反手的 `gtc` 也只在该根 bar 有效。入场要求标的在池内、收盘价有效且通过全部过滤。市价入场和离场分别记为 `entry_rule` 和 `rule_exit`，条件入场和离场按单型记为 `stop` 或 `limit`。
 
 规则选股要求 `accounting: "shares"`，禁止同时配置 `rebalance_config`，允许省略 `signals`。`sizing` 仅支持 `atr_risk`、`vol_target` 和 `fixed`。其中 `vol_target` 按逐标的 `n_side = 1` 定仓，`fixed` 取配置权重的绝对值，再按入场方向加符号。用决策收盘价 `ref_price = close[t, s]` 将新仓权重换算为股数或合约数。`budget` 先扣除当根未提交离场单的已有仓位占用，再依次对当根新仓施加 `gross_max`（缺省为 `1.0`）、`net_max`、`net_min`、`max_position_weight` 和 `max_group_weight`。`target_vol` 与 `max_turnover` 禁用。
 
@@ -169,8 +169,8 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 
 这两个数组可省略。配置非空规则需要 `spec_version: 2` 和 `execution_overrides.accounting: "shares"`。每根 bar 收盘后，只对实仓标的计算 `when` 与条件单的 `price`。它们可读取 `pos.*`、`portfolio.*` 及行情，遵循同一套状态变量嵌套限制。`when > 0` 时触发，`NaN` 不触发。挂单从下一根 bar 起撮合。
 
-- `scale` 的 `action` 可为 `{"type":"add_units","units":2,"max_units":2.5}` 或 `{"type":"reduce","fraction":0.5}`。`unit_qty` 取该段持仓首次实际成交的数量。若首单成交 10 股、当前持有 10 股，上例最多再加 15 股。`budget` 从当前仓位和挂单占用后的剩余容量缩减新加部分。减仓按决策时的实际持仓数量乘比例提交仅减仓单。省略 `order` 使用市价单。`once: true` 在成功提交订单时消耗一次机会，仓位归零或反手时重置。成交原因记录为 `scale_add` 或 `scale_reduce`。
-- `exit` 的 `action` 可为 `{"type":"close"}` 或 `{"type":"reduce","fraction":0.5}`，生成仅减仓单。`signal` 需要 `when`，可省略 `order` 并使用市价单。多个信号同根命中时优先清仓，其次取最大减仓比例，比例相同时取最早配置的规则。成交原因记录为 `exit`。
+- `scale` 的 `action` 可为 `{"type":"add_units","units":2,"max_units":2.5}` 或 `{"type":"reduce","fraction":0.5}`。`unit_qty` 取该段持仓首次实际成交的数量。若首单成交 10 股、当前持有 10 股，上例最多再加 15 股。`budget` 从当前仓位和挂单占用后的剩余容量缩减新加部分。减仓按决策时的实际持仓数量乘比例提交仅减仓单。省略 `order` 使用市价单。`once: true` 在成功提交订单时消耗一次机会，仓位归零或反手时重置。成交原因记录为 `scale_add:<idx>` 或 `scale_reduce:<idx>`。
+- `exit` 的 `action` 可为 `{"type":"close"}` 或 `{"type":"reduce","fraction":0.5}`，生成仅减仓单。`signal` 需要 `when`，可省略 `order` 并使用市价单。多个信号同根命中时优先清仓，其次取最大减仓比例，比例相同时取最早配置的规则。市价、止损和限价成交分别记为 `rule_exit:<idx>`、`stop:<idx>` 和 `limit:<idx>`。
 - `exit` 的 `order` 写法使用 `stop` 或 `limit`，可省略 `when`。每根收盘撤销该规则的未触发旧单，根据当时持仓方向和新价格重挂，例如用 `pos.peak_price * 0.92` 跟踪多头止损。价格须有限且为正，无效价格跳过并汇总告警。已触发的部分成交余单继续结算。同标的当根新挂的保护单组成 OCO，止损和止盈在同一 bar 触及时先撮合止损，成交后撤销另一腿。
 - `cooldown` 从带冷却的 `exit` **实际成交**的 bar 生效，部分成交也启动冷却。若仅挂单，冷却等待成交。`{"type":"bars","n":2}` 在成交的 bar `t` 收盘起禁入，随后两个决策 bar 仍禁入，`t+3` 收盘可再次决定入场，市价单最快在 `t+4` 成交。`{"type":"next_rebalance"}` 在严格晚于成交的首次再平衡决策 bar 上解除。若成交恰逢再平衡，跳过当次，到下一次再平衡才允许重新入场。冷却标的在截面选股前过滤，也拦截固定权重重新建仓和规则选股入场或反手。`select.rule` 只支持 `bars` 冷却。
 - 同标的同 bar 优先级为强平 > `exit` > `scale reduce` > `select.rule` 离场或入场 > `scale add` > `overlay`。强平压过其余动作。`exit` 收盘信号触发或保护单成交时跳过加仓；清仓另外压过减仓、规则选股及 overlay。缩减仓位优先于加仓。固定权重和截面选股在普通调仓日与非调仓日均检查实仓的加减仓、离场和保护单。普通调仓日以收盘后的冷却状态决定候选集。
@@ -179,13 +179,36 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 
 v2 策略可配置一组 `{"when":"portfolio.drawdown > 0.1","exposure":0.5}` 规则。每条规则的 `when` 须为非空 DSL，`exposure` 须为 `[0, 1]` 内的有限数。缺省 `symbol` 时只允许组合变量与字面量。指定 `symbol` 时也可读取该标的的行情，引用标的仅追加数据，选股依据原池成员资格。`pos.*` 在 overlay 中禁用。
 
-每根收盘对每条规则求值一次，取命中规则的最小敞口，均未命中时取 `1.0`。敞口变化超过 `1e-12` 时触发调仓，原因记录为 `overlay`。强平和穿仓优先。固定权重与截面选股在两个账本中均使用最新未缩放的普通目标乘以当前敞口。同根若已有普通调仓决策，两者合为一笔。成交沿用信号滞后和市场约束，收盘决策至少滞后一根 bar。
+每根收盘对每条规则求值一次，取命中规则的最小敞口，均未命中时取 `1.0`。敞口变化超过 `1e-12` 时触发调仓，原因记录为 `overlay:<idx>`，未命中规则时的恢复记为 `overlay`。强平和穿仓优先。固定权重与截面选股在两个账本中均使用最新未缩放的普通目标乘以当前敞口。同根若已有普通调仓决策，两者合为一笔。成交沿用信号滞后和市场约束，收盘决策至少滞后一根 bar。
 
 规则选股先决定规则离场，当根有规则离场的标的跳过 overlay 调仓。新入场按当前敞口定量。敞口下降时按新旧敞口之比缩减或取消旧入场挂单及其反手子单，汇总一条告警。现有离场和保护止损保留原数量，并在结算时按实际持仓截断。敞口下降对实仓按比例提交仅减仓单，涨跌停、T+1 和参与率照常约束成交及余单。回升只放大仍持有的仓位，已取消的订单作废。从零恢复时，等待之后的入场信号建立新仓。
 
 未触发的旧 GTC 离场和保护止损保留在订单簿，overlay 可同时提交仅减仓单。各单成交时以当时持仓数量为上限。已有触发后的规则离场余单会继续尝试清仓，overlay 对该标的跳过减仓。当标的仍有仅减仓挂单时，敞口回升跳过加仓。每根 bar 结算后清理已无法减少现有持仓的离场和保护止损，避免旧单影响之后开的仓位。
 
 冻结证据重放按保存的策略重新准备状态表达式，使用同一组冻结 Dataset 处理行情子树和粗周期输入，保留引用标的与盘中预热。
+
+#### 交易原因码表（M6.6）
+
+仅显式指定 `spec_version: 2` 的原生策略启用码表，适用于 `shares` 和 `weights`。省略版本或显式指定 `spec_version: 1` 时，两种记账模式都保留原有原因文案。`TradeRecord.reason` 是字符串，格式为 `<code>` 或 `<code>:<idx>`，其中 `idx` 是规则在对应数组中从 0 开始的序号。订单分次成交时，各次成交沿用原决策的原因及序号。
+
+| 原因码 | 成交归因 | 格式 |
+| --- | --- | --- |
+| `entry_rank` | 截面选股或固定权重开仓，包括空头开仓和反手开新仓 | `entry_rank` |
+| `entry_rule` | `select.rule` 市价入场 | `entry_rule` |
+| `buffer_keep` | 常规调仓中，保留在 `top_n_buffer` 的同向持仓发生权重调整 | `buffer_keep` |
+| `rebalance_exit` | 截面选股或固定权重调仓清仓，包括跌出排名或缓冲区 | `rebalance_exit` |
+| `rule_exit` | `select.rule` 市价离场，或 `portfolio.exit` 的市价 `signal` | `rule_exit` 或 `rule_exit:<idx>` |
+| `stop` | `select.rule` 止损型入场或离场，或 `portfolio.exit` 的止损单 | `stop` 或 `stop:<idx>` |
+| `limit` | `select.rule` 限价入场或离场，或 `portfolio.exit` 的限价单 | `limit` 或 `limit:<idx>` |
+| `scale_add` | `portfolio.scale` 的 `add_units` 加仓 | `scale_add:<idx>` |
+| `scale_reduce` | `portfolio.scale` 的 `reduce` 减仓 | `scale_reduce:<idx>` |
+| `overlay` | 敞口变化带来的调整，包括降至零。并列最小敞口取首条命中规则，均未命中且恢复至 1 时省略序号 | `overlay:<idx>` 或 `overlay` |
+| `budget` | 其余存量仓位的权重再平衡，包括预算截断和常规权重调整 | `budget` |
+| `drift` | 漂移触发的存量仓位调整 | `drift` |
+| `liquidation` | 强平或穿仓平仓，v1 和 v2 均使用此码 | `liquidation` |
+| `subprocess` | 策略子进程，预留至 M7.1b | `subprocess` |
+
+截面选股与固定权重调仓先归类开仓、反手和清仓，再对存量仓位调整依次匹配 `drift`、`buffer_keep`、`budget`。调度与漂移在同一根 bar 触发时，采用常规调度归因。敞口变化与普通调仓合并的决定按 `overlay` 归因。`select.rule` 条件单使用无序号的 `stop` 或 `limit`，`portfolio.exit` 的 `signal` 与 `order` 条件单按实际单型附加规则序号。
 
 调仓策略的 `budget` 在每次调仓决策中按固定顺序执行一遍。
 
@@ -537,7 +560,7 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 - 分段先按闭区间选取净值，再用段内相邻净值计算逐 bar 收益，前一点净值不大于零时该期收益为零。`bars` 是实际收益数 \(T\)，因此有 \(k\) 个净值点的分段有 \(k-1\) 个收益（\(k\ge 1\)）。`bar_sharpe` 使用样本标准差，并按运行周期从 `cash_rate_annual` 复利折算逐 bar 无风险利率。年化频率使用运行的市场与周期，原生回测也读取数据源当前登记的频率覆盖值。`kurtosis` 是原始峰度 γ₄，正态分布的值为 3。
 - 家族与全局校正分别使用对应范围的研究回测与因子评估试验数。`replay` 和 `robustness` 既不增加试验数，也不参与估计方差。家族方差使用同一 `family` 至少两个有效逐 bar 夏普值的正样本方差，每个运行使用自己的分段边界、周期和利率。否则回退到 \(1/(T-1)\)。未关联课题的运行以一次试验计算家族 PSR，全局 DSR 仍使用工作区试验数。
 - `effective_dsr` 取家族与全局 DSR 的较小值。样本不足 30、波动率为零或统计量无效时，相关字段在逻辑上为 `null`，JSON 省略对应的可选键，并提供 `reason`。任一 DSR 未定义时也省略 `effective_dsr`。空段或仅一个收益时，未能估计回退方差的 `sharpe_variance` 记为 0。
-- 策略报告汇总信号因子与过滤器中的 DSL 字面量。带证据的运行使用冻结的信号因子定义，历史运行使用当前注册的信号因子。Artifact 因子计 0，组合参数计入 `select`、`sizing`、`budget`、`rebalance_config` 中的数值和非空窗口字符串，v1 也计入 `selection` 与 `max_position_weight`。两个及以上信号时，每个信号权重各计 1。子进程策略的预留计数规则使用握手参数的键数。[策略蓝图 §7](13-strategy-spec-v2-blueprint.md#7-研究纪律接入)
+- 策略报告的 `param_count` 汇总信号因子、过滤器、`select.rule` 的 `when` 与 `order.price`，以及 `overlay`、`scale`、`exit` 规则中的内联 DSL 字面量。DSL 在展开 `let` 前统计数值和时长字面量，支持规则中合法的 `pos.*` 与 `portfolio.*` 表达式。带证据的运行使用冻结的信号因子定义，历史运行使用当前注册的信号因子。Artifact 因子计 0。组合参数计入 `select`、`sizing`、`budget`、`rebalance_config` 的数值和非空窗口字符串，以及规则中的 `exposure`、`units`、`max_units`、`fraction` 和冷却 bar 数等数值叶子。普通字符串和布尔值不计。v1 也计入 `selection` 与 `max_position_weight`。两个及以上信号时，每个信号权重各计 1。子进程策略的预留计数规则使用握手参数的键数。[策略蓝图 §7](13-strategy-spec-v2-blueprint.md#7-研究纪律接入)
 
 ### 2.7 冻结证据与重放（M8.2）
 

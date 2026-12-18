@@ -328,8 +328,8 @@ async fn preview_and_run_replay_real_scale_stop_and_cooldown_fills_with_frozen_d
             .collect::<Vec<_>>(),
         [
             (date(21), "entry_rule"),
-            (date(22), "scale_add"),
-            (date(23), "exit"),
+            (date(22), "scale_add:0"),
+            (date(23), "stop:0"),
             (date(27), "entry_rule")
         ]
     );
@@ -570,10 +570,10 @@ async fn rank_checks_scale_and_exit_on_non_rebalance_closes() {
             .map(|trade| (trade.date.clone(), trade.reason.as_str()))
             .collect::<Vec<_>>(),
         [
-            (date(1), "rebalance"),
-            (date(2), "scale_add"),
-            (date(4), "exit"),
-            (date(13), "rebalance")
+            (date(1), "entry_rank"),
+            (date(2), "scale_add:0"),
+            (date(4), "rule_exit:0"),
+            (date(13), "entry_rank")
         ]
     );
     assert!(trades.iter().all(|trade| trade.symbol == "US:A"));
