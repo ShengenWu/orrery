@@ -4,7 +4,7 @@ use crate::dataset::{self, PinnedDatasets};
 use crate::disk_cache::{CacheStats, ReadCache};
 use crate::hash::panel_snapshot_hash;
 use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
-use crate::registry::{Registry, SourceEntry, UniverseEntry, UniverseKind, redact_source_entry};
+use crate::registry::{Registry, SourceEntry, UniverseEntry, UniverseKind, redact_source_entry, same_registry_path};
 use crate::resample::{NativeFrequency, input_window_start, resample};
 use crate::sessions::Exchange;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -485,8 +485,10 @@ pub enum UniverseSel {
 /// Entry point for all data access in the engine.
 pub struct DataManager {
     registry_path: PathBuf,
+    workspace_root: Option<PathBuf>,
+    local_registry_path: Option<PathBuf>,
     datasets_dir: Option<PathBuf>,
-    registry: RwLock<Registry>,
+    registry: RwLock<RegistryLayers>,
     handles: Mutex<HashMap<String, Arc<SourceHandle>>>,
     read_publish: RwLock<()>,
     // ReadCache uses the same temporary filename for concurrent writes of one key.
@@ -501,6 +503,32 @@ pub struct DataManager {
     read_io_hook: Option<Box<dyn Fn(ReadIo) + Send + Sync>>,
 }
 
+#[derive(Default)]
+struct RegistryLayers {
+    global: Registry,
+    local: Option<Registry>,
+    effective: Registry,
+}
+
+impl RegistryLayers {
+    fn new(global: Registry, local: Option<Registry>) -> Result<Self> {
+        let empty = Registry::default();
+        let effective = Registry::merge_declared(&global, local.as_ref().unwrap_or(&empty))?;
+        Ok(Self { global, local, effective })
+    }
+}
+
+fn shadowed_changes<T: PartialEq>(
+    kind: &str,
+    old: &BTreeMap<String, T>,
+    next: &BTreeMap<String, T>,
+    local: &BTreeMap<String, T>,
+) -> impl Iterator<Item = String> {
+    local.keys().filter(|id| old.get(*id) != next.get(*id)).map(move |id| {
+        format!("{kind} '{id}' is shadowed by workspace-local registry.toml; this global change does not take effect in the current workspace")
+    })
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadIo {
@@ -510,7 +538,25 @@ enum ReadIo {
 
 impl DataManager {
     pub fn open(registry_path: &Path) -> Result<Self> {
-        Ok(Self::with_registry(Registry::load(registry_path)?, registry_path.to_path_buf(), false))
+        let global = Registry::read_layer(registry_path)?.unwrap_or_default();
+        let layers = RegistryLayers::new(global, None)?;
+        Ok(Self::with_registry(layers, registry_path.to_path_buf(), false))
+    }
+
+    /// Open both files together so either layer may refer to sources in the other.
+    pub fn open_for_workspace(registry_path: &Path, workspace_root: &Path, datasets_dir: PathBuf) -> Result<Self> {
+        Self::with_registry(RegistryLayers::default(), registry_path.to_path_buf(), false)
+            .with_datasets_dir(datasets_dir)
+            .with_local_registry(workspace_root)
+    }
+
+    pub fn with_local_registry(mut self, workspace_root: &Path) -> Result<Self> {
+        let root = std::path::absolute(workspace_root)?;
+        let path = root.join("registry.toml");
+        self.local_registry_path = (!same_registry_path(&path, &self.registry_path)).then_some(path);
+        self.workspace_root = Some(root);
+        self.reload()?;
+        Ok(self)
     }
 
     /// A request-local adapter and panel cache, initialized entirely from frozen definitions.
@@ -522,17 +568,20 @@ impl DataManager {
             universes: [(universe_id.to_owned(), universe)].into(),
             ..Registry::default()
         };
-        let mut data = Self::with_registry(registry, PathBuf::new(), true);
+        let layers = RegistryLayers { global: registry.clone(), local: None, effective: registry };
+        let mut data = Self::with_registry(layers, PathBuf::new(), true);
         data.datasets_dir = self.datasets_dir.clone();
         data.set_intraday_chunk_trading_days(self.intraday_chunk_trading_days());
         data.set_intraday_chunk_max_bytes(self.intraday_chunk_max_bytes());
         data
     }
 
-    fn with_registry(registry: Registry, registry_path: PathBuf, fresh_reads: bool) -> Self {
+    fn with_registry(registry: RegistryLayers, registry_path: PathBuf, fresh_reads: bool) -> Self {
         let cap_mb: usize = std::env::var("QB_PANEL_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
         Self {
             registry_path,
+            workspace_root: None,
+            local_registry_path: None,
             datasets_dir: None,
             registry: RwLock::new(registry),
             handles: Mutex::new(HashMap::new()),
@@ -598,11 +647,35 @@ impl DataManager {
     }
 
     pub fn registry(&self) -> Registry {
-        self.registry.read().unwrap().clone()
+        self.registry.read().unwrap().effective.clone()
+    }
+
+    pub fn global_registry(&self) -> Registry {
+        self.registry.read().unwrap().global.clone()
+    }
+
+    pub fn local_registry(&self) -> Option<Registry> {
+        self.registry.read().unwrap().local.clone()
+    }
+
+    pub fn is_source_shadowed(&self, id: &str) -> bool {
+        self.registry.read().unwrap().local.as_ref().is_some_and(|local| local.sources.contains_key(id))
+    }
+
+    pub fn is_universe_shadowed(&self, id: &str) -> bool {
+        self.registry.read().unwrap().local.as_ref().is_some_and(|local| local.universes.contains_key(id))
+    }
+
+    pub fn is_market_shadowed(&self, id: &str) -> bool {
+        self.registry.read().unwrap().local.as_ref().is_some_and(|local| local.markets.contains_key(id))
+    }
+
+    pub fn local_registry_path(&self) -> Option<&Path> {
+        self.local_registry_path.as_deref()
     }
 
     pub fn source_entry(&self, id: &str) -> Result<SourceEntry> {
-        Ok(self.registry.read().unwrap().source(id)?.clone())
+        Ok(self.registry.read().unwrap().effective.source(id)?.clone())
     }
 
     pub fn factor_cache(&self) -> &FactorCache {
@@ -611,93 +684,164 @@ impl DataManager {
 
     /// Replace the registry (after validating and saving it). Sources whose entry changed are restarted.
     pub fn update_registry(&self, f: impl FnOnce(&mut Registry) -> Result<()>) -> Result<Registry> {
-        self.replace_registry(f, false)
+        self.update_registry_with_warnings(f).map(|(registry, _)| registry)
     }
 
-    fn replace_registry(&self, f: impl FnOnce(&mut Registry) -> Result<()>, reload: bool) -> Result<Registry> {
-        let mut reg = self.registry.write().unwrap();
-        let mut next = reg.clone();
-        f(&mut next)?;
-        next.save(&self.registry_path)?;
-        if reload || reg.sources != next.sources || reg.universes != next.universes {
+    pub fn update_registry_with_warnings(
+        &self, f: impl FnOnce(&mut Registry) -> Result<()>,
+    ) -> Result<(Registry, Vec<String>)> {
+        let mut layers = self.registry.write().unwrap();
+        let mut global = layers.global.clone();
+        f(&mut global)?;
+        let next = RegistryLayers::new(global, layers.local.clone())?;
+        if layers.effective.sources != next.effective.sources {
+            self.validate_dataset_fields(&next.effective, false)?;
+        }
+        next.global.write_layer(&self.registry_path)?;
+        let warnings: Vec<_> = match &layers.local {
+            Some(local) => shadowed_changes("source", &layers.global.sources, &next.global.sources, &local.sources)
+                .chain(shadowed_changes("universe", &layers.global.universes, &next.global.universes, &local.universes))
+                .chain(shadowed_changes("market", &layers.global.markets, &next.global.markets, &local.markets))
+                .collect(),
+            None => Vec::new(),
+        };
+        for warning in &warnings {
+            tracing::warn!("{warning}");
+        }
+        self.install_registry(&mut layers, next, false);
+        Ok((layers.effective.clone(), warnings))
+    }
+
+    /// Re-read both files without writing them, keeping the current layers on error.
+    pub fn reload(&self) -> Result<()> {
+        let mut layers = self.registry.write().unwrap();
+        let global = Registry::read_layer(&self.registry_path)?.unwrap_or_default();
+        let local = match (&self.workspace_root, &self.local_registry_path) {
+            (Some(root), Some(path)) if !same_registry_path(path, &self.registry_path) => Registry::load_local(root, path)?,
+            _ => None,
+        };
+        let next = RegistryLayers::new(global, local)?;
+        self.validate_dataset_fields(&next.effective, true)?;
+        self.install_registry(&mut layers, next, true);
+        Ok(())
+    }
+
+    fn validate_dataset_fields(&self, registry: &Registry, reload: bool) -> Result<()> {
+        let datasets = self.list_datasets()?;
+        if datasets.is_empty() {
+            return Ok(());
+        }
+        for (id, entry) in &registry.sources {
+            // Probe the candidate entry directly while the layer write lock is held.
+            let current = if reload {
+                None
+            } else {
+                self.handles.lock().unwrap().get(id).filter(|handle| handle.entry == *entry).cloned()
+            };
+            let handle = current.unwrap_or_else(|| Arc::new(SourceHandle::new(entry.clone())));
+            let desc = match handle.describe(id) {
+                Ok(desc) => desc,
+                Err(error) => {
+                    tracing::warn!(source_id = id, %error, "skipping unavailable source during dataset field validation");
+                    continue;
+                }
+            };
+            for dataset in &datasets {
+                for field in &dataset.fields {
+                    ensure!(
+                        !desc.fields.contains(field) && !desc.categorical_fields.contains(field),
+                        "dataset field '{field}' from dataset '{}' is already declared by source '{id}'",
+                        dataset.id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn install_registry(&self, layers: &mut RegistryLayers, next: RegistryLayers, reload: bool) {
+        if reload || layers.effective.sources != next.effective.sources || layers.effective.universes != next.effective.universes {
             let mut handles = self.handles.lock().unwrap();
             let mut cache = self.cache.lock().unwrap();
-            handles.retain(|id, _| !reload && reg.sources.get(id) == next.sources.get(id));
+            handles.retain(|id, _| !reload && layers.effective.sources.get(id) == next.effective.sources.get(id));
             // A changed source can supply the membership for another source's panel.
             cache.clear();
             self.factors.clear();
         }
-        *reg = next.clone();
-        Ok(next)
-    }
-
-    /// Re-read the registry file (after a hand edit).
-    pub fn reload(&self) -> Result<()> {
-        let fresh = Registry::load(&self.registry_path)?;
-        self.replace_registry(|r| {
-            *r = fresh;
-            Ok(())
-        }, true)
-        .map(|_| ())
+        *layers = next;
     }
 
     fn handle(&self, id: &str) -> Result<Arc<SourceHandle>> {
         let registry = self.registry.read().unwrap();
-        let entry = registry.source(id)?;
+        let entry = registry.effective.source(id)?;
         let mut handles = self.handles.lock().unwrap();
         Ok(handles.entry(id.to_string()).or_insert_with(|| Arc::new(SourceHandle::new(entry.clone()))).clone())
     }
 
     pub fn describe(&self, id: &str) -> Result<SourceDescription> {
-        let h = self.handle(id)?;
-        if let Some(d) = h.desc.lock().unwrap().clone() {
+        self.handle(id)?.describe(id)
+    }
+
+    pub fn instruments(&self, id: &str) -> Result<Arc<Vec<InstrumentEntry>>> {
+        self.handle(id)?.instruments(id)
+    }
+
+    pub fn membership(&self, id: &str, name: &str) -> Result<Arc<Vec<MembershipRow>>> {
+        self.handle(id)?.membership(id, name)
+    }
+
+    /// Read bars through the adapter and check every batch. Fatal issues reject the read.
+    pub fn read(&self, id: &str, req: &ReadRequest) -> Result<(Vec<RecordBatch>, Vec<Issue>)> {
+        self.handle(id)?.read(id, req)
+    }
+}
+
+impl SourceHandle {
+    fn describe(&self, id: &str) -> Result<SourceDescription> {
+        if let Some(d) = self.desc.lock().unwrap().clone() {
             return Ok(d);
         }
-        let d = h.call(id, |p| p.describe())?;
-        if d.market != h.entry.market || d.frequency != h.entry.frequency {
+        let d = self.call(id, |p| p.describe())?;
+        if d.market != self.entry.market || d.frequency != self.entry.frequency {
             bail!(
                 "source '{}': adapter reports {} {} but the registry says {} {}",
                 id,
                 d.market,
                 d.frequency,
-                h.entry.market,
-                h.entry.frequency
+                self.entry.market,
+                self.entry.frequency
             );
         }
         if let Some(issue) = validate_description(&d).into_iter().find(|issue| issue.rule == "categorical_field") {
             bail!("source '{}': invalid adapter description: {}", id, issue);
         }
-        *h.desc.lock().unwrap() = Some(d.clone());
+        *self.desc.lock().unwrap() = Some(d.clone());
         Ok(d)
     }
 
-    pub fn instruments(&self, id: &str) -> Result<Arc<Vec<InstrumentEntry>>> {
-        let h = self.handle(id)?;
-        if let Some(v) = h.instruments.lock().unwrap().clone() {
+    fn instruments(&self, id: &str) -> Result<Arc<Vec<InstrumentEntry>>> {
+        if let Some(v) = self.instruments.lock().unwrap().clone() {
             return Ok(v);
         }
-        let mut list = h.call(id, |p| p.instruments())?;
+        let mut list = self.call(id, |p| p.instruments())?;
         list.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         let arc = Arc::new(list);
-        *h.instruments.lock().unwrap() = Some(arc.clone());
+        *self.instruments.lock().unwrap() = Some(arc.clone());
         Ok(arc)
     }
 
-    pub fn membership(&self, id: &str, name: &str) -> Result<Arc<Vec<MembershipRow>>> {
-        let h = self.handle(id)?;
-        if let Some(v) = h.memberships.lock().unwrap().get(name).cloned() {
+    fn membership(&self, id: &str, name: &str) -> Result<Arc<Vec<MembershipRow>>> {
+        if let Some(v) = self.memberships.lock().unwrap().get(name).cloned() {
             return Ok(v);
         }
-        let rows = Arc::new(h.call(id, |p| p.membership(name))?);
-        h.memberships.lock().unwrap().insert(name.to_string(), rows.clone());
+        let rows = Arc::new(self.call(id, |p| p.membership(name))?);
+        self.memberships.lock().unwrap().insert(name.to_string(), rows.clone());
         Ok(rows)
     }
 
-    /// Read bars through the adapter and check every batch. Fatal issues reject the read.
-    pub fn read(&self, id: &str, req: &ReadRequest) -> Result<(Vec<RecordBatch>, Vec<Issue>)> {
+    fn read(&self, id: &str, req: &ReadRequest) -> Result<(Vec<RecordBatch>, Vec<Issue>)> {
         let desc = self.describe(id)?;
-        let h = self.handle(id)?;
-        let batches = h.call(id, |p| p.read(req))?;
+        let batches = self.call(id, |p| p.read(req))?;
         let mut v = StreamValidator::default();
         for b in &batches {
             v.check_batch(&desc, req, b);
@@ -718,9 +862,11 @@ impl DataManager {
         }
         Ok((batches, warn))
     }
+}
 
+impl DataManager {
     pub fn source_frequency(&self, source_id: &str) -> Result<String> {
-        Ok(self.registry.read().unwrap().source(source_id)?.frequency.clone())
+        Ok(self.registry.read().unwrap().effective.source(source_id)?.frequency.clone())
     }
 
     pub fn intraday_chunk_trading_days(&self) -> usize {
@@ -922,7 +1068,7 @@ impl DataManager {
     }
 
     pub fn source_info(&self, id: &str, probe: bool) -> Result<SourceInfo> {
-        let entry = self.registry.read().unwrap().source(id)?.clone();
+        let entry = self.source_entry(id)?;
         let mut info = SourceInfo {
             id: id.to_string(),
             name: entry.name.clone(),
@@ -1127,7 +1273,8 @@ impl DataManager {
         extras.sort();
         extras.dedup();
         let (reg, entry, generation, mut key, native, needs_resample) = {
-            let reg = self.registry.read().unwrap();
+            let layers = self.registry.read().unwrap();
+            let reg = &layers.effective;
             let entry = reg.source(source_id)?;
             let native = NativeFrequency::parse(&entry.frequency)?;
             let native_timeframe = native.timeframe();
@@ -1423,91 +1570,100 @@ pub struct SampleRead {
 impl DataManager {
     /// Describe, list instruments, read samples by symbol and by date, and check them against the standard.
     pub fn validate_source(&self, id: &str, symbols: Option<&[String]>) -> ValidationReport {
-        let mut r = ValidationReport {
-            source_id: id.to_string(),
-            ok: false,
-            description: None,
-            instruments: 0,
-            samples: Vec::new(),
-            errors: Vec::new(),
-            warnings: Vec::new(),
-        };
         // Start from a fresh process and empty caches so the check reflects the adapter as built now.
         self.handles.lock().unwrap().remove(id);
         self.cache.lock().unwrap().clear_source(id);
-        let desc = match self.describe(id) {
-            Ok(d) => d,
-            Err(e) => {
-                r.errors.push(format!("describe: {:#}", e));
-                return r;
-            }
-        };
-        for i in validate_description(&desc) {
-            r.errors.push(i.to_string());
-        }
-        r.description = Some(desc.clone());
-        let list = match self.instruments(id) {
-            Ok(l) => l,
-            Err(e) => {
-                r.errors.push(format!("instruments: {:#}", e));
-                return r;
-            }
-        };
-        r.instruments = list.len();
-        if list.is_empty() {
-            r.errors.push("instruments: the adapter lists no instruments".into());
+        validate_source_handle(id, self.handle(id), symbols)
+    }
+
+    /// Sample a specific entry with a private handle, leaving the effective source and its caches alone.
+    pub fn validate_source_entry(&self, id: &str, entry: &SourceEntry, symbols: Option<&[String]>) -> ValidationReport {
+        validate_source_handle(id, Ok(Arc::new(SourceHandle::new(entry.clone()))), symbols)
+    }
+}
+
+fn validate_source_handle(id: &str, handle: Result<Arc<SourceHandle>>, symbols: Option<&[String]>) -> ValidationReport {
+    let mut r = ValidationReport {
+        source_id: id.to_string(),
+        ok: false,
+        description: None,
+        instruments: 0,
+        samples: Vec::new(),
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let (handle, desc) = match handle.and_then(|handle| handle.describe(id).map(|desc| (handle, desc))) {
+        Ok(described) => described,
+        Err(e) => {
+            r.errors.push(format!("describe: {:#}", e));
             return r;
         }
-        let picks: Vec<String> = match symbols {
-            Some(s) if !s.is_empty() => s.to_vec(),
-            _ => {
-                let n = list.len();
-                let mut idx = vec![0, n / 2, n - 1];
-                idx.dedup();
-                idx.into_iter().map(|i| list[i].symbol.clone()).collect()
-            }
-        };
-        let fields: Vec<String> = desc.fields.iter().chain(&desc.categorical_fields).cloned().collect();
-        let mut reads: Vec<(String, ReadRequest)> = picks
-            .iter()
-            .map(|s| (format!("{} full history", s), ReadRequest { symbols: Some(vec![s.clone()]), fields: fields.clone(), ..Default::default() }))
-            .collect();
-        if let Some(last) = list.iter().map(|e| e.end.as_str()).max() {
-            if let Ok(end) = chrono::NaiveDate::parse_from_str(last, "%Y-%m-%d") {
-                let start = (end - chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
-                reads.push((
-                    format!("all instruments {}..{}", start, last),
-                    ReadRequest { symbols: None, start: Some(start), end: Some(last.to_string()), fields },
-                ));
-            }
-        }
-        for (what, req) in reads {
-            let t = std::time::Instant::now();
-            match self.read(id, &req) {
-                Ok((batches, warns)) => {
-                    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-                    if rows == 0 && req.symbols.is_some() {
-                        r.errors.push(format!("{}: no bars returned", what));
-                    }
-                    r.samples.push(SampleRead { what: what.clone(), rows, millis: t.elapsed().as_millis() as u64 });
-                    for w in warns.iter().take(5) {
-                        r.warnings.push(format!("{}: {}", what, w));
-                    }
-                    if warns.len() > 5 {
-                        r.warnings.push(format!("{}: … {} more data-quality warnings", what, warns.len() - 5));
-                    }
-                }
-                Err(e) => r.errors.push(format!("{}: {:#}", what, e)),
-            }
-        }
-        for m in &desc.memberships {
-            if let Err(e) = self.membership(id, m) {
-                r.errors.push(format!("membership '{}': {:#}", m, e));
-            }
-        }
-        r.ok = r.errors.is_empty();
-        r
+    };
+    for i in validate_description(&desc) {
+        r.errors.push(i.to_string());
     }
+    r.description = Some(desc.clone());
+    let list = match handle.instruments(id) {
+        Ok(l) => l,
+        Err(e) => {
+            r.errors.push(format!("instruments: {:#}", e));
+            return r;
+        }
+    };
+    r.instruments = list.len();
+    if list.is_empty() {
+        r.errors.push("instruments: the adapter lists no instruments".into());
+        return r;
+    }
+    let picks: Vec<String> = match symbols {
+        Some(s) if !s.is_empty() => s.to_vec(),
+        _ => {
+            let n = list.len();
+            let mut idx = vec![0, n / 2, n - 1];
+            idx.dedup();
+            idx.into_iter().map(|i| list[i].symbol.clone()).collect()
+        }
+    };
+    let fields: Vec<String> = desc.fields.iter().chain(&desc.categorical_fields).cloned().collect();
+    let mut reads: Vec<(String, ReadRequest)> = picks
+        .iter()
+        .map(|s| (format!("{} full history", s), ReadRequest { symbols: Some(vec![s.clone()]), fields: fields.clone(), ..Default::default() }))
+        .collect();
+    if let Some(last) = list.iter().map(|e| e.end.as_str()).max() {
+        if let Ok(end) = chrono::NaiveDate::parse_from_str(last, "%Y-%m-%d") {
+            let start = (end - chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
+            reads.push((
+                format!("all instruments {}..{}", start, last),
+                ReadRequest { symbols: None, start: Some(start), end: Some(last.to_string()), fields },
+            ));
+        }
+    }
+    for (what, req) in reads {
+        let t = std::time::Instant::now();
+        match handle.read(id, &req) {
+            Ok((batches, warns)) => {
+                let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                if rows == 0 && req.symbols.is_some() {
+                    r.errors.push(format!("{}: no bars returned", what));
+                }
+                r.samples.push(SampleRead { what: what.clone(), rows, millis: t.elapsed().as_millis() as u64 });
+                for w in warns.iter().take(5) {
+                    r.warnings.push(format!("{}: {}", what, w));
+                }
+                if warns.len() > 5 {
+                    r.warnings.push(format!("{}: … {} more data-quality warnings", what, warns.len() - 5));
+                }
+            }
+            Err(e) => r.errors.push(format!("{}: {:#}", what, e)),
+        }
+    }
+    for m in &desc.memberships {
+        if let Err(e) = handle.membership(id, m) {
+            r.errors.push(format!("membership '{}': {:#}", m, e));
+        }
+    }
+    r.ok = r.errors.is_empty();
+    r
 }
 
 #[cfg(test)]
@@ -1816,22 +1972,10 @@ mod factor_cache_tests {
         let mut dm = DataManager::open(&dir.join("registry.toml")).unwrap();
         dm.reads = ReadCache::at(dir.join("reads"), 1 << 20);
         dm.cache.get_mut().unwrap().capacity_bytes = 1 << 20;
-        dm.registry.get_mut().unwrap().sources.insert(
-            "test".into(),
-            SourceEntry {
-                name: "fixture".into(),
-                market: "US".into(),
-                frequency: "1d".into(),
-                timezone: "UTC".into(),
-                currency: "USD".into(),
-                adjustment: "raw".into(),
-                path: dir.display().to_string(),
-                adapter: "standard".into(),
-                field_aggregations: Default::default(),
-                bars_per_year: Default::default(),
-                adapter_args: Default::default(),
-            },
-        );
+        dm.update_registry(|registry| {
+            registry.sources.insert("test".into(), layer_source(&dir));
+            Ok(())
+        }).unwrap();
         (dir, dm)
     }
 
@@ -1851,6 +1995,190 @@ mod factor_cache_tests {
             Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None, datasets: Vec::new() }),
         );
         result
+    }
+
+    fn layer_source(path: &Path) -> SourceEntry {
+        SourceEntry {
+            name: "test".into(),
+            market: "US".into(),
+            frequency: "1d".into(),
+            timezone: "UTC".into(),
+            currency: "USD".into(),
+            adjustment: "raw".into(),
+            path: path.to_str().unwrap().into(),
+            adapter: "standard".into(),
+            field_aggregations: Default::default(),
+            bars_per_year: Default::default(),
+            adapter_args: Default::default(),
+        }
+    }
+
+    fn layer_universe(source: &str) -> UniverseEntry {
+        UniverseEntry {
+            name: None,
+            market: "US".into(),
+            kind: UniverseKind::All,
+            symbols: vec![],
+            source: Some(source.into()),
+            membership: None,
+        }
+    }
+
+    #[test]
+    fn workspace_registry_cross_layer_references_survive_writes_and_failed_reloads() {
+        let (root, _) = read_cache_fixture("layer-reload");
+        let root = root.canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let global_path = root.join("global.toml");
+        let local_path = workspace.join("registry.toml");
+        let mut remote = layer_source(&root);
+        remote.market = "HK".into();
+        let mut global = Registry {
+            sources: [("remote".into(), remote)].into(),
+            universes: [("local_pool".into(), layer_universe("local"))].into(),
+            ..Registry::default()
+        };
+        global.markets.entry("US".into()).or_default().primary_source = Some("local".into());
+        global.write_layer(&global_path).unwrap();
+        assert!(DataManager::open(&global_path).is_err());
+        assert!(global.save(&global_path).is_err());
+        let mut local = Registry {
+            sources: [("local".into(), layer_source(Path::new("./data/prices.csv")))].into(),
+            universes: [("remote_pool".into(), UniverseEntry { market: "HK".into(), ..layer_universe("remote") })].into(),
+            ..Registry::default()
+        };
+        local.markets.entry("HK".into()).or_default().primary_source = Some("remote".into());
+        let write_local = |local: &Registry| fs::write(&local_path, toml::to_string_pretty(local).unwrap()).unwrap();
+        write_local(&local);
+        let manager = DataManager::open_for_workspace(&global_path, &workspace, workspace.join("datasets")).unwrap();
+        let effective = manager.registry();
+        assert_eq!(effective.primary_source("US").unwrap(), "local");
+        assert_eq!(effective.primary_source("HK").unwrap(), "remote");
+        assert_eq!(effective.universes["local_pool"].source.as_deref(), Some("local"));
+        assert_eq!(effective.universes["remote_pool"].source.as_deref(), Some("remote"));
+        assert_eq!(Path::new(&effective.sources["local"].path), workspace.join("data/prices.csv"));
+
+        let original_local = fs::read(&local_path).unwrap();
+        manager.update_registry(|next| {
+            next.sources.get_mut("remote").unwrap().name = "new global name".into();
+            Ok(())
+        }).unwrap();
+        let saved_global = fs::read(&global_path).unwrap();
+        let declared_global = Registry::read_layer(&global_path).unwrap().unwrap();
+        assert_eq!(declared_global.sources.len(), 1);
+        assert_eq!(declared_global.universes.len(), 1);
+        assert!(!declared_global.markets.contains_key("HK"));
+        assert_eq!(fs::read(&local_path).unwrap(), original_local);
+        assert!(manager.update_registry(|next| {
+            next.sources.remove("remote");
+            Ok(())
+        }).unwrap_err().to_string().contains("not registered"));
+        assert_eq!(fs::read(&global_path).unwrap(), saved_global);
+
+        local.sources.get_mut("local").unwrap().path = "../shared/p.parquet".into();
+        write_local(&local);
+        manager.reload().unwrap();
+        assert_eq!(Path::new(&manager.source_entry("local").unwrap().path), root.join("shared/p.parquet"));
+        for adapter in ["./evil.sh", "builtin:parquet"] {
+            local.sources.get_mut("local").unwrap().adapter = adapter.into();
+            write_local(&local);
+            let error = manager.reload().unwrap_err().to_string();
+            assert!(error.contains("source 'local'") && error.contains("本地 registry.toml 仅允许内置标准适配器 standard"), "{error}");
+            assert_eq!(manager.source_entry("local").unwrap().adapter, "standard");
+        }
+        fs::remove_file(&local_path).unwrap();
+        assert!(manager.reload().unwrap_err().to_string().contains("not registered"));
+        assert!(manager.local_registry().is_some());
+        assert_eq!(fs::read(&global_path).unwrap(), saved_global);
+
+        global.universes.clear();
+        global.markets.clear();
+        global.save(&global_path).unwrap();
+        let edited_global = fs::read(&global_path).unwrap();
+        manager.reload().unwrap();
+        assert!(manager.local_registry().is_none());
+        assert!(manager.source_entry("local").is_err());
+        local.sources.get_mut("local").unwrap().adapter = "standard".into();
+        write_local(&local);
+        manager.reload().unwrap();
+        assert!(manager.source_entry("local").is_ok());
+        assert_eq!(fs::read(&global_path).unwrap(), edited_global);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_registry_same_file_stays_global() {
+        let (root, _) = read_cache_fixture("layer-same-file");
+        let mut source = layer_source(&root);
+        source.adapter = "./trusted-global-adapter".into();
+        let registry = Registry { sources: [("global".into(), source)].into(), ..Registry::default() };
+        let path = root.join("registry.toml");
+        registry.save(&path).unwrap();
+        let manager = DataManager::open(&path).unwrap().with_local_registry(&root.join(".")).unwrap();
+        assert!(manager.local_registry_path().is_none());
+        #[cfg(unix)]
+        {
+            let alias = root.join("global-link.toml");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            let same = DataManager::open_for_workspace(&alias, &root, root.join("datasets")).unwrap();
+            assert!(same.local_registry_path().is_none());
+            assert_eq!(same.source_entry("global").unwrap().adapter, "./trusted-global-adapter");
+        }
+        manager.update_registry(|registry| {
+            registry.sources.get_mut("global").unwrap().name = "written".into();
+            Ok(())
+        }).unwrap();
+        assert_eq!(Registry::load(&path).unwrap().sources["global"].name, "written");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_registry_shadowed_writes_preserve_handles_and_panel_cache() {
+        let (root, _) = read_cache_fixture("layer-shadow");
+        let workspace = root.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let global_path = root.join("global.toml");
+        let local_path = workspace.join("registry.toml");
+        let manager = DataManager::open(&global_path).unwrap().with_local_registry(&workspace).unwrap();
+        assert_eq!(manager.local_registry_path(), Some(local_path.as_path()));
+        assert!(manager.local_registry().is_none());
+        let mut local = Registry {
+            sources: [("test".into(), layer_source(Path::new("local-bars")))].into(),
+            universes: [("pool".into(), layer_universe("test"))].into(),
+            ..Registry::default()
+        };
+        local.markets.entry("US".into()).or_default().primary_source = Some("test".into());
+        let local_text = toml::to_string_pretty(&local).unwrap();
+        fs::write(&local_path, &local_text).unwrap();
+        manager.reload().unwrap();
+        let handle = manager.handle("test").unwrap();
+        let cached = cache_fixture_panel(&manager);
+        let generation = manager.factors.generation();
+        let (_, warnings) = manager.update_registry_with_warnings(|global| {
+            global.sources.insert("test".into(), layer_source(&root));
+            global.universes.insert("pool".into(), UniverseEntry {
+                name: Some("global pool".into()),
+                ..layer_universe("test")
+            });
+            global.markets.entry("US".into()).or_default().default_benchmark = Some("US:SPY".into());
+            Ok(())
+        }).unwrap();
+        assert_eq!(warnings.len(), 3);
+        for (warning, expected) in warnings.iter().zip(["source 'test'", "universe 'pool'", "market 'US'"]) {
+            assert!(warning.starts_with(expected) && warning.contains("shadowed"), "{warning}");
+        }
+        assert!(manager.is_source_shadowed("test") && manager.is_universe_shadowed("pool") && manager.is_market_shadowed("US"));
+        let mut invalid = manager.global_registry().sources["test"].clone();
+        invalid.adapter = root.join("no-adapter").display().to_string();
+        assert!(!manager.validate_source_entry("test", &invalid, None).ok);
+        assert!(Arc::ptr_eq(&handle, &manager.handle("test").unwrap()));
+        assert!(Arc::ptr_eq(&generation, &manager.factors.generation()));
+        assert!(Arc::ptr_eq(&cached, &manager.cache.lock().unwrap().entries.values().next().unwrap().0.panel));
+        assert!(manager.source_entry("test").unwrap().path.ends_with("/workspace/local-bars"));
+        assert_eq!(Registry::load(&global_path).unwrap().universes["pool"].name.as_deref(), Some("global pool"));
+        assert_eq!(fs::read_to_string(&local_path).unwrap(), local_text);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
