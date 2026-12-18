@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use qb_backtest::{BacktestOutput, RunContext, run_backtest};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseKind, WorkspaceConfig, default_registry_path};
-use qb_data::trust::{canonical_workspace_path, trust_new_workspace, trust_workspace, untrust_workspace, valid_sha256, workspace_status};
+use qb_data::trust::{trust_new_workspace, trust_workspace, untrust_workspace_with_path, valid_sha256, workspace_status};
 use qb_schema::{
     BacktestRunSummary, Direction, ExecutionConfig, FactorSource, FactorSpec, PortfolioConfig,
     RebalanceSchedule, RunWindow, SelectionRule, SignalWeight, StrategySpec, Timeframe, WeightingScheme,
@@ -941,24 +941,25 @@ impl LocalDaemon {
     }
 }
 
-/// Tell a running daemon (if any) to re-read the registry.
-fn notify_running_engine_reload(workspace: &Path) {
-    let result = tokio::runtime::Runtime::new().and_then(|runtime| {
-        Ok(runtime.block_on(async {
-            let Some(daemon) = LocalDaemon::for_workspace(workspace).await? else { return Ok(false) };
-            let response = daemon.client.post(format!("{}/api/v1/registry/reload", daemon.base))
-                .timeout(Duration::from_secs(5)).send().await?;
-            Ok::<_, anyhow::Error>(response.status().is_success())
-        }))
+/// Return whether the reload was confirmed once a daemon's workspace identity is verified.
+fn notify_running_engine_reload(workspace: &Path) -> Option<bool> {
+    let runtime = tokio::runtime::Runtime::new().ok()?;
+    let result = runtime.block_on(async {
+        let daemon = LocalDaemon::for_workspace(workspace).await.ok().flatten()?;
+        let confirmed = daemon.client.post(format!("{}/api/v1/registry/reload", daemon.base))
+            .timeout(Duration::from_secs(5)).send().await
+            .is_ok_and(|response| response.status().is_success());
+        Some(confirmed)
     });
-    if matches!(result, Ok(Ok(true))) {
+    if result == Some(true) {
         eprintln!("(the running engine reloaded the registry)");
     }
+    result
 }
 
 fn notify_daemon() {
     if let Ok(workspace) = fs::canonicalize(".") && workspace.join("quant-bench.toml").is_file() {
-        notify_running_engine_reload(&workspace);
+        let _ = notify_running_engine_reload(&workspace);
         return;
     }
     let port = fs::read_to_string(".quant-bench/daemon.json")
@@ -1025,15 +1026,17 @@ fn workspace_cmd(command: WorkspaceCmd) -> Result<()> {
             }
             trust_workspace(&workspace, &registry, displayed)?;
             println!("Trusted {}", workspace.display());
-            notify_running_engine_reload(&workspace);
+            let _ = notify_running_engine_reload(&workspace);
         }
         WorkspaceCmd::Untrust { workspace } => {
-            let workspace = canonical_workspace_path(&workspace)?;
-            if untrust_workspace(&workspace)? {
-                println!("Revoked trust for {}", workspace.display());
-                notify_running_engine_reload(&workspace);
+            let (canonical, revoked) = untrust_workspace_with_path(&workspace)?;
+            if revoked {
+                println!("Revoked trust for {}", canonical.display());
+                if notify_running_engine_reload(&canonical) == Some(false) {
+                    eprintln!("正在运行的引擎没有确认撤销，请在 App 中重载或重启引擎");
+                }
             } else {
-                println!("Workspace is already untrusted: {}", workspace.display());
+                println!("Workspace is already untrusted: {}", canonical.display());
             }
         }
         WorkspaceCmd::Status { workspace, json } => {

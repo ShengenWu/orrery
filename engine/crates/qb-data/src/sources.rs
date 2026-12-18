@@ -3065,7 +3065,7 @@ mod factor_cache_tests {
         let global_path = root.join("global.toml");
         let local_path = workspace.join("registry.toml");
         let manager = DataManager::open(&global_path).unwrap().with_local_registry(&workspace).unwrap();
-        assert_eq!(manager.local_registry_path(), Some(local_path.as_path()));
+        assert_eq!(manager.local_registry_path(), Some(workspace.canonicalize().unwrap().join("registry.toml").as_path()));
         assert!(manager.local_registry().is_none());
         let mut local = Registry {
             sources: [("test".into(), layer_source(Path::new("local-bars")))].into(),

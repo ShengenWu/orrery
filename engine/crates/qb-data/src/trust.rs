@@ -132,6 +132,20 @@ pub fn canonical_workspace_path(workspace: &Path) -> Result<PathBuf> {
     normalize_absolute_path(workspace)
 }
 
+fn require_same_workspace(workspace: &Path, canonical: &Path) -> Result<()> {
+    ensure!(
+        canonical_workspace_path(workspace)? == canonical,
+        "workspace path changed; review the commands again"
+    );
+    Ok(())
+}
+
+fn lock_workspace_store(workspace: &Path, canonical: &Path, path: &Path) -> Result<File> {
+    let lock = lock_store(path)?;
+    require_same_workspace(workspace, canonical)?;
+    Ok(lock)
+}
+
 fn store_path(workspace: &Path) -> Result<PathBuf> {
     let path = default_trusted_workspaces_path();
     ensure!(
@@ -198,15 +212,16 @@ pub fn workspace_status(
     workspace: &Path,
     global_registry: &Path,
 ) -> Result<(PathBuf, WorkspaceTrustInfo)> {
-    let workspace = canonical_workspace_path(workspace)?;
-    let path = workspace.join("registry.toml");
+    let canonical = canonical_workspace_path(workspace)?;
+    let path = canonical.join("registry.toml");
     let local = if same_registry_path(&path, global_registry) {
         None
     } else {
-        Registry::load_local(&workspace, &path)?
+        Registry::load_local(&canonical, &path)?
     };
-    let info = workspace_trust_info(&workspace, local.as_ref())?;
-    Ok((workspace, info))
+    let info = workspace_trust_info(&canonical, local.as_ref())?;
+    require_same_workspace(workspace, &canonical)?;
+    Ok((canonical, info))
 }
 
 pub(crate) fn workspace_trust_info(
@@ -282,11 +297,7 @@ pub fn trust_workspace(
 
 /// A newly initialized workspace is eligible only when no registry file is present.
 pub fn trust_new_workspace(workspace: &Path, global_registry: &Path) -> Result<()> {
-    let workspace = canonical_workspace_path(workspace)?;
-    if !registry_absent(&workspace)? {
-        return Ok(());
-    }
-    write_trust(&workspace, global_registry, None, true).map(|_| ())
+    write_trust(workspace, global_registry, None, true).map(|_| ())
 }
 
 fn registry_absent(workspace: &Path) -> Result<bool> {
@@ -304,16 +315,16 @@ fn write_trust(
     expected: Option<&str>,
     new_only: bool,
 ) -> Result<bool> {
-    let path = store_path(workspace)?;
-    let _lock = lock_store(&path)?;
-    ensure!(
-        canonical_workspace_path(workspace)? == workspace,
-        "workspace path changed; review the commands again"
-    );
-    if new_only && !registry_absent(&workspace)? {
+    let canonical = canonical_workspace_path(workspace)?;
+    if new_only && !registry_absent(&canonical)? {
         return Ok(false);
     }
-    let digest = registry_digest(workspace, global_registry)?;
+    let path = store_path(&canonical)?;
+    let _lock = lock_workspace_store(workspace, &canonical, &path)?;
+    if new_only && !registry_absent(&canonical)? {
+        return Ok(false);
+    }
+    let digest = registry_digest(&canonical, global_registry)?;
     ensure!(
         digest.as_deref() == expected,
         "registry.toml changed: expected SHA-256 {}, found {}; review the commands again",
@@ -322,7 +333,7 @@ fn write_trust(
     );
     let mut store = TrustStore::read(&path)?;
     store.workspaces.insert(
-        workspace.to_owned(),
+        canonical,
         TrustRecord {
             registry_sha256: digest,
             trusted_at: chrono::Utc::now().to_rfc3339(),
@@ -333,18 +344,114 @@ fn write_trust(
 }
 
 pub fn untrust_workspace(workspace: &Path) -> Result<bool> {
-    let workspace = canonical_workspace_path(workspace)?;
-    let path = store_path(&workspace)?;
-    if !TrustStore::read(&path)?.workspaces.contains_key(&workspace) {
-        return Ok(false);
+    untrust_workspace_with_path(workspace).map(|(_, revoked)| revoked)
+}
+
+/// Revoke trust and return the canonical workspace to use for daemon notification.
+pub fn untrust_workspace_with_path(workspace: &Path) -> Result<(PathBuf, bool)> {
+    let canonical = canonical_workspace_path(workspace)?;
+    let path = store_path(&canonical)?;
+    if !TrustStore::read(&path)?.workspaces.contains_key(&canonical) {
+        return Ok((canonical, false));
     }
-    let _lock = lock_store(&path)?;
+    let _lock = lock_workspace_store(workspace, &canonical, &path)?;
     let mut store = TrustStore::read(&path)?;
-    if store.workspaces.remove(&workspace).is_none() {
-        return Ok(false);
+    if store.workspaces.remove(&canonical).is_none() {
+        return Ok((canonical, false));
     }
     store.write(&path)?;
-    Ok(true)
+    Ok((canonical, true))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::mpsc;
+
+    #[test]
+    fn workspace_trust_rechecks_noncanonical_path_under_lock() {
+        const FIXTURE: &str = "QB_TRUST_PATH_TEST_ROOT";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let root = PathBuf::from(root);
+            let workspace = root.join("workspace");
+            let replacement = root.join("replacement");
+            let alias = root.join("alias");
+            let global = root.join("global.toml");
+            let store = root.join("trusted-workspaces.json");
+            fs::create_dir(&workspace).unwrap();
+            fs::create_dir(&replacement).unwrap();
+            symlink(&workspace, &alias).unwrap();
+            let input = alias.join(".");
+            assert_ne!(
+                input.as_os_str(),
+                workspace.canonicalize().unwrap().as_os_str()
+            );
+            let (canonical, status) = workspace_status(&input, &global).unwrap();
+            assert_eq!(canonical, workspace.canonicalize().unwrap());
+            assert!(!status.trusted);
+            assert!(!untrust_workspace(&input).unwrap());
+            assert!(!store.exists() && !lock_path(&store).exists());
+
+            trust_workspace(&input, &global, None).unwrap();
+            assert!(workspace_status(&input, &global).unwrap().1.trusted);
+            assert!(untrust_workspace(&input).unwrap());
+            assert!(!workspace_status(&input, &global).unwrap().1.trusted);
+            trust_new_workspace(&input, &global).unwrap();
+            assert!(workspace_status(&input, &global).unwrap().1.trusted);
+
+            let before = fs::read(&store).unwrap();
+            let held = lock_store(&store).unwrap();
+            std::thread::scope(|scope| {
+                let (ready, wait) = mpsc::sync_channel(0);
+                let requested = &input;
+                let store_path = &store;
+                let pending = scope.spawn(move || {
+                    let canonical = canonical_workspace_path(requested).unwrap();
+                    ready.send(()).unwrap();
+                    lock_workspace_store(requested, &canonical, store_path)
+                });
+                wait.recv().unwrap();
+                let next = root.join("next-alias");
+                symlink(&replacement, &next).unwrap();
+                fs::rename(next, &alias).unwrap();
+                drop(held);
+                let error = pending.join().unwrap().unwrap_err();
+                assert!(
+                    error.to_string().contains("workspace path changed"),
+                    "{error}"
+                );
+            });
+            assert_eq!(fs::read(&store).unwrap(), before);
+            assert!(workspace_status(&workspace, &global).unwrap().1.trusted);
+            assert!(!workspace_status(&input, &global).unwrap().1.trusted);
+            return;
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("qb-trust-path-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "trust::tests::workspace_trust_rechecks_noncanonical_path_under_lock",
+                "--nocapture",
+            ])
+            .env(FIXTURE, &root)
+            .env(
+                "QB_TRUSTED_WORKSPACES",
+                root.join("trusted-workspaces.json"),
+            )
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+    }
 }
 
 #[derive(Clone, Copy)]
