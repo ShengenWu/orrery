@@ -4,7 +4,7 @@ use qb_backtest::{BacktestOutput, RunContext, run_backtest};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseKind, WorkspaceConfig, default_registry_path};
 use qb_schema::{
     BacktestRunSummary, Direction, ExecutionConfig, FactorSource, FactorSpec, PortfolioConfig,
-    RebalanceSchedule, RunWindow, SelectionRule, SignalWeight, StrategySpec, WeightingScheme,
+    RebalanceSchedule, RunWindow, SelectionRule, SignalWeight, StrategySpec, Timeframe, WeightingScheme,
 };
 use qb_server::EngineState;
 use std::collections::BTreeMap;
@@ -285,8 +285,8 @@ fn bench(
     let split = dates * 7 / 10;
     let context = RunContext {
         window: RunWindow {
-            in_sample: [panel.dates[0].clone(), panel.dates[split - 1].clone()],
-            out_of_sample: [panel.dates[split].clone(), panel.dates[dates - 1].clone()],
+            in_sample: [panel.bar_label(0), panel.bar_label(split - 1)],
+            out_of_sample: [panel.bar_label(split), panel.bar_label(dates - 1)],
         },
         benchmark: BENCHMARK_SYMBOL.into(),
         execution: ExecutionConfig::preset("US"),
@@ -460,10 +460,10 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
     let total = symbol_count
         .checked_mul(date_count)
         .context("bench dimensions overflow")?;
-    let dates: Vec<_> = (16_072..)
+    let bars: Vec<i64> = (16_072..)
         .filter(|day| (day + 3) % 7 < 5)
         .take(date_count)
-        .map(|day| qb_adapter_sdk::date_from_days(day).to_string())
+        .map(|day| day * 86_400_000)
         .collect();
     let symbols: Vec<_> = std::iter::once(BENCHMARK_SYMBOL.to_owned())
         .chain((1..symbol_count).map(|s| format!("US:QB{s:06}")))
@@ -477,17 +477,19 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
         has_dividends: false,
         has_vwap: false,
         quality_warnings: 0,
-        date_to_idx: dates
+        bar_to_idx: bars
             .iter()
             .enumerate()
-            .map(|(i, d)| (d.clone(), i))
+            .map(|(i, &bar)| (bar, i))
             .collect(),
         symbol_to_idx: symbols
             .iter()
             .enumerate()
             .map(|(i, s)| (s.clone(), i))
             .collect(),
-        dates,
+        bars,
+        timeframe: Timeframe::D1,
+        timezone: "UTC".into(),
         symbols,
         member: vec![false; total],
         open: vec![f64::NAN; total],

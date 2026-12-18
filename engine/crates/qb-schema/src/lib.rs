@@ -419,6 +419,54 @@ pub fn trading_days_per_year(market: &str) -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum Timeframe {
+    #[serde(rename = "4h")]
+    H4,
+    #[default]
+    #[serde(rename = "1d")]
+    D1,
+    #[serde(rename = "1w")]
+    W1,
+}
+
+impl std::fmt::Display for Timeframe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::H4 => "4h",
+            Self::D1 => "1d",
+            Self::W1 => "1w",
+        })
+    }
+}
+
+impl std::str::FromStr for Timeframe {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "4h" => Ok(Self::H4),
+            "1d" => Ok(Self::D1),
+            "1w" => Ok(Self::W1),
+            _ => Err(format!("unsupported timeframe '{value}', expected 4h, 1d, or 1w")),
+        }
+    }
+}
+
+/// Trading bars per year for annualized metrics.
+pub fn bars_per_year(market: &str, timeframe: Timeframe) -> f64 {
+    match timeframe {
+        Timeframe::D1 => trading_days_per_year(market),
+        Timeframe::W1 => 52.0,
+        Timeframe::H4 => match market {
+            "CRYPTO" => 2190.0,
+            "CN" => 484.0,
+            "HK" => 492.0,
+            _ => 504.0,
+        },
+    }
+}
+
 /// Strategy-level changes to the market's execution preset. Unset fields keep the preset.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionOverrides {

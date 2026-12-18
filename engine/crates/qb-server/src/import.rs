@@ -14,6 +14,7 @@ use qb_schema::{
     WeightScale, WeightingScheme,
 };
 use std::collections::BTreeMap;
+use std::ops::Bound::{Included, Unbounded};
 use std::path::Path;
 
 const UNKNOWN_OOS: &str =
@@ -167,16 +168,19 @@ impl EngineState {
         let mut current = vec![0.0_f64; n];
         let mut rows = table.rows.iter().peekable();
         let mut gross_max = 0.0_f64;
-        let on_calendar: std::collections::HashSet<&str> = panel.dates.iter().map(String::as_str).collect();
         let off_calendar = table
             .rows
             .iter()
-            .filter(|(d, _)| d.as_str() >= ctx.window.start() && d.as_str() <= ctx.window.end() && !on_calendar.contains(d.as_str()))
+            .filter(|(d, _)| {
+                d.as_str() >= ctx.window.start()
+                    && d.as_str() <= ctx.window.end()
+                    && panel.bar_index_for_label(d).is_none()
+            })
             .count();
         for t in 0..panel.n_dates() {
-            let day = panel.dates[t].as_str();
+            let day = panel.bar_label(t);
             while let Some((d, vals)) = rows.peek() {
-                if d.as_str() > day {
+                if d > &day {
                     break;
                 }
                 for (s, col) in col_of.iter().enumerate() {
@@ -257,18 +261,18 @@ impl EngineState {
         let mut bench_returns = vec![0.0_f64; dates.len()];
         match self.data.panel(&b.source_id, &UniverseSel::Symbols(vec![ctx.benchmark.clone()]), Some(start), Some(end), &[]) {
             Ok(panel) => {
-                let close: BTreeMap<&str, f64> = panel
-                    .dates
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(t, d)| {
+                let close: BTreeMap<String, f64> = (0..panel.n_dates())
+                    .filter_map(|t| {
                         let v = panel.close[t * panel.n_symbols()];
-                        v.is_finite().then_some((d.as_str(), v))
+                        v.is_finite().then(|| (panel.bar_label(t), v))
                     })
                     .collect();
                 let mut prev: Option<f64> = None;
                 for (i, d) in dates.iter().enumerate() {
-                    let px = close.range(..=d.as_str()).next_back().map(|(_, v)| *v);
+                    let px = close
+                        .range::<str, _>((Unbounded, Included(d.as_str())))
+                        .next_back()
+                        .map(|(_, v)| *v);
                     if let (Some(p0), Some(p1)) = (prev, px) {
                         bench_returns[i] = p1 / p0 - 1.0;
                     }

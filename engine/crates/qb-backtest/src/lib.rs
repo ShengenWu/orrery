@@ -1,10 +1,10 @@
 use anyhow::{Result, anyhow, ensure};
-use chrono::{Datelike, NaiveDate};
+use chrono::Datelike;
 use qb_data::MarketPanel;
 use qb_schema::{
     BacktestRunSummary, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice,
     PerformanceMetrics, RebalanceSchedule, RunMetricsBundle, RunOrigin, RunWindow, SelectionRule, SnoopingGuard,
-    StrategySpec, TradeRecord, TradeSide, Verdict, WeightingScheme, YearlyReturnRow, trading_days_per_year,
+    StrategySpec, Timeframe, TradeRecord, TradeSide, Verdict, WeightingScheme, YearlyReturnRow, bars_per_year,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -166,31 +166,16 @@ pub fn run_backtest_with_filters(
     ensure!(!is_cancelled(), BacktestCancelled);
 
     // 3. Rebalance schedule at signal-decision close `t`
-    let parsed_dates: Vec<Option<NaiveDate>> = panel
-        .dates
-        .iter()
-        .map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        .collect();
     let is_rebalance_day = |t: usize| -> bool {
+        if t == 0 {
+            return true;
+        }
         match spec.portfolio.rebalance {
             RebalanceSchedule::Daily => true,
-            RebalanceSchedule::WeeklyMon => {
-                if t == 0 {
-                    true
-                } else if let (Some(cur), Some(prev)) = (parsed_dates[t], parsed_dates[t - 1]) {
-                    cur.iso_week() != prev.iso_week()
-                } else {
-                    t % 5 == 0
-                }
-            }
+            RebalanceSchedule::WeeklyMon => panel.bar_date(t).iso_week() != panel.bar_date(t - 1).iso_week(),
             RebalanceSchedule::MonthlyFirst => {
-                if t == 0 {
-                    true
-                } else if let (Some(cur), Some(prev)) = (parsed_dates[t], parsed_dates[t - 1]) {
-                    cur.month() != prev.month() || cur.year() != prev.year()
-                } else {
-                    t % 21 == 0
-                }
+                let (cur, prev) = (panel.bar_date(t), panel.bar_date(t - 1));
+                cur.month() != prev.month() || cur.year() != prev.year()
             }
         }
     };
@@ -444,7 +429,7 @@ fn run_from_weights_inner(
     let exec = &ctx.execution;
     let lag = exec.signal_lag_bars;
     let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
-    let annual_days = trading_days_per_year(&panel.market);
+    let annual_days = bars_per_year(&panel.market, panel.timeframe);
     let (t_start, t_end) = window_range(panel, &ctx.window)?;
 
     if lag < 1 {
@@ -700,10 +685,13 @@ fn assign_weights(
 
 /// First and last panel index inside the run window.
 pub fn window_range(panel: &MarketPanel, window: &RunWindow) -> Result<(usize, usize)> {
-    let t_start = panel.dates.iter().position(|d| d.as_str() >= window.start()).ok_or_else(|| {
-        anyhow!("no data on or after {} (data ends {})", window.start(), panel.dates.last().cloned().unwrap_or_default())
-    })?;
-    let t_end = panel.dates.iter().rposition(|d| d.as_str() <= window.end()).unwrap_or(0);
+    let t_start = (0..panel.n_dates())
+        .find(|&t| panel.bar_label(t).as_str() >= window.start())
+        .ok_or_else(|| {
+            let last = panel.n_dates().checked_sub(1).map(|t| panel.bar_label(t)).unwrap_or_default();
+            anyhow!("no data on or after {} (data ends {})", window.start(), last)
+        })?;
+    let t_end = (0..panel.n_dates()).rfind(|&t| panel.bar_label(t).as_str() <= window.end()).unwrap_or(0);
     if t_end <= t_start {
         return Err(anyhow!("window {}..{} contains no trading days", window.start(), window.end()));
     }
@@ -725,14 +713,14 @@ pub fn run_from_equity(
     origin: RunOrigin,
 ) -> Result<BacktestOutput> {
     let market = ctx.benchmark.split_once(':').map(|(m, _)| m).unwrap_or("US");
-    let annual_days = trading_days_per_year(market);
+    let annual_days = bars_per_year(market, Timeframe::D1);
     if dates.len() != equity.len() || dates.len() != bench_returns.len() || dates.len() < 2 {
         return Err(anyhow!("equity series needs at least 2 aligned points"));
     }
     let base = equity[0];
     let (mut peak, mut b_eq, mut b_peak) = (1.0_f64, 1.0_f64, 1.0_f64);
     let mut curve = Vec::with_capacity(dates.len());
-    for i in 0..dates.len() {
+    for (i, date) in dates.iter().enumerate() {
         let e = equity[i] / base;
         peak = peak.max(e);
         if i > 0 {
@@ -740,7 +728,7 @@ pub fn run_from_equity(
         }
         b_peak = b_peak.max(b_eq);
         curve.push(EquityPoint {
-            date: dates[i].clone(),
+            date: date.clone(),
             equity: e,
             drawdown: e / peak - 1.0,
             benchmark_equity: b_eq,
@@ -972,7 +960,7 @@ fn simulate_with_cost(
                 trades.push(TradeRecord {
                     id: format!("tr_{:05}", trade_seq),
                     run_id: run_id.to_string(),
-                    date: panel.dates[t].clone(),
+                    date: panel.bar_label(t),
                     symbol: panel.symbols[s].clone(),
                     side,
                     price: px,
@@ -1052,7 +1040,7 @@ fn simulate_with_cost(
         let bench_dd = bench_eq / bench_peak - 1.0;
 
         equity_curve.push(EquityPoint {
-            date: panel.dates[t].clone(),
+            date: panel.bar_label(t),
             equity,
             drawdown: dd,
             benchmark_equity: bench_eq,
@@ -1265,8 +1253,11 @@ mod tests {
     fn synthetic_panel(spike_after: bool) -> MarketPanel {
         let n_dates = 40;
         let symbols = vec!["US:AAA".to_string(), "US:BBB".to_string()];
-        let dates: Vec<String> = (0..n_dates)
-            .map(|i| format!("2024-{:02}-{:02}", 1 + i / 28, (i % 28) + 1))
+        let bars: Vec<i64> = (0..n_dates)
+            .map(|i| {
+                let date = chrono::NaiveDate::from_ymd_opt(2024, 1 + i as u32 / 28, 1 + i as u32 % 28).unwrap();
+                i64::from(date.to_epoch_days()) * 86_400_000
+            })
             .collect();
         let n = 2;
         let total = n_dates * n;
@@ -1305,9 +1296,11 @@ mod tests {
             has_vwap: true,
             quality_warnings: 0,
             member: vec![true; total],
-            date_to_idx: dates.iter().enumerate().map(|(i, d)| (d.clone(), i)).collect(),
+            bar_to_idx: bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect(),
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
-            dates,
+            bars,
+            timeframe: Timeframe::D1,
+            timezone: "UTC".into(),
             symbols,
             high: close.clone(),
             low: close.clone(),
@@ -1465,8 +1458,11 @@ mod tests {
         let result = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
         assert_eq!(&result.realized_weights[5..15], [0.5, 0.5, 0.0, 0.0, 0.0].repeat(2));
         assert_eq!(&result.realized_weights[15..20], &[0.5, 0.0, 0.5, 0.0, 0.0]);
-        let reasons_on = |t: usize| result.trades.iter().filter(|tr| tr.date == panel.dates[t])
-            .map(|tr| (tr.symbol.as_str(), tr.reason.as_str())).collect::<Vec<_>>();
+        let reasons_on = |t: usize| {
+            let date = panel.bar_label(t);
+            result.trades.iter().filter(|tr| tr.date == date)
+                .map(|tr| (tr.symbol.as_str(), tr.reason.as_str())).collect::<Vec<_>>()
+        };
         assert_eq!(reasons_on(1), [("US:A", "entry"), ("US:B", "entry")]);
         assert_eq!(reasons_on(2), [("US:A", "buffer_keep"), ("US:B", "buffer_keep")]);
         assert!(reasons_on(3).contains(&("US:B", "rebalance_exit")));
@@ -1608,7 +1604,7 @@ mod tests {
         assert_eq!(format!("{:?}", old.equity_curve), format!("{:?}", new.equity_curve));
         assert_eq!(old.realized_weights, new.realized_weights);
         assert_eq!(calls.get(), new.trades.len());
-        assert_eq!(new.trades[0].date, panel.dates[2]);
+        assert_eq!(new.trades[0].date, panel.bar_label(2));
         assert_eq!(new.trades[0].reason, "导入目标仓位 25.1%");
         assert!(new.trades.iter().any(|trade| trade.reason == "导入目标仓位 -12.5%"));
         assert!(new.trades.iter().any(|trade| trade.reason.is_empty()));
@@ -1636,8 +1632,8 @@ mod tests {
         let dates: Vec<String> = r.equity_curve.iter().map(|e| e.date.clone()).collect();
         let equity: Vec<f64> = r.equity_curve.iter().map(|e| e.equity).collect();
         let mut bench = vec![0.0; dates.len()];
-        for i in 1..dates.len() {
-            bench[i] = r.equity_curve[i].benchmark_equity / r.equity_curve[i - 1].benchmark_equity - 1.0;
+        for (i, value) in bench.iter_mut().enumerate().skip(1) {
+            *value = r.equity_curve[i].benchmark_equity / r.equity_curve[i - 1].benchmark_equity - 1.0;
         }
         let origin = RunOrigin { kind: RunOriginKind::Equity, path: "/tmp/x.csv".into(), report: None };
         let imp = run_from_equity(&dates, &equity, &bench, &spec, &ctx, "u", "s", "i", vec![], origin).unwrap();
@@ -1808,7 +1804,7 @@ mod tests {
                 gross_exposure: 1.0,
             });
         }
-        let m = compute_metrics(&curve, None, None, &[], false, trading_days_per_year("CRYPTO"), 0.0);
+        let m = compute_metrics(&curve, None, None, &[], false, bars_per_year("CRYPTO", Timeframe::D1), 0.0);
         assert!((m.cagr - 0.20).abs() < 1e-9, "expected 20% crypto CAGR, got {}", m.cagr);
     }
 
