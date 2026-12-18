@@ -1,3 +1,5 @@
+pub mod sha256;
+pub use sha256::{Sha256, sha256_bytes, sha256_hex};
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
