@@ -16,7 +16,7 @@ pub struct ResolvedStrategy {
     pub(super) spec: StrategySpec,
     pub(super) is_from_v1: bool,
     pub(super) timeframe: Timeframe,
-    pub(super) select: ResolvedSelect,
+    pub(super) select: Option<ResolvedSelect>,
     pub(super) sizing: Sizing,
     pub(super) budget: ResolvedBudget,
     pub(super) filters: Vec<String>,
@@ -71,10 +71,36 @@ impl ResolvedStrategy {
         &self.filters
     }
 
+    /// Weight and equity imports supply their own positions or returns.
+    pub fn validate_native_signals(&self) -> Result<()> {
+        ensure!(
+            !self.spec.signals.is_empty() || matches!(self.sizing, Sizing::Fixed { .. }),
+            "strategy '{}' must specify at least one signal",
+            self.spec.id,
+        );
+        Ok(())
+    }
+
+    pub fn validate_fixed_symbols(
+        &self,
+        contains: impl Fn(&str) -> bool,
+        scope: &str,
+    ) -> Result<()> {
+        if let Sizing::Fixed { weights } = &self.sizing {
+            for symbol in weights.keys() {
+                ensure!(
+                    contains(symbol),
+                    "portfolio.sizing.weights symbol '{symbol}' is absent from {scope}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn categorical_fields(&self) -> impl Iterator<Item = &str> {
         self.select
-            .grouping
             .iter()
+            .filter_map(|select| select.grouping.as_ref())
             .map(|group| group.field.as_str())
             .chain(
                 self.budget
@@ -87,7 +113,7 @@ impl ResolvedStrategy {
 }
 
 struct StrategyParts {
-    select: SelectSpec,
+    select: Option<SelectSpec>,
     sizing: SizingSpec,
     budget: BudgetSpec,
     rebalance_config: RebalanceConfig,
@@ -151,17 +177,67 @@ pub fn resolve_strategy(
         version => bail!("strategy.spec_version must be 1 or 2, got {version}"),
     };
 
-    let select = resolve_select(parts.select, is_from_v1)?;
+    let select = parts
+        .select
+        .map(|select| resolve_select(select, is_from_v1))
+        .transpose()?;
     let budget = resolve_budget(parts.budget, is_from_v1, timeframe, market)?;
 
+    let parse_window = |field, window: &str| {
+        timeframe
+            .parse_window_bars(window, market)
+            .map_err(|error| anyhow!("portfolio.sizing.{field}: {error}"))
+    };
+    let positive = |field, value: f64| {
+        ensure!(
+            value.is_finite() && value > 0.0,
+            "portfolio.sizing.{field} must be finite and greater than 0"
+        );
+        Ok(())
+    };
     let sizing = match parts.sizing {
         SizingSpec::Equal => Sizing::Equal,
         SizingSpec::Signal => Sizing::Signal,
         SizingSpec::InvVol { window } => Sizing::InvVol {
-            window: timeframe
-                .parse_window_bars(&window, market)
-                .map_err(|error| anyhow!("portfolio.sizing.window: {error}"))?,
+            window: parse_window("window", &window)?,
         },
+        SizingSpec::RiskParity { window, cov } => Sizing::RiskParity {
+            window: parse_window("window", &window)?,
+            cov,
+        },
+        SizingSpec::Fixed { weights } => {
+            ensure!(
+                !weights.is_empty(),
+                "portfolio.sizing.weights must be nonempty"
+            );
+            for (symbol, weight) in &weights {
+                ensure!(
+                    weight.is_finite(),
+                    "portfolio.sizing.weights['{symbol}'] must be finite"
+                );
+            }
+            Sizing::Fixed { weights }
+        }
+        SizingSpec::VolTarget { annual, window } => {
+            positive("annual", annual)?;
+            Sizing::VolTarget {
+                annual,
+                window: parse_window("window", &window)?,
+            }
+        }
+        SizingSpec::AtrRisk {
+            risk_per_trade,
+            atr_window,
+            stop_atr,
+        } => {
+            positive("risk_per_trade", risk_per_trade)?;
+            positive("stop_atr", stop_atr)?;
+            Sizing::AtrRisk {
+                risk_per_trade,
+                stop_atr,
+                atr_window: parse_window("atr_window", &atr_window)?,
+            }
+        }
     };
 
     let accounting = if is_from_v1 {
@@ -405,12 +481,12 @@ fn upgrade_v1(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
             min_trade_weight: None,
         });
     Ok(StrategyParts {
-        select: SelectSpec::Rank {
+        select: Some(SelectSpec::Rank {
             long: Some(selection),
             short,
             group_by: None,
             per_group_n: None,
-        },
+        }),
         sizing,
         budget: BudgetSpec {
             gross_max: Some(gross_max),
@@ -430,14 +506,19 @@ fn read_v2(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
             && portfolio.allow_leverage.is_none(),
         "v2 portfolio cannot contain direction, selection, weighting, rebalance, or allow_leverage",
     );
-    let select = portfolio
-        .select
-        .clone()
-        .ok_or_else(|| anyhow!("v2 portfolio requires select"))?;
     let sizing = portfolio
         .sizing
         .clone()
         .ok_or_else(|| anyhow!("v2 portfolio requires sizing"))?;
+    let select = portfolio.select.clone();
+    if matches!(sizing, SizingSpec::Fixed { .. }) {
+        ensure!(
+            select.is_none(),
+            "portfolio.sizing.fixed requires omitting portfolio.select"
+        );
+    } else {
+        ensure!(select.is_some(), "v2 portfolio requires select");
+    }
     let rebalance_config = portfolio
         .rebalance_config
         .clone()

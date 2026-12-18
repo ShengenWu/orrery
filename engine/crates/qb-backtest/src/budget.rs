@@ -48,11 +48,21 @@ pub(super) fn apply_limits(
     t: usize,
     budget: &ResolvedBudget,
     target: &mut [f64],
+    overflow_log_gross: Option<f64>,
 ) -> BudgetWarnings {
-    let target_vol_skipped = budget
-        .target_vol
-        .as_ref()
-        .is_some_and(|config| scale_to_target_vol(panel, t, config, target));
+    let target_vol_skipped = budget.target_vol.as_ref().is_some_and(|config| {
+        // For a unit-gross representation, convert the leverage ceiling into those units.
+        // The gross cap can bound this multiplier before it becomes unrepresentable.
+        let relative_config = overflow_log_gross.map(|log_gross| ResolvedTargetVol {
+            max_leverage: (log_gross + config.max_leverage.ln()).exp().min(budget.gross_max),
+            ..*config
+        });
+        scale_to_target_vol(panel, t, relative_config.as_ref().unwrap_or(config), target)
+    });
+    if overflow_log_gross.is_some() && (budget.target_vol.is_none() || target_vol_skipped) {
+        // The raw gross exceeded f64::MAX, so step (c) must scale it to gross_max.
+        target.iter_mut().for_each(|w| *w *= budget.gross_max);
+    }
     let net_unreachable = cap_exposure(budget, target);
     if let Some(cap) = budget.max_position_weight {
         for weight in target.iter_mut() {
@@ -353,7 +363,7 @@ mod tests {
             ..budget()
         };
         let mut target = [0.35, -0.15, 0.1];
-        let warnings = apply_limits(&panel, 9, &budget, &mut target);
+        let warnings = apply_limits(&panel, 9, &budget, &mut target, None);
         assert!(!warnings.target_vol_skipped && !warnings.net_unreachable);
         near(&target, &[0.4 * 0.4 / 0.7, -0.3 * 0.4 / 0.7, 0.2]);
         near(&[target.iter().map(|w| w.abs()).sum()], &[0.6]);
