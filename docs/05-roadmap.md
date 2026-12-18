@@ -63,7 +63,8 @@
 
 ## M5：探索层与策略表达力
 详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §4。
-- [ ] **Python 桥（`quant-bench-py`）**：Arrow IPC 零拷贝读取引擎面板（同一数据源、标的池、时间窗与 PIT 规则）；分析结果一键保存为 `Factor` / `Run` / `Finding`；同一 SDK 支持用 Python 编写数据适配器。
+- [x] **Python 桥（`quant-bench-py`）**：`POST /api/v1/panel` Arrow IPC 流式读取引擎面板（同一数据源、标的池、时间窗与 PIT 规则）；分析结果一键保存为 `Factor` / `Run`。
+- [ ] **Python 数据适配器 SDK（M5.1b）**：复用 stdin JSON + stdout Arrow IPC 协议支持用 Python 编写数据适配器（含分类字段）。
 - [x] **分阶段 StrategySpec（一）**包含 `filters` 筛选链（双重排序）与 `TopNBuffer { entry_n, keep_n }` 换手缓冲。
 - [ ] **分阶段 StrategySpec（二）**：组合状态变量（`portfolio.*`、`pos.*`、`ref(...)`）；`overlay` 仓位调节与 `exit` 逐日离场规则；每笔交易记录触发原因并在 K 线复盘展示。
 
@@ -71,7 +72,7 @@
 详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §6。
 - [ ] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
 - [ ] 多重检验校正：按假设族统计试验次数与参数个数，自动给出 Deflated Sharpe。
-- [ ] `Hypothesis` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
+- [ ] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。原 M5 的 `Finding` 移至 M6，与假设和研究日志一并设计。
 - [ ] **冻结证据**：每个 `Run` 记录引擎版本、策略与参数哈希，以及逐标的数据快照内容哈希；可按证据原样重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
 - [ ] **执行假设显式披露**：运行结果列出信号时点、成交价、复权口径、分红政策、费用模型与已知局限（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
 - [ ] **结论稳定性检验**：同一规则在不同信号时点、价格口径、成本假设下重跑并比较持仓重合度与绩效区间；以 QuantDinger 对照为首个案例（[12](12-quantdinger-hands-on-comparison.md) §4、[11](11-agent-native-criteria-and-research-gaps.md) §3.6）。

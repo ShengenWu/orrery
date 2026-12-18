@@ -1,0 +1,239 @@
+"""Access a running Quant-Bench engine over HTTP."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from http.client import HTTPException
+import json
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile
+import tomllib
+from typing import TYPE_CHECKING
+from urllib import error, request
+from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from pyarrow import Table
+
+
+class QuantBenchError(Exception):
+    """A failed engine request or invalid daemon configuration."""
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+class _NoRedirectHandler(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class QuantBench:
+    """Client for a local workspace daemon or an explicit HTTP URL."""
+
+    def __init__(self, base_url: str, timeout: float = 30.0):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.workspace: Path | None = None
+        self._opener = request.build_opener(request.ProxyHandler({}), _NoRedirectHandler())
+
+    @classmethod
+    def connect(
+        cls,
+        workspace: str | Path | None = None,
+        url: str | None = None,
+        timeout: float = 30.0,
+    ) -> QuantBench:
+        """Discover a workspace's loopback daemon or use an explicit URL."""
+        if (workspace is None) == (url is None):
+            raise ValueError("give exactly one of workspace or url")
+        if url is not None:
+            parsed_url = urlsplit(url)
+            if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+                raise ValueError("url must be an HTTP or HTTPS URL")
+            return cls(url, timeout)
+
+        root = Path(workspace).resolve()
+        config_path = root / "quant-bench.toml"
+        try:
+            try:
+                with config_path.open("rb") as config_file:
+                    config = tomllib.load(config_file)
+            except FileNotFoundError:
+                config = {}
+            storage = config.get("storage", {})
+            if not isinstance(storage, dict):
+                raise ValueError("storage must be a TOML table")
+            state_dir = (root / storage.get("state_dir", ".quant-bench")).resolve()
+        except (OSError, TypeError, ValueError) as exc:
+            raise QuantBenchError(f"could not read workspace config {config_path}: {exc}") from exc
+
+        daemon_path = state_dir / "daemon.json"
+        try:
+            daemon = json.loads(daemon_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise QuantBenchError(f"could not read daemon metadata {daemon_path}: {exc}") from exc
+        port = daemon.get("port") if isinstance(daemon, dict) else None
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise QuantBenchError(f"invalid port in {daemon_path}")
+
+        client = cls(f"http://127.0.0.1:{port}", timeout)
+        info = client._json("GET", "/api/v1/workspace", timeout=min(timeout, 2.0))
+        daemon_root = info.get("root_dir") if isinstance(info, dict) else None
+        try:
+            matches = isinstance(daemon_root, str) and bool(daemon_root) and Path(daemon_root).resolve() == root
+        except (OSError, ValueError, RuntimeError):
+            matches = False
+        if not matches:
+            raise QuantBenchError(f"daemon workspace root {daemon_root!r} does not match {str(root)!r}")
+        client.workspace = root
+        return client
+
+    @contextmanager
+    def _request(self, method, path, payload=None, *, timeout=None):
+        req = request.Request(
+            self.base_url + path,
+            data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+            headers={"Content-Type": "application/json"} if payload is not None else {},
+            method=method,
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout if timeout is None else timeout) as response:
+                yield response
+        except error.HTTPError as exc:
+            with exc:
+                message = str(exc.reason)
+                try:
+                    body = exc.read().decode("utf-8", errors="replace").strip()
+                    message = body or message
+                    details = json.loads(body)
+                    if isinstance(details, dict) and isinstance(details.get("error"), str):
+                        message = details["error"]
+                except (OSError, HTTPException, ValueError):
+                    pass
+            raise QuantBenchError(message, status_code=exc.code) from exc
+        except error.URLError as exc:
+            raise QuantBenchError(str(exc.reason)) from exc
+        except (OSError, HTTPException) as exc:
+            raise QuantBenchError(str(exc)) from exc
+
+    def _json(self, method, path, payload=None, *, timeout=None):
+        with self._request(method, path, payload, timeout=timeout) as response:
+            try:
+                return json.load(response)
+            except ValueError as exc:
+                raise QuantBenchError(f"invalid JSON response for {method} {path}", response.status) from exc
+
+    def workspace_info(self) -> dict:
+        return self._json("GET", "/api/v1/workspace")
+
+    def sources(self) -> list[dict]:
+        return self._json("GET", "/api/v1/sources")
+
+    def universes(self) -> list[dict]:
+        return self._json("GET", "/api/v1/universes")
+
+    def factors(self) -> list[dict]:
+        return self._json("GET", "/api/v1/factors")
+
+    def runs(self) -> list[dict]:
+        return self._json("GET", "/api/v1/runs")
+
+    def panel(
+        self,
+        source_id: str | None = None,
+        universe_id: str | None = None,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        fields: list[str] | None = None,
+        extra_symbols: list[str] | None = None,
+        timeout: float | None = None,
+    ) -> Table:
+        """Read a panel as a PyArrow table, including its schema metadata."""
+        import pyarrow.ipc as pa_ipc
+
+        payload = {
+            "source_id": source_id,
+            "universe_id": universe_id,
+            "start": start,
+            "end": end,
+            "fields": [] if fields is None else fields,
+            "extra_symbols": [] if extra_symbols is None else extra_symbols,
+        }
+        with self._request("POST", "/api/v1/panel", payload, timeout=timeout) as response:
+            return pa_ipc.open_stream(response).read_all()
+
+    def save_factor(
+        self,
+        factor_id: str,
+        table,
+        *,
+        name: str | None = None,
+        description: str = "",
+        category: str = "custom",
+        tags: list[str] | None = None,
+        created_by: str = "python",
+        date_col: str = "date",
+        symbol_col: str = "symbol",
+        value_col: str = "value",
+        artifact_dir: str | Path | None = None,
+    ) -> dict:
+        """Write a Parquet artifact and register it with the engine."""
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", factor_id) or factor_id.startswith(".") or ".." in factor_id:
+            raise ValueError("invalid factor_id")
+        if artifact_dir is None:
+            if self.workspace is None:
+                raise ValueError("artifact_dir is required when connecting by URL")
+            directory = self.workspace / "artifacts"
+        else:
+            directory = Path(artifact_dir)
+
+        import pyarrow.parquet as pq
+
+        directory = directory.resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{factor_id}.parquet"
+        if hasattr(table, "to_arrow"):
+            table = table.to_arrow()
+        with NamedTemporaryFile(dir=directory, suffix=".parquet", delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            pq.write_table(table, temporary_path)
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+        artifact = path
+        if self.workspace is not None and path.is_relative_to(self.workspace):
+            artifact = path.relative_to(self.workspace)
+        return self._json("POST", "/api/v1/factors", {
+            "id": factor_id,
+            "name": factor_id if name is None else name,
+            "description": description,
+            "category": category,
+            "tags": [] if tags is None else tags,
+            "created_by": created_by,
+            "source": {
+                "type": "artifact",
+                "path": artifact.as_posix(),
+                "date_col": date_col,
+                "symbol_col": symbol_col,
+                "value_col": value_col,
+            },
+        })
+
+    def save_run(self, name: str, payload: dict | None = None, **kwargs) -> dict:
+        """Import a run using the engine's weights or equity request format."""
+        body = {**(payload or {}), **kwargs, "name": name}
+        for kind in ("weights", "equity"):
+            options = body.get(kind)
+            if isinstance(options, dict) and "path" in options:
+                path = Path(options["path"])
+                if not path.is_absolute() and path.exists():
+                    path = path.resolve()
+                body[kind] = {**options, "path": str(path)}
+        return self._json("POST", "/api/v1/runs/import", body)
