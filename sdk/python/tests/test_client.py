@@ -200,6 +200,76 @@ class QuantBenchTests(unittest.TestCase):
             "fields": [], "extra_symbols": [],
         })
 
+    def test_bars_yields_record_batches_without_reading_the_whole_response(self):
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        client = QuantBench.connect(url=self.url)
+        schema = pa.schema([
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("ts", pa.timestamp("ms", tz="UTC"), nullable=False),
+            pa.field("close", pa.float64()),
+        ], metadata={b"source_id": b"fine", b"frequency": b"5m"})
+        expected = [
+            pa.RecordBatch.from_arrays([["US:A"], [ts], [price]], schema=schema)
+            for ts, price in [(1704202200000, 123.0), (1704202500000, 124.0)]
+        ]
+        buf = pa.BufferOutputStream()
+        with ipc.new_stream(buf, schema) as writer:
+            for batch in expected:
+                writer.write_batch(batch)
+        self.respond("POST", "/api/v1/bars", buf.getvalue().to_pybytes(), **{
+            "Content-Type": "application/vnd.apache.arrow.stream",
+        })
+
+        open_http = client._opener.open
+        responses = []
+
+        def capture_response(*args, **kwargs):
+            response = open_http(*args, **kwargs)
+            responses.append(response)
+            return response
+
+        with patch.object(client._opener, "open", side_effect=capture_response) as opener:
+            batches = client.bars(
+                "fine", ("US:A",), start="2024-01-02", end="2024-01-31",
+                fields=("close",), max_rows=1000, timeout=7.5,
+            )
+            opener.assert_not_called()
+            first = next(batches)
+            self.assertIsInstance(first, pa.RecordBatch)
+            self.assertEqual(first, expected[0])
+            self.assertEqual(first.schema.metadata, schema.metadata)
+            self.assertGreater(responses[0].length, 8)  # The second batch and EOS are still unread.
+            self.assertEqual(next(batches), expected[1])
+            with self.assertRaises(StopIteration):
+                next(batches)
+            self.assertTrue(responses[0].closed)
+            self.assertEqual(opener.call_args.kwargs["timeout"], 7.5)
+            self.assertEqual(self.server.requests[-1][-1], {
+                "source_id": "fine", "symbols": ["US:A"], "start": "2024-01-02",
+                "end": "2024-01-31", "fields": ["close"], "max_rows": 1000,
+            })
+
+            partial = client.bars("fine", ["US:A"], start="2024-01-02", end="2024-01-02")
+            self.assertEqual(next(partial), expected[0])
+            partial.close()
+            self.assertTrue(responses[1].closed)
+        self.assertEqual(self.server.requests[-1][-1], {
+            "source_id": "fine", "symbols": ["US:A"], "start": "2024-01-02",
+            "end": "2024-01-02", "fields": [],
+        })
+
+    def test_bars_preserves_http_validation_and_row_limit_errors(self):
+        client = QuantBench.connect(url=self.url)
+        for status, message in [(400, "unknown bars field"), (413, "estimated 390 rows exceed max_rows")]:
+            with self.subTest(status=status):
+                self.respond("POST", "/api/v1/bars", {"error": message}, status)
+                with self.assertRaises(QuantBenchError) as rejected:
+                    next(client.bars("fine", ["US:A"], start="2024-01-02", end="2024-01-02"))
+                self.assertEqual(rejected.exception.status_code, status)
+                self.assertEqual(rejected.exception.message, message)
+
     def factor_table(self):
         try:
             import pyarrow as pa

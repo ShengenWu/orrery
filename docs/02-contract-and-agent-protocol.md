@@ -341,6 +341,16 @@ Schema metadata 包含 `source_id`、`universe_id`、`timezone`（来自数据�
 
 因子评估、引擎回测创建和预览使用相同的 UTC 时间窗规则。时间戳必须含时区偏移或 `Z`，换算后倒置的窗口返回 HTTP 400。
 
+#### 原始 bar 导出 HTTP 接口
+
+`POST /api/v1/bars` 接收 [`BarsRequest`](../spec/BarsRequest.schema.json) JSON 请求体。`source_id` 指定已注册的数据源，以其原生周期（`1d`、`4h`、`1h`、`5m`、`1m`）返回 bar。`symbols` 指定非空的标的列表，按首次出现的顺序去重后最多 500 个。`start` 和 `end` 必填，按面板接口的 UTC 时间窗规则处理。同一 UTC 日期的起止日期包含全天，RFC3339 边界包含时间窗内恰好落在端点上的毫秒级 bar。`fields` 省略或为空时使用 `open`、`high`、`low`、`close`、`volume`。字段按首次出现的顺序去重，须由数据源声明，保留列 `symbol` 和 `ts` 由接口提供。无效请求返回 HTTP 400。
+
+`max_rows` 必须为正整数，默认 500 万。引擎按标的数、UTC 日期区间内的常规交易日数（`CRYPTO` 按日历日）和源周期的常规时段 bar 数估算行数。超出上限时，在读取原始 bar 前返回 HTTP 413，错误体给出估算行数与 `max_rows`。若已开始输出后发现实际行数超限，或读取、编码失败，HTTP 流以错误终止。
+
+成功响应为 `application/vnd.apache.arrow.stream`。Arrow IPC 长表以非空 `symbol`（`Utf8`）和 `ts`（所有周期统一为 `Timestamp(ms, UTC)`，记录 bar 开始时刻）开头，随后按请求顺序输出可空的 `Float64` 数值列和 `Utf8` 分类列。Schema metadata 包含 `source_id`、`frequency`、`timezone` 和 `adjustment`。当 `adjustment` 为 `total_return` 且请求含 `dividend` 时，非空分红值置为 `0.0`、空值保留，并在 metadata 中附加 `warning`。
+
+接口按日历分块直接读取适配器，绕开磁盘 `ReadCache`，无需物化 `MarketPanel`。零行结果也包含 Arrow schema 和 IPC 结束标记。Python SDK 的 `client.bars(...)` 返回可逐批消费的 `pyarrow.RecordBatch` 迭代器。
+
 #### 目标周期与重采样
 
 `PanelRequest`、`FactorEvalRequest`、`FactorCorrelationRequest` 和 `BacktestRequest` 都接受可选的 `timeframe`。对应接口为 `POST /api/v1/panel`、`POST /api/v1/factors/{id}/evaluate`、`POST /api/v1/factors/correlation`、`POST /api/v1/runs` 和 `POST /api/v1/runs/preview`。省略时使用原生 `1d` 或 `4h`。显式请求同频也直接读取原生面板。
