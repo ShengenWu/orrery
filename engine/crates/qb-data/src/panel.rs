@@ -1,5 +1,7 @@
 //! Aligned market panel [T x N] built from adapter output, plus a per-bar universe membership mask.
 
+use crate::resample::BarCoverage;
+use crate::sessions::native_bar_end;
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -58,8 +60,11 @@ pub struct MarketPanel {
     pub quality_warnings: usize,
     /// Bar start times in UTC milliseconds. Daily bars begin at UTC midnight.
     pub bars: Vec<i64>,
+    /// Exclusive coverage ends in UTC milliseconds, aligned with `bars`.
+    pub bar_ends: Vec<i64>,
     pub bar_to_idx: HashMap<i64, usize>,
     pub timeframe: Timeframe,
+    pub bars_per_year_override: Option<f64>,
     /// Timezone declared by the data source.
     pub timezone: String,
     /// Global ids (`US:SPY`).
@@ -112,6 +117,11 @@ pub fn field_requirements(name: &str) -> Option<&'static [&'static str]> {
 }
 
 impl MarketPanel {
+    pub fn effective_bars_per_year(&self) -> f64 {
+        self.bars_per_year_override
+            .unwrap_or_else(|| qb_schema::bars_per_year(&self.market, self.timeframe))
+    }
+
     pub fn n_dates(&self) -> usize {
         self.bars.len()
     }
@@ -156,6 +166,7 @@ impl MarketPanel {
         cells * ((11 + self.extra.len()) * 8 + 1)
             + self.symbols.len() * 48
             + self.bars.capacity() * size_of::<i64>()
+            + self.bar_ends.capacity() * size_of::<i64>()
             + self.bar_to_idx.capacity() * size_of::<(i64, usize)>()
             + self.timezone.capacity()
             + self.categorical.values().map(CategoricalColumn::approx_bytes).sum::<usize>()
@@ -259,7 +270,7 @@ impl MarketPanel {
             let d = rec.get(d_idx).unwrap_or("").trim();
             let s = rec.get(s_idx).unwrap_or("").trim();
             let v: f64 = rec.get(v_idx).unwrap_or("").trim().parse().unwrap_or(f64::NAN);
-            let bar = self.artifact_bar_index(artifact_text_bar(d, self.timeframe), path)?;
+            let bar = self.artifact_bar_index(artifact_text_bar_legacy_prefix(d, self.timeframe), path)?;
             match (bar, self.resolve_symbol(s)) {
                 (Some(ti), Some(si)) => mat[ti * n + si] = v,
                 _ => outside += 1,
@@ -395,7 +406,7 @@ fn artifact_text_bar(text: &str, timeframe: Timeframe) -> Option<i64> {
     artifact_timestamp_bar(ts, timeframe)
 }
 
-fn parquet_artifact_text_bar(text: &str, timeframe: Timeframe) -> Option<i64> {
+fn artifact_text_bar_legacy_prefix(text: &str, timeframe: Timeframe) -> Option<i64> {
     let text = text.trim();
     if timeframe != Timeframe::H4 && text.is_char_boundary(10) {
         if let Some(bar) = daily_bar_millis(&text[..10]) {
@@ -429,10 +440,10 @@ fn extract_artifact_bars(col: &dyn Array, timeframe: Timeframe, path: &Path) -> 
             .map(|days| days.map(|days| i64::from(days) * MILLIS_PER_DAY))
             .collect(),
         DataType::Utf8 => col.as_string::<i32>().iter()
-            .map(|text| parquet_artifact_text_bar(text?, timeframe))
+            .map(|text| artifact_text_bar_legacy_prefix(text?, timeframe))
             .collect(),
         DataType::LargeUtf8 => col.as_string::<i64>().iter()
-            .map(|text| parquet_artifact_text_bar(text?, timeframe))
+            .map(|text| artifact_text_bar_legacy_prefix(text?, timeframe))
             .collect(),
         DataType::Timestamp(unit, _) => match unit {
             TimeUnit::Second => timestamps::<TimestampSecondType>(col, timeframe),
@@ -480,14 +491,14 @@ fn extract_f64_values(col: &dyn Array, name: &str, path: &Path) -> Result<Vec<f6
 }
 
 #[derive(Default, Clone, Copy)]
-struct Row {
-    open: f64,
-    high: f64,
-    low: f64,
-    close: f64,
-    volume: f64,
-    vwap: f64,
-    dividend: f64,
+pub(crate) struct Row {
+    pub(crate) open: f64,
+    pub(crate) high: f64,
+    pub(crate) low: f64,
+    pub(crate) close: f64,
+    pub(crate) volume: f64,
+    pub(crate) vwap: f64,
+    pub(crate) dividend: f64,
 }
 
 fn daily_bar_millis(label: &str) -> Option<i64> {
@@ -540,8 +551,8 @@ pub fn bar_window_bounds(start: &str, end: &str) -> Result<std::ops::Range<i64>>
 }
 
 impl MarketPanel {
-    /// A panel from aligned [T x N] prices, for tests and synthetic studies. Returns are derived
-    /// exactly as for adapter data (total return with `dividend`).
+    /// A panel from aligned [T x N] prices, only for tests and synthetic studies.
+    /// Labels must be `YYYY-MM-DD` or `day-N`. Returns include `dividend`.
     pub fn from_prices(
         dates: Vec<String>,
         symbols: Vec<String>,
@@ -579,8 +590,10 @@ impl MarketPanel {
             quality_warnings: 0,
             bar_to_idx: bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect(),
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
+            bar_ends: bars.iter().map(|&bar| native_bar_end("US", Timeframe::D1, bar)).collect(),
             bars,
             timeframe: Timeframe::D1,
+            bars_per_year_override: None,
             timezone: "UTC".into(),
             symbols,
             member,
@@ -607,11 +620,11 @@ pub fn in_membership(ranges: &[(String, Option<String>)], date: &str) -> bool {
 }
 
 #[derive(Default)]
-struct CategoricalBuilder {
+pub(crate) struct CategoricalBuilder {
     dict: Vec<String>,
     dict_index: HashMap<String, u32>,
     /// Codes indexed by symbol and by the row's index in `PanelBuilder::rows` for that symbol.
-    rows: BTreeMap<String, Vec<u32>>,
+    pub(crate) rows: BTreeMap<String, Vec<u32>>,
 }
 
 impl CategoricalBuilder {
@@ -642,12 +655,14 @@ impl CategoricalBuilder {
 /// Accumulates standard bar batches into a panel.
 #[derive(Default)]
 pub struct PanelBuilder {
-    timeframe: Timeframe,
-    rows: BTreeMap<String, Vec<(i64, Row)>>,
+    pub(crate) timeframe: Timeframe,
+    pub(crate) rows: BTreeMap<String, Vec<(i64, Row)>>,
     /// Source fields beyond bars, in first-seen order; `extra_rows` holds their values per row.
-    extra_names: Vec<String>,
-    extra_rows: BTreeMap<String, Vec<Vec<f64>>>,
-    categorical: BTreeMap<String, CategoricalBuilder>,
+    pub(crate) extra_names: Vec<String>,
+    pub(crate) extra_rows: BTreeMap<String, Vec<Vec<f64>>>,
+    pub(crate) categorical: BTreeMap<String, CategoricalBuilder>,
+    /// Coverage of the retained target buckets, keyed by the grouping timestamp.
+    pub(crate) resampled: Option<BTreeMap<i64, BarCoverage>>,
     has_vwap: bool,
     has_dividend_col: bool,
 }
@@ -695,7 +710,8 @@ impl PanelBuilder {
                 self.categorical.entry(name.clone()).or_default();
                 categories.push((name.clone(), column.as_string::<i32>()));
             }
-            if matches!(name.as_str(), "symbol" | "ts" | "open" | "high" | "low" | "close" | "volume" | "vwap" | "dividend" | "amount" | "split_ratio")
+            if is_bar_field(name)
+                || matches!(name.as_str(), "symbol" | "ts" | "open_to_next_open_ret" | "close_to_next_close_ret")
                 || f.data_type() != &DataType::Float64
             {
                 continue;
@@ -768,16 +784,26 @@ impl PanelBuilder {
         is_member: impl Fn(&str, &str) -> bool,
         quality_warnings: usize,
     ) -> Result<MarketPanel> {
-        let mut all_bars = BTreeSet::new();
-        for rows in self.rows.values() {
-            for (bar, r) in rows {
-                if r.close.is_finite() {
-                    all_bars.insert(*bar);
+        let resampled = self.resampled.as_ref();
+        let (bars, bar_ends): (Vec<_>, Vec<_>) = if let Some(timeline) = resampled {
+            timeline.values().map(|bar| (bar.start, bar.end)).unzip()
+        } else {
+            let mut all_bars = BTreeSet::new();
+            for rows in self.rows.values() {
+                for (bar, r) in rows {
+                    if r.close.is_finite() {
+                        all_bars.insert(*bar);
+                    }
                 }
             }
-        }
-        let bars: Vec<_> = all_bars.into_iter().collect();
+            all_bars.into_iter().map(|bar| (bar, native_bar_end(market, self.timeframe, bar))).unzip()
+        };
         let bar_to_idx: HashMap<_, _> = bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect();
+        let bucket_to_idx = resampled.map(|timeline| -> HashMap<_, _> {
+            timeline.keys().enumerate().map(|(i, &key)| (key, i)).collect()
+        });
+        let row_to_idx = bucket_to_idx.as_ref().unwrap_or(&bar_to_idx);
+        let keep_row = |row: &Row| resampled.is_some() || row.close.is_finite();
         let symbols: Vec<String> = self.rows.keys().cloned().collect();
         let (t_len, n_len) = (bars.len(), symbols.len());
         let total = t_len * n_len;
@@ -788,24 +814,26 @@ impl PanelBuilder {
         let mut close = vec![f64::NAN; total];
         let mut volume = vec![f64::NAN; total];
         let mut vwap = vec![f64::NAN; total];
-        let mut dividend = vec![0.0; total];
+        let mut dividend = vec![if resampled.is_some() { f64::NAN } else { 0.0 }; total];
         let mut has_dividends = false;
         for (s, rows) in self.rows.values().enumerate() {
             for (bar, r) in rows {
-                if !r.close.is_finite() {
+                if !keep_row(r) {
                     continue;
                 }
-                let Some(&t) = bar_to_idx.get(bar) else { continue };
+                let Some(&t) = row_to_idx.get(bar) else { continue };
                 let i = t * n_len + s;
                 open[i] = r.open;
                 high[i] = r.high;
                 low[i] = r.low;
                 close[i] = r.close;
-                volume[i] = if r.volume.is_finite() { r.volume } else { 0.0 };
-                vwap[i] = if r.vwap.is_finite() { r.vwap } else { r.close };
+                volume[i] = if resampled.is_some() || r.volume.is_finite() { r.volume } else { 0.0 };
+                vwap[i] = if resampled.is_some() || r.vwap.is_finite() { r.vwap } else { r.close };
                 if r.dividend.is_finite() && r.dividend != 0.0 {
                     dividend[i] = r.dividend;
                     has_dividends = true;
+                } else {
+                    dividend[i] = 0.0;
                 }
             }
         }
@@ -814,10 +842,10 @@ impl PanelBuilder {
         for (s, (sym, rows)) in self.rows.iter().enumerate() {
             let Some(vals) = self.extra_rows.get(sym) else { continue };
             for ((bar, r), v) in rows.iter().zip(vals.iter()) {
-                if !r.close.is_finite() {
+                if !keep_row(r) {
                     continue;
                 }
-                let Some(&t) = bar_to_idx.get(bar) else { continue };
+                let Some(&t) = row_to_idx.get(bar) else { continue };
                 for (k, name) in self.extra_names.iter().enumerate() {
                     if let Some(x) = v.get(k) {
                         extra.get_mut(name).unwrap()[t * n_len + s] = *x;
@@ -832,10 +860,10 @@ impl PanelBuilder {
             for (s, (sym, rows)) in self.rows.iter().enumerate() {
                 let Some(row_codes) = column.rows.get(sym) else { continue };
                 for ((bar, r), &code) in rows.iter().zip(row_codes) {
-                    if !r.close.is_finite() {
+                    if !keep_row(r) {
                         continue;
                     }
-                    let Some(&t) = bar_to_idx.get(bar) else { continue };
+                    let Some(&t) = row_to_idx.get(bar) else { continue };
                     codes[t * n_len + s] = code;
                 }
             }
@@ -855,7 +883,9 @@ impl PanelBuilder {
             bar_to_idx,
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
             bars,
+            bar_ends,
             timeframe: self.timeframe,
+            bars_per_year_override: None,
             timezone: "UTC".into(),
             symbols,
             member: vec![false; total],
@@ -873,8 +903,12 @@ impl PanelBuilder {
             extra,
             categorical,
         };
-        for t in 0..t_len {
-            let date = panel.bar_date(t).to_string();
+        let dates: Vec<_> = match resampled {
+            Some(timeline) => timeline.values().map(|bar| bar.member_date).collect(),
+            None => (0..t_len).map(|t| panel.bar_date(t)).collect(),
+        };
+        for (t, date) in dates.iter().enumerate() {
+            let date = date.to_string();
             for (s, symbol) in panel.symbols.iter().enumerate() {
                 panel.member[t * n_len + s] = is_member(symbol, &date);
             }
@@ -1357,10 +1391,12 @@ mod tests {
             assert_eq!(scan_artifact_coverage(&path, "date", "symbol").unwrap().date_range, ["2024-01-02", "2024-01-02"]);
         }
         fs::write(&csv, format!("date,symbol,score\n{},US:AAA,1\n{},US:AAA,2\n", texts[0], texts[1])).unwrap();
-        let panel = artifact_fixture_panel(Timeframe::D1, vec![jan2, jan2 + MILLIS_PER_DAY]);
-        let (matrix, outside) = panel.load_artifact(&csv, "date", "symbol", "score").unwrap();
-        assert!(matrix[0].is_nan());
-        assert_eq!((matrix[1], outside), (2.0, 1));
+        for timeframe in [Timeframe::D1, Timeframe::W1] {
+            let panel = artifact_fixture_panel(timeframe, vec![jan2, jan2 + MILLIS_PER_DAY]);
+            let (matrix, outside) = panel.load_artifact(&csv, "date", "symbol", "score").unwrap();
+            assert_eq!((matrix[0], outside), (2.0, 0));
+            assert!(matrix[1].is_nan());
+        }
         fs::remove_file(path).unwrap();
         fs::remove_file(csv).unwrap();
     }

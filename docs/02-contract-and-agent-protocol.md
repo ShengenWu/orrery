@@ -103,6 +103,7 @@
   "parent_run_id": null,
   "universe_id": "us_etf_38",
   "source_id": "alpaca_us_etf_daily",
+  "timeframe": "1d",
   "window": { "in_sample": ["2016-01-04", "2022-12-31"], "out_of_sample": ["2023-01-01", "2026-12-11"] },
   "benchmark": "US:SPY",
   "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
@@ -237,15 +238,31 @@
 |---|---|---|
 | `symbol` | `Utf8`，全局标的 ID | 否 |
 | `ts` | `1d` / `1w` 为 `Date32`，`4h` 为 `Timestamp(ms, UTC)`，记录 bar 开始时刻 | 否 |
-| `member` | `Boolean`，该 bar 所在 UTC 日期的 PIT 成分标记 | 否 |
+| `member` | `Boolean`，该 bar 最后一个实际交易日的 PIT 成分标记 | 否 |
 | 数值字段 | `Float64`，非有限值写为 `null` | 是 |
 | 分类字段 | `Utf8`，缺失值写为 `null`，保留空字符串 | 是 |
 
-Schema metadata 包含 `source_id`、`universe_id`、`timezone`（来自数据源，回退到 `UTC`）和 `timeframe`（`1d`、`4h` 或 `1w`）。当前支持原生 `1d` 和 `4h` 数据源。行按 `(ts, symbol)` 升序排列，仅输出满足 `member || close.is_finite()` 的格子。响应每批最多覆盖 64 根 bar，零行的 IPC 流同样包含 schema 和结束标记。
+Schema metadata 包含 `source_id`、`universe_id`、`timezone`（来自数据源，回退到 `UTC`）和 `timeframe`（`1d`、`4h` 或 `1w`）。行按 `(ts, symbol)` 升序排列，仅输出满足 `member || close.is_finite()` 的格子。响应每批最多覆盖 64 根 bar，零行的 IPC 流同样包含 schema 和结束标记。
 
 流开始前，引擎检查 `bar 数 × 标的数 × (3 + 字段数)`。超过 5000 万格时返回 HTTP 413 和 JSON `{"error": "..."}`，错误体给出格子数并提示缩小时间窗或减少字段。面板导出通过 HTTP 流式提供，大体积表格不进入 MCP 工具响应。
 
 因子评估、引擎回测创建和预览使用相同的 UTC 时间窗规则。时间戳必须含时区偏移或 `Z`，换算后倒置的窗口返回 HTTP 400。
+
+#### 目标周期与重采样
+
+`PanelRequest`、`FactorEvalRequest`、`FactorCorrelationRequest` 和 `BacktestRequest` 都接受可选的 `timeframe`。对应接口为 `POST /api/v1/panel`、`POST /api/v1/factors/{id}/evaluate`、`POST /api/v1/factors/correlation`、`POST /api/v1/runs` 和 `POST /api/v1/runs/preview`。省略时使用原生 `1d` 或 `4h`。显式请求同频也直接读取原生面板。
+
+| 源周期 | 可重采样的目标周期 |
+|---|---|
+| `1m` / `5m` / `1h` | `4h`、`1d`、`1w` |
+| `4h` | `1d`、`1w` |
+| `1d` | `1w` |
+
+请求比源更细的周期、细粒度源省略 `timeframe`，或无法按内置时段锚定的重采样请求，均返回 HTTP 400。内置时段涵盖 US、CN、HK、CRYPTO。US 日内重采样从 1987 年起支持，CN 与 HK 的午休分隔 4h 桶。盘前、盘后及时段间的细粒度数据在重采样时丢弃并计入数据质量警告。
+
+`4h` 的 `ts` 为按交易时段锚定的 UTC 开始时刻，`1d` 为交易日 UTC 零点，`1w` 为该 ISO 周第一个实际交易日的 UTC 零点。末桶中最后一根源 bar 的结束早于名义结束时刻时，丢弃该末桶。名义日线结束为常规收盘，名义周线结束为周五收盘（CRYPTO 为周日 UTC 24:00）。中间桶有后续数据确认其结束时予以保留，包括后面还有下一交易日的半日市。重采样后根据聚合结果重新计算收益和 ADV。
+
+数据源可配置 `field_aggregations` 控制自定义数值字段的聚合，并用 `bars_per_year` 覆盖指定周期的年化 bar 数。时长字面量仍按市场与目标周期的每日 bar 数换算。
 
 回测摘要的 `timeframe` 记录运行周期。旧摘要缺省时按 `1d` 解读。`4h` 运行的净值点和交易日期为 UTC RFC3339（如 `2024-01-02T04:00:00Z`）。交易记录的 `holding_days` 按 bar 计数，字段名保留至 M6.1。App 的 4h 图表计划在 M5.9 支持。
 

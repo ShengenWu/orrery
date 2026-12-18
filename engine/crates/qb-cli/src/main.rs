@@ -488,8 +488,10 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
             .enumerate()
             .map(|(i, s)| (s.clone(), i))
             .collect(),
+        bar_ends: bars.iter().map(|&bar| qb_data::sessions::native_bar_end("US", Timeframe::D1, bar)).collect(),
         bars,
         timeframe: Timeframe::D1,
+        bars_per_year_override: None,
         timezone: "UTC".into(),
         symbols,
         member: vec![false; total],
@@ -919,7 +921,7 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
                 let (k, v) = a.split_once('=').ok_or_else(|| anyhow!("--arg expects key=value, got '{}'", a))?;
                 adapter_args.insert(k.to_string(), toml::Value::String(v.to_string()));
             }
-            let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter, adapter_args };
+            let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter, field_aggregations: Default::default(), bars_per_year: Default::default(), adapter_args };
             let dm = DataManager::open(&reg_path)?;
             let previous = dm.registry();
             dm.update_registry(|r| {

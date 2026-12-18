@@ -174,6 +174,9 @@ pub struct FactorEvalRequest {
     /// Defaults to the market's primary source.
     #[serde(default)]
     pub source_id: Option<String>,
+    /// Target bar timeframe. Defaults to the source's native frequency (`1d` or `4h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<Timeframe>,
     /// `[start, end]`, inclusive; defaults to everything the source has.
     #[serde(default)]
     pub window: Option<[String; 2]>,
@@ -191,6 +194,9 @@ pub struct FactorCorrelationRequest {
     pub universe_id: Option<String>,
     #[serde(default)]
     pub source_id: Option<String>,
+    /// Target bar timeframe. Defaults to the source's native frequency (`1d` or `4h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<Timeframe>,
     #[serde(default)]
     pub window: Option<[String; 2]>,
     #[serde(default = "default_forward_days")]
@@ -576,6 +582,9 @@ pub struct BacktestRequest {
     /// Defaults to the market's primary source.
     #[serde(default)]
     pub source_id: Option<String>,
+    /// Target bar timeframe. Defaults to the source's native frequency (`1d` or `4h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<Timeframe>,
     pub window: RunWindow,
     /// Global instrument id; defaults to the market's benchmark (e.g. `US:SPY`).
     #[serde(default)]
@@ -1010,6 +1019,9 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
 pub struct PanelRequest {
     #[serde(default)]
     pub source_id: Option<String>,
+    /// Target bar timeframe. Defaults to the source's native frequency (`1d` or `4h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<Timeframe>,
     #[serde(default)]
     pub universe_id: Option<String>,
     #[serde(default)]

@@ -392,6 +392,14 @@
       ],
       "type": "object"
     },
+    "Timeframe": {
+      "enum": [
+        "4h",
+        "1d",
+        "1w"
+      ],
+      "type": "string"
+    },
     "WeightingScheme": {
       "enum": [
         "equal",
@@ -434,6 +442,17 @@
     },
     "strategy": {
       "$ref": "#/definitions/StrategySpec"
+    },
+    "timeframe": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Timeframe"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Target bar timeframe. Defaults to the source's native frequency (`1d` or `4h`)."
     },
     "universe_id": {
       "default": null,

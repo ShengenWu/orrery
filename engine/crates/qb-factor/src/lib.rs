@@ -4,7 +4,7 @@ use qb_data::{
     panel::{bar_window_bounds, scan_artifact_coverage},
     sources::{FactorCache, FactorPanel},
 };
-use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve, bars_per_year};
+use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -238,7 +238,7 @@ pub fn evaluate_factor(
     let avg_daily_turnover = mean(&turnovers);
 
     let n_days = quantile_points.first().map(|p| p.len()).unwrap_or(0) as f64;
-    let ann = bars_per_year(&panel.market, panel.timeframe);
+    let ann = panel.effective_bars_per_year();
     let years = (n_days / ann).max(1.0 / ann);
     let quantile_cagr: Vec<f64> = quantile_eq
         .iter()

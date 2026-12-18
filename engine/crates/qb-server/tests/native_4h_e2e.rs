@@ -196,6 +196,8 @@ done
                         adjustment: "raw".into(),
                         path: dir.to_str().unwrap().into(),
                         adapter: adapter.to_str().unwrap().into(),
+                        field_aggregations: Default::default(),
+                        bars_per_year: Default::default(),
                         adapter_args: Default::default(),
                     },
                 );
@@ -310,10 +312,9 @@ fn native_panels_validate_arrow_types_and_use_utc_windows() {
         assert!(err.to_string().contains(expected), "{err}");
     }
     let err = read("fine", None, None).err().unwrap();
-    assert!(
-        err.to_string()
-            .contains("v1 的因子和回测只支持 4h / 1d 面板；1h 及更细的数据要等重采样（M5.2）")
-    );
+    for fragment in ["explicitly specify timeframe", "4h", "1d", "1w"] {
+        assert!(err.to_string().contains(fragment), "{err}");
+    }
 
     let full = read("native", None, None).unwrap();
     assert_eq!(full.timeframe, Timeframe::H4);

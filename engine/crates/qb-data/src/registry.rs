@@ -50,9 +50,24 @@ pub struct SourceEntry {
     pub adjustment: String,
     pub path: String,
     pub adapter: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_aggregations: BTreeMap<String, FieldAgg>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bars_per_year: BTreeMap<qb_schema::Timeframe, f64>,
     /// Everything else is passed to the adapter as `--key value`.
     #[serde(flatten)]
     pub adapter_args: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldAgg {
+    Last,
+    First,
+    Sum,
+    Mean,
+    Max,
+    Min,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +195,11 @@ impl Registry {
             }
             if !["1d", "4h", "1h", "5m", "1m"].contains(&s.frequency.as_str()) {
                 bail!("source '{}': frequency must be 1d / 4h / 1h / 5m / 1m, got '{}'", id, s.frequency);
+            }
+            for (timeframe, value) in &s.bars_per_year {
+                if !value.is_finite() || *value <= 0.0 {
+                    bail!("source '{}': bars_per_year for {timeframe} must be finite and > 0, got {value}", id);
+                }
             }
             if !["raw", "split", "total_return"].contains(&s.adjustment.as_str()) {
                 bail!("source '{}': adjustment must be raw / split / total_return, got '{}'", id, s.adjustment);

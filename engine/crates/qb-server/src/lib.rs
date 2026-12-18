@@ -231,7 +231,7 @@ impl EngineState {
             None => (None, None),
         };
         let extra_symbols = Self::factor_extra_symbols(&factor)?;
-        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires)?;
+        let panel = self.data.factor_panel_at(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires, req.timeframe)?;
         let mat = self.compute_factor(&panel, &factor)?;
         let window = match &req.window {
             Some(w) => w.clone(),
@@ -255,7 +255,7 @@ impl EngineState {
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
-        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &fields)?;
+        let panel = self.data.factor_panel_at(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &fields, req.timeframe)?;
         let mut mats = Vec::new();
         for f in &factors {
             mats.push((f.id.clone(), self.compute_factor(&panel, f)?));
@@ -352,13 +352,14 @@ impl EngineState {
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
-        let panel = self.data.factor_panel(
+        let panel = self.data.factor_panel_at(
             &b.source_id,
             &UniverseSel::Registered(b.universe_id.clone()),
             Some(&start),
             Some(w.end()),
             &extra_symbols,
             &fields,
+            req.timeframe,
         )?;
         let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()), is_cancelled)?;
         let filter_mats = filter_specs.iter().map(|filter| {
@@ -1243,6 +1244,8 @@ done
                     adjustment: "split".into(),
                     path: workspace.0.display().to_string(),
                     adapter: adapter.display().to_string(),
+                    field_aggregations: Default::default(),
+                    bars_per_year: Default::default(),
                     adapter_args: Default::default(),
                 });
                 registry.universes.insert(UNIVERSE.into(), UniverseEntry {
@@ -1275,6 +1278,7 @@ done
             assert!(panel.resolve_symbol(SPY).is_none());
             let evaluated = state.evaluate_factor("scaled", &FactorEvalRequest {
                 source_id: Some(SOURCE.into()),
+                timeframe: None,
                 universe_id: Some(UNIVERSE.into()),
                 window: None,
                 forward_days: 1,
@@ -1292,6 +1296,7 @@ done
             let correlation = state.factor_correlation(&FactorCorrelationRequest {
                 factor_ids: vec!["scaled".into(), "qqq".into()],
                 source_id: Some(SOURCE.into()),
+                timeframe: None,
                 universe_id: Some(UNIVERSE.into()),
                 window: None,
                 forward_days: 1,
@@ -1815,6 +1820,8 @@ done
                     adjustment: "split".into(),
                     path: workspace.0.to_str().unwrap().into(),
                     adapter: adapter.to_str().unwrap().into(),
+                    field_aggregations: Default::default(),
+                    bars_per_year: Default::default(),
                     adapter_args: Default::default(),
                 });
                 registry.universes.insert(UNIVERSE.into(), UniverseEntry {
