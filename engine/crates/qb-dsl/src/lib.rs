@@ -1,4 +1,4 @@
-use qb_data::{CategoricalColumn, MISSING_CATEGORY, MarketPanel};
+use qb_data::{CategoricalColumn, MISSING_CATEGORY, MarketPanel, Timeframe, bars_per_day};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -25,9 +25,12 @@ pub enum DslError {
 enum Token {
     Let,
     Ident(String),
-    Number(f64),
+    Number { value: f64, digits_only: bool },
+    Str(String),
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Comma,
     Plus,
     Minus,
@@ -57,6 +60,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
         match c {
             '(' => { out.push(Token::LParen); i += 1; }
             ')' => { out.push(Token::RParen); i += 1; }
+            '[' => { out.push(Token::LBracket); i += 1; }
+            ']' => { out.push(Token::RBracket); i += 1; }
             ',' => { out.push(Token::Comma); i += 1; }
             ';' => { out.push(Token::Semicolon); i += 1; }
             '+' => { out.push(Token::Plus); i += 1; }
@@ -98,6 +103,22 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                     return Err(DslError::Lex { pos: i, msg: "expected '!='".into() });
                 }
             }
+            '"' | '\'' => {
+                let start = i;
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i == bytes.len() {
+                    return Err(DslError::Lex {
+                        pos: start,
+                        msg: "unterminated string literal".into(),
+                    });
+                }
+                out.push(Token::Str(input[start + 1..i].into()));
+                i += 1;
+            }
             c if c.is_ascii_digit() || c == '.' => {
                 let start = i;
                 while i < bytes.len() {
@@ -119,7 +140,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                     pos: start,
                     msg: format!("invalid number '{}'", s),
                 })?;
-                out.push(Token::Number(val));
+                out.push(Token::Number {
+                    value: val,
+                    digits_only: s.bytes().all(|b| b.is_ascii_digit()),
+                });
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let start = i;
@@ -153,6 +177,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Number(f64),
+    Duration { n: usize, unit: DurationUnit },
+    Str(String),
     Field(String),
     UnaryNeg(Box<Expr>),
     Binary {
@@ -166,11 +192,20 @@ pub enum Expr {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DurationUnit {
+    Day,
+    Week,
+}
+
 impl PartialEq for Expr {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => a.to_bits() == b.to_bits(),
-            (Self::Field(a), Self::Field(b)) => a == b,
+            (Self::Duration { n, unit }, Self::Duration { n: other_n, unit: other_unit }) => {
+                n == other_n && unit == other_unit
+            }
+            (Self::Field(a), Self::Field(b)) | (Self::Str(a), Self::Str(b)) => a == b,
             (Self::UnaryNeg(a), Self::UnaryNeg(b)) => a == b,
             (Self::Binary { op, lhs, rhs }, Self::Binary { op: b, lhs: bl, rhs: br }) => {
                 op == b && lhs == bl && rhs == br
@@ -188,7 +223,11 @@ impl Hash for Expr {
         std::mem::discriminant(self).hash(state);
         match self {
             Self::Number(v) => v.to_bits().hash(state),
-            Self::Field(name) => name.hash(state),
+            Self::Duration { n, unit } => {
+                n.hash(state);
+                unit.hash(state);
+            }
+            Self::Field(name) | Self::Str(name) => name.hash(state),
             Self::UnaryNeg(inner) => inner.hash(state),
             Self::Binary { op, lhs, rhs } => {
                 op.hash(state);
@@ -233,6 +272,7 @@ enum Function {
     Rolling,
     TimeRank,
     TimeCorr,
+    Ref,
     CrossSection(CsOp),
     Group(CsOp),
     Neutralize,
@@ -249,6 +289,7 @@ impl Function {
             "ts_mean" | "ts_sum" | "ts_std" | "ts_min" | "ts_max" | "ts_ema" => Self::Rolling,
             "ts_rank" => Self::TimeRank,
             "ts_corr" => Self::TimeCorr,
+            "ref" => Self::Ref,
             "cs_rank" => Self::CrossSection(CsOp::Rank),
             "cs_demean" => Self::CrossSection(CsOp::Demean),
             "cs_zscore" => Self::CrossSection(CsOp::Zscore),
@@ -258,6 +299,14 @@ impl Function {
             "cs_neutralize" => Self::Neutralize,
             _ => return None,
         })
+    }
+
+    fn window_arity(&self) -> Option<usize> {
+        match self {
+            Self::Lag | Self::Rolling | Self::TimeRank => Some(2),
+            Self::TimeCorr => Some(3),
+            _ => None,
+        }
     }
 }
 
@@ -325,7 +374,7 @@ impl Parser<'_> {
                 "let binding '{name}' is referenced before its definition"
             )));
         }
-        validate_no_lookahead(&expr)?;
+        validate_no_lookahead(&expr, false)?;
         let size = self.expanded_nodes.unwrap_or_default() - before;
         self.bindings.insert(name, (expr, size));
         Ok(())
@@ -399,13 +448,14 @@ impl Parser<'_> {
             }
         }
 
-        let mut expr = self.parse_primary()?;
-        // Keep unary plus normalized for numeric inputs. For a categorical field, retain
-        // the operation so evaluation can reject it even inside a categorical argument.
+        let mut expr = self.parse_postfix()?;
+        // Keep unary plus normalized for numeric inputs. Retain it on strings and
+        // categorical fields so it cannot turn those operands into literal arguments.
         if has_plus
             && negations == 0
-            && matches!(&expr, Expr::Field(name) if self.panel.is_some_and(|panel|
-                panel.field(name).is_none() && panel.categorical_field(name).is_some()))
+            && (matches!(&expr, Expr::Str(_))
+                || matches!(&expr, Expr::Field(name) if self.panel.is_some_and(|panel|
+                    panel.field(name).is_none() && panel.categorical_field(name).is_some())))
         {
             self.add_nodes(1)?;
             expr = Expr::Call {
@@ -419,11 +469,37 @@ impl Parser<'_> {
         Ok(expr)
     }
 
+    fn parse_postfix(&mut self) -> Result<Expr, DslError> {
+        let mut expr = self.parse_primary()?;
+        while matches!(self.peek(), Token::LBracket) {
+            self.bump();
+            let lag = match self.bump() {
+                Token::Number { value, digits_only: true } if value.is_finite() => Expr::Number(value),
+                Token::Str(value) => parse_duration("[]", &value)?,
+                _ => return Err(DslError::Parse(
+                    "lag index must be a non-negative integer or a duration literal".into(),
+                )),
+            };
+            if !matches!(self.bump(), Token::RBracket) {
+                return Err(DslError::Parse("expected ']' after lag index literal".into()));
+            }
+            if lag != Expr::Number(0.0) {
+                self.add_nodes(2)?;
+                expr = Expr::Call { name: "ts_delay".into(), args: vec![expr, lag] };
+            }
+        }
+        Ok(expr)
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, DslError> {
         match self.bump() {
-            Token::Number(v) => {
+            Token::Number { value, .. } => {
                 self.add_nodes(1)?;
-                Ok(Expr::Number(v))
+                Ok(Expr::Number(value))
+            }
+            Token::Str(value) => {
+                self.add_nodes(1)?;
+                Ok(Expr::Str(value))
             }
             Token::Ident(name) => {
                 if matches!(self.peek(), Token::LParen) {
@@ -442,6 +518,12 @@ impl Parser<'_> {
                     }
                     if !matches!(self.bump(), Token::RParen) {
                         return Err(DslError::Parse(format!("expected ')' after call to '{}'", name)));
+                    }
+                    if let Some(arity) = Function::from_name(&name).and_then(|f| f.window_arity())
+                        && args.len() == arity
+                        && let Expr::Str(value) = &args[arity - 1]
+                    {
+                        args[arity - 1] = parse_duration(&name, value)?;
                     }
                     Ok(Expr::Call { name, args })
                 } else if let Some(size) = self.bindings.get(&name).map(|(_, size)| *size) {
@@ -492,13 +574,71 @@ fn parse_with_bindings(
     if !matches!(parser.peek(), Token::Eof) {
         return Err(DslError::Parse(format!("trailing token {:?}", parser.peek())));
     }
-    validate_no_lookahead(&expr)?;
+    validate_no_lookahead(&expr, false)?;
     let mut names: Vec<_> = parser.bindings.into_keys().collect();
     names.sort_unstable();
     Ok((expr, names))
 }
 
-fn extract_positive_window(func: &str, arg: &Expr) -> Result<usize, DslError> {
+fn parse_duration(func: &str, literal: &str) -> Result<Expr, DslError> {
+    let (digits, unit) = if let Some(prefix) = literal.strip_suffix('d') {
+        (prefix, DurationUnit::Day)
+    } else if let Some(prefix) = literal.strip_suffix('w') {
+        (prefix, DurationUnit::Week)
+    } else {
+        return Err(DslError::InvalidArgs {
+            func: func.into(),
+            msg: format!(
+                "invalid duration '{literal}': v1 supports only 'd' and 'w'; for hours ('h') or other units, use an integer bar count"
+            ),
+        });
+    };
+    let n = digits
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| DslError::InvalidArgs {
+            func: func.into(),
+            msg: format!("duration '{literal}' requires a positive integer that fits in usize"),
+        })?;
+    Ok(Expr::Duration { n, unit })
+}
+
+enum Window {
+    Bars(usize),
+    Duration { n: usize, unit: DurationUnit },
+}
+
+impl Window {
+    fn in_bars(self, func: &str, panel: &MarketPanel) -> Result<usize, DslError> {
+        let (n, unit) = match self {
+            Self::Bars(n) => return Ok(n),
+            Self::Duration { n, unit } => (n, unit),
+        };
+        let market = &panel.market;
+        let timeframe = panel.timeframe;
+        if unit == DurationUnit::Week && timeframe == Timeframe::W1 {
+            return Ok(n);
+        }
+        let per_day = bars_per_day(market, timeframe).ok_or_else(|| DslError::InvalidArgs {
+            func: func.into(),
+            msg: "day duration is finer than the 1w panel timeframe".into(),
+        })?;
+        let days = match unit {
+            DurationUnit::Day => 1,
+            DurationUnit::Week if market == "CRYPTO" => 7,
+            DurationUnit::Week => 5,
+        };
+        n.checked_mul(days)
+            .and_then(|days| days.checked_mul(per_day))
+            .ok_or_else(|| DslError::InvalidArgs {
+                func: func.into(),
+                msg: "duration window overflows the bar count".into(),
+            })
+    }
+}
+
+fn extract_positive_window(func: &str, arg: &Expr) -> Result<Window, DslError> {
     match arg {
         Expr::Number(v) => {
             if *v <= 0.0 || v.fract() != 0.0 {
@@ -507,53 +647,68 @@ fn extract_positive_window(func: &str, arg: &Expr) -> Result<usize, DslError> {
                     func, v
                 )));
             }
-            Ok(*v as usize)
+            Ok(Window::Bars(*v as usize))
         }
+        Expr::Duration { n, unit } => Ok(Window::Duration { n: *n, unit: *unit }),
         Expr::UnaryNeg(_) => Err(DslError::LookaheadForbidden(format!(
             "{} forbids negative window/lag (lookahead)",
             func
         ))),
         _ => Err(DslError::InvalidArgs {
             func: func.into(),
-            msg: "window/lag must be a positive integer literal".into(),
+            msg: "window/lag must be a positive integer or a duration literal".into(),
         }),
     }
 }
 
-fn validate_no_lookahead(expr: &Expr) -> Result<(), DslError> {
+fn ref_arguments(args: &[Expr]) -> Result<(&str, &Expr), DslError> {
+    check_arity("ref", args, 2)?;
+    match args {
+        [Expr::Str(symbol), expr] if !symbol.trim().is_empty() => Ok((symbol, expr)),
+        _ => Err(DslError::InvalidArgs {
+            func: "ref".into(),
+            msg: "first argument must be a non-empty symbol string literal".into(),
+        }),
+    }
+}
+
+fn validate_no_lookahead(expr: &Expr, inside_ref: bool) -> Result<(), DslError> {
     match expr {
         Expr::Number(_) | Expr::Field(_) => Ok(()),
-        Expr::UnaryNeg(inner) => validate_no_lookahead(inner),
+        Expr::Duration { .. } | Expr::Str(_) => Err(DslError::Parse(
+            "string literals are allowed only as durations in windows and lag indices or as the first argument to ref".into(),
+        )),
+        Expr::UnaryNeg(inner) => validate_no_lookahead(inner, inside_ref),
         Expr::Binary { lhs, rhs, .. } => {
-            validate_no_lookahead(lhs)?;
-            validate_no_lookahead(rhs)
+            validate_no_lookahead(lhs, inside_ref)?;
+            validate_no_lookahead(rhs, inside_ref)
         }
         Expr::Call { name, args } => {
-            for a in args {
-                validate_no_lookahead(a)?;
+            if inside_ref && (name.starts_with("cs_") || name.starts_with("group_")) {
+                return Err(DslError::InvalidArgs {
+                    func: "ref".into(),
+                    msg: format!("cross-sectional function '{name}' is forbidden inside ref"),
+                });
             }
-            match Function::from_name(name) {
-                Some(Function::Lag | Function::Rolling | Function::TimeRank) => {
-                    if args.len() != 2 {
-                        return Err(DslError::InvalidArgs {
-                            func: name.clone(),
-                            msg: "expected 2 arguments (series, window)".into(),
-                        });
-                    }
-                    extract_positive_window(name, &args[1])?;
-                }
-                Some(Function::TimeCorr) => {
-                    if args.len() != 3 {
-                        return Err(DslError::InvalidArgs {
-                            func: name.clone(),
-                            msg: "expected 3 arguments (x, y, window)".into(),
-                        });
-                    }
-                    extract_positive_window(name, &args[2])?;
-                }
-                _ => {}
+            let Some(function) = Function::from_name(name) else {
+                // Keep the generic call AST, but report unknown calls before literal-position errors.
+                return args.iter().try_for_each(|arg| {
+                    validate_no_lookahead(arg, inside_ref)
+                        .map_err(|_| DslError::UnknownSymbol(name.clone()))
+                });
+            };
+            if matches!(function, Function::Ref) {
+                let (_, child) = ref_arguments(args)?;
+                return validate_no_lookahead(child, true);
             }
-            Ok(())
+            let series = if let Some(arity) = function.window_arity() {
+                check_arity(name, args, arity)?;
+                extract_positive_window(name, &args[arity - 1])?;
+                &args[..arity - 1]
+            } else {
+                args.as_slice()
+            };
+            series.iter().try_for_each(|arg| validate_no_lookahead(arg, inside_ref))
         }
     }
 }
@@ -567,17 +722,25 @@ pub struct Analysis {
     pub requires: Vec<String>,
     /// True when the expression uses a `cs_*` or `group_*` operator and needs a universe.
     pub cross_sectional: bool,
+    /// Symbols referenced by `ref`, sorted and deduplicated.
+    pub extra_symbols: Vec<String>,
 }
 
-/// Parse an expression and derive `requires` and `scope` without touching any data.
+/// Parse an expression and derive its data requirements, scope and reference symbols.
 pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
     let ast = parse(expression)?;
-    let mut fields = Vec::new();
-    let mut cs = false;
-    walk(&ast, &mut fields, &mut cs)?;
-    fields.sort();
-    fields.dedup();
-    let mut requires: Vec<String> = fields
+    let mut analysis = Analysis {
+        fields: Vec::new(),
+        requires: Vec::new(),
+        cross_sectional: false,
+        extra_symbols: Vec::new(),
+    };
+    walk(&ast, &mut analysis)?;
+    analysis.fields.sort();
+    analysis.fields.dedup();
+    analysis.extra_symbols.sort();
+    analysis.extra_symbols.dedup();
+    analysis.requires = analysis.fields
         .iter()
         .flat_map(|f| match qb_data::field_requirements(f) {
             Some(raw) => raw.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -585,14 +748,14 @@ pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
             None => vec![f.clone()],
         })
         .collect();
-    requires.sort();
-    requires.dedup();
-    Ok(Analysis { fields, requires, cross_sectional: cs })
+    analysis.requires.sort();
+    analysis.requires.dedup();
+    Ok(analysis)
 }
 
-fn walk(e: &Expr, fields: &mut Vec<String>, cs: &mut bool) -> Result<(), DslError> {
+fn walk(e: &Expr, analysis: &mut Analysis) -> Result<(), DslError> {
     match e {
-        Expr::Number(_) => Ok(()),
+        Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) => Ok(()),
         Expr::Field(name) => {
             let ident = name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
                 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -602,20 +765,29 @@ fn walk(e: &Expr, fields: &mut Vec<String>, cs: &mut bool) -> Result<(), DslErro
                     name
                 )));
             }
-            fields.push(name.clone());
+            analysis.fields.push(name.clone());
             Ok(())
         }
-        Expr::UnaryNeg(inner) => walk(inner, fields, cs),
+        Expr::UnaryNeg(inner) => walk(inner, analysis),
         Expr::Binary { lhs, rhs, .. } => {
-            walk(lhs, fields, cs)?;
-            walk(rhs, fields, cs)
+            walk(lhs, analysis)?;
+            walk(rhs, analysis)
         }
         Expr::Call { name, args } => {
-            if name.starts_with("cs_") || name.starts_with("group_") {
-                *cs = true;
+            match Function::from_name(name) {
+                Some(Function::Ref) => {
+                    let (symbol, child) = ref_arguments(args)?;
+                    analysis.extra_symbols.push(symbol.into());
+                    return walk(child, analysis);
+                }
+                Some(Function::CrossSection(_) | Function::Group(_) | Function::Neutralize) => {
+                    analysis.cross_sectional = true;
+                }
+                Some(_) => {}
+                None => return Err(DslError::UnknownSymbol(name.clone())),
             }
             for a in args {
-                walk(a, fields, cs)?;
+                walk(a, analysis)?;
             }
             Ok(())
         }
@@ -778,7 +950,7 @@ impl<'a, 'e> Evaluator<'a, 'e> {
             },
         );
         match expr {
-            Expr::Number(_) | Expr::Field(_) => {}
+            Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) | Expr::Field(_) => {}
             Expr::UnaryNeg(inner) => self.visit(inner),
             Expr::Binary { lhs, rhs, .. } => {
                 self.visit(lhs);
@@ -806,6 +978,7 @@ impl<'a, 'e> Evaluator<'a, 'e> {
 
         let value = match expr {
             Expr::Number(v) => NumericValue::Scalar(*v).into(),
+            Expr::Duration { .. } | Expr::Str(_) => unreachable!("literal positions are validated when parsing"),
             Expr::Field(name) => {
                 if let Some(values) = self.panel.field(name) {
                     NumericValue::Field(values).into()
@@ -919,7 +1092,7 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                 Ok(result.into())
             }
             Function::Lag => {
-                let w = extract_positive_window(name, &args[1])?;
+                let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
                 let mut out = vec![f64::NAN; total];
                 for i in (w.min(t_len) * n_len)..total {
@@ -940,12 +1113,12 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                 Ok(out.into())
             }
             Function::Rolling => {
-                let w = extract_positive_window(name, &args[1])?;
+                let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
                 Ok(rolling(name, &x, t_len, n_len, w).into())
             }
             Function::TimeRank => {
-                let w = extract_positive_window(name, &args[1])?;
+                let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
@@ -986,7 +1159,7 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                 Ok(out.into())
             }
             Function::TimeCorr => {
-                let w = extract_positive_window(name, &args[2])?;
+                let w = extract_positive_window(name, &args[2])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
                 let y = self.eval_numeric(&args[1], name)?;
                 let cols: Vec<Vec<f64>> = (0..n_len)
@@ -1036,6 +1209,19 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                     for t in 0..t_len {
                         out[t * n_len + s] = col[t];
                     }
+                }
+                Ok(out.into())
+            }
+            Function::Ref => {
+                let (symbol, child) = ref_arguments(args)?;
+                let value = self.eval_numeric(child, name)?;
+                let s_idx = panel.resolve_symbol(symbol).ok_or_else(|| DslError::InvalidArgs {
+                    func: name.into(),
+                    msg: format!("reference symbol '{symbol}' is missing from the panel"),
+                })?;
+                let mut out = vec![0.0; total];
+                for (t, row) in out.chunks_exact_mut(n_len).enumerate() {
+                    row.fill(value.at(t * n_len + s_idx));
                 }
                 Ok(out.into())
             }

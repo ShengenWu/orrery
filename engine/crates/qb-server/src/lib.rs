@@ -228,7 +228,8 @@ impl EngineState {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
-        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[], &factor.requires)?;
+        let extra_symbols = Self::factor_extra_symbols(&factor)?;
+        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires)?;
         let mat = self.compute_factor(&panel, &factor)?;
         let window = match &req.window {
             Some(w) => w.clone(),
@@ -246,7 +247,13 @@ impl EngineState {
         };
         let factors: Vec<FactorSpec> = req.factor_ids.iter().map(|id| self.factor(id)).collect::<Result<_>>()?;
         let fields: Vec<String> = factors.iter().flat_map(|f| f.requires.iter().cloned()).collect();
-        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &[], &fields)?;
+        let mut extra_symbols = Vec::new();
+        for factor in &factors {
+            extra_symbols.extend(Self::factor_extra_symbols(factor)?);
+        }
+        extra_symbols.sort_unstable();
+        extra_symbols.dedup();
+        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &fields)?;
         let mut mats = Vec::new();
         for f in &factors {
             mats.push((f.id.clone(), self.compute_factor(&panel, f)?));
@@ -258,6 +265,13 @@ impl EngineState {
         };
         let mats: Vec<_> = mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         qb_factor::factor_correlation(&panel, &mats, req.forward_days, [&window[0], &window[1]], &b.universe_id)
+    }
+
+    fn factor_extra_symbols(factor: &FactorSpec) -> Result<Vec<String>> {
+        match &factor.source {
+            qb_schema::FactorSource::Dsl { expression } => Ok(qb_dsl::analyze(expression)?.extra_symbols),
+            qb_schema::FactorSource::Artifact { .. } => Ok(Vec::new()),
+        }
     }
 
     fn compute_factor(&self, panel: &FactorPanel, factor: &FactorSpec) -> Result<Arc<Vec<f64>>> {
@@ -309,12 +323,16 @@ impl EngineState {
         }
         let start = shift_date(w.start(), WARMUP_DAYS)?;
         let mut fields: Vec<String> = Vec::new();
+        let mut extra_symbols = vec![benchmark.clone()];
         for sig in &req.strategy.signals {
-            fields.extend(self.factor(&sig.factor_id)?.requires);
+            let factor = self.factor(&sig.factor_id)?;
+            extra_symbols.extend(Self::factor_extra_symbols(&factor)?);
+            fields.extend(factor.requires);
         }
         let mut filter_specs = Vec::new();
         for expression in &req.strategy.portfolio.filters {
             let analysis = qb_dsl::analyze(expression)?;
+            extra_symbols.extend(analysis.extra_symbols);
             fields.extend(analysis.requires.iter().cloned());
             filter_specs.push(FactorSpec {
                 id: format!("__filter:{expression}"),
@@ -330,12 +348,14 @@ impl EngineState {
                 coverage: None,
             });
         }
+        extra_symbols.sort_unstable();
+        extra_symbols.dedup();
         let panel = self.data.factor_panel(
             &b.source_id,
             &UniverseSel::Registered(b.universe_id.clone()),
             Some(&start),
             Some(w.end()),
-            std::slice::from_ref(&benchmark),
+            &extra_symbols,
             &fields,
         )?;
         let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()), is_cancelled)?;
@@ -450,11 +470,12 @@ impl EngineState {
         let mut sub_series = Vec::new();
         if let (Some(fid), Some(panel)) = (factor_id, panel.as_ref()) {
             let f = self.factor(fid)?;
+            let mut extra_symbols = Self::factor_extra_symbols(&f)?;
             let fpanel = if f.scope == Some(FactorScope::TimeSeries) {
-                if f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
+                if extra_symbols.is_empty() && f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
                     panel.clone()
                 } else {
-                    self.data.factor_panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &f.requires)?
+                    self.data.factor_panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &extra_symbols, &f.requires)?
                 }
             } else {
                 let uid = universe_id
@@ -462,7 +483,10 @@ impl EngineState {
                     .or_else(|| run.as_ref().map(|r| r.universe_id.clone()).filter(|u| !u.is_empty()))
                     .or_else(|| self.config.workspace.default_universe.clone())
                     .ok_or_else(|| anyhow!("factor '{}' is cross-sectional: pass a universe", fid))?;
-                self.data.factor_panel(&source_id, &UniverseSel::Registered(uid), None, None, std::slice::from_ref(&sym), &f.requires)?
+                extra_symbols.push(sym.clone());
+                extra_symbols.sort_unstable();
+                extra_symbols.dedup();
+                self.data.factor_panel(&source_id, &UniverseSel::Registered(uid), None, None, &extra_symbols, &f.requires)?
             };
             let mat = self.compute_factor(&fpanel, &f)?;
             if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {
@@ -1088,6 +1112,223 @@ mod tests {
     use qb_schema::{TradeRecord, TradeSide};
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    #[cfg(unix)]
+    mod reference_symbols {
+        use super::*;
+        use arrow_array::{ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray};
+        use arrow_ipc::writer::StreamWriter;
+        use std::os::unix::fs::PermissionsExt;
+
+        const SOURCE: &str = "reference-source";
+        const UNIVERSE: &str = "reference-universe";
+        const BENCHMARK: &str = "US:BEN";
+        const SPY: &str = "US:SPY";
+        const QQQ: &str = "US:QQQ";
+        const MEMBERS: &[&str] = &["US:AAA", "US:BBB", "US:CCC", "US:DDD", "US:EEE"];
+        const START: &str = "2024-01-01";
+        const END: &str = "2024-01-06";
+        const BARS: i32 = 6;
+
+        fn write_bars(path: &Path, members: &[&str], extras: &[&str]) {
+            let mut symbols: Vec<_> = members.iter().chain(extras).copied().collect();
+            symbols.sort_unstable();
+            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let first = chrono::NaiveDate::parse_from_str(START, "%Y-%m-%d").unwrap();
+            let first_day = (first - epoch).num_days() as i32;
+            let rows: Vec<_> = symbols.iter().flat_map(|&symbol| {
+                (0..BARS).map(move |t| {
+                    let price = match symbol {
+                        SPY => 200 + 2 * t,
+                        QQQ => 50 + 2 * t,
+                        BENCHMARK => 150 + t,
+                        _ => {
+                            let n = 1 + MEMBERS.iter().position(|&s| s == symbol).unwrap() as i32;
+                            20 * n + n * n * t
+                        }
+                    };
+                    (symbol, first_day + t, f64::from(price))
+                })
+            }).collect();
+            let price = Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2)));
+            let batch = RecordBatch::try_from_iter([
+                ("symbol", Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef),
+                ("ts", Arc::new(Date32Array::from_iter_values(rows.iter().map(|r| r.1)))),
+                ("open", price.clone()),
+                ("high", price.clone()),
+                ("low", price.clone()),
+                ("close", price),
+                ("volume", Arc::new(Float64Array::from_value(1_000_000.0, rows.len()))),
+            ]).unwrap();
+            let mut writer = StreamWriter::try_new(std::fs::File::create(path).unwrap(), &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+
+        fn fixture() -> (TestWorkspace, Arc<EngineState>) {
+            let (workspace, state) = TestWorkspace::open();
+            for (name, members, extras) in [
+                ("chart", &MEMBERS[..1], &[][..]),
+                ("chart-SPY", &MEMBERS[..1], &[SPY][..]),
+                ("universe", MEMBERS, &[][..]),
+                ("universe-SPY", MEMBERS, &[SPY][..]),
+                ("universe-QQQ-SPY", MEMBERS, &[QQQ, SPY][..]),
+                ("universe-BEN", MEMBERS, &[BENCHMARK][..]),
+                ("universe-BEN-SPY", MEMBERS, &[BENCHMARK, SPY][..]),
+                ("universe-BEN-QQQ-SPY", MEMBERS, &[BENCHMARK, QQQ, SPY][..]),
+            ] {
+                write_bars(&workspace.0.join(format!("{name}.arrow")), members, extras);
+            }
+            // Include pool-external bars only when the adapter request includes their symbols.
+            let adapter = workspace.0.join("reference-adapter");
+            std::fs::write(&adapter, r#"#!/bin/sh
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"describe"'*)
+            printf '%s\n' '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"split","natural_order":"by_symbol","fields":["open","high","low","close","volume"]}}' ;;
+        *'"op":"read"'*)
+            case "$request" in
+                *'"US:BBB"'*) file=universe ;;
+                *) file=chart ;;
+            esac
+            for code in BEN QQQ SPY; do
+                case "$request" in
+                    *"\"US:$code\""*) file="$file-$code" ;;
+                esac
+            done
+            if [ -f "$3/$file.arrow" ]; then
+                printf '%s\n' '{"ok":true,"stream":true}'
+                /bin/cat "$3/$file.arrow" || exit 1
+            else
+                printf '%s\n' '{"ok":false,"error":"unexpected symbol selection"}'
+            fi ;;
+        *) printf '%s\n' '{"ok":false,"error":"unexpected fixture operation"}' ;;
+    esac
+done
+"#).unwrap();
+            std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+            state.data.update_registry(|registry| {
+                registry.sources.insert(SOURCE.into(), SourceEntry {
+                    name: "Reference fixtures".into(),
+                    market: "US".into(),
+                    frequency: "1d".into(),
+                    timezone: "UTC".into(),
+                    currency: "USD".into(),
+                    adjustment: "split".into(),
+                    path: workspace.0.display().to_string(),
+                    adapter: adapter.display().to_string(),
+                    adapter_args: Default::default(),
+                });
+                registry.universes.insert(UNIVERSE.into(), UniverseEntry {
+                    name: None,
+                    market: "US".into(),
+                    kind: qb_data::UniverseKind::Static,
+                    symbols: MEMBERS.iter().map(|&s| s.to_string()).collect(),
+                    source: None,
+                    membership: None,
+                });
+                Ok(())
+            }).unwrap();
+            register(&state, "spy", r#"ref("US:SPY", close)"#);
+            register(&state, "scaled", r#"close / ref("US:SPY", close)"#);
+            (workspace, state)
+        }
+
+        fn register(state: &EngineState, id: &str, expression: &str) {
+            state.register_factor(serde_json::from_value(json!({
+                "id": id, "name": id, "source": {"type": "dsl", "expression": expression}
+            })).unwrap()).unwrap();
+        }
+
+        #[test]
+        fn factor_evaluation_loads_reference_symbol_outside_universe() {
+            let (_workspace, state) = fixture();
+            let universe = UniverseSel::Registered(UNIVERSE.into());
+            let panel = state.data.factor_panel(SOURCE, &universe, None, None, &[], &[]).unwrap();
+            assert_eq!(panel.symbols, MEMBERS);
+            assert!(panel.resolve_symbol(SPY).is_none());
+            let evaluated = state.evaluate_factor("scaled", &FactorEvalRequest {
+                source_id: Some(SOURCE.into()),
+                universe_id: Some(UNIVERSE.into()),
+                window: None,
+                forward_days: 1,
+                quantiles: 2,
+            }).unwrap();
+            assert_eq!(evaluated.factor_id, "scaled");
+            assert_eq!(evaluated.ic_series.len(), BARS as usize - 2);
+            assert!(evaluated.ic_series.iter().all(|point| point.value.is_finite()));
+        }
+
+        #[test]
+        fn factor_correlation_merges_references_from_all_factors() {
+            let (_workspace, state) = fixture();
+            register(&state, "qqq", r#"close / ref("US:QQQ", close) + ref("US:SPY", close)"#);
+            let correlation = state.factor_correlation(&FactorCorrelationRequest {
+                factor_ids: vec!["scaled".into(), "qqq".into()],
+                source_id: Some(SOURCE.into()),
+                universe_id: Some(UNIVERSE.into()),
+                window: None,
+                forward_days: 1,
+            }).unwrap();
+            assert_eq!(correlation.sample_dates, BARS as usize - 2);
+            assert!((correlation.value_corr[0][1] - 1.0).abs() < 1e-12);
+        }
+
+        #[test]
+        fn backtest_references_in_signals_and_filters_cannot_enter_the_portfolio() {
+            let (_workspace, state) = fixture();
+            let mut req: BacktestRequest = serde_json::from_value(json!({
+                "source_id": SOURCE, "universe_id": UNIVERSE, "benchmark": BENCHMARK,
+                "window": {"in_sample": [START, END]},
+                "strategy": {
+                    "id": "ref-backtest", "name": "Reference backtest",
+                    "signals": [{"factor_id": "spy", "weight": 1.0}],
+                    "portfolio": {
+                        "direction": "long_only", "weighting": "equal", "rebalance": "daily",
+                        "selection": {"type": "top_n", "n": 10}
+                    }
+                }
+            })).unwrap();
+            let plain = state.simulate_request(&req, "signal-ref", false, &|| false).unwrap();
+            let first_buys = |trades: &[TradeRecord]| -> Vec<String> {
+                trades.iter()
+                    .filter(|t| t.date == "2024-01-02" && t.side == TradeSide::Buy)
+                    .map(|t| t.symbol.clone())
+                    .collect()
+            };
+            assert_eq!(plain.composite_signal[..MEMBERS.len() + 2], [200.0; MEMBERS.len() + 2]);
+            assert_eq!(first_buys(&plain.trades), MEMBERS);
+            assert!(plain.trades.iter().all(|trade| MEMBERS.contains(&trade.symbol.as_str())));
+
+            req.strategy.portfolio.filters = vec![r#"close < ref("US:QQQ", close)"#.into()];
+            let start = shift_date(START, WARMUP_DAYS).unwrap();
+            let filtered = state.simulate_request(&req, "filter-ref", false, &|| false).unwrap();
+            assert_eq!(first_buys(&filtered.trades), MEMBERS[..2]);
+            assert!(filtered.trades.iter().all(|trade| MEMBERS.contains(&trade.symbol.as_str())));
+            let panel = state.data.factor_panel(
+                SOURCE, &UniverseSel::Registered(UNIVERSE.into()), Some(&start), Some(END),
+                &[BENCHMARK.into(), QQQ.into(), SPY.into()], &[],
+            ).unwrap();
+            for symbol in [SPY, QQQ, BENCHMARK] {
+                let s = panel.resolve_symbol(symbol).unwrap();
+                assert!((0..panel.n_dates()).all(|t| !panel.is_member(t, s)), "{symbol}");
+            }
+        }
+
+        #[test]
+        fn chart_subseries_load_references_for_both_factor_scopes() {
+            let (_workspace, state) = fixture();
+            register(&state, "rank", r#"cs_rank(close / ref("US:SPY", close))"#);
+            let chart = state.build_chart_bundle(MEMBERS[0], Some(SOURCE), Some(UNIVERSE), None, Some("spy")).unwrap();
+            let points = &chart.sub_series[0].points;
+            assert_eq!(points.iter().map(|p| p.value).collect::<Vec<_>>(), [200., 202., 204., 206., 208., 210.]);
+            assert_eq!(points[0].date, START);
+            assert_eq!(points.last().unwrap().date, END);
+            let chart = state.build_chart_bundle(MEMBERS[0], Some(SOURCE), Some(UNIVERSE), None, Some("rank")).unwrap();
+            assert_eq!(chart.sub_series[0].points.len(), BARS as usize);
+            assert!(chart.sub_series[0].points.iter().all(|p| (p.value - 0.1).abs() < 1e-12));
+        }
+    }
 
     struct TestWorkspace(PathBuf);
 
