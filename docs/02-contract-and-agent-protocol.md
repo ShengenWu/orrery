@@ -132,11 +132,11 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 - `equal` 按等权，`signal` 按绝对得分（下限 `1e-4`），`inv_vol` 按窗口内样本波动率的倒数分配。三种策略都将权重归一化到本侧预算，并在单票触顶时把超出部分分配给未触顶的标的。
 - `risk_parity` 使用 `window` 和可选的 `cov`。缺省 `diag` 与同窗 `inv_vol` 完全一致。`full` 用决策 bar 及其之前窗口内所有入选标的均有有效收益的 bar 估计样本协方差，对角加上平均方差的 `1e-8` 倍，再用循环坐标下降求等风险贡献并应用同一侧预算。单侧超过 300 个标的、完整行少于 `max(10, floor(window / 2))`、协方差无效或 500 轮内未收敛时退回 `diag`。
 - `vol_target` 对本侧每只入选标的，用目标年化波动率 `annual` 除以 `window` 内样本波动率的年化值，再除以本侧入选数。年化系数为有效每年 bar 数的平方根。无有效正波动率的标的权重归零。
-- `atr_risk` 的单票权重绝对值为 `risk_per_trade / (stop_atr * ATR / close)`。Wilder ATR 以首批 `atr_window` 个有效真实波幅的算术平均为种子，之后按 `(前值 * (窗口 - 1) + 当前真实波幅) / 窗口` 更新。真实波幅取高低价差和高、低价相对前一有效收盘价的绝对差中的最大值。首根有效 bar 取非负高低价差，缺失 OHLC 跳过状态更新。无有效正 ATR 或收盘价的标的权重归零。DSL 的 `atr(n)` 计划在 M6.5 提供。
+- `atr_risk` 的单票权重绝对值为 `risk_per_trade / (stop_atr * ATR / close)`。Wilder ATR 以首批 `atr_window` 个有效真实波幅的算术平均为种子，之后按 `(前值 * (窗口 - 1) + 当前真实波幅) / 窗口` 更新。真实波幅取高低价差和高、低价相对前一有效收盘价的绝对差中的最大值。首根有效 bar 取非负高低价差，缺失 OHLC 跳过状态更新。无有效正 ATR 或收盘价的标的权重归零。DSL 的 `atr(n)` 复用此计算，通过 `high`、`low` 和 `close` 求值。窗口支持正整数 bar 数和当前周期可换算的时长，例如 `atr(20)`、`atr(20d)` 和 `atr('20d')`。在 `intraday` 内用细粒度 bar 整数，`tf` 使用目标周期的窗口单位。
 - `fixed` 读取 `weights` 里的标的及权重，如 `{"US:SPY":0.6,"US:TLT":0.4}`。允许省略 `portfolio.select` 或配置 `select.rule`，`signals` 可省略或传空数组，摘要仍输出 `"signals":[]`。权重须有限，映射须非空。标的须存在于行情面板，绑定静态池时还须列在池内。两个提交端点在递增样本外访问计数前校验标的。省略 `select` 时，固定调仓使用有符号权重，支持日历与漂移触发。决策时已出池、收盘价无效或过滤未通过的标的权重归零，空出的资金留作现金。负权重受份额账户的卖空规则约束。
 - 窗口字段 `window` 与 `atr_window` 接受正整数字符串（bar 数）、`Nd` 和 `Nw`，日和周按 DSL 的交易日口径换算。周线只接受 bar 数和 `Nw`，`4h` 属于周期而非窗口写法。`annual`、`risk_per_trade` 和 `stop_atr` 须为有限正数。
 - `strategy.timeframe` 和请求顶层的 `timeframe` 可以任设其一，两处均指定时须相同。均省略时沿用数据源的原生周期规则。
-- 两个提交端点对版本不合法、字段混用和周期冲突返回 HTTP 400。发现 `scale`、`exit` 或 `overlay` 时返回 HTTP 400，文案包含「待 M6.4/M6.5 实现」。
+- 两个提交端点对版本不合法、字段混用和周期冲突返回 HTTP 400。发现 `scale` 或 `exit` 时返回 HTTP 400，文案包含「待 M6.4/M6.5 实现」。含非空 `overlay` 的策略须使用 `spec_version: 2`。
 - 引擎在内存中解析 v1 策略。运行摘要的 `spec` 保存原有格式，历史运行可用原策略重放。Swift 应用可展示 v2 运行摘要，实时调参沙盒暂仅支持 v1。
 
 #### `select.rule`
@@ -145,7 +145,29 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 
 每根决策 bar 收盘时，按实际成交后的 `qty` 推导持仓状态，`abs(qty) <= 1e-12` 视为空仓。空仓时双向入场条件同时成立则保持空仓并汇总告警。持仓时先判断本侧离场，离场独立于池成员资格和 `filters`。同根决策 bar 上离场与反向入场同时成立时，反手单仅在下一根 bar 的平仓单全额成交且持仓归零后才参与撮合。平仓未触发、被拒、部分成交，或反手价未触及，均使本次反手作废，反手的 `gtc` 也只在该根 bar 有效。入场要求标的在池内、收盘价有效且通过全部过滤。成交原因分别记录为 `entry_rule` 和 `rule_exit`。
 
-规则选股要求 `accounting: "shares"`，禁止同时配置 `rebalance_config`，允许省略 `signals`。`sizing` 仅支持 `atr_risk`、`vol_target` 和 `fixed`。其中 `vol_target` 按逐标的 `n_side = 1` 定仓，`fixed` 取配置权重的绝对值，再按入场方向加符号。用决策收盘价 `ref_price = close[t, s]` 将新仓权重换算为股数或合约数。`budget` 先扣除当根未提交离场单的已有仓位占用，再依次对当根新仓施加 `gross_max`（缺省为 `1.0`）、`net_max`、`net_min`、`max_position_weight` 和 `max_group_weight`。`target_vol` 与 `max_turnover` 禁用。`pos.*`、`portfolio.*` 状态变量及 DSL `atr(n)` 计划在 M6.5 提供。
+规则选股要求 `accounting: "shares"`，禁止同时配置 `rebalance_config`，允许省略 `signals`。`sizing` 仅支持 `atr_risk`、`vol_target` 和 `fixed`。其中 `vol_target` 按逐标的 `n_side = 1` 定仓，`fixed` 取配置权重的绝对值，再按入场方向加符号。用决策收盘价 `ref_price = close[t, s]` 将新仓权重换算为股数或合约数。`budget` 先扣除当根未提交离场单的已有仓位占用，再依次对当根新仓施加 `gross_max`（缺省为 `1.0`）、`net_max`、`net_min`、`max_position_weight` 和 `max_group_weight`。`target_vol` 与 `max_turnover` 禁用。
+
+`exit_long` 和 `exit_short` 的 `when` 与 `price` 可使用 `pos.*` 和 `portfolio.*`。含状态的部分在成交结算后，仅对对应方向的实仓求值。纯行情子表达式预先计算。例如，`pos.mae_atr > 2 or pos.return < -0.05` 可触发离场，`pos.peak_price * 0.92` 可作为多头跟踪止损价。
+
+#### DSL 逻辑与状态变量
+
+- `and`、`or`、`not` 不区分大小写。优先级从低到高为 `or`、`and`、比较、加减、乘除、一元 `-` 与 `not`、滞后索引 `[k]`。有限且大于零的值为真，逻辑运算输出 `1.0` 或 `0.0`。
+- 持仓变量为 `pos.side`、`pos.units`、`pos.entry_price`、`pos.last_entry_price`、`pos.avg_price`、`pos.peak_price`、`pos.trough_price`、`pos.return`、`pos.bars_held`、`pos.mfe`、`pos.mae`、`pos.mfe_atr`、`pos.mae_atr`。`side` 为多头 `1`、空仓 `0`、空头 `-1`。`units` 用当前持仓绝对数量除以首次成交的实际数量。全部平仓后清空持仓状态，反手从新段开始。
+- 入场 bar 的最高价和最低价只取首次成交价与当根收盘价的较大、较小值，此后纳入有效的 bar 高低价与收盘价。`bars_held` 从入场 bar 收盘记为 1。`return`、`mfe`、`mae` 以加权均价为基准并按多空方向取值。`mae` 和 `mae_atr` 以非负数表示不利幅度。ATR 倍数使用入场 bar 固定的 Wilder ATR，窗口由 `atr_risk.atr_window` 决定，其余定仓方式用 20 根 bar。
+- 组合变量为 `portfolio.nav`、`portfolio.drawdown`、`portfolio.gross`、`portfolio.net`、`portfolio.ret(n)` 和 `portfolio.vol(n)`。净值以初始资金归一化，组合状态按决策收盘估值。`drawdown` 以非负数表示相对峰值的跌幅。`ret(n)` 是相对 n 根 bar 前的累计收益。`vol(n)` 是最近 n 根收益的样本标准差，至少需 `max(ceil(n / 2), 2)` 个有效样本，使用原周期数值。窗口接受正整数和时长字面量。样本不足返回 `NaN`。
+- `StateVars` 变量限用于规则的 `exit_*` 以及下述 `overlay`。因子注册、`signals`、`portfolio.filters` 和规则 `entry_*` 中使用状态变量会返回 HTTP 400。状态变量也禁止嵌套在 `ts_*`、`cs_*`、`group_*`、`tf`、`intraday`、`[k]`、`atr` 或 `ref` 中。
+
+#### `portfolio.overlay`
+
+v2 策略可配置一组 `{"when":"portfolio.drawdown > 0.1","exposure":0.5}` 规则。每条规则的 `when` 须为非空 DSL，`exposure` 须为 `[0, 1]` 内的有限数。缺省 `symbol` 时只允许组合变量与字面量。指定 `symbol` 时也可读取该标的的行情，引用标的仅追加数据，选股依据原池成员资格。`pos.*` 在 overlay 中禁用。
+
+每根收盘对每条规则求值一次，取命中规则的最小敞口，均未命中时取 `1.0`。敞口变化超过 `1e-12` 时触发调仓，原因记录为 `overlay`。强平和穿仓优先。固定权重与截面选股在两个账本中均使用最新未缩放的普通目标乘以当前敞口。同根若已有普通调仓决策，两者合为一笔。成交沿用信号滞后和市场约束，收盘决策至少滞后一根 bar。
+
+规则选股先决定规则离场，当根有规则离场的标的跳过 overlay 调仓。新入场按当前敞口定量。敞口下降时按新旧敞口之比缩减或取消旧入场挂单及其反手子单，汇总一条告警。现有离场和保护止损保留原数量，并在结算时按实际持仓截断。敞口下降对实仓按比例提交仅减仓单，涨跌停、T+1 和参与率照常约束成交及余单。回升只放大仍持有的仓位，已取消的订单作废。从零恢复时，等待之后的入场信号建立新仓。
+
+未触发的旧 GTC 离场和保护止损保留在订单簿，overlay 可同时提交仅减仓单。各单成交时以当时持仓数量为上限。已有触发后的规则离场余单会继续尝试清仓，overlay 对该标的跳过减仓。当标的仍有仅减仓挂单时，敞口回升跳过加仓。每根 bar 结算后清理已无法减少现有持仓的离场和保护止损，避免旧单影响之后开的仓位。
+
+冻结证据重放按保存的策略重新准备状态表达式，使用同一组冻结 Dataset 处理行情子树和粗周期输入，保留引用标的与盘中预热。
 
 调仓策略的 `budget` 在每次调仓决策中按固定顺序执行一遍。
 

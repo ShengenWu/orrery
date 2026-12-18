@@ -384,7 +384,7 @@ async fn select_rule_http_rejects_before_oos_and_previews_and_persists_turtle() 
         ),
         ("scale", Value::Null, "待 M6.4/M6.5 实现"),
         ("exit", Value::Null, "待 M6.4/M6.5 实现"),
-        ("overlay", Value::Null, "待 M6.4/M6.5 实现"),
+        ("overlay", Value::Null, "overlay must be an array"),
     ] {
         let mut body = turtle.clone();
         body["strategy"]["portfolio"][field] = value;
@@ -404,8 +404,8 @@ async fn select_rule_http_rejects_before_oos_and_previews_and_persists_turtle() 
     fixture.reject(rank, "omitting portfolio.select").await;
 
     for (part, expression, expected) in [
-        ("when", "pos.return > 0", "状态变量将在 M6.5 支持"),
-        ("price", "portfolio.nav > 0", "状态变量将在 M6.5 支持"),
+        ("when", "pos.return > 0", "entry_* 不能使用状态变量"),
+        ("price", "portfolio.nav > 0", "entry_* 不能使用状态变量"),
         ("when", "close > (", "parse error"),
         (
             "price",
@@ -523,7 +523,7 @@ async fn select_rule_agent_validates_dependencies_and_spends_each_grant_once() {
 
     fixture.grant().await;
     for (expression, message) in [
-        ("pos.return > 0", "状态变量将在 M6.5 支持"),
+        ("ts_mean(pos.return, 5)", "状态变量不能用于时序/截面/多周期算子中"),
         ("close > (", "parse error"),
         ("ts_max(close, 0)", "ts_max"),
         ("missing_main_field", "has no field missing_main_field"),

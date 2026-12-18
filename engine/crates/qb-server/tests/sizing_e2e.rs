@@ -485,7 +485,6 @@ async fn fixed_with_signals_respects_share_account_shortability() {
 }
 
 #[test]
-fn wilder_atr_is_not_a_dsl_function() {
-    let error = qb_dsl::analyze("atr(20)").unwrap_err();
-    assert!(error.to_string().contains("atr"), "{error}");
+fn wilder_atr_is_a_dsl_function() {
+    assert!(qb_dsl::analyze("atr(20)").is_ok());
 }
