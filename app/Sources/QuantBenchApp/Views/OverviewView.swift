@@ -53,7 +53,7 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             if let run = appState.selectedRun {
-                let unsupportedReason = run.spec.flatMap { Self.unsupportedSandboxReason(for: $0.portfolio.selection) }
+                let unsupportedReason = run.spec.flatMap { Self.unsupportedSandboxReason(for: $0.portfolio) }
                 let showPreview = sandboxOpen && unsupportedReason == nil
                 let activeSummary = (showPreview ? sandboxPreview?.summary : nil) ?? run
                 VStack(alignment: .leading, spacing: 20) {
@@ -372,7 +372,17 @@ struct OverviewView: View {
         sandboxSlippage = run.execution?.slippageBps ?? 5.0
     }
 
-    private static func unsupportedSandboxReason(for selection: SelectionRuleSpec) -> String? {
+    private static func unsupportedSandboxReason(for portfolio: PortfolioConfigSpec) -> String? {
+        if let schedule = portfolio.rebalanceConfig?.schedule {
+            switch schedule.type {
+            case "every_n_bars" where schedule.n != nil,
+                 "calendar" where schedule.period != nil && schedule.nthBar != nil:
+                break
+            default:
+                return "暂不支持调仓规则：\(schedule.type)"
+            }
+        }
+        let selection = portfolio.selection
         switch selection.type {
         case "top_n", "top_pct", "threshold":
             return nil
@@ -489,14 +499,18 @@ struct OverviewView: View {
         .fixedSize()
         .onChange(of: sandboxWeighting) { _, _ in schedulePreview(baseRun: baseRun) }
 
-        let rebalance = Picker("调仓", selection: $sandboxRebalance) {
-            Text("每日").tag("daily")
-            Text("每周一").tag("weekly_mon")
-            Text("每月首日").tag("monthly_first")
+        let rebalance = Group {
+            if baseRun.spec?.portfolio.rebalanceConfig == nil {
+                Picker("调仓", selection: $sandboxRebalance) {
+                    Text("每日").tag("daily")
+                    Text("每周一").tag("weekly_mon")
+                    Text("每月首日").tag("monthly_first")
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .onChange(of: sandboxRebalance) { _, _ in schedulePreview(baseRun: baseRun) }
+            }
         }
-        .pickerStyle(.segmented)
-        .fixedSize()
-        .onChange(of: sandboxRebalance) { _, _ in schedulePreview(baseRun: baseRun) }
 
         let slippage = HStack(spacing: 8) {
             Text("滑点")
@@ -535,7 +549,8 @@ struct OverviewView: View {
     }
 
     private func buildSandboxPayload(baseRun: BacktestRunSummary, forCommit: Bool) -> [String: Any]? {
-        guard let spec = baseRun.spec, let w = baseRun.window else { return nil }
+        guard let spec = baseRun.spec, let w = baseRun.window,
+              Self.unsupportedSandboxReason(for: spec.portfolio) == nil else { return nil }
         let activeSignals = sandboxSignals.filter { abs($0.weight) > 1e-6 }
         guard !activeSignals.isEmpty else { return nil }
 
@@ -561,12 +576,17 @@ struct OverviewView: View {
             "direction": spec.portfolio.direction,
             "selection": selectionDict,
             "weighting": sandboxWeighting,
-            "rebalance": sandboxRebalance,
+            "rebalance": spec.portfolio.rebalanceConfig == nil ? sandboxRebalance : spec.portfolio.rebalance,
             "max_position_weight": spec.portfolio.maxPositionWeight ?? 0.35,
             "allow_leverage": spec.portfolio.allowLeverage ?? false
         ]
         if let filters = spec.portfolio.filters, !filters.isEmpty {
             portfolioDict["filters"] = filters
+        }
+        if let config = spec.portfolio.rebalanceConfig {
+            guard let data = try? JSONEncoder().encode(config),
+                  let encoded = try? JSONSerialization.jsonObject(with: data) else { return nil }
+            portfolioDict["rebalance_config"] = encoded
         }
 
         var payload: [String: Any] = [
@@ -595,8 +615,8 @@ struct OverviewView: View {
     }
 
     private func schedulePreview(baseRun: BacktestRunSummary) {
-        if let selection = baseRun.spec?.portfolio.selection,
-           Self.unsupportedSandboxReason(for: selection) != nil {
+        if let portfolio = baseRun.spec?.portfolio,
+           Self.unsupportedSandboxReason(for: portfolio) != nil {
             clearSandboxPreview()
             return
         }

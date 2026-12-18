@@ -57,6 +57,7 @@ impl EngineState {
                 filters: vec![],
                 weighting: WeightingScheme::Equal,
                 rebalance: RebalanceSchedule::Daily,
+                rebalance_config: None,
                 max_position_weight: 1.0,
                 allow_leverage: true,
             },

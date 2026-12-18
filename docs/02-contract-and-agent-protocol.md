@@ -84,6 +84,16 @@
 }
 ```
 
+`portfolio.rebalance` 仍为必填字段。设置 `portfolio.rebalance_config` 后，引擎按其中的 `schedule` 调仓，并忽略 `rebalance` 的值。
+
+- `{"type":"every_n_bars","n":3}` 从回测窗口首根 bar 起，每隔 `n` 根生成一次调仓决策。
+- `{"type":"calendar","period":"month","nth_bar":-1}` 按整个面板（含预热区间）的 UTC 日期分组。周期支持 `day`、ISO `week`、`month`、`quarter`。正数从组首计数，负数从组尾倒数。已结束的周期按组长夹取。面板末根所在的周期仅在已达到正数指定的序号时触发，负 `nth_bar` 等到周期结束明确后才可触发。回测窗口首根 bar 始终生成决策。
+- `daily` 等同于 `calendar { day, 1 }`。4 小时面板按 UTC 日期取每日第一根，逐 bar 调仓使用 `every_n_bars { n: 1 }`。
+- `drift_trigger` 在收盘检查持仓权重相对上次目标的偏差。超出阈值且没有待成交决策时，加入一笔调仓决策。启用漂移触发时，成交至少滞后一根 bar。
+- `min_trade_weight` 跳过绝对权重变化小于阈值的交易，清仓照常成交。其余目标权重保持原值，现金吸收差额，成本和换手按实际成交计算。
+
+`POST /api/v1/runs` 和 `POST /api/v1/runs/preview` 在回测前校验 `rebalance_config`。`n` 须至少为 1，`nth_bar` 须为非零整数，`drift_trigger` 须为有限正数，`min_trade_weight` 须为 `[0, 1)` 内的有限数。非法配置返回 HTTP 400，响应体为 `{"error":"..."}`。
+
 ### 1.4 `BacktestRun`（回测结果）
 一次不可变的回测运行记录（Immutable Run Artifact）。**数据在这里绑定**：提交运行时指定策略、标的池、数据源、样本内外窗口与成本敏感性档位：
 

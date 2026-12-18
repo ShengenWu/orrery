@@ -135,6 +135,7 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
                     filters,
                     weighting: WeightingScheme::Equal,
                     rebalance,
+                    rebalance_config: None,
                     max_position_weight: 0.45,
                     allow_leverage: false,
                 },

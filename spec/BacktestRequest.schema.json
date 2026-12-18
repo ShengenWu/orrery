@@ -1,6 +1,15 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "CalendarPeriod": {
+      "enum": [
+        "day",
+        "week",
+        "month",
+        "quarter"
+      ],
+      "type": "string"
+    },
     "Direction": {
       "enum": [
         "long_only",
@@ -91,6 +100,17 @@
         "rebalance": {
           "$ref": "#/definitions/RebalanceSchedule"
         },
+        "rebalance_config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RebalanceConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Structured rebalance trigger configuration. When set, overrides and ignores the legacy `rebalance` field."
+        },
         "selection": {
           "$ref": "#/definitions/SelectionRule"
         },
@@ -106,6 +126,31 @@
       ],
       "type": "object"
     },
+    "RebalanceConfig": {
+      "properties": {
+        "drift_trigger": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_trade_weight": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "schedule": {
+          "$ref": "#/definitions/RebalanceTrigger"
+        }
+      },
+      "required": [
+        "schedule"
+      ],
+      "type": "object"
+    },
     "RebalanceSchedule": {
       "enum": [
         "daily",
@@ -113,6 +158,53 @@
         "monthly_first"
       ],
       "type": "string"
+    },
+    "RebalanceTrigger": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "every_n_bars"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "nth_bar": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "period": {
+              "$ref": "#/definitions/CalendarPeriod"
+            },
+            "type": {
+              "enum": [
+                "calendar"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "nth_bar",
+            "period",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "RunWindow": {
       "description": "In-sample and optional out-of-sample date ranges, inclusive.",
