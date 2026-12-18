@@ -1444,7 +1444,7 @@ fn open_price(panel: &MarketPanel, i: usize) -> f64 {
 fn vwap_price(panel: &MarketPanel, i: usize) -> Option<f64> {
     let positive = |price: &f64| price.is_finite() && *price > 0.0;
     // Native panels pad absent VWAP columns with close prices.
-    if panel.has_vwap && let Some(&price) = panel.vwap.get(i).filter(|price| positive(price)) {
+    if panel.has_vwap && !panel.is_vwap_filled(i) && let Some(&price) = panel.vwap.get(i).filter(|price| positive(price)) {
         return Some(price);
     }
     let close = panel.close.get(i).copied().filter(positive)?;
@@ -1993,6 +1993,7 @@ mod tests {
             price_adjusted: true,
             has_dividends: false,
             has_vwap: true,
+            vwap_filled: Vec::new(),
             quality_warnings: 0,
             member: vec![true; total],
             bar_to_idx: bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect(),
@@ -3318,6 +3319,12 @@ mod tests {
         assert_eq!(vwap_price(&panel, 3), Some(110.0));
         assert_eq!(vwap_price(&panel, 4), None);
         panel.vwap[1] = panel.close[1];
+        assert_eq!(vwap_price(&panel, 1), Some(110.0));
+        panel.vwap_filled = vec![false, true, false, false, false];
+        assert_eq!(panel.vwap[1], panel.close[1]);
+        assert_eq!(qb_dsl::eval(&panel, "vwap").unwrap()[1], 110.0);
+        assert_eq!(vwap_price(&panel, 1), Some(112.0));
+        panel.vwap_filled[1] = false;
         assert_eq!(vwap_price(&panel, 1), Some(110.0));
         panel.has_vwap = false;
         assert_eq!(vwap_price(&panel, 1), Some(112.0));

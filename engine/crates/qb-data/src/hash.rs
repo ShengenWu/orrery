@@ -133,6 +133,11 @@ fn hash_tile(
         numbers(&mut hashes, values);
     }
     for (col, hash) in hashes.iter_mut().enumerate() {
+        if !panel.vwap_filled.is_empty() && (0..n_bars).any(|row| panel.is_vwap_filled(row * width + first + col)) {
+            string(hash, "vwap_filled");
+            count(hash, n_bars);
+            for row in 0..n_bars { hash.update(&[u8::from(panel.is_vwap_filled(row * width + first + col))]); }
+        }
         count(hash, panel.categorical.len());
         for (name, values) in &panel.categorical {
             string(hash, name);
@@ -163,6 +168,20 @@ mod tests {
     use std::hint::black_box;
     use std::sync::Arc;
     use std::time::Instant;
+
+    #[test]
+    fn vwap_mask_changes_only_the_filled_symbol() {
+        let mut panel = MarketPanel::from_prices(
+            vec!["2025-01-01".into()], vec!["US:A".into(), "US:B".into()],
+            vec![1.0; 2], vec![1.0; 2], vec![0.0; 2], vec![true; 2]);
+        let original = panel_snapshot_hash(&panel);
+        panel.vwap_filled = vec![false; 2];
+        assert_eq!(original, panel_snapshot_hash(&panel));
+        panel.vwap_filled[0] = true;
+        let filled = panel_snapshot_hash(&panel);
+        assert_ne!(original.symbol_sha256["US:A"], filled.symbol_sha256["US:A"]);
+        assert_eq!(original.symbol_sha256["US:B"], filled.symbol_sha256["US:B"]);
+    }
 
     #[test]
     fn panel_hash_normalizes_float_and_category_encodings() {

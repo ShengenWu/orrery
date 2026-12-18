@@ -56,6 +56,8 @@ pub struct MarketPanel {
     pub price_adjusted: bool,
     pub has_dividends: bool,
     pub has_vwap: bool,
+    /// Empty if no cells were filled; otherwise aligned with vwap, true for close-filled cells.
+    pub vwap_filled: Vec<bool>,
     /// Number of data-quality warnings the source produced while building this panel.
     pub quality_warnings: usize,
     /// Bar start times in UTC milliseconds. Daily bars begin at UTC midnight.
@@ -117,6 +119,10 @@ pub fn field_requirements(name: &str) -> Option<&'static [&'static str]> {
 }
 
 impl MarketPanel {
+    pub fn is_vwap_filled(&self, i: usize) -> bool {
+        self.vwap_filled.get(i).copied().unwrap_or(false)
+    }
+
     pub fn effective_bars_per_year(&self) -> f64 {
         self.bars_per_year_override
             .unwrap_or_else(|| qb_schema::bars_per_year(&self.market, self.timeframe))
@@ -587,6 +593,7 @@ impl MarketPanel {
             price_adjusted: true,
             has_dividends: dividend.iter().any(|d| *d != 0.0),
             has_vwap: false,
+            vwap_filled: Vec::new(),
             quality_warnings: 0,
             bar_to_idx: bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect(),
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
@@ -827,6 +834,7 @@ impl PanelBuilder {
         let mut close = vec![f64::NAN; total];
         let mut volume = vec![f64::NAN; total];
         let mut vwap = vec![f64::NAN; total];
+        let mut vwap_filled = Vec::new();
         let empty_dividend = if resampled.is_some() && !self.dividends_suppressed { f64::NAN } else { 0.0 };
         let mut dividend = vec![empty_dividend; total];
         let mut has_dividends = false;
@@ -842,7 +850,14 @@ impl PanelBuilder {
                 low[i] = r.low;
                 close[i] = r.close;
                 volume[i] = if resampled.is_some() || r.volume.is_finite() { r.volume } else { 0.0 };
-                vwap[i] = if resampled.is_some() || r.vwap.is_finite() { r.vwap } else { r.close };
+                let filled = resampled.is_none() && (!r.vwap.is_finite() || r.vwap <= 0.0);
+                vwap[i] = if filled { r.close } else { r.vwap };
+                if self.has_vwap && filled {
+                    if vwap_filled.is_empty() { vwap_filled = vec![false; total]; }
+                    vwap_filled[i] = true;
+                } else if !vwap_filled.is_empty() {
+                    vwap_filled[i] = false;
+                }
                 if r.dividend.is_finite() && r.dividend != 0.0 {
                     dividend[i] = r.dividend;
                     has_dividends = true;
@@ -884,6 +899,7 @@ impl PanelBuilder {
             categorical.insert(name, CategoricalColumn { dict: column.dict, codes });
         }
 
+        if !vwap_filled.iter().any(|&filled| filled) { vwap_filled = Vec::new(); }
         let (ret, open_to_next_open_ret, close_to_next_close_ret, adv20) = derive(&open, &close, &volume, &dividend, t_len, n_len);
         let mut panel = MarketPanel {
             source_id: source_id.to_string(),
@@ -893,6 +909,7 @@ impl PanelBuilder {
             price_adjusted,
             has_dividends: has_dividends || self.has_dividend_col,
             has_vwap: self.has_vwap,
+            vwap_filled,
             quality_warnings,
             bar_to_idx,
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
@@ -979,6 +996,50 @@ fn derive(open: &[f64], close: &[f64], volume: &[f64], dividend: &[f64], t_len: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwritten_missing_vwap_releases_mask_and_preserves_hash() {
+        use arrow_array::{ArrayRef, Date32Array, Float64Array, StringArray};
+        use std::sync::Arc;
+
+        let batch = RecordBatch::try_from_iter([
+            ("symbol", Arc::new(StringArray::from(vec!["A", "A"])) as ArrayRef),
+            ("ts", Arc::new(Date32Array::from(vec![1, 1])) as ArrayRef),
+            ("close", Arc::new(Float64Array::from(vec![10.0, 10.0])) as ArrayRef),
+            ("vwap", Arc::new(Float64Array::from(vec![None, Some(10.0)])) as ArrayRef),
+        ]).unwrap();
+        let mut builder = PanelBuilder::new();
+        builder.add_batch(&batch).unwrap();
+        let mut panel = builder.finish("s", "s", "u", "US", false, |_, _| true, 0).unwrap();
+        assert_eq!(panel.vwap, vec![10.0]);
+        assert_eq!(panel.vwap_filled.len(), 0);
+        assert_eq!(panel.vwap_filled.capacity(), 0);
+        let empty_hash = crate::hash::panel_snapshot_hash(&panel);
+        panel.vwap_filled = vec![false; panel.vwap.len()];
+        assert_eq!(empty_hash, crate::hash::panel_snapshot_hash(&panel));
+    }
+
+    #[test]
+    fn native_vwap_fills_only_invalid_existing_rows() {
+        use arrow_array::{ArrayRef, Date32Array, Float64Array, StringArray};
+        use std::sync::Arc;
+        let rows = [("A", 1, Some(10.0)), ("A", 2, None), ("A", 3, Some(0.0)),
+            ("A", 4, Some(-1.0)), ("A", 5, Some(f64::NAN)), ("A", 6, Some(f64::INFINITY)),
+            ("B", 1, Some(10.0))];
+        let batch = RecordBatch::try_from_iter([
+            ("symbol", Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef),
+            ("ts", Arc::new(Date32Array::from_iter_values(rows.iter().map(|r| r.1))) as ArrayRef),
+            ("close", Arc::new(Float64Array::from_iter_values(rows.iter().map(|_| 10.0))) as ArrayRef),
+            ("vwap", Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.2))) as ArrayRef),
+        ]).unwrap();
+        let mut builder = PanelBuilder::new();
+        builder.add_batch(&batch).unwrap();
+        let panel = builder.finish("s", "s", "u", "US", false, |_, _| true, 0).unwrap();
+        assert!(!panel.is_vwap_filled(0));
+        for t in 1..6 { assert!(panel.is_vwap_filled(t * 2)); assert_eq!(panel.vwap[t * 2], 10.0); }
+        assert!(panel.vwap[3].is_nan());
+        assert!(!panel.is_vwap_filled(3));
+    }
 
     #[test]
     fn timeframe_serde_and_string_round_trip() {

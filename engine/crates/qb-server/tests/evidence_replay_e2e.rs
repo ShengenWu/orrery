@@ -362,7 +362,6 @@ async fn frozen_registry_execution_and_factor_definition_replay_and_symbol_drift
         json!([
             "市价单与条件单价格不按 tick_size 取整",
             "v1 不支持期货换月",
-            "vwap_next 在原生数据源有 vwap 列但单格缺失时按 close 成交（M7.2d 前局限）",
             "权重路径不模拟股数、现金、保证金或强平",
         ])
     );

@@ -15,7 +15,7 @@ use qb_data::{
 use qb_schema::{
     AccountingMode, Actor, ArtifactSnapshot, BacktestRequest, BacktestRunSummary, DatasetSnapshot,
     EquityPoint, ExecutionAssumptionsFull, ExecutionAssumptionsSummary, FactorSource, FactorSpec,
-    FillPrice, PanelSnapshotHash, PerformanceMetrics, ReplayRequest, ReplayResult, RunEvidence,
+    PanelSnapshotHash, PerformanceMetrics, ReplayRequest, ReplayResult, RunEvidence,
     RunPurpose, UniverseSnapshot, sha256_hex,
 };
 use qb_store::{InvalidRunEvidence, Store};
@@ -467,11 +467,6 @@ fn execution_assumptions<'a>(
         "市价单与条件单价格不按 tick_size 取整".into(),
         "v1 不支持期货换月".into(),
     ];
-    if execution.fill_price == FillPrice::VwapNext && panel.has_vwap {
-        limitations.push(
-            "vwap_next 在原生数据源有 vwap 列但单格缺失时按 close 成交（M7.2d 前局限）".into(),
-        );
-    }
     for factor in factors {
         if let FactorSource::Dsl { expression } = &factor.source {
             let expression: String = expression
