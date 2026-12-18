@@ -9,7 +9,7 @@ use qb_backtest::{BacktestOutput, resolve_strategy};
 use qb_data::{
     DataManager, MarketPanel, SourceEntry, Timeframe, UniverseEntry, UniverseKind, UniverseSel,
     dataset::PinnedDatasets,
-    registry::{redact_source_entry, restore_redacted_entry},
+    registry::redact_source_entry,
     sources::{FactorPanel, membership_sha256},
 };
 use qb_schema::{
@@ -67,11 +67,19 @@ pub(super) struct ReplayInputs {
     cost_sensitivity_bps: Vec<f64>,
     auxiliary_symbols: BTreeMap<Timeframe, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    universe_source: Option<FrozenSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_read: Option<SharedReadPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) warmup: Option<Warmup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sweep_cut: Option<SweepCut>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FrozenSource {
+    snapshot: serde_json::Value,
+    redacted_keys: Vec<String>,
 }
 
 pub(super) struct ReplayPlan {
@@ -336,6 +344,7 @@ impl RunCapture {
         panel: &FactorPanel,
         source: &SourceEntry,
         universe: UniverseEntry,
+        universe_source: Option<&SourceEntry>,
         signal_factors: Vec<FactorSpec>,
         filters: &[FactorSpec],
         expressions: &RuleExpressions,
@@ -400,6 +409,10 @@ impl RunCapture {
             signal_factors,
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
             auxiliary_symbols,
+            universe_source: universe_source.map(|entry| {
+                let (snapshot, redacted_keys) = redact_source_entry(entry);
+                FrozenSource { snapshot, redacted_keys }
+            }),
             shared_read: shared.map(|shared| shared.plan.clone()),
             sweep_cut,
             warmup,
@@ -592,17 +605,22 @@ pub(super) fn replay(
         original.hypothesis_id.as_deref(),
         original.window.has_oos(),
     )?;
-    st.check_backtest_sources(&evidence.source_id, &evidence.universe_snapshot.id, Some(&inputs.universe))?;
-    let current = if evidence.redacted_keys.is_empty() {
-        None
-    } else {
-        st.data.source_entry(&evidence.source_id).ok()
-    };
-    let (source, restored_redacted_keys) = restore_redacted_entry(
+    let (source, restored_redacted_keys) = st.data.restore_frozen_source(
+        &evidence.source_id,
         &evidence.source_snapshot,
-        current.as_ref(),
         &evidence.redacted_keys,
     )?;
+    let universe_source_id = inputs.universe.source.as_deref()
+        .filter(|id| *id != evidence.source_id && inputs.universe.kind != UniverseKind::Static);
+    let auxiliary = match (&inputs.universe_source, universe_source_id) {
+        (Some(frozen), Some(id)) => {
+            let (entry, _) = st.data.restore_frozen_source(id, &frozen.snapshot, &frozen.redacted_keys)?;
+            Some((id.to_owned(), entry))
+        }
+        (Some(_), None) => return Err(InvalidRunEvidence.into()),
+        // Legacy evidence stores frozen membership/symbols but no auxiliary command.
+        (None, id) => id.and_then(|id| st.data.source_entry(id).ok().map(|entry| (id.to_owned(), entry))),
+    };
     let universe = evidence.universe_snapshot;
     ensure!(
         universe.kind == inputs.universe.kind.as_str()
@@ -629,7 +647,9 @@ pub(super) fn replay(
         source,
         &universe.id,
         inputs.universe.clone(),
-    );
+        auxiliary,
+    )?;
+    st.check_backtest_sources(&evidence.source_id, &universe.id, Some(&inputs.universe))?;
     let backtest = BacktestRequest {
         strategy: original.spec.clone(),
         universe_id: Some(universe.id.clone()),

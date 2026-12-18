@@ -17,6 +17,35 @@ pub struct WorkspaceInfo {
     pub sources: Vec<SourceInfo>,
     pub universes: Vec<UniverseInfo>,
     pub markets: Vec<MarketInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<WorkspaceTrustInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTrustReason {
+    NeverTrusted,
+    RegistryChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CustomAdapterCommand {
+    pub source_id: String,
+    pub adapter_path: String,
+    pub argv: Vec<String>,
+    pub data_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceTrustInfo {
+    pub trusted: bool,
+    pub has_local_registry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<WorkspaceTrustReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_adapters: Vec<CustomAdapterCommand>,
 }
 
 /// What a data source covers.
@@ -1406,6 +1435,9 @@ pub enum EngineEvent {
 pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     let mut map = BTreeMap::new();
     map.insert("WorkspaceInfo".into(), serde_json::to_value(schema_for!(WorkspaceInfo)).unwrap());
+    map.insert("WorkspaceTrustInfo".into(), serde_json::to_value(schema_for!(WorkspaceTrustInfo)).unwrap());
+    map.insert("WorkspaceTrustReason".into(), serde_json::to_value(schema_for!(WorkspaceTrustReason)).unwrap());
+    map.insert("CustomAdapterCommand".into(), serde_json::to_value(schema_for!(CustomAdapterCommand)).unwrap());
     map.insert("SourceInfo".into(), serde_json::to_value(schema_for!(SourceInfo)).unwrap());
     map.insert("SourceStatus".into(), serde_json::to_value(schema_for!(SourceStatus)).unwrap());
     map.insert("DatasetInfo".into(), serde_json::to_value(schema_for!(DatasetInfo)).unwrap());

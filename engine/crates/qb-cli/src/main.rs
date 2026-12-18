@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use qb_backtest::{BacktestOutput, RunContext, run_backtest};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseKind, WorkspaceConfig, default_registry_path};
+use qb_data::trust::{canonical_workspace_path, trust_new_workspace, trust_workspace, untrust_workspace, valid_sha256, workspace_status};
 use qb_schema::{
     BacktestRunSummary, Direction, ExecutionConfig, FactorSource, FactorSpec, PortfolioConfig,
     RebalanceSchedule, RunWindow, SelectionRule, SignalWeight, StrategySpec, Timeframe, WeightingScheme,
@@ -9,7 +10,7 @@ use qb_schema::{
 use qb_server::EngineState;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,6 +86,9 @@ enum Commands {
     /// Manage registered universes (global registry).
     #[command(subcommand)]
     Universe(UniverseCmd),
+    /// Inspect or change trust for a local workspace.
+    #[command(subcommand)]
+    Workspace(WorkspaceCmd),
     /// Manage categorical datasets for a workspace.
     Dataset {
         #[command(subcommand)]
@@ -94,6 +98,31 @@ enum Commands {
     Strategy {
         #[command(subcommand)]
         command: StrategyCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCmd {
+    /// Review and authorize the current workspace registry.
+    Trust {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        expect_sha256: Option<String>,
+    },
+    /// Revoke the workspace's trust record.
+    Untrust {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Show workspace trust and the local custom adapter commands.
+    Status {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -271,6 +300,7 @@ fn main() -> Result<()> {
         Commands::Serve { workspace, port, init_if_missing, exit_on_stdin_eof } => {
             serve(workspace, port, init_if_missing, exit_on_stdin_eof)
         }
+        Commands::Workspace(command) => workspace_cmd(command),
         Commands::Mcp { engine_url, workspace } => tokio::runtime::Runtime::new()?.block_on(async {
             if let Some(workspace) = &workspace {
                 qb_mcp::run_stdio_mcp_with_resolver(|| resolve_workspace_engine(workspace)).await
@@ -690,8 +720,8 @@ async fn bind_engine(port: Option<u16>, default_port: u16) -> std::io::Result<to
 }
 
 fn serve(workspace: PathBuf, port: Option<u16>, init_if_missing: bool, exit_on_stdin_eof: bool) -> Result<()> {
-    if init_if_missing {
-        WorkspaceConfig::init_if_missing(&workspace)?;
+    if init_if_missing && WorkspaceConfig::init_if_missing(&workspace)? {
+        trust_new_workspace(&workspace, &default_registry_path())?;
     }
     let ws_abs = fs::canonicalize(&workspace).with_context(|| format!("workspace not found: {}", workspace.display()))?;
     let state = EngineState::load(&ws_abs)?;
@@ -912,7 +942,25 @@ impl LocalDaemon {
 }
 
 /// Tell a running daemon (if any) to re-read the registry.
+fn notify_running_engine_reload(workspace: &Path) {
+    let result = tokio::runtime::Runtime::new().and_then(|runtime| {
+        Ok(runtime.block_on(async {
+            let Some(daemon) = LocalDaemon::for_workspace(workspace).await? else { return Ok(false) };
+            let response = daemon.client.post(format!("{}/api/v1/registry/reload", daemon.base))
+                .timeout(Duration::from_secs(5)).send().await?;
+            Ok::<_, anyhow::Error>(response.status().is_success())
+        }))
+    });
+    if matches!(result, Ok(Ok(true))) {
+        eprintln!("(the running engine reloaded the registry)");
+    }
+}
+
 fn notify_daemon() {
+    if let Ok(workspace) = fs::canonicalize(".") && workspace.join("quant-bench.toml").is_file() {
+        notify_running_engine_reload(&workspace);
+        return;
+    }
     let port = fs::read_to_string(".quant-bench/daemon.json")
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -930,6 +978,74 @@ fn notify_daemon() {
     if buf.starts_with("HTTP/1.1 200") {
         eprintln!("(the running engine reloaded the registry)");
     }
+}
+
+fn print_workspace_trust(workspace: &Path, info: &qb_schema::WorkspaceTrustInfo) -> Result<()> {
+    println!("Workspace: {}", workspace.display());
+    println!("Trust: {}", if info.trusted { "trusted" } else { "untrusted" });
+    if let Some(reason) = info.reason {
+        println!("Reason: {}", serde_json::to_value(reason)?.as_str().unwrap());
+    }
+    println!("registry.toml SHA-256: {}", info.registry_sha256.as_deref().unwrap_or("none"));
+    for adapter in &info.custom_adapters {
+        println!("Source: {}", adapter.source_id);
+        println!("  Adapter: {}", adapter.adapter_path);
+        println!("  Data: {}", adapter.data_path);
+        println!("  argv: {}", serde_json::to_string(&adapter.argv)?);
+    }
+    Ok(())
+}
+
+fn workspace_cmd(command: WorkspaceCmd) -> Result<()> {
+    let registry = default_registry_path();
+    match command {
+        WorkspaceCmd::Trust { workspace, yes, expect_sha256 } => {
+            let (workspace, info) = workspace_status(&workspace, &registry)?;
+            print_workspace_trust(&workspace, &info)?;
+            let displayed = info.registry_sha256.as_deref();
+            if let Some(expected) = expect_sha256.as_deref() {
+                let expected = if expected.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    anyhow::ensure!(valid_sha256(expected), "--expect-sha256 requires 64 lowercase hexadecimal digits or 'none'");
+                    Some(expected)
+                };
+                anyhow::ensure!(displayed == expected,
+                    "registry.toml changed: expected SHA-256 {}, found {}; review the commands again",
+                    expected.unwrap_or("none"), displayed.unwrap_or("none"));
+            }
+            if !yes {
+                let stdin = std::io::stdin();
+                anyhow::ensure!(stdin.is_terminal(), "workspace trust requires a terminal confirmation or --yes");
+                print!("Trust this workspace? [y/N] ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                stdin.read_line(&mut answer)?;
+                anyhow::ensure!(["y", "yes"].iter().any(|yes| answer.trim().eq_ignore_ascii_case(yes)), "workspace trust declined");
+            }
+            trust_workspace(&workspace, &registry, displayed)?;
+            println!("Trusted {}", workspace.display());
+            notify_running_engine_reload(&workspace);
+        }
+        WorkspaceCmd::Untrust { workspace } => {
+            let workspace = canonical_workspace_path(&workspace)?;
+            if untrust_workspace(&workspace)? {
+                println!("Revoked trust for {}", workspace.display());
+                notify_running_engine_reload(&workspace);
+            } else {
+                println!("Workspace is already untrusted: {}", workspace.display());
+            }
+        }
+        WorkspaceCmd::Status { workspace, json } => {
+            let (workspace, info) = workspace_status(&workspace, &registry)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                print_workspace_trust(&workspace, &info)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn dividend_adjustment_warning(desc: &qb_adapter_sdk::SourceDescription) -> Option<&'static str> {
@@ -1008,9 +1124,9 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
             Ok(())
         }
         SourceCmd::Test { id, symbols, json } => {
-            let dm = DataManager::open(&reg_path)?;
+            let dm = open_registry_for_write(&reg_path)?;
             let syms: Option<Vec<String>> = symbols.map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
-            let mut r = dm.validate_source(&id, syms.as_deref());
+            let mut r = dm.validate_source(&id, syms.as_deref())?;
             if let Some(warning) = r.description.as_ref().and_then(dividend_adjustment_warning) {
                 r.warnings.push(warning.into());
             }
@@ -1045,7 +1161,7 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
             }
             let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter, field_aggregations: Default::default(), bars_per_year: Default::default(), adapter_args };
             let dm = open_registry_for_write(&reg_path)?;
-            let registration = dm.register_source_entry(&id, &entry, primary, force)?;
+            let registration = dm.register_source_entry_from_cli(&id, &entry, primary, force)?;
             print_registry_warnings(&registration.warnings);
             print_report(&registration.report);
             if registration.skipped {

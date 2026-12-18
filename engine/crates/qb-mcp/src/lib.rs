@@ -136,7 +136,7 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    if matches!(name, "scaffold_adapter" | "test_adapter") {
+    if name == "scaffold_adapter" {
         return dispatch_tool(client, "", name, args).await;
     }
     if cached_url.is_none() {
@@ -940,6 +940,15 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             return Ok(Value::String(out));
         }
         "test_adapter" => {
+            let check_workspace = || async {
+                let workspace = get("/api/v1/workspace").send().await?.error_for_status()?
+                    .json::<qb_schema::WorkspaceInfo>().await?;
+                if workspace.trust.as_ref().is_some_and(|trust| !trust.trusted) {
+                    bail!("workspace is untrusted; review and run qb workspace trust");
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            check_workspace().await?;
             let adapter = std::path::PathBuf::from(s("adapter"));
             let exe = if adapter.is_dir() {
                 let (ok, out) = run_local("cargo".into(), vec!["build".into(), "--release".into()], Some(adapter.clone())).await?;
@@ -951,6 +960,7 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
                     .lines()
                     .find_map(|l| l.trim().strip_prefix("name").map(|r| r.trim_start_matches([' ', '=']).trim().trim_matches('"').to_string()))
                     .ok_or_else(|| anyhow!("no package name in {}/Cargo.toml", adapter.display()))?;
+                check_workspace().await?;
                 adapter.join("target/release").join(pkg)
             } else {
                 adapter
@@ -1315,6 +1325,7 @@ mod tests {
         let listed = responses[1]["result"]["tools"].as_array().unwrap();
         assert!(listed.iter().any(|tool| tool["name"] == "create_hypothesis"));
         assert!(listed.iter().all(|tool| !tool["name"].as_str().unwrap().contains("grant")));
+        assert!(listed.iter().all(|tool| !tool["name"].as_str().unwrap().contains("trust")));
         assert_eq!(calls.get(), 1);
     }
 
