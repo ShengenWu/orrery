@@ -35,7 +35,6 @@ const START: &str = "2024-04-01";
 const END: &str = "2024-06-10";
 const HOLIDAY: &str = "2024-05-27";
 const LIMIT_ERROR: &str = "单块盘中数据估算内存超出上限，请缩小 universe 或时间窗";
-const CHART_ERROR: &str = "盘中聚合因子暂不支持在图表副图中展示（待 M5.9b 按目标周期出图）";
 // Separate test fixtures publish their main-panel reads to the same process's disk cache.
 static CACHE_TESTS: Mutex<()> = Mutex::const_new(());
 
@@ -1083,19 +1082,10 @@ async fn http_runs_previews_and_chart_enforce_the_native_source_contract() {
     assert!(!trades.is_empty());
     assert!(trades.iter().all(|trade| trade.symbol == "US:B"));
 
-    for query in [
-        "source=fine&factor_id=mean".to_string(),
-        format!("run_id={}&factor_id=mean", run.run_id),
-    ] {
-        let error = fixture
-            .request(
-                &format!("/api/v1/chart/US:A?{query}"),
-                None,
-                StatusCode::BAD_REQUEST,
-            )
-            .await;
-        assert!(error["error"].as_str().unwrap().contains(CHART_ERROR));
-    }
+    let same_period = fixture
+        .request("/api/v1/chart/US:A?source=fine&factor_id=mean", None, StatusCode::BAD_REQUEST)
+        .await;
+    assert!(same_period["error"].as_str().unwrap().contains("更粗的图表周期"));
     let wrong_source = fixture
         .request(
             "/api/v1/chart/US:A?source=daily&factor_id=mean",
@@ -1110,6 +1100,23 @@ async fn http_runs_previews_and_chart_enforce_the_native_source_contract() {
             .contains("缺少原生 5m")
     );
     assert!(fixture.reads("fine").is_empty() && fixture.reads("daily").is_empty());
+
+    let before = fixture.reads("fine").len();
+    let chart: ChartBundle = serde_json::from_value(fixture
+        .request(
+            &format!("/api/v1/chart/US:A?run_id={}&factor_id=mean", run.run_id),
+            None,
+            StatusCode::OK,
+        )
+        .await)
+        .unwrap();
+    let chart_reads = fixture.reads("fine").len() - before;
+    assert!(chart_reads > 0);
+    assert!(fixture.reads("daily").is_empty());
+    assert_eq!(chart.frequency, "4h");
+    assert!(!chart.candles.is_empty());
+    assert!(chart.candles.iter().map(|bar| &bar.time)
+        .eq(chart.sub_series[0].points.iter().map(|point| &point.date)));
 
     let ordinary = fixture
         .request(

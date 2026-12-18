@@ -1399,6 +1399,18 @@ impl EngineState {
         run_id: Option<&str>,
         factor_id: Option<&str>,
     ) -> Result<ChartBundle> {
+        self.build_chart_bundle_at(instrument_id, source_id, universe_id, run_id, factor_id, None)
+    }
+
+    fn build_chart_bundle_at(
+        &self,
+        instrument_id: &str,
+        source_id: Option<&str>,
+        universe_id: Option<&str>,
+        run_id: Option<&str>,
+        factor_id: Option<&str>,
+        timeframe: Option<Timeframe>,
+    ) -> Result<ChartBundle> {
         let sym = instrument_id.to_string();
         let (market, _) = sym.split_once(':').ok_or_else(|| anyhow!("instrument id '{}' must look like 'US:SPY'", sym))?;
         let run = match run_id {
@@ -1413,67 +1425,66 @@ impl EngineState {
         };
         self.data.require_active_source(&source_id)?;
         let src_entry = reg.source(&source_id)?;
-        let frequency = src_entry.frequency.clone();
+        let native_frequency = &src_entry.frequency;
+        let native_timeframe = native_frequency.parse::<Timeframe>().ok();
+        let target = timeframe.or_else(|| run.as_ref().and_then(|r| r.timeframe)).or(native_timeframe);
+        let frequency = target.map_or_else(|| native_frequency.clone(), |tf| tf.to_string());
         let timezone = src_entry.timezone.clone();
-        if let Some(factor_id) = factor_id
+        if let (Some(target), Some(native)) = (target, native_timeframe) {
+            ensure!(target >= native, "requested timeframe {target} is finer than source '{source_id}' frequency {native}");
+        }
+        let intraday_factor = if let Some(factor_id) = factor_id
             && let Some(factor) = self.store.get_factor(factor_id)?
             && let qb_schema::FactorSource::Dsl { expression } = &factor.source
             && let Ok(analysis) = qb_dsl::analyze(expression)
             && !analysis.intraday_refs.is_empty()
         {
             Self::validate_intraday_source(&self.data, &source_id, &analysis.intraday_refs)?;
-            bail!("盘中聚合因子暂不支持在图表副图中展示（待 M5.9b 按目标周期出图）");
-        }
-        let intraday = !matches!(frequency.as_str(), "1d" | "4h");
+            ensure!(target > native_timeframe, "盘中聚合因子需要比原生频率 {native_frequency} 更粗的图表周期");
+            true
+        } else {
+            false
+        };
         let mut dividend_warning = DividendWarning::default();
         // Finer intraday sources return the latest candles only.
-        let (panel, candles) = if intraday {
+        let (panel, mut candles) = if intraday_factor {
+            // Read the factor's universe once and use its bar grid for both charts.
+            (None, Vec::new())
+        } else if target.is_none() {
             (None, self.data.intraday_candles(&source_id, &sym)?)
         } else {
             let p = self.data.factor_panel_at_with_dividend_warning(
                 &source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &[],
-                None, &mut dividend_warning,
+                target, &mut dividend_warning,
             )?;
             let c = p.symbol_candles(&sym)?;
             (Some(p), c)
         };
-        let (trades, total_trades) = match run_id {
-            Some(rid) if !intraday => {
-                let (trades, total) = self.store.query_trades_page(rid, Some(&sym), None, None, 0, 2000)?;
+        let (trades, total_trades) = match &run {
+            Some(run) if target == Some(run.timeframe.unwrap_or_default()) => {
+                let (trades, total) = self.store.query_trades_page(&run.run_id, Some(&sym), None, None, 0, 2000)?;
                 (trades, Some(total))
             }
             _ => (Vec::new(), None),
         };
         let annotations = self.store.list_annotations(Some(&sym), run_id)?;
 
-        // Overlays: 20d & 60d simple moving averages on close for context
-        let mut overlays = Vec::new();
-        for win in [20usize, 60usize] {
-            let mut pts = Vec::new();
-            for i in (win.saturating_sub(1))..candles.len() {
-                if i + 1 < win {
-                    continue;
-                }
-                let avg = candles[i + 1 - win..=i].iter().map(|c| c.close).sum::<f64>() / win as f64;
-                pts.push(DateValuePoint { date: candles[i].time.clone(), value: avg });
-            }
-            overlays.push(SubSeries { id: format!("sma_{}", win), name: format!("SMA {}", win), points: pts });
-        }
-
         // Optional factor sub-series: time-series factors run on this instrument alone,
         // cross-sectional ones on a universe (given, the run's, or the workspace default).
         let mut sub_series = Vec::new();
-        if let (Some(fid), Some(panel)) = (factor_id, panel.as_ref()) {
+        if let Some(fid) = factor_id.filter(|_| target.is_some()) {
             let f = self.factor(fid)?;
             let mut extra_symbols = self.factor_extra_symbols(&f, &source_id)?;
             let (fpanel, universe) = if f.scope == Some(FactorScope::TimeSeries) {
                 let universe = UniverseSel::Symbols(vec![sym.clone()]);
-                if extra_symbols.is_empty() && f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
+                if let Some(panel) = panel.as_ref().filter(|_| {
+                    extra_symbols.is_empty() && f.requires.iter().all(|r| qb_data::panel::is_bar_field(r))
+                }) {
                     (panel.clone(), universe)
                 } else {
                     (self.data.factor_panel_at_with_dividend_warning(
                         &source_id, &universe, None, None, &extra_symbols, &f.requires,
-                        None, &mut dividend_warning,
+                        target, &mut dividend_warning,
                     )?, universe)
                 }
             } else {
@@ -1488,20 +1499,40 @@ impl EngineState {
                 let universe = UniverseSel::Registered(uid);
                 (self.data.factor_panel_at_with_dividend_warning(
                     &source_id, &universe, None, None, &extra_symbols, &f.requires,
-                    None, &mut dividend_warning,
+                    target, &mut dividend_warning,
                 )?, universe)
             };
+            if intraday_factor {
+                candles = fpanel.symbol_candles(&sym)?;
+            }
             let mat = self.compute_factor(&fpanel, &f, &universe, None, &mut dividend_warning)?;
             if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {
                 let n = fpanel.n_symbols();
                 let points = (0..fpanel.n_dates())
                     .filter_map(|t| {
-                        let v = mat[t * n + s_idx];
-                        v.is_finite().then(|| DateValuePoint { date: fpanel.bar_label(t), value: v })
+                        let i = t * n + s_idx;
+                        let value = mat[i];
+                        // Undefined intraday factor values serialize as null on the matching candle.
+                        let show = if intraday_factor {
+                            fpanel.close[i].is_finite()
+                        } else {
+                            value.is_finite()
+                        };
+                        show.then(|| DateValuePoint { date: fpanel.bar_label(t), value })
                     })
                     .collect();
                 sub_series.push(SubSeries { id: f.id, name: f.name, points });
             }
+        }
+
+        // Overlays: 20- and 60-bar simple moving averages on close.
+        let mut overlays = Vec::new();
+        for win in [20usize, 60usize] {
+            let points = candles.windows(win).map(|window| DateValuePoint {
+                date: window[win - 1].time.clone(),
+                value: window.iter().map(|c| c.close).sum::<f64>() / win as f64,
+            }).collect();
+            overlays.push(SubSeries { id: format!("sma_{win}"), name: format!("SMA {win}"), points });
         }
 
         Ok(ChartBundle {
@@ -2078,6 +2109,7 @@ struct ChartQuery {
     universe: Option<String>,
     run_id: Option<String>,
     factor_id: Option<String>,
+    timeframe: Option<Timeframe>,
 }
 
 async fn get_chart_handler(
@@ -2086,7 +2118,7 @@ async fn get_chart_handler(
     Query(q): Query<ChartQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let bundle = blocking(&st, move |st| {
-        st.build_chart_bundle(&instrument_id, q.source.as_deref(), q.universe.as_deref(), q.run_id.as_deref(), q.factor_id.as_deref())
+        st.build_chart_bundle_at(&instrument_id, q.source.as_deref(), q.universe.as_deref(), q.run_id.as_deref(), q.factor_id.as_deref(), q.timeframe)
     })
     .await?;
     Ok(Json(bundle))
