@@ -80,6 +80,7 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
             min_commission: None,
             impact: None,
             max_participation: None,
+            constraints: None,
         },
         cost_sensitivity_bps: vec![],
     };

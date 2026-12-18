@@ -79,6 +79,16 @@
             "null"
           ]
         },
+        "constraints": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MarketConstraints"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "fill_price": {
           "anyOf": [
             {
@@ -170,6 +180,43 @@
           "type": "object"
         }
       ]
+    },
+    "MarketConstraints": {
+      "description": "Optional market rules for the share-based account.",
+      "properties": {
+        "limit_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lot_size": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "min_notional": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "preset": {
+          "default": true,
+          "description": "When true (default), unset fields inherit the market preset.",
+          "type": "boolean"
+        },
+        "t_plus_one": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "PortfolioConfig": {
       "properties": {

@@ -381,6 +381,26 @@ pub enum ImpactModel {
     Sqrt { k: f64 },
 }
 
+/// Optional market rules for the share-based account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MarketConstraints {
+    /// When true (default), unset fields inherit the market preset.
+    #[serde(default = "default_true")]
+    pub preset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_plus_one: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_size: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_notional: Option<f64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Resolved execution rules: the market preset with the strategy's overrides applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionConfig {
@@ -410,6 +430,8 @@ pub struct ExecutionConfig {
     /// Maximum share of a symbol’s traded amount per fill bar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_participation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<MarketConstraints>,
 }
 
 fn default_signal_lag() -> usize {
@@ -446,6 +468,7 @@ impl ExecutionConfig {
             min_commission: None,
             impact: None,
             max_participation: None,
+            constraints: None,
         }
     }
 
@@ -482,6 +505,9 @@ impl ExecutionConfig {
         }
         if let Some(v) = o.max_participation {
             self.max_participation = Some(v);
+        }
+        if let Some(v) = &o.constraints {
+            self.constraints = Some(v.clone());
         }
         self
     }
@@ -622,6 +648,8 @@ pub struct ExecutionOverrides {
     /// Maximum share of a symbol’s traded amount per fill bar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_participation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<MarketConstraints>,
 }
 
 /// In-sample and optional out-of-sample date ranges, inclusive.
