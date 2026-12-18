@@ -1,0 +1,87 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "MetricDistribution": {
+      "properties": {
+        "count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max": {
+          "format": "double",
+          "type": "number"
+        },
+        "median": {
+          "format": "double",
+          "type": "number"
+        },
+        "min": {
+          "format": "double",
+          "type": "number"
+        },
+        "q25": {
+          "format": "double",
+          "type": "number"
+        },
+        "q75": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "count",
+        "max",
+        "median",
+        "min",
+        "q25",
+        "q75"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "cagr": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MetricDistribution"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "max_drawdown": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MetricDistribution"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sharpe": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MetricDistribution"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "total_return": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MetricDistribution"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "title": "SweepAggregateStats",
+  "type": "object"
+}

@@ -62,6 +62,14 @@
         "change_note": {
           "type": "string"
         },
+        "combo_index": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "cost_sensitivity": {
           "items": {
             "$ref": "#/definitions/CostSensitivityPoint"
@@ -160,6 +168,12 @@
         },
         "strategy_name": {
           "type": "string"
+        },
+        "sweep_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "timeframe": {
           "anyOf": [

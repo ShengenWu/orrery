@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "pointer": {
+      "description": "RFC 6901 pointer into the serialized strategy.",
+      "type": "string"
+    },
+    "values": {
+      "items": true,
+      "type": "array"
+    }
+  },
+  "required": [
+    "pointer",
+    "values"
+  ],
+  "title": "SweepAxis",
+  "type": "object"
+}

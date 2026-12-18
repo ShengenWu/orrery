@@ -5,7 +5,7 @@ use crate::disk_cache::{CacheStats, ReadCache};
 use crate::hash::panel_snapshot_hash;
 use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
 use crate::registry::{Registry, SourceEntry, UniverseEntry, UniverseKind, redact_source_entry, same_registry_path};
-use crate::resample::{NativeFrequency, input_window_start, resample};
+use crate::resample::{IncompleteBar, NativeFrequency, discard_incomplete_bar, input_window_start, resample};
 use crate::sessions::Exchange;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::RecordBatch;
@@ -182,11 +182,14 @@ impl PanelCache {
     }
 
     fn put(&mut self, k: PanelKey, p: Arc<CachedPanel>) {
-        let size = p.panel.approx_bytes();
+        let size = p.approx_bytes();
+        if let Some((old, _)) = self.entries.remove(&k) {
+            self.used_bytes -= old.approx_bytes();
+        }
         while self.used_bytes + size > self.capacity_bytes && !self.entries.is_empty() {
             let oldest = self.entries.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()).unwrap();
             if let Some((old, _)) = self.entries.remove(&oldest) {
-                self.used_bytes -= old.panel.approx_bytes();
+                self.used_bytes -= old.approx_bytes();
             }
         }
         self.tick += 1;
@@ -198,7 +201,7 @@ impl PanelCache {
         let keys: Vec<PanelKey> = self.entries.keys().filter(|k| k.source_id == source_id).cloned().collect();
         for k in keys {
             if let Some((p, _)) = self.entries.remove(&k) {
-                self.used_bytes -= p.panel.approx_bytes();
+                self.used_bytes -= p.approx_bytes();
             }
         }
     }
@@ -209,6 +212,13 @@ struct CachedPanel {
     hash: OnceLock<PanelSnapshotHash>,
     universe: Option<UniverseSnapshot>,
     datasets: Vec<DatasetSnapshot>,
+    incomplete: Vec<IncompleteBar>,
+}
+
+impl CachedPanel {
+    fn approx_bytes(&self) -> usize {
+        self.panel.approx_bytes() + self.incomplete.capacity() * std::mem::size_of::<IncompleteBar>()
+    }
 }
 
 /// An immutable panel and the cache generation in which it was acquired.
@@ -238,6 +248,16 @@ impl FactorPanel {
     pub fn dataset_snapshots(&self) -> &[DatasetSnapshot] {
         &self.cached.datasets
     }
+
+    /// Ends of a resampled bar that must be discarded when it terminates the read.
+    /// Indexed on the panel's shared timeline, after merging all symbols.
+    pub fn incomplete_bar_ends(&self, index: usize, has_later_bar: bool) -> Option<(i64, i64)> {
+        let incomplete = &self.cached.incomplete;
+        let bar = &incomplete[incomplete.binary_search_by_key(&index, |entry| entry.index).ok()?];
+        discard_incomplete_bar(bar.observed_end, bar.nominal_end, has_later_bar)
+            .then_some((bar.observed_end, bar.nominal_end))
+    }
+
 }
 
 // A weak reference identifies the actual immutable build without pinning its matrices
@@ -373,7 +393,7 @@ impl FactorCache {
     /// Bind an in-memory panel to this cache, for callers that build their own panels.
     pub fn snapshot(&self, panel: Arc<MarketPanel>) -> FactorPanel {
         FactorPanel {
-            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None, datasets: Vec::new() }),
+            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None, datasets: Vec::new(), incomplete: Vec::new() }),
             generation: self.generation(),
         }
     }
@@ -1463,8 +1483,12 @@ impl DataManager {
                 Ok(())
             },
         )?;
+        let mut incomplete = Vec::new();
         let resample_warnings = if needs_resample {
-            resample(&mut builder, &entry.market, native, key.timeframe, start_ms, &entry.field_aggregations)?
+            resample(
+                &mut builder, &entry.market, native, key.timeframe, start_ms,
+                &entry.field_aggregations, &mut incomplete,
+            )?
         } else {
             0
         };
@@ -1515,7 +1539,7 @@ impl DataManager {
             DatasetSnapshot { id: id.clone(), sha256: sha256.clone() }
         }).collect();
         let mut cached = Arc::new(CachedPanel {
-            panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions,
+            panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions, incomplete,
         });
         let mut cache = self.cache.lock().unwrap();
         if Arc::ptr_eq(&generation, &self.factors.generation()) {
@@ -1992,7 +2016,7 @@ mod factor_cache_tests {
                 fields: vec![],
                 datasets: vec![],
             },
-            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None, datasets: Vec::new() }),
+            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None, datasets: Vec::new(), incomplete: Vec::new() }),
         );
         result
     }
@@ -2307,6 +2331,43 @@ done
     }
 
     #[test]
+    fn sparse_end_metadata_survives_hits_replacement_and_eviction_accounting() {
+        let (dir, dm) = read_cache_fixture("resampled-tail-cache");
+        let panel = cache_fixture_panel(&dm);
+        let mut cache = dm.cache.lock().unwrap();
+        let key = cache.entries.keys().next().unwrap().clone();
+        let resident = |incomplete| Arc::new(CachedPanel {
+            panel: panel.clone(),
+            hash: OnceLock::new(),
+            universe: None,
+            datasets: Vec::new(),
+            incomplete,
+        });
+        let short = resident(vec![IncompleteBar { index: 0, observed_end: 50, nominal_end: 60 }]);
+        let size = short.approx_bytes();
+        assert!(size > panel.approx_bytes());
+        cache.capacity_bytes = size;
+        cache.put(key.clone(), short.clone());
+        assert_eq!(cache.used_bytes, size);
+        let hit = cache.get(&key).unwrap();
+        assert!(Arc::ptr_eq(&short, &hit));
+        let query = FactorPanel { cached: hit, generation: dm.factors.generation() };
+        assert_eq!(query.incomplete_bar_ends(0, false), Some((50, 60)));
+        assert_eq!(query.incomplete_bar_ends(0, true), None);
+        cache.put(key.clone(), resident(Vec::new()));
+        assert_eq!(cache.used_bytes, panel.approx_bytes());
+        cache.put(key.clone(), short.clone());
+        let mut other = key.clone();
+        other.source_id = "other".into();
+        cache.put(other.clone(), short);
+        assert!(!cache.entries.contains_key(&key));
+        assert_eq!(cache.used_bytes, size);
+        cache.clear_source(&other.source_id);
+        assert_eq!(cache.used_bytes, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn daily_panel_cache_hit_is_isolated_by_timeframe() {
         let (dir, dm) = read_cache_fixture("timeframe");
         let daily = cache_fixture_panel(&dm);
@@ -2316,7 +2377,7 @@ done
             let mut cache = dm.cache.lock().unwrap();
             let mut key = cache.entries.keys().next().unwrap().clone();
             key.timeframe = Timeframe::H4;
-            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None, datasets: Vec::new() }));
+            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None, datasets: Vec::new(), incomplete: Vec::new() }));
             assert_eq!(cache.entries.len(), 2);
         }
         assert!(Arc::ptr_eq(&daily, &hit_fixture_panel(&dm)));

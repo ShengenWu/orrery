@@ -39,6 +39,7 @@ pub(super) fn router() -> Router<Arc<EngineState>> {
         .route("/api/v1/runs/{id}/dsr", get(get_run_dsr))
         .route("/api/v1/runs/{id}/evidence", get(get_run_evidence))
         .route("/api/v1/runs/{id}/replay", post(replay_run))
+        .merge(super::sweep::router())
 }
 
 fn actor(headers: &HeaderMap) -> Result<Actor, ApiError> {
@@ -231,7 +232,14 @@ async fn get_run_dsr(
 ) -> Result<Json<DsrReport>, ApiError> {
     blocking(&st, move |st| Ok(run_dsr(st, &run_id, query.segment)))
         .await?
-        .map_err(|error| err_resp(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(|error| {
+            let status = if error.is::<qb_store::InvalidRunEvidence>() || error.is::<evidence::EvidenceNotFound>() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_resp(status, error)
+        })?
         .map(Json)
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "run not found"))
 }

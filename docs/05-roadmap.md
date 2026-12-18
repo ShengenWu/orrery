@@ -102,7 +102,7 @@
 
 ## M8：研究纪律与自主研究
 详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §6。
-- [ ] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
+- [x] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
 - [x] 多重检验校正：按假设族统计试验次数与参数个数（含 [13](13-strategy-spec-v2-blueprint.md) §7 的计数规则），自动给出 Deflated Sharpe。
   - [x] 因子评估（`evaluate`）作为试验对象落库，记录 `hypothesis_id`、表达式哈希与参数个数；课题试验次数为 `Run` 数与因子评估数之和，同时保留工作区全局累计数，防止拆分课题稀释。
 - [x] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。

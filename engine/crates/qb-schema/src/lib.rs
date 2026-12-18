@@ -1086,6 +1086,10 @@ pub struct BacktestRunSummary {
     pub execution_assumptions: Option<ExecutionAssumptionsSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combo_index: Option<u32>,
 }
 
 /// Ephemeral backtest result returned by `/api/v1/runs/preview` for UI Live Sandbox sliders (never saved to SQLite).
@@ -1431,6 +1435,17 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("RunEvidence".into(), serde_json::to_value(schema_for!(RunEvidence)).unwrap());
     map.insert("ReplayRequest".into(), serde_json::to_value(schema_for!(ReplayRequest)).unwrap());
     map.insert("ReplayResult".into(), serde_json::to_value(schema_for!(ReplayResult)).unwrap());
+    map.insert("SweepAxis".into(), serde_json::to_value(schema_for!(SweepAxis)).unwrap());
+    map.insert("SweepKind".into(), serde_json::to_value(schema_for!(SweepKind)).unwrap());
+    map.insert("SweepStatus".into(), serde_json::to_value(schema_for!(SweepStatus)).unwrap());
+    map.insert("SweepRowStatus".into(), serde_json::to_value(schema_for!(SweepRowStatus)).unwrap());
+    map.insert("CreateSweepRequest".into(), serde_json::to_value(schema_for!(CreateSweepRequest)).unwrap());
+    map.insert("SweepSummary".into(), serde_json::to_value(schema_for!(SweepSummary)).unwrap());
+    map.insert("SweepComboRow".into(), serde_json::to_value(schema_for!(SweepComboRow)).unwrap());
+    map.insert("MetricDistribution".into(), serde_json::to_value(schema_for!(MetricDistribution)).unwrap());
+    map.insert("SweepAggregateStats".into(), serde_json::to_value(schema_for!(SweepAggregateStats)).unwrap());
+    map.insert("SweepHeatmap".into(), serde_json::to_value(schema_for!(SweepHeatmap)).unwrap());
+    map.insert("SweepDetail".into(), serde_json::to_value(schema_for!(SweepDetail)).unwrap());
     map
 }
 
@@ -1804,4 +1819,133 @@ pub struct DatasetInfo {
     pub row_count: u64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+pub const DEFAULT_SWEEP_MAX_COMBOS: u32 = 256;
+pub const MAX_HUMAN_SWEEP_COMBOS: u32 = 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SweepAxis {
+    /// RFC 6901 pointer into the serialized strategy.
+    pub pointer: String,
+    pub values: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SweepKind {
+    Grid {
+        axes: Vec<SweepAxis>,
+    },
+    WalkForward {
+        train_bars: u32,
+        test_bars: u32,
+        step_bars: u32,
+        #[serde(default)]
+        anchored: bool,
+    },
+    // M8.5 extends this tag with stability.
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepStatus {
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepRowStatus {
+    Pending,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CreateSweepRequest {
+    pub name: Option<String>,
+    pub kind: SweepKind,
+    pub base: BacktestRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_combinations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SweepSummary {
+    pub sweep_id: String,
+    pub name: String,
+    pub kind_type: String,
+    pub status: SweepStatus,
+    pub hypothesis_id: Option<String>,
+    pub actor: Actor,
+    pub source_id: String,
+    pub universe_id: String,
+    pub timeframe: Timeframe,
+    pub window: RunWindow,
+    pub total_combos: u32,
+    pub completed_combos: u32,
+    pub failed_combos: u32,
+    pub cancelled_combos: u32,
+    pub concurrency: u32,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SweepComboRow {
+    pub combo_index: u32,
+    pub label: String,
+    pub params: BTreeMap<String, serde_json::Value>,
+    pub status: SweepRowStatus,
+    pub run_id: Option<String>,
+    pub sharpe: Option<f64>,
+    pub cagr: Option<f64>,
+    pub max_drawdown: Option<f64>,
+    pub total_return: Option<f64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MetricDistribution {
+    pub count: u32,
+    pub min: f64,
+    pub q25: f64,
+    pub median: f64,
+    pub q75: f64,
+    pub max: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SweepAggregateStats {
+    pub sharpe: Option<MetricDistribution>,
+    pub cagr: Option<MetricDistribution>,
+    pub max_drawdown: Option<MetricDistribution>,
+    pub total_return: Option<MetricDistribution>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SweepHeatmap {
+    pub x_pointer: String,
+    pub y_pointer: String,
+    pub x_values: Vec<serde_json::Value>,
+    pub y_values: Vec<serde_json::Value>,
+    pub sharpe: Vec<Vec<Option<f64>>>,
+    pub cagr: Vec<Vec<Option<f64>>>,
+    pub total_return: Vec<Vec<Option<f64>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SweepDetail {
+    pub summary: SweepSummary,
+    pub rows: Vec<SweepComboRow>,
+    pub stats: SweepAggregateStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heatmap: Option<SweepHeatmap>,
 }

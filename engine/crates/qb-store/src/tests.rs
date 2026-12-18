@@ -1128,7 +1128,7 @@ fn research_migration_preserves_pre_m81_sqlite_and_parquet() {
             factor
         );
         assert_eq!(scalar(&conn, "SELECT access_count FROM oos_access_v2"), 7);
-        assert_eq!(scalar(&conn, "SELECT count(*) FROM runs WHERE evidence_sha256 IS NULL"), 1);
+        assert_eq!(scalar(&conn, "SELECT count(*) FROM runs WHERE evidence_sha256 IS NULL AND sweep_id IS NULL AND combo_index IS NULL"), 1);
         assert!(store.load_run_evidence("old_run").unwrap().is_none());
         assert_eq!(scalar(&conn, "SELECT count(*) FROM oos_accesses"), 0);
         assert_eq!(scalar(&conn,
@@ -1430,4 +1430,85 @@ fn findings_validate_every_reference_before_changing_the_hypothesis() {
     assert_eq!(saved.run_ids, ["a"]);
     assert_eq!(saved.eval_ids, ["a"]);
     assert_eq!(store.hypothesis_detail("a").unwrap().hypothesis.status, HypothesisStatus::Supported);
+}
+
+#[test]
+fn sweep_restart_settles_pending_rows_and_keeps_published_children() {
+    use qb_schema::{
+        Actor, CreateSweepRequest, RunPurpose, RunWindow, SweepComboRow, SweepRowStatus,
+        SweepStatus, SweepSummary, Timeframe,
+    };
+
+    let dir = TempDir::new();
+    let id = "sweep_recovery";
+    let request: CreateSweepRequest = serde_json::from_value(json!({
+        "kind": {"type":"grid","axes":[{"pointer":"/portfolio/selection/n","values":[1,2]}]},
+        "base": {"strategy": summary("child").spec, "window":{"in_sample":["2024-01-01","2024-01-05"]}}
+    }))
+    .unwrap();
+    let rows = [0, 1].map(|combo_index| SweepComboRow {
+        combo_index,
+        label: format!("row {combo_index}"),
+        params: Default::default(),
+        status: SweepRowStatus::Pending,
+        run_id: None,
+        sharpe: None,
+        cagr: None,
+        max_drawdown: None,
+        total_return: None,
+        error: None,
+    });
+    {
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .insert_sweep(
+                &SweepSummary {
+                    sweep_id: id.into(),
+                    name: "Interrupted sweep".into(),
+                    kind_type: "grid".into(),
+                    status: SweepStatus::Running,
+                    hypothesis_id: None,
+                    actor: Actor::Human,
+                    source_id: "source".into(),
+                    universe_id: "universe".into(),
+                    timeframe: Timeframe::D1,
+                    window: RunWindow::default(),
+                    total_combos: 2,
+                    completed_combos: 0,
+                    failed_combos: 0,
+                    cancelled_combos: 0,
+                    concurrency: 1,
+                    created_at: "2024-01-01T00:00:00Z".into(),
+                    finished_at: None,
+                    error: None,
+                },
+                &request,
+                &rows,
+            )
+            .unwrap();
+        let mut child = summary("child");
+        child.sweep_id = Some(id.into());
+        child.combo_index = Some(0);
+        child.purpose = Some(RunPurpose::Research);
+        store
+            .save_run_with_evidence(&mut child, &[equity(1.0)], &[], None, b"{}", &json!({}))
+            .unwrap();
+    }
+
+    for _ in 0..2 {
+        let store = Store::open(dir.path()).unwrap();
+        let (sweep, rows, _) = store.get_sweep(id).unwrap().unwrap();
+        let error = "engine restarted before sweep finished";
+        assert_eq!(sweep.status, SweepStatus::Failed);
+        assert_eq!(sweep.error.as_deref(), Some(error));
+        assert!(sweep.finished_at.is_some());
+        assert_eq!((sweep.completed_combos, sweep.failed_combos, sweep.cancelled_combos), (1, 1, 0));
+        assert_eq!(rows[0].status, SweepRowStatus::Completed);
+        assert_eq!(rows[0].run_id.as_deref(), Some("child"));
+        assert_eq!(rows[1].status, SweepRowStatus::Failed);
+        assert_eq!(rows[1].error.as_deref(), Some(error));
+        assert!(rows[1].run_id.is_none());
+        assert_eq!(store.list_runs_filtered(Some(id), false).unwrap().len(), 1);
+        assert_eq!(store.trial_counts().unwrap().total_trials, 1);
+    }
 }

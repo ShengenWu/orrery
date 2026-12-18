@@ -508,8 +508,8 @@ impl Store {
             tx.execute(
                 "INSERT OR REPLACE INTO runs
                     (run_id, strategy_id, parent_run_id, created_at, summary_json, storage,
-                     publication, hypothesis_id, actor, purpose, evidence_sha256)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'parquet', ?6, ?7, ?8, ?9, ?10)",
+                     publication, hypothesis_id, actor, purpose, evidence_sha256, sweep_id, combo_index)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'parquet', ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     summary.run_id,
                     summary.strategy_id,
@@ -521,8 +521,13 @@ impl Store {
                     actor,
                     purpose,
                     summary.evidence_sha256,
+                    summary.sweep_id,
+                    summary.combo_index,
                 ],
             )?;
+            if evidence.is_some() && let (Some(id), Some(index)) = (&summary.sweep_id, summary.combo_index) {
+                research::complete_sweep_row(&tx, id, index, summary)?;
+            }
             tx.commit()?;
             Ok(())
         })();
@@ -537,7 +542,10 @@ impl Store {
                 )
                 .optional();
             match stored {
-                Ok(Some(Some(value))) if value == run.generation => run.finish(),
+                Ok(Some(Some(value))) if value == run.generation => {
+                    run.finish();
+                    return Ok(());
+                }
                 Ok(_) => {
                     if let Err(rollback) = run.rollback() {
                         tracing::error!(run_id = %summary.run_id, %rollback, "could not restore previous run directory");
@@ -554,9 +562,21 @@ impl Store {
     }
 
     pub fn list_runs(&self) -> Result<Vec<BacktestRunSummary>> {
+        self.list_runs_filtered(None, false)
+    }
+
+    pub fn list_runs_filtered(
+        &self,
+        sweep_id: Option<&str>,
+        exclude_sweep_children: bool,
+    ) -> Result<Vec<BacktestRunSummary>> {
         let conn = self.readers.borrow();
-        let mut stmt = conn.prepare("SELECT summary_json FROM runs ORDER BY created_at DESC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut stmt = conn.prepare(
+            "SELECT summary_json FROM runs
+             WHERE (?1 IS NULL OR sweep_id = ?1) AND (NOT ?2 OR sweep_id IS NULL)
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![sweep_id, exclude_sweep_children], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
             match serde_json::from_str(&r?) {
