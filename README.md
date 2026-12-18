@@ -53,6 +53,7 @@
 | [09-agent-native-research-coverage.md](docs/09-agent-native-research-coverage.md) | Agent Native 研究台的覆盖范围、三层架构、分阶段策略、Python 桥与引擎强制的研究纪律 |
 | [10-open-source-landscape.md](docs/10-open-source-landscape.md) | 开源量化框架调研（Qlib、Zipline、vectorbt、LEAN、NautilusTrader、skfolio、RD-Agent 等）与借鉴清单 |
 | [11-agent-native-criteria-and-research-gaps.md](docs/11-agent-native-criteria-and-research-gaps.md) | Agent Native 的六条判定标准，量化 Agent 研究的已有工作与空白（在线 FDR、选题泄露、零假设市场基准） |
+| [12-quantdinger-hands-on-comparison.md](docs/12-quantdinger-hands-on-comparison.md) | QuantDinger 本机实测对照：数据深度、因子检验、同规则回测结论差异、纪律与 Agent 接口，以及由此产生的待办 |
 
 ---
 
