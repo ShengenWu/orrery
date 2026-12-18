@@ -26,7 +26,7 @@ use qb_data::sources::{DividendWarning, FactorPanel, builder_for_source};
 use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
-    EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo, StrategySpec,
+    EngineEvent, ExecutionConfig, ExitRule, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo, StrategySpec,
     FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
 };
@@ -786,7 +786,7 @@ impl EngineState {
         Ok(out)
     }
 
-    fn prepare_rule_expressions(
+    fn prepare_strategy_expressions(
         data: &DataManager,
         binding: &Binding,
         timeframe: Timeframe,
@@ -800,16 +800,18 @@ impl EngineState {
             }).collect::<Result<Vec<_>>>()?;
             Ok(InlineState { compiled, slots })
         };
+        fn order_price(order: Option<&RuleOrderSpec>) -> Option<&String> {
+            match order {
+                Some(RuleOrderSpec::Stop { price, .. } | RuleOrderSpec::Limit { price, .. }) => Some(price),
+                _ => None,
+            }
+        }
         if let Some(SelectSpec::Rule { entry_long, entry_short, exit_long, exit_short }) = &spec.portfolio.select {
             for (clause, allow_state) in [
                 (entry_long, false), (entry_short, false), (exit_long, true), (exit_short, true),
             ] {
                 let Some(clause) = clause else { continue };
-                let price = match &clause.order {
-                    Some(RuleOrderSpec::Stop { price, .. } | RuleOrderSpec::Limit { price, .. }) => Some(price),
-                    _ => None,
-                };
-                for expression in std::iter::once(&clause.when).chain(price) {
+                for expression in std::iter::once(&clause.when).chain(order_price(clause.order.as_ref())) {
                     let analysis = qb_dsl::analyze(expression)?;
                     ensure!(allow_state || !analysis.uses_state, "select.rule entry_* 不能使用状态变量");
                     Self::validate_factor_analysis(data, &binding.source_id, timeframe, &analysis)?;
@@ -845,6 +847,23 @@ impl EngineState {
                 expressions.states.insert(rule.when.clone(), compile_state(&rule.when)?);
             }
         }
+        let scale = spec.portfolio.scale.iter().flat_map(|rule| {
+            std::iter::once(&rule.when).chain(order_price(rule.order.as_ref()))
+        });
+        let exit = spec.portfolio.exit.iter().flat_map(|rule| {
+            let (when, order) = match rule {
+                ExitRule::Signal { when, order, .. } => (Some(when), order.as_ref()),
+                ExitRule::Order { when, order, .. } => (when.as_ref(), Some(order)),
+            };
+            when.into_iter().chain(order_price(order))
+        });
+        for expression in scale.chain(exit) {
+            if !expressions.states.contains_key(expression) {
+                let analysis = qb_dsl::analyze(expression)?;
+                Self::validate_factor_analysis(data, &binding.source_id, timeframe, &analysis)?;
+                expressions.states.insert(expression.clone(), compile_state(expression)?);
+            }
+        }
         expressions.overlay_symbols.sort_unstable();
         expressions.overlay_symbols.dedup();
         Ok(expressions)
@@ -865,7 +884,7 @@ impl EngineState {
         let execution = ExecutionConfig::preset(&binding.market).with_overrides(&req.strategy.execution_overrides);
         let strategy = resolve_strategy(&req.strategy, execution, &binding.market, timeframe)?;
         strategy.validate_native_signals()?;
-        let expressions = Self::prepare_rule_expressions(&self.data, &binding, timeframe, &req.strategy)?;
+        let expressions = Self::prepare_strategy_expressions(&self.data, &binding, timeframe, &req.strategy)?;
         let universe = registry.universe(&binding.universe_id)?;
         if matches!(universe.kind, qb_data::UniverseKind::Static) {
             strategy.validate_fixed_symbols(
@@ -991,7 +1010,8 @@ impl EngineState {
             references.extend(inline.extra_symbols.iter().chain(&inline.auxiliary_symbols).cloned());
             fields.extend(inline.factor.requires.iter().cloned());
         }
-        if expressions.states.values().any(|state| state.compiled.uses_pos) {
+        let uses_lifecycle = !req.strategy.portfolio.scale.is_empty() || !req.strategy.portfolio.exit.is_empty();
+        if uses_lifecycle || expressions.states.values().any(|state| state.compiled.uses_pos) {
             fields.extend(["high".into(), "low".into(), "close".into()]);
         }
         if !references.is_empty() {
@@ -1030,10 +1050,23 @@ impl EngineState {
         let panel_fields = || fields.iter().chain(&auxiliary_fields);
         let mut panels = evidence::RunPanels::pin(data, &b.source_id, panel_fields(), replay, persist_oos_count)?;
         if !expressions.rules.is_empty() || !expressions.states.is_empty() {
-            let mut categorical = data.describe(&b.source_id)?.categorical_fields;
+            let description = data.describe(&b.source_id)?;
+            let mut categorical = description.categorical_fields;
             categorical.extend(panel_fields().filter(|field| panels.datasets.contains_field(field)).cloned());
             for expression in expressions.rules.keys().chain(expressions.states.keys()) {
                 qb_dsl::validate_strategy_expression(expression, &b.market, timeframe, &categorical)?;
+            }
+            if uses_lifecycle {
+                // A let binding may only conflict with a custom numeric field
+                // when another input projects that field onto the main panel.
+                // Check these names from the projection before reading OOS bars.
+                let mut projection = MarketPanel::from_prices(vec![], vec![], vec![], vec![], vec![], vec![]);
+                projection.extra.extend(fields.iter().filter(|field| {
+                    description.fields.contains(field) && !categorical.contains(field)
+                }).map(|field| (field.clone(), Vec::new())));
+                for state in expressions.states.values() {
+                    state.compiled.validate_main_bindings(&projection)?;
+                }
             }
         }
         let oos_access = if agent_oos {
@@ -1658,11 +1691,10 @@ fn validate_execution_costs(execution: &ExecutionConfig) -> Result<()> {
 fn validate_raw_strategy(raw: &Value) -> Result<()> {
     let strategy = &raw["strategy"];
     let portfolio = &strategy["portfolio"];
-    for field in ["scale", "exit"] {
-        ensure!(portfolio.get(field).is_none(), "strategy.portfolio.{field} 待 M6.4/M6.5 实现");
-    }
-    if let Some(overlay) = portfolio.get("overlay") {
-        ensure!(overlay.is_array(), "strategy.portfolio.overlay must be an array");
+    for field in ["scale", "exit", "overlay"] {
+        if let Some(value) = portfolio.get(field) {
+            ensure!(value.is_array(), "strategy.portfolio.{field} must be an array");
+        }
     }
     ensure!(
         portfolio["select"]["long"]["type"] != "match_long" && portfolio["selection"]["type"] != "match_long",
@@ -3009,7 +3041,7 @@ done
                 for source in [&v1, &v2] {
                     let mut body = source.clone();
                     body["strategy"]["portfolio"][field] = Value::Null;
-                    invalid.push((body, if field == "overlay" { "overlay must be an array" } else { "待 M6.4/M6.5 实现" }));
+                    invalid.push((body, "must be an array"));
                 }
             }
             for (source, expected) in [(&v1, "v1 portfolio cannot contain select"), (&v2, "requires entry_long or entry_short")] {

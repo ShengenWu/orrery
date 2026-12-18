@@ -150,27 +150,43 @@
 ### 4.4 加减仓
 ```json
 "scale": [
-  {"when": "pos.side == 1 and close > pos.last_entry_price + 0.5 * atr(20)", "add_units": 1, "max_units": 4},
-  {"when": "pos.return > 0.3", "reduce_fraction": 0.5, "once": true}
+  {
+    "when": "pos.side == 1 and close > pos.last_entry_price + 0.5 * atr(20)",
+    "action": {"type": "add_units", "units": 1, "max_units": 4}
+  },
+  {
+    "when": "pos.return > 0.3",
+    "action": {"type": "reduce", "fraction": 0.5},
+    "once": true
+  }
 ]
 ```
-- 一个单位（unit）是该标的首次入场时由定仓确定的仓位。
-- 加仓受 `max_units` 与 `budget` 限制；`once` 表示同一段持仓内只触发一次。
+- 一个单位取该段持仓首次成交的实际数量。加仓受 `max_units` 与 `budget` 限制。
+- `once: true` 限制同一段持仓只下单一次。可选的 `order` 缺省为市价单。
 
 ### 4.5 离场
 ```json
 "exit": [
-  {"when": "pos.mae_atr > 2", "action": "close"},
-  {"order": {"type": "stop", "price": "pos.peak_price * 0.92"}, "side": "long"},
-  {"when": "pos.bars_held >= 30", "action": {"reduce": 0.5}},
-  {"when": "portfolio.drawdown > 0.15", "action": "close", "cooldown": {"bars": 20}}
+  {"type": "signal", "when": "pos.mae_atr > 2", "action": {"type": "close"}},
+  {
+    "type": "order",
+    "order": {"type": "stop", "price": "pos.peak_price * 0.92"},
+    "when": "pos.side == 1",
+    "action": {"type": "close"}
+  },
+  {
+    "type": "signal", "when": "pos.bars_held >= 30",
+    "action": {"type": "reduce", "fraction": 0.5}
+  },
+  {
+    "type": "signal", "when": "portfolio.drawdown > 0.15",
+    "action": {"type": "close"}, "cooldown": {"type": "bars", "n": 20}
+  }
 ]
 ```
-- 离场有两种写法：
-  - `when` 加 `action`：在收盘时判定，成交时点由执行模型决定；
-  - `order`：把止损价或止盈价挂成条件单，在盘中触发（§5.2）。
-- `cooldown`：离场后的冷却期，取值为 `{"bars": n}` 或 `"next_rebalance"`，期间这个标的不再入场。
-- 规则选股中的 `exit_long` 与 `exit_short` 写在这一机制里，与 `exit` 同时生效。
+- `signal` 在收盘时判定，按 `order` 从下一根 bar 起撮合，默认市价。
+- `order` 每根收盘重新计算 `stop` 或 `limit` 价格。省略 `when` 表示持仓时持续挂单（§5.2）。
+- `cooldown` 从离场实际成交时生效，可配置 `{"type": "bars", "n": 20}` 或 `{"type": "next_rebalance"}`。规则选股支持 `bars`。
 
 ### 4.6 敞口调节与预算
 ```json

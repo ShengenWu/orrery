@@ -778,7 +778,7 @@ async fn invalid_state_and_overlay_requests_skip_reads_and_both_oos_counters() {
     for name in ["scale", "exit"] {
         let mut body = base(fixed(json!([])));
         body["strategy"]["portfolio"][name] = Value::Null;
-        invalid.push((body, "待 M6.4/M6.5 实现"));
+        invalid.push((body, "must be an array"));
     }
     for (body, expected) in invalid {
         for uri in [PREVIEW, RUNS] {
