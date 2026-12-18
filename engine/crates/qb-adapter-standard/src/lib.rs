@@ -534,13 +534,13 @@ fn ts_values(col: &dyn Array, p: &Path) -> Result<Vec<Ts>> {
                     .as_primitive::<TimestampMicrosecondType>()
                     .values()
                     .iter()
-                    .map(|v| v / 1000)
+                    .map(|v| v.div_euclid(1000))
                     .collect(),
                 TimeUnit::Nanosecond => col
                     .as_primitive::<TimestampNanosecondType>()
                     .values()
                     .iter()
-                    .map(|v| v / 1_000_000)
+                    .map(|v| v.div_euclid(1_000_000))
                     .collect(),
             };
             ms.into_iter().map(Ts::Millis).collect()
@@ -551,6 +551,24 @@ fn ts_values(col: &dyn Array, p: &Path) -> Result<Vec<Ts>> {
             other
         ),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn timestamp_units_floor_negative_values_to_milliseconds() {
+    use arrow_array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
+    };
+    let path = Path::new("bars.parquet");
+    for (array, expected) in [
+        (&TimestampSecondArray::from(vec![-1, 1]) as &dyn Array, [-1000, 1000]),
+        (&TimestampMillisecondArray::from(vec![-1, 1]), [-1, 1]),
+        (&TimestampMicrosecondArray::from(vec![-1, 1001]), [-1, 1]),
+        (&TimestampNanosecondArray::from(vec![-1, 1_000_001]), [-1, 1]),
+    ] {
+        assert_eq!(ts_values(array, path).unwrap(), expected.map(Ts::Millis));
+    }
 }
 
 fn emit_batch(

@@ -78,6 +78,17 @@
         "strategy_name": {
           "type": "string"
         },
+        "timeframe": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Timeframe"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bar timeframe of this run. Absent in runs saved before M5.1b (treated as `1d`)."
+        },
         "universe_id": {
           "default": "",
           "type": "string"
@@ -795,6 +806,14 @@
         "signals"
       ],
       "type": "object"
+    },
+    "Timeframe": {
+      "enum": [
+        "4h",
+        "1d",
+        "1w"
+      ],
+      "type": "string"
     },
     "Verdict": {
       "description": "Research evidence verdict matching strict scientific discipline.",

@@ -47,6 +47,33 @@ impl std::fmt::Display for Issue {
 
 const MAX_ISSUES: usize = 50;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_four_hour_is_intraday_and_weekly_is_rejected() {
+        let mut desc = SourceDescription {
+            market: "CRYPTO".into(),
+            frequency: "4h".into(),
+            timezone: "UTC".into(),
+            currency: "USD".into(),
+            adjustment: "raw".into(),
+            fields: REQUIRED_FIELDS.iter().map(|&field| field.to_string()).collect(),
+            categorical_fields: vec![],
+            natural_order: crate::NaturalOrder::BySymbol,
+            memberships: vec![],
+        };
+        assert!(validate_description(&desc).is_empty());
+        assert!(!desc.is_daily());
+        desc.frequency = "1w".into();
+        let issues = validate_description(&desc);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].rule, "frequency");
+        assert_eq!(issues[0].expected, "1d / 4h / 1h / 5m / 1m");
+    }
+}
+
 fn issue(rule: &str, symbol: Option<&str>, ts: Option<String>, column: Option<&str>, expected: impl Into<String>, actual: impl Into<String>) -> Issue {
     Issue {
         rule: rule.into(),
@@ -64,8 +91,8 @@ pub fn validate_description(desc: &SourceDescription) -> Vec<Issue> {
     if !MARKETS.contains(&desc.market.as_str()) {
         out.push(issue("market", None, None, None, format!("one of {:?}", MARKETS), desc.market.clone()));
     }
-    if !["1d", "1h", "5m", "1m"].contains(&desc.frequency.as_str()) {
-        out.push(issue("frequency", None, None, None, "1d / 1h / 5m / 1m", desc.frequency.clone()));
+    if !["1d", "4h", "1h", "5m", "1m"].contains(&desc.frequency.as_str()) {
+        out.push(issue("frequency", None, None, None, "1d / 4h / 1h / 5m / 1m", desc.frequency.clone()));
     }
     if !["raw", "split", "total_return"].contains(&desc.adjustment.as_str()) {
         out.push(issue("adjustment", None, None, None, "raw / split / total_return", desc.adjustment.clone()));

@@ -676,6 +676,9 @@ pub struct BacktestRunSummary {
     pub universe_id: String,
     #[serde(default)]
     pub source_id: String,
+    /// Bar timeframe of this run. Absent in runs saved before M5.1b (treated as `1d`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<Timeframe>,
     #[serde(default)]
     pub window: RunWindow,
     #[serde(default)]
