@@ -4,7 +4,7 @@ use qb_data::{
     panel::scan_artifact_coverage,
     sources::{FactorCache, FactorPanel},
 };
-use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve, trading_days_per_year};
+use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve, bars_per_year};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -131,8 +131,8 @@ pub fn evaluate_factor(
             break;
         }
         // Only score dates inside the window (the panel may include warm-up history before it).
-        let d = panel.dates[t].as_str();
-        if d < window[0] || panel.dates[exit_t].as_str() > window[1] {
+        let date = panel.bar_label(t);
+        if date.as_str() < window[0] || panel.bar_label(exit_t).as_str() > window[1] {
             continue;
         }
         let mut pairs: Vec<(usize, f64, f64, f64)> = Vec::new();
@@ -166,7 +166,7 @@ pub fn evaluate_factor(
         if let Some(ic) = pearson(&xs, &ys) {
             ics.push(ic);
             ic_series.push(DateValuePoint {
-                date: panel.dates[t].clone(),
+                date,
                 value: ic,
             });
         }
@@ -178,6 +178,7 @@ pub fn evaluate_factor(
         pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
         let m = pairs.len();
         let mut cur_top = vec![false; n_len];
+        let entry_label = panel.bar_label(entry_t);
         for q in 0..q_count {
             let lo = q * m / q_count;
             let hi = ((q + 1) * m / q_count).max(lo + 1).min(m);
@@ -185,7 +186,7 @@ pub fn evaluate_factor(
             let avg_r = slice.iter().map(|p| p.3).sum::<f64>() / slice.len() as f64;
             quantile_eq[q] *= 1.0 + avg_r;
             quantile_points[q].push(DateValuePoint {
-                date: panel.dates[entry_t].clone(),
+                date: entry_label.clone(),
                 value: quantile_eq[q],
             });
             if q == q_count - 1 {
@@ -237,7 +238,7 @@ pub fn evaluate_factor(
     let avg_daily_turnover = mean(&turnovers);
 
     let n_days = quantile_points.first().map(|p| p.len()).unwrap_or(0) as f64;
-    let ann = trading_days_per_year(&panel.market);
+    let ann = bars_per_year(&panel.market, panel.timeframe);
     let years = (n_days / ann).max(1.0 / ann);
     let quantile_cagr: Vec<f64> = quantile_eq
         .iter()
@@ -299,8 +300,7 @@ pub fn factor_correlation(
 
     let mut t = 0usize;
     while t + 1 + h < t_len {
-        let d = panel.dates[t].as_str();
-        if d < window[0] || panel.dates[t + 1 + h].as_str() > window[1] {
+        if panel.bar_label(t).as_str() < window[0] || panel.bar_label(t + 1 + h).as_str() > window[1] {
             t += 1;
             continue;
         }
@@ -503,7 +503,7 @@ mod tests {
     }
 
     fn whole(p: &MarketPanel) -> [String; 2] {
-        [p.dates[0].clone(), p.dates.last().unwrap().clone()]
+        [p.bar_label(0), p.bar_label(p.n_dates() - 1)]
     }
 
     #[test]
@@ -518,7 +518,7 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let file = dir.join("value.csv");
         let write_row = |path: &Path, value, seconds| {
-            fs::write(path, format!("date,symbol,value\n{},{},{}\n", p.dates[0], p.symbols[0], value)).unwrap();
+            fs::write(path, format!("date,symbol,value\n{},{},{}\n", p.bar_label(0), p.symbols[0], value)).unwrap();
             fs::OpenOptions::new().write(true).open(path).unwrap()
                 .set_modified(UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
         };
@@ -644,9 +644,10 @@ mod tests {
         let p = panel(|_, _| true);
         let full = whole(&p);
         let a = evaluate_factor(&p, &oracle(&p), "o", 1, 4, [&full[0], &full[1]]).unwrap();
-        let b = evaluate_factor(&p, &oracle(&p), "o", 1, 4, [&p.dates[40], &full[1]]).unwrap();
+        let start = p.bar_label(40);
+        let b = evaluate_factor(&p, &oracle(&p), "o", 1, 4, [&start, &full[1]]).unwrap();
         assert!(b.ic_series.len() < a.ic_series.len());
-        assert!(b.ic_series.iter().all(|pt| pt.date.as_str() >= p.dates[40].as_str()));
+        assert!(b.ic_series.iter().all(|pt| pt.date >= start));
     }
 
     #[test]

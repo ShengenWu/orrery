@@ -232,7 +232,8 @@ impl EngineState {
         let mat = self.compute_factor(&panel, &factor)?;
         let window = match &req.window {
             Some(w) => w.clone(),
-            None => [panel.dates.first().cloned().unwrap_or_default(), panel.dates.last().cloned().unwrap_or_default()],
+            None if panel.n_dates() > 0 => [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)],
+            None => Default::default(),
         };
         qb_factor::evaluate_factor(&panel, &mat, factor_id, req.forward_days, req.quantiles, [&window[0], &window[1]])
     }
@@ -252,7 +253,8 @@ impl EngineState {
         }
         let window = match &req.window {
             Some(w) => w.clone(),
-            None => [panel.dates.first().cloned().unwrap_or_default(), panel.dates.last().cloned().unwrap_or_default()],
+            None if panel.n_dates() > 0 => [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)],
+            None => Default::default(),
         };
         let mats: Vec<_> = mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         qb_factor::factor_correlation(&panel, &mats, req.forward_days, [&window[0], &window[1]], &b.universe_id)
@@ -465,13 +467,10 @@ impl EngineState {
             let mat = self.compute_factor(&fpanel, &f)?;
             if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {
                 let n = fpanel.n_symbols();
-                let points = fpanel
-                    .dates
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(t, d)| {
+                let points = (0..fpanel.n_dates())
+                    .filter_map(|t| {
                         let v = mat[t * n + s_idx];
-                        v.is_finite().then(|| DateValuePoint { date: d.clone(), value: v })
+                        v.is_finite().then(|| DateValuePoint { date: fpanel.bar_label(t), value: v })
                     })
                     .collect();
                 sub_series.push(SubSeries { id: f.id, name: f.name, points });
@@ -1135,7 +1134,7 @@ mod tests {
         })).unwrap();
         let context = qb_backtest::RunContext {
             window: qb_schema::RunWindow {
-                in_sample: [panel.dates[0].clone(), panel.dates[2].clone()],
+                in_sample: [panel.bar_label(0), panel.bar_label(2)],
                 ..Default::default()
             },
             benchmark: "US:SPY".into(),

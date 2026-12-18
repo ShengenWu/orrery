@@ -1,5 +1,5 @@
 use crate::{ApiError, EngineState, blocking, err_resp};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use arrow_array::{ArrayRef, BooleanArray, Date32Array, Float64Array, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -10,7 +10,6 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::NaiveDate;
 use futures_util::stream;
 use qb_data::{MarketPanel, UniverseSel};
 use qb_schema::PanelRequest;
@@ -143,12 +142,12 @@ fn write_panel(panel: &MarketPanel, schema: SchemaRef, tx: mpsc::Sender<Bytes>) 
     let mut symbols: Vec<_> = (0..panel.n_symbols()).collect();
     symbols.sort_unstable_by_key(|&s| &panel.symbols[s]);
     // The shared panel builder already orders dates chronologically.
-    for (chunk, dates) in panel.dates.chunks(CHUNK_DATES).enumerate() {
+    for (chunk, bars) in panel.bars.chunks(CHUNK_DATES).enumerate() {
         if tx.is_closed() {
             return Ok(());
         }
         let start = chunk * CHUNK_DATES;
-        let rows: Vec<_> = (start..start + dates.len())
+        let rows: Vec<_> = (start..start + bars.len())
             .flat_map(|t| symbols.iter().map(move |&s| panel.idx(t, s)))
             .filter(|&idx| panel.member[idx] || panel.close[idx].is_finite())
             .collect();
@@ -156,14 +155,7 @@ fn write_panel(panel: &MarketPanel, schema: SchemaRef, tx: mpsc::Sender<Bytes>) 
             continue;
         }
 
-        let days: Vec<_> = dates
-            .iter()
-            .map(|date| {
-                NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                    .map(|d| d.to_epoch_days())
-                    .with_context(|| format!("invalid panel date '{date}'"))
-            })
-            .collect::<Result<_>>()?;
+        let days: Vec<_> = bars.iter().map(|&bar| (bar / 86_400_000) as i32).collect();
         let n = panel.n_symbols();
         let mut arrays: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from_iter_values(
@@ -218,6 +210,7 @@ mod tests {
     use arrow_array::types::{Date32Type, Float64Type};
     use arrow_ipc::reader::StreamReader;
     use axum::body::to_bytes;
+    use chrono::NaiveDate;
     use qb_data::{CategoricalColumn, MISSING_CATEGORY};
     use qb_schema::{ExecutionConfig, RunWindow, TradeRecord, TradeSide};
     use serde_json::json;
@@ -484,7 +477,7 @@ mod tests {
         .unwrap();
         let context = qb_backtest::RunContext {
             window: RunWindow {
-                in_sample: [panel.dates[0].clone(), panel.dates[2].clone()],
+                in_sample: [panel.bar_label(0), panel.bar_label(2)],
                 ..Default::default()
             },
             benchmark: "US:A".into(),

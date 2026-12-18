@@ -8,7 +8,7 @@ use arrow_array::RecordBatch;
 use qb_adapter_sdk::client::AdapterProcess;
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
-use qb_schema::{Coverage, FactorSource, InstrumentInfo, SourceInfo};
+use qb_schema::{Coverage, FactorSource, InstrumentInfo, SourceInfo, Timeframe};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
@@ -82,6 +82,7 @@ impl SourceHandle {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PanelKey {
     pub source_id: String,
+    pub timeframe: Timeframe,
     pub universe: String,
     pub start: Option<String>,
     pub end: Option<String>,
@@ -206,8 +207,8 @@ impl FactorKey {
         Ok(Self {
             source_id: panel.source_id.clone(),
             universe_id: panel.universe_id.clone(),
-            start: panel.dates.first().cloned(),
-            end: panel.dates.last().cloned(),
+            start: panel.bars.first().map(|_| panel.bar_label(0)),
+            end: panel.n_dates().checked_sub(1).map(|t| panel.bar_label(t)),
             dimensions: (panel.n_dates(), panel.n_symbols()),
             symbols: symbols.finish(),
             build: PanelBuild(Arc::downgrade(&panel.panel)),
@@ -777,6 +778,7 @@ impl DataManager {
         extras.dedup();
         let key = PanelKey {
             source_id: source_id.to_string(),
+            timeframe: Timeframe::D1,
             universe: match universe {
                 UniverseSel::Registered(id) => id.clone(),
                 UniverseSel::Symbols(list) => format!("[{}]", list.join(",")),
@@ -900,7 +902,7 @@ impl DataManager {
             builder.add_batch(b)?;
         }
         let extra_set: BTreeSet<String> = extras.iter().cloned().collect();
-        let panel = builder.finish(
+        let mut panel = builder.finish(
             source_id,
             &entry.name,
             &universe_id,
@@ -920,6 +922,7 @@ impl DataManager {
             },
             warning_count,
         )?;
+        panel.timezone = entry.timezone;
         if panel.n_symbols() == 0 || panel.n_dates() == 0 {
             bail!("source '{}' returned no bars for universe '{}' in {:?}..{:?}", source_id, universe_id, start, end);
         }
@@ -1342,6 +1345,7 @@ mod factor_cache_tests {
         dm.cache.lock().unwrap().put(
             PanelKey {
                 source_id: "test".into(),
+                timeframe: Timeframe::D1,
                 universe: "[US:A]".into(),
                 start: None,
                 end: None,
@@ -1377,6 +1381,23 @@ mod factor_cache_tests {
             )
             .unwrap(),
         ]
+    }
+
+    #[test]
+    fn daily_panel_cache_hit_is_isolated_by_timeframe() {
+        let (dir, dm) = read_cache_fixture("timeframe");
+        let daily = cache_fixture_panel(&dm);
+        let mut intraday = (*daily).clone();
+        intraday.timeframe = Timeframe::H4;
+        {
+            let mut cache = dm.cache.lock().unwrap();
+            let mut key = cache.entries.keys().next().unwrap().clone();
+            key.timeframe = Timeframe::H4;
+            cache.put(key, Arc::new(intraday));
+            assert_eq!(cache.entries.len(), 2);
+        }
+        assert!(Arc::ptr_eq(&daily, &hit_fixture_panel(&dm)));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
