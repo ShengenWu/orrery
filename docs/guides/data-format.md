@@ -28,7 +28,8 @@ quant-bench 不复制数据。每个数据源注册时声明「原始数据在�
   - `long`：一个或多个文件，每行一根 K 线，必须有 `symbol` 列。
   - `per_symbol`：一个标的一个文件，文件名就是代码（`AAPL.parquet` → `US:AAPL`），可以没有 `symbol` 列。
 - Parquet 列类型：`ts` 为 `date32`（日线）或 `timestamp`（日内，任意精度，按 UTC 解释）；价格量列为 `float64`；`symbol` 为 `utf8`。
-- CSV：日线 `ts` 写 `YYYY-MM-DD`；日内写 RFC 3339（如 `2024-01-02T14:30:00Z`）。
+- Parquet 分类列：可用 `sector`、`industry` 等列记录每根 K 线的类别。适配器从首个文件识别类型为 `utf8`、`large_utf8` 或 `dictionary<_, utf8|large_utf8>` 的分类列。列名须避开 `symbol`、`ts`、标准 K 线列以及衍生列 `ret`、`adv20`。`categorical_fields` 声明分类列，`fields` 声明数值列，两者互斥。后续文件缺少已声明的分类列时，该列值为空（null）。
+- CSV：日线 `ts` 写 `YYYY-MM-DD`；日内写 RFC 3339（如 `2024-01-02T14:30:00Z`）。本轮 CSV 不支持分类列，除 `symbol`、`ts` 外只读取数值列。
 
 ## 3. 校验规则（`qb source test` 会逐条检查）
 

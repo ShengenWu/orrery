@@ -56,6 +56,7 @@ struct SourceInfo: Codable, Identifiable, Hashable {
     let path: String
     let adapter: String
     let fields: [String]
+    let categoricalFields: [String]?
     let naturalOrder: String?
     let memberships: [String]
     let coverage: Coverage?
@@ -63,6 +64,7 @@ struct SourceInfo: Codable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, market, frequency, timezone, currency, adjustment, path, adapter, fields, memberships, coverage, error
+        case categoricalFields = "categorical_fields"
         case naturalOrder = "natural_order"
     }
 
