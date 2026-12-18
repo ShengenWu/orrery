@@ -1,6 +1,9 @@
 //! Evidence captured from the inputs of a completed backtest, and frozen replay.
 
-use crate::{Binding, EngineState, PreparedBacktest, RuleExpressions, new_run_id, research};
+use crate::{
+    Binding, EngineState, PreparedBacktest, RuleExpressions, new_run_id, research,
+    sweep::{SharedPanels, SharedReadPlan},
+};
 use anyhow::{Result, ensure};
 use qb_backtest::{BacktestOutput, resolve_strategy};
 use qb_data::{
@@ -63,6 +66,8 @@ pub(super) struct ReplayInputs {
     pub(super) signal_factors: Vec<FactorSpec>,
     cost_sensitivity_bps: Vec<f64>,
     auxiliary_symbols: BTreeMap<Timeframe, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_read: Option<SharedReadPlan>,
 }
 
 pub(super) struct ReplayPlan {
@@ -332,6 +337,7 @@ impl RunCapture {
         panels: RunPanels,
         artifacts: Vec<ArtifactSnapshot>,
         artifact_drifts: Vec<String>,
+        shared_read: Option<SharedReadPlan>,
     ) -> Result<Self> {
         let auxiliary_panels = panels.universes;
         let (assumptions, full) = execution_assumptions(
@@ -386,6 +392,7 @@ impl RunCapture {
             signal_factors,
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
             auxiliary_symbols,
+            shared_read,
         };
         let evidence = RunEvidence {
             schema_version: 1,
@@ -628,20 +635,27 @@ pub(super) fn replay(
         market: universe.market.clone(),
     };
     let expressions = EngineState::prepare_strategy_expressions(&data, &binding, full.timeframe, &original.spec)?;
+    let frozen_universe = UniverseSel::Frozen {
+        snapshot: Arc::new(universe),
+        auxiliary_symbols: Arc::new(inputs.auxiliary_symbols.clone()),
+    };
+    let shared = inputs.shared_read.as_ref().map(|plan| {
+        plan.validate_window(&backtest)?;
+        SharedPanels::load(&data, &binding.source_id, &frozen_universe, plan.clone()).map(Arc::new)
+    }).transpose()?;
     let prepared = PreparedBacktest {
         binding,
         timeframe: full.timeframe,
-        strategy,
+        strategy: Arc::new(strategy),
         actor: Some(actor),
         generation: data.factor_cache().generation(),
-        expressions,
+        expressions: Arc::new(expressions),
+        inputs: None,
+        shared,
     };
     let replay = ReplayPlan {
         data,
-        universe: UniverseSel::Frozen {
-            snapshot: Arc::new(universe),
-            auxiliary_symbols: Arc::new(inputs.auxiliary_symbols.clone()),
-        },
+        universe: frozen_universe,
         inputs,
         artifacts: evidence.artifacts,
         allow_artifact_drift: request.allow_artifact_drift,

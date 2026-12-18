@@ -4,6 +4,7 @@ mod evidence;
 mod import;
 mod panel;
 mod research;
+mod sweep;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Datelike, Days, NaiveDate};
@@ -36,7 +37,7 @@ use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, watch};
 use tower_http::cors::CorsLayer;
@@ -109,6 +110,8 @@ pub struct EngineState {
     pub events_tx: broadcast::Sender<EngineEvent>,
     shutdown_tx: watch::Sender<bool>,
     preview_sessions: Mutex<PreviewSessions>,
+    active_sweeps: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    sweeps_in_flight: AtomicUsize,
 }
 
 /// Universe, source and market a request resolved to.
@@ -122,10 +125,25 @@ pub struct Binding {
 struct PreparedBacktest {
     binding: Binding,
     timeframe: Timeframe,
-    strategy: ResolvedStrategy,
+    strategy: Arc<ResolvedStrategy>,
     actor: Option<Actor>,
     generation: Arc<()>,
-    expressions: RuleExpressions,
+    expressions: Arc<RuleExpressions>,
+    inputs: Option<BacktestInputs>,
+    shared: Option<Arc<sweep::SharedPanels>>,
+}
+
+#[derive(Clone)]
+struct BacktestInputs {
+    benchmark: String,
+    fields: Vec<String>,
+    extra_symbols: Vec<String>,
+    references: BTreeSet<String>,
+    auxiliary_fields: BTreeSet<String>,
+    intraday_fields: BTreeSet<String>,
+    uses_lifecycle: bool,
+    signal_factors: Vec<FactorSpec>,
+    filter_specs: Vec<FactorSpec>,
 }
 
 #[derive(Default)]
@@ -372,6 +390,8 @@ impl EngineState {
             events_tx,
             shutdown_tx,
             preview_sessions: Mutex::default(),
+            active_sweeps: Mutex::default(),
+            sweeps_in_flight: AtomicUsize::new(0),
         }))
     }
 
@@ -658,10 +678,27 @@ impl EngineState {
         references: &[IntradayRef],
         dividend_warning: &mut DividendWarning,
     ) -> Result<BTreeMap<IntradayKey, Vec<f64>>> {
+        Self::compute_intraday_bounded(data, panel, references, dividend_warning, None)
+    }
+
+    fn compute_intraday_bounded(
+        data: &DataManager,
+        panel: &MarketPanel,
+        references: &[IntradayRef],
+        dividend_warning: &mut DividendWarning,
+        end: Option<i64>,
+    ) -> Result<BTreeMap<IntradayKey, Vec<f64>>> {
         if references.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let chunks = intraday_chunks(panel, data.intraday_chunk_trading_days());
+        let mut chunks = intraday_chunks(panel, data.intraday_chunk_trading_days());
+        if let Some(end) = end {
+            chunks.retain(|chunk| chunk.start_ms < end);
+            if let Some(last) = chunks.last_mut().filter(|last| last.end_ms > end) {
+                last.end_ms = end;
+                last.end_date = DateTime::from_timestamp_millis(end - 1).unwrap().date_naive();
+            }
+        }
         if chunks.is_empty() || panel.n_symbols() == 0 {
             return Ok(references.iter().map(|r| {
                 (r.key.clone(), vec![f64::NAN; panel.n_dates() * panel.n_symbols()])
@@ -903,7 +940,10 @@ impl EngineState {
         validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
         validate_execution_costs(execution)?;
         qb_backtest::validate_account_config(execution.account.as_ref(), &binding.market)?;
-        Ok(PreparedBacktest { binding, timeframe, strategy, actor: None, generation, expressions })
+        Ok(PreparedBacktest {
+            binding, timeframe, strategy: Arc::new(strategy), actor: None, generation,
+            expressions: Arc::new(expressions), inputs: None, shared: None,
+        })
     }
 
     fn simulate_request(
@@ -918,35 +958,22 @@ impl EngineState {
         Ok((output, access))
     }
 
-    fn simulate_frozen_request(
+    fn backtest_inputs(
         &self,
         req: &BacktestRequest,
-        prepared: PreparedBacktest,
-        run_id: &str,
-        persist_oos_count: bool,
-        is_cancelled: &(dyn Fn() -> bool + Sync),
+        prepared: &PreparedBacktest,
         replay: Option<&evidence::ReplayPlan>,
-    ) -> Result<(qb_backtest::BacktestOutput, Option<i64>, Option<evidence::RunCapture>)> {
-        ensure!(!is_cancelled(), BacktestCancelled);
-        let PreparedBacktest { binding: b, timeframe, strategy, actor, generation, expressions } = prepared;
+    ) -> Result<BacktestInputs> {
+        let PreparedBacktest { binding: b, timeframe, strategy, expressions, .. } = prepared;
+        let timeframe = *timeframe;
         let data = replay.map_or(&self.data, |plan| &plan.data);
-        let unchanged = || Arc::ptr_eq(&generation, &data.factor_cache().generation());
-        ensure!(!persist_oos_count || unchanged(), "data registry or cache changed while preparing this run");
-        let execution = strategy.execution();
         let reg = data.registry();
+        let execution = strategy.execution();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
         if !benchmark.starts_with(&format!("{}:", b.market)) {
             bail!("benchmark '{}' must be a global id in market {} (e.g. {})", benchmark, b.market, reg.benchmark(&b.market));
         }
-        let w = &req.window;
-        let in_sample = bar_window_bounds(&w.in_sample[0], &w.in_sample[1])?;
-        if w.has_oos() {
-            let out_of_sample = bar_window_bounds(&w.out_of_sample[0], &w.out_of_sample[1])?;
-            ensure!(in_sample.end <= out_of_sample.start, "window must satisfy in_sample end < out_of_sample start in UTC");
-        }
-        let start = shift_date(w.start(), WARMUP_DAYS)?;
         let mut fields: Vec<String> = Vec::new();
-        let agent_oos = actor == Some(Actor::Agent) && w.has_oos();
         let mut auxiliary_fields = BTreeSet::new();
         let mut intraday_fields = BTreeSet::new();
         if execution.max_participation.is_some() {
@@ -977,9 +1004,7 @@ impl EngineState {
                 ensure!(!analysis.uses_state, "strategy.signals 的因子不能使用状态变量");
                 Self::validate_factor_analysis(data, &b.source_id, timeframe, &analysis)?;
                 auxiliary_fields.extend(analysis.coarse_refs.into_iter().flat_map(|coarse| coarse.requires));
-                if agent_oos {
-                    intraday_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
-                }
+                intraday_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
                 extra_symbols.extend(analysis.extra_symbols);
                 fields.extend(analysis.requires);
             } else {
@@ -994,18 +1019,14 @@ impl EngineState {
             Self::validate_factor_analysis(data, &b.source_id, timeframe, &analysis)?;
             let inline = InlineExpression::new(expression, "filter", analysis);
             auxiliary_fields.extend(inline.auxiliary_fields);
-            if agent_oos {
-                intraday_fields.extend(inline.intraday_fields);
-            }
+            intraday_fields.extend(inline.intraday_fields);
             extra_symbols.extend(inline.extra_symbols);
             fields.extend(inline.factor.requires.iter().cloned());
             filter_specs.push(inline.factor);
         }
         for inline in expressions.panel_inputs() {
             auxiliary_fields.extend(inline.auxiliary_fields.iter().cloned());
-            if agent_oos {
-                intraday_fields.extend(inline.intraday_fields.iter().cloned());
-            }
+            intraday_fields.extend(inline.intraday_fields.iter().cloned());
             extra_symbols.extend(inline.extra_symbols.iter().cloned());
             references.extend(inline.extra_symbols.iter().chain(&inline.auxiliary_symbols).cloned());
             fields.extend(inline.factor.requires.iter().cloned());
@@ -1014,23 +1035,8 @@ impl EngineState {
         if uses_lifecycle || expressions.states.values().any(|state| state.compiled.uses_pos) {
             fields.extend(["high".into(), "low".into(), "close".into()]);
         }
-        if !references.is_empty() {
-            let instruments = data.instruments(&b.source_id)?;
-            let end = bar_window_start_date(w.end())?.to_string();
-            for raw in &references {
-                let symbol = if raw.contains(':') { raw.clone() } else { format!("{}:{}", b.market, raw.to_uppercase()) };
-                ensure!(
-                    instruments.iter().any(|entry| entry.symbol == symbol && entry.start <= end && entry.end >= start),
-                    "reference symbol '{raw}' is missing from source '{}' in the requested window", b.source_id,
-                );
-            }
-        }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
-        let universe = replay.map_or_else(
-            || UniverseSel::Registered(b.universe_id.clone()),
-            |plan| plan.universe.clone(),
-        );
         if execution.account.is_some() {
             let desc = data.describe(&b.source_id)?;
             let market_fields = ["limit_up", "limit_down"];
@@ -1046,6 +1052,59 @@ impl EngineState {
                 fields.push(field.to_owned());
             }
         }
+        Ok(BacktestInputs {
+            benchmark, fields, extra_symbols, references, auxiliary_fields, intraday_fields,
+            signal_factors, filter_specs, uses_lifecycle,
+        })
+    }
+
+    fn simulate_frozen_request(
+        &self,
+        req: &BacktestRequest,
+        mut prepared: PreparedBacktest,
+        run_id: &str,
+        persist_oos_count: bool,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+        replay: Option<&evidence::ReplayPlan>,
+    ) -> Result<(qb_backtest::BacktestOutput, Option<i64>, Option<evidence::RunCapture>)> {
+        ensure!(!is_cancelled(), BacktestCancelled);
+        let data = replay.map_or(&self.data, |plan| &plan.data);
+        let generation = prepared.generation.clone();
+        let unchanged = || Arc::ptr_eq(&generation, &data.factor_cache().generation());
+        ensure!(!persist_oos_count || unchanged(), "data registry or cache changed while preparing this run");
+        let w = &req.window;
+        let in_sample = bar_window_bounds(&w.in_sample[0], &w.in_sample[1])?;
+        if w.has_oos() {
+            let out_of_sample = bar_window_bounds(&w.out_of_sample[0], &w.out_of_sample[1])?;
+            ensure!(in_sample.end <= out_of_sample.start, "window must satisfy in_sample end < out_of_sample start in UTC");
+        }
+        let start = shift_date(w.start(), WARMUP_DAYS)?;
+        let inputs = prepared.inputs.take().map_or_else(
+            || self.backtest_inputs(req, &prepared, replay), Ok,
+        )?;
+        let BacktestInputs {
+            benchmark, fields, extra_symbols, references, auxiliary_fields, intraday_fields,
+            signal_factors, filter_specs, uses_lifecycle,
+        } = inputs;
+        let PreparedBacktest { binding: b, timeframe, strategy, actor, expressions, shared, .. } = prepared;
+        let execution = strategy.execution();
+        let reg = data.registry();
+        let agent_oos = actor == Some(Actor::Agent) && w.has_oos();
+        if !references.is_empty() {
+            let instruments = data.instruments(&b.source_id)?;
+            let end = bar_window_start_date(w.end())?.to_string();
+            for raw in &references {
+                let symbol = if raw.contains(':') { raw.clone() } else { format!("{}:{}", b.market, raw.to_uppercase()) };
+                ensure!(
+                    instruments.iter().any(|entry| entry.symbol == symbol && entry.start <= end && entry.end >= start),
+                    "reference symbol '{raw}' is missing from source '{}' in the requested window", b.source_id,
+                );
+            }
+        }
+        let universe = replay.map_or_else(
+            || UniverseSel::Registered(b.universe_id.clone()),
+            |plan| plan.universe.clone(),
+        );
         let mut dividend_warning = DividendWarning::default();
         let panel_fields = || fields.iter().chain(&auxiliary_fields);
         let mut panels = evidence::RunPanels::pin(data, &b.source_id, panel_fields(), replay, persist_oos_count)?;
@@ -1086,11 +1145,17 @@ impl EngineState {
         } else {
             Default::default()
         };
-        let panel = data.factor_panel_with_datasets(
-            &b.source_id, &universe, Some(&start), Some(w.end()), &extra_symbols, &fields,
-            Some(timeframe), &mut dividend_warning, Some(&panels.datasets),
-        )?;
-        panels.observe(&panel, None);
+        let panel = if let Some(shared) = &shared {
+            shared.observe(&mut panels);
+            shared.panel.clone()
+        } else {
+            let panel = data.factor_panel_with_datasets(
+                &b.source_id, &universe, Some(&start), Some(w.end()), &extra_symbols, &fields,
+                Some(timeframe), &mut dividend_warning, Some(&panels.datasets),
+            )?;
+            panels.observe(&panel, None);
+            panel
+        };
         strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
         for field in strategy.categorical_fields() {
             ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
@@ -1125,10 +1190,14 @@ impl EngineState {
         let window = Some([w.start(), w.end()]);
         let mut compute = |factor: &FactorSpec, coarse_extra_symbols: &[String]| {
             ensure!(!is_cancelled(), BacktestCancelled);
-            self.compute_factor_in(
-                data, &panel, factor, &universe, window, coarse_extra_symbols, &mut dividend_warning,
-                Some(&mut panels),
-            )
+            if let Some(shared) = &shared {
+                shared.compute_factor(self, data, factor, &mut dividend_warning)
+            } else {
+                self.compute_factor_in(
+                    data, &panel, factor, &universe, window, coarse_extra_symbols, &mut dividend_warning,
+                    Some(&mut panels),
+                )
+            }
         };
         let mut factor_mats = HashMap::new();
         for factor in &signal_factors {
@@ -1189,7 +1258,7 @@ impl EngineState {
             Some(evidence::RunCapture::new(
                 req, &output.summary, &panel, reg.source(&b.source_id)?,
                 reg.universe(&b.universe_id)?.clone(), signal_factors, &filter_specs, &expressions,
-                panels, artifacts, artifact_drifts,
+                panels, artifacts, artifact_drifts, shared.as_ref().map(|panel| panel.plan.clone()),
             )?)
         } else {
             None
@@ -1204,10 +1273,25 @@ impl EngineState {
     }
 
     fn execute_prepared_backtest(&self, req: BacktestRequest, prepared: PreparedBacktest) -> Result<BacktestRunSummary> {
+        self.execute_research_backtest(req, prepared, None, &|| false)
+    }
+
+    fn execute_research_backtest(
+        &self,
+        req: BacktestRequest,
+        prepared: PreparedBacktest,
+        sweep: Option<(&str, u32)>,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<BacktestRunSummary> {
         let actor = prepared.actor;
         let (mut output, oos_access, capture) = self.simulate_frozen_request(
-            &req, prepared, &new_run_id(), true, &|| false, None,
+            &req, prepared, &new_run_id(), true, is_cancelled, None,
         )?;
+        if let Some((id, index)) = sweep {
+            ensure!(!is_cancelled(), BacktestCancelled);
+            output.summary.sweep_id = Some(id.into());
+            output.summary.combo_index = Some(index);
+        }
         output.summary.hypothesis_id = req.hypothesis_id;
         output.summary.actor = actor;
         output.summary.purpose = actor.map(|_| RunPurpose::Research);
@@ -1682,8 +1766,19 @@ async fn evaluate_factor_handler(
     Ok(Json(blocking(&st, move |st| st.evaluate_factor_as(&id, &req, actor)).await?))
 }
 
-async fn list_runs(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
-    let runs = st.store.list_runs().map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+#[derive(Deserialize)]
+struct ListRunsQuery {
+    sweep_id: Option<String>,
+    #[serde(default)]
+    exclude_sweep_children: bool,
+}
+
+async fn list_runs(
+    State(st): State<Arc<EngineState>>,
+    Query(query): Query<ListRunsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let runs = st.store.list_runs_filtered(query.sweep_id.as_deref(), query.exclude_sweep_children)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(runs))
 }
 
