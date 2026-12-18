@@ -835,6 +835,11 @@ fn notify_daemon() {
     }
 }
 
+fn dividend_adjustment_warning(desc: &qb_adapter_sdk::SourceDescription) -> Option<&'static str> {
+    (desc.adjustment == "total_return" && desc.fields.iter().any(|field| field == "dividend"))
+        .then_some("total_return 价格已含分红，dividend 列将由引擎置为 0 以避免重复计算")
+}
+
 fn print_report(r: &qb_data::sources::ValidationReport) {
     if let Some(d) = &r.description {
         println!(
@@ -891,7 +896,10 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
         SourceCmd::Test { id, symbols, json } => {
             let dm = DataManager::open(&reg_path)?;
             let syms: Option<Vec<String>> = symbols.map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
-            let r = dm.validate_source(&id, syms.as_deref());
+            let mut r = dm.validate_source(&id, syms.as_deref());
+            if let Some(warning) = r.description.as_ref().and_then(dividend_adjustment_warning) {
+                r.warnings.push(warning.into());
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -1190,6 +1198,20 @@ mod tests {
     use axum::{Json, Router};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn total_return_dividend_is_reported_as_a_warning() {
+        let mut desc: qb_adapter_sdk::SourceDescription = serde_json::from_value(json!({
+            "market": "US", "frequency": "1d", "timezone": "UTC", "currency": "USD",
+            "adjustment": "total_return", "fields": ["close", "dividend"], "natural_order": "by_symbol"
+        })).unwrap();
+        assert_eq!(dividend_adjustment_warning(&desc), Some("total_return 价格已含分红，dividend 列将由引擎置为 0 以避免重复计算"));
+        desc.adjustment = "split".into();
+        assert_eq!(dividend_adjustment_warning(&desc), None);
+        desc.adjustment = "total_return".into();
+        desc.fields.pop();
+        assert_eq!(dividend_adjustment_warning(&desc), None);
+    }
 
     struct TestWorkspace(PathBuf);
 

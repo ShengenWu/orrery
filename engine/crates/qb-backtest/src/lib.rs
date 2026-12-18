@@ -1,4 +1,5 @@
 mod account;
+pub mod financing;
 pub mod orders;
 
 pub use account::validate_account_config;
@@ -588,9 +589,7 @@ fn run_from_weights_inner(
     } else {
         0.0
     };
-    let account = exec.account.as_ref()
-        .map(|config| account::Settings::resolve(config, panel, instruments))
-        .transpose()?;
+    let account = account::Settings::resolve(exec, panel, instruments)?;
     let simulate = |bps, record_trades| {
         if let Some(account) = &account {
             account::simulate(

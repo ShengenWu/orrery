@@ -665,6 +665,7 @@ pub struct PanelBuilder {
     pub(crate) resampled: Option<BTreeMap<i64, BarCoverage>>,
     has_vwap: bool,
     has_dividend_col: bool,
+    dividends_suppressed: bool,
 }
 
 impl PanelBuilder {
@@ -774,6 +775,18 @@ impl PanelBuilder {
         Ok(())
     }
 
+    /// Clear dividends already reflected in the source prices and count one warning if any were nonzero.
+    pub fn suppress_dividends(&mut self) -> usize {
+        self.dividends_suppressed = true;
+        self.has_dividend_col = false;
+        let mut any_nonzero = false;
+        for (_, row) in self.rows.values_mut().flatten() {
+            any_nonzero |= row.dividend.is_finite() && row.dividend != 0.0;
+            row.dividend = 0.0;
+        }
+        usize::from(any_nonzero)
+    }
+
     pub fn finish(
         self,
         source_id: &str,
@@ -814,7 +827,8 @@ impl PanelBuilder {
         let mut close = vec![f64::NAN; total];
         let mut volume = vec![f64::NAN; total];
         let mut vwap = vec![f64::NAN; total];
-        let mut dividend = vec![if resampled.is_some() { f64::NAN } else { 0.0 }; total];
+        let empty_dividend = if resampled.is_some() && !self.dividends_suppressed { f64::NAN } else { 0.0 };
+        let mut dividend = vec![empty_dividend; total];
         let mut has_dividends = false;
         for (s, rows) in self.rows.values().enumerate() {
             for (bar, r) in rows {

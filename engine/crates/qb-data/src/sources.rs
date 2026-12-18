@@ -980,6 +980,15 @@ impl DataManager {
         for b in &batches {
             builder.add_batch_in_range(b, input_start, end_exclusive)?;
         }
+        let dividend_warnings = if entry.adjustment == "total_return" {
+            let warnings = builder.suppress_dividends();
+            if warnings != 0 {
+                tracing::warn!(source_id, "total_return 价格已含分红，dividend 列已置零以避免重复计算");
+            }
+            warnings
+        } else {
+            0
+        };
         let resample_warnings = if needs_resample {
             resample(&mut builder, &entry.market, native, key.timeframe, start_ms, &entry.field_aggregations)?
         } else {
@@ -1004,7 +1013,7 @@ impl DataManager {
                 }
                 !extra_set.contains(sym)
             },
-            warning_count + resample_warnings,
+            warning_count + dividend_warnings + resample_warnings,
         )?;
         panel.timezone = entry.timezone;
         panel.bars_per_year_override = entry.bars_per_year.get(&key.timeframe).copied();
@@ -1491,6 +1500,90 @@ mod factor_cache_tests {
             result.clone(),
         );
         result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn total_return_suppresses_source_dividends_before_resampling_and_deriving_returns() {
+        use arrow_array::{Date32Array, Float64Array, StringArray};
+        use arrow_ipc::writer::StreamWriter;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, dm) = read_cache_fixture("dividend-adjustments");
+        let bars = dir.join("bars");
+        fs::create_dir(&bars).unwrap();
+        let adapter = bars.join("fixture-adapter");
+        fs::write(&adapter, r#"#!/bin/sh
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"describe"'*)
+            printf '%s\n' '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"raw","fields":["open","high","low","close","volume","dividend"],"natural_order":"by_time"}}'
+            ;;
+        *'"op":"instruments"'*)
+            printf '%s\n' '{"ok":true,"result":[{"symbol":"US:A","start":"2024-01-02","end":"2024-01-12"}]}'
+            ;;
+        *'"op":"read"'*)
+            printf '%s\n' '{"ok":true,"stream":true}'
+            cat "$3/bars.arrow"
+            ;;
+    esac
+done
+"#).unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        let fields = ["open", "high", "low", "close", "volume", "dividend"].map(str::to_owned);
+        let schema = qb_adapter_sdk::bar_schema(true, &fields);
+        let prices = Arc::new(Float64Array::from(vec![100.0, 99.0, 99.0, 100.0, 100.0]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from(vec!["US:A"; 5])),
+            Arc::new(Date32Array::from(vec![19_724, 19_725, 19_727, 19_730, 19_734])),
+            prices.clone(), prices.clone(), prices.clone(), prices,
+            Arc::new(Float64Array::from(vec![10.0; 5])),
+            Arc::new(Float64Array::from(vec![0.0, 2.0, 0.0, 1.0, 0.0])),
+        ]).unwrap();
+        let mut writer = StreamWriter::try_new(fs::File::create(bars.join("bars.arrow")).unwrap(), &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        dm.update_registry(|reg| {
+            let mut source = reg.sources["test"].clone();
+            source.path = bars.display().to_string();
+            source.adapter = adapter.display().to_string();
+            for adjustment in ["raw", "split", "total_return"] {
+                source.adjustment = adjustment.into();
+                reg.sources.insert(adjustment.into(), source.clone());
+            }
+            Ok(())
+        }).unwrap();
+
+        let universe = UniverseSel::Symbols(vec!["US:A".into()]);
+        for timeframe in [Timeframe::D1, Timeframe::W1] {
+            let load = |adjustment| {
+                dm.factor_panel_at(adjustment, &universe, None, None, &[], &[], Some(timeframe)).unwrap()
+            };
+            let total = load("total_return");
+            assert!(total.dividend.iter().all(|&d| d == 0.0));
+            assert!(!total.has_dividends);
+            let (open, next_open, close, next_close) = match timeframe {
+                Timeframe::D1 => (100.0, 99.0, 100.0, 99.0),
+                Timeframe::W1 => (100.0, 100.0, 99.0, 100.0),
+                _ => unreachable!(),
+            };
+            assert_eq!(total.ret[1], next_close / close - 1.0);
+            assert_eq!(total.open_to_next_open_ret[0], next_open / open - 1.0);
+            assert_eq!(total.close_to_next_close_ret[0], next_close / close - 1.0);
+
+            let dividend = if timeframe == Timeframe::D1 { 2.0 } else { 1.0 };
+            for adjustment in ["raw", "split"] {
+                let panel = load(adjustment);
+                assert!(panel.has_dividends);
+                assert_eq!(panel.dividend[1], dividend);
+                assert_eq!(panel.price_adjusted, adjustment == "split");
+                assert_eq!(total.quality_warnings, panel.quality_warnings + 1);
+                assert_eq!(panel.ret[1], (next_close + dividend) / close - 1.0);
+                assert_eq!(panel.open_to_next_open_ret[0], (next_open + dividend) / open - 1.0);
+                assert_eq!(panel.close_to_next_close_ret[0], (next_close + dividend) / close - 1.0);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn hit_fixture_panel(dm: &DataManager) -> Arc<MarketPanel> {
