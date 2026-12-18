@@ -99,6 +99,8 @@ mod tests {
             signals: vec![],
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongShort),
                 selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],

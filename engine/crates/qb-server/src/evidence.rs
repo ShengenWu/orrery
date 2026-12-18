@@ -627,7 +627,7 @@ pub(super) fn replay(
         source_id: evidence.source_id,
         market: universe.market.clone(),
     };
-    let expressions = EngineState::prepare_rule_expressions(&data, &binding, full.timeframe, &original.spec)?;
+    let expressions = EngineState::prepare_strategy_expressions(&data, &binding, full.timeframe, &original.spec)?;
     let prepared = PreparedBacktest {
         binding,
         timeframe: full.timeframe,

@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, ensure};
 use qb_data::MarketPanel;
 use qb_dsl::{StateVars, StatefulExpr};
-use qb_schema::OverlayRule;
+use qb_schema::{CooldownSpec, OverlayRule};
 use std::collections::HashMap;
 
 use crate::orders::POSITION_TOLERANCE;
@@ -45,12 +45,15 @@ pub(super) struct PositionTracker {
     trough_price: f64,
     close: f64,
     bars_held: usize,
+    generation: usize,
 }
 
 impl PositionTracker {
     pub fn fill(&mut self, quantity: f64, price: f64, average: f64, atr: f64) {
         if quantity.abs() <= POSITION_TOLERANCE {
-            *self = Self::default();
+            if self.quantity != 0.0 {
+                *self = Self { generation: self.generation + 1, ..Self::default() };
+            }
             return;
         }
         if self.quantity.abs() <= POSITION_TOLERANCE || self.quantity.signum() != quantity.signum()
@@ -66,6 +69,7 @@ impl PositionTracker {
                 trough_price: price,
                 close: price,
                 bars_held: 0,
+                generation: self.generation + 1,
             };
         } else {
             if quantity.abs() > self.quantity.abs() {
@@ -74,6 +78,14 @@ impl PositionTracker {
             self.quantity = quantity;
             self.avg_price = average;
         }
+    }
+
+    pub fn generation(&self) -> usize {
+        self.generation
+    }
+
+    pub fn unit_qty(&self) -> f64 {
+        self.unit_qty
     }
 
     pub fn mark(&mut self, high: f64, low: f64, close: f64) {
@@ -130,6 +142,37 @@ impl PositionTracker {
             "mae_atr" => adverse.max(0.0) / atr,
             _ => f64::NAN,
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CooldownTracker {
+    through_bar: Option<usize>,
+    until_rebalance: Option<usize>,
+}
+
+impl CooldownTracker {
+    pub fn record_exit(&mut self, cooldown: &CooldownSpec, fill_bar: usize) {
+        match cooldown {
+            CooldownSpec::Bars { n } => {
+                let end = fill_bar.saturating_add(*n as usize);
+                self.through_bar = Some(self.through_bar.map_or(end, |prior| prior.max(end)));
+            }
+            CooldownSpec::NextRebalance => self.until_rebalance = Some(fill_bar),
+        }
+    }
+
+    pub fn advance(&mut self, t: usize, rebalances: bool) {
+        if self.through_bar.is_some_and(|end| t > end) {
+            self.through_bar = None;
+        }
+        if rebalances && self.until_rebalance.is_some_and(|fill| t > fill) {
+            self.until_rebalance = None;
+        }
+    }
+
+    pub fn blocks_entry(&self) -> bool {
+        self.through_bar.is_some() || self.until_rebalance.is_some()
     }
 }
 
@@ -337,6 +380,26 @@ mod tests {
             assert_eq!(p.get("units"), 1.0);
             assert!(p.get("mae_atr").is_nan());
         }
+    }
+
+    #[test]
+    fn cooldown_counts_from_fills_and_releases_at_the_next_decision() {
+        let mut cooldown = CooldownTracker::default();
+        cooldown.record_exit(&CooldownSpec::Bars { n: 2 }, 10);
+        for t in 10..=12 {
+            cooldown.advance(t, true);
+            assert!(cooldown.blocks_entry());
+        }
+        cooldown.advance(13, false);
+        assert!(!cooldown.blocks_entry());
+
+        cooldown.record_exit(&CooldownSpec::NextRebalance, 15);
+        for (t, rebalance) in [(15, true), (16, false)] {
+            cooldown.advance(t, rebalance);
+            assert!(cooldown.blocks_entry());
+        }
+        cooldown.advance(17, true);
+        assert!(!cooldown.blocks_entry());
     }
 
     #[test]

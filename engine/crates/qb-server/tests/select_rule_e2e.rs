@@ -382,8 +382,8 @@ async fn select_rule_http_rejects_before_oos_and_previews_and_persists_turtle() 
             json!({"max_group_weight": {"close": 0.5}}),
             "'close' must be a categorical field",
         ),
-        ("scale", Value::Null, "待 M6.4/M6.5 实现"),
-        ("exit", Value::Null, "待 M6.4/M6.5 实现"),
+        ("scale", Value::Null, "scale must be an array"),
+        ("exit", Value::Null, "exit must be an array"),
         ("overlay", Value::Null, "overlay must be an array"),
     ] {
         let mut body = turtle.clone();

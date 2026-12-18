@@ -3,6 +3,7 @@ mod budget;
 pub mod constraints;
 pub mod costs;
 pub mod financing;
+mod lifecycle;
 pub mod orders;
 mod resolve;
 mod rule;
@@ -18,6 +19,7 @@ pub use state::{StateExpression, StateExpressions};
 use anyhow::{Result, anyhow, ensure};
 use budget::{BudgetWarnings, apply_limits, cap_turnover, weight_budget};
 use chrono::Datelike;
+use lifecycle::{Lifecycle, LifecycleRules};
 use orders::{IntrabarMode, OrderSchedule, OrderSpec};
 use qb_data::MarketPanel;
 use qb_data::panel::bar_window_bounds;
@@ -231,6 +233,7 @@ pub fn run_resolved_strategy_with_state(
         expression.validate(panel)?;
     }
     let overlay = Overlay::new(&spec.portfolio.overlay, states, panel)?;
+    let lifecycle = LifecycleRules::new(&spec.portfolio, states, panel, &strategy.budget)?;
 
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
@@ -284,21 +287,23 @@ pub fn run_resolved_strategy_with_state(
     };
     let sizing = SizingContext { panel, sizing: &strategy.sizing, volatility: &volatility, atr: &atr, warnings: None };
 
-    if let Some(rules) = rule::RuleOrders::new(
+    let rules = rule::RuleOrders::new(
         spec.portfolio.select.as_ref(), rule_matrices, states, filter_matrices, sizing, &strategy.budget,
-    )? {
-        let track_positions = states.values().any(|expr| expr.expression.uses_pos);
-        let default_entry_atr = if atr.is_empty() && track_positions {
-            qb_data::wilder_atr(panel, 20)
-        } else {
-            Vec::new()
-        };
-        let settlement = SettlementExpressions {
-            rules: Some(&rules),
-            overlay: overlay.as_ref(),
-            entry_atr: if !track_positions || atr.is_empty() { &default_entry_atr } else { &atr },
-            track_portfolio: overlay.is_some() || states.values().any(|expr| expr.expression.uses_portfolio),
-        };
+    )?;
+    let track_positions = lifecycle.is_some() || (rules.is_some() && states.values().any(|expr| expr.expression.uses_pos));
+    let default_entry_atr = if track_positions && atr.is_empty() {
+        qb_data::wilder_atr(panel, 20)
+    } else {
+        Vec::new()
+    };
+    let settlement = SettlementExpressions {
+        rules: rules.as_ref(),
+        overlay: overlay.as_ref(),
+        lifecycle: lifecycle.as_ref(),
+        entry_atr: if !track_positions || atr.is_empty() { &default_entry_atr } else { &atr },
+        track_portfolio: overlay.is_some() || states.values().any(|expr| expr.expression.uses_portfolio),
+    };
+    if rules.is_some() {
         let scheduled = vec![false; t_len];
         let mut out = simulate_targets(
             panel, SignalTargets::Precomputed(&[]), &[], Some(&scheduled), &|_, _| String::new(),
@@ -326,6 +331,15 @@ pub fn run_resolved_strategy_with_state(
         leg_budget,
         effective_cap,
     };
+    if lifecycle.is_some() {
+        let dynamic = DynamicTargets::Lifecycle { composite: &composite, builder };
+        let mut out = simulate_targets(
+            panel, SignalTargets::Dynamic(&dynamic), &[], Some(&signal_rebalance), &|_, _| "rebalance".into(),
+            strategy, ctx, run_id, oos_access_count, warnings, None, instruments, is_cancelled, None, settlement,
+        )?;
+        out.composite_signal = composite;
+        return Ok(out);
+    }
     let mut buffered_candidates = select.is_some_and(resolve::ResolvedSelect::uses_buffer)
         .then(|| vec![Vec::new(); t_len]);
     let mut signal_weights = if buffered_candidates.is_none() { vec![0.0; total] } else { Vec::new() };
@@ -370,7 +384,7 @@ pub fn run_resolved_strategy_with_state(
         } else {
             None
         };
-        let result = builder.size(t, picks.as_ref(), &mut signal_weights[row]);
+        let result = builder.size(t, picks.as_ref(), &mut signal_weights[row], None);
         if let Some(bar) = diagnostics.get_mut(t) {
             *bar = result;
         }
@@ -542,6 +556,10 @@ fn run_from_weights_inner(
 ) -> Result<BacktestOutput> {
     let strategy = resolve_strategy(spec, ctx.execution.clone(), &panel.market, panel.timeframe)?;
     ensure!(spec.portfolio.overlay.is_empty(), "overlay requires native strategy decisions");
+    ensure!(
+        spec.portfolio.scale.is_empty() && spec.portfolio.exit.is_empty(),
+        "scale and exit require native strategy decisions"
+    );
     ensure!(orders.is_none() || strategy.accounting == AccountingMode::Shares, "orders require an account configuration");
     simulate_targets(
         panel, signal_targets, &[], signal_rebalance, reason_at, &strategy, ctx, run_id, oos_access_count,
@@ -575,7 +593,7 @@ fn simulate_targets(
     // even on a purely scheduled run. Infinity prevents extra drift decisions.
     let scheduled_at_close = !strategy.is_from_v1 && exec.signal_lag_bars > 0
         && matches!(signal_targets, SignalTargets::Dynamic(_));
-    let close_decisions = drift_trigger.is_some() || settlement.overlay.is_some();
+    let close_decisions = drift_trigger.is_some() || settlement.overlay.is_some() || settlement.lifecycle.is_some();
     let rebalance = RebalancePlan {
         scheduled: signal_rebalance,
         // Close-time drift decisions require at least one bar of execution lag.
@@ -588,7 +606,9 @@ fn simulate_targets(
     let (t_start, t_end) = window_range(panel, &ctx.window)?;
 
     if rebalance.lag != exec.signal_lag_bars {
-        let trigger = if drift_trigger.is_some() { "drift_trigger" } else { "overlay" };
+        let trigger = if drift_trigger.is_some() { "drift_trigger" }
+            else if settlement.overlay.is_some() { "overlay" }
+            else { "scale and exit" };
         warnings.push(format!("{trigger} requires at least one bar of execution lag; using signal_lag_bars = 1"));
     } else if rebalance.lag == 0 && settlement.rules.is_none() {
         warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
@@ -983,7 +1003,13 @@ struct TargetBuilder<'a> {
 }
 
 impl TargetBuilder<'_> {
-    fn size(&self, t: usize, picks: Option<&Picks>, target: &mut [f64]) -> DecisionDiagnostics {
+    fn size(
+        &self,
+        t: usize,
+        picks: Option<&Picks>,
+        target: &mut [f64],
+        lifecycle: Option<&Lifecycle<'_>>,
+    ) -> DecisionDiagnostics {
         let warnings = SizingWarnings::default();
         let sizing = SizingContext { warnings: Some(&warnings), ..self.sizing };
         let mut overflow = BTreeMap::new();
@@ -994,6 +1020,13 @@ impl TargetBuilder<'_> {
             }
         } else if let Sizing::Fixed { weights } = sizing.sizing {
             assign_fixed_weights(weights, self.filter_matrices, sizing, t, target);
+            if let Some(lifecycle) = lifecycle {
+                for (s, weight) in target.iter_mut().enumerate() {
+                    if lifecycle.blocks_entry(s) {
+                        *weight = 0.0;
+                    }
+                }
+            }
         }
         let budget = &self.strategy.budget;
         let unnormalized = sizing.sizing.is_unnormalized();
@@ -1012,6 +1045,10 @@ impl TargetBuilder<'_> {
 }
 
 enum DynamicTargets<'a> {
+    Lifecycle {
+        composite: &'a [f64],
+        builder: TargetBuilder<'a>,
+    },
     Buffered {
         candidates: &'a [Vec<(usize, f64)>],
         builder: TargetBuilder<'a>,
@@ -1028,13 +1065,32 @@ struct DynamicOrder {
 }
 
 impl DynamicTargets<'_> {
-    fn order(&self, t: usize, drifted: &[f64], apply_turnover: bool) -> (DynamicOrder, DecisionDiagnostics) {
+    fn order(
+        &self,
+        t: usize,
+        drifted: &[f64],
+        apply_turnover: bool,
+        lifecycle: Option<&Lifecycle<'_>>,
+    ) -> (DynamicOrder, DecisionDiagnostics) {
         let n = drifted.len();
-        match self {
-            Self::Buffered {
-                candidates,
-                builder,
-            } => {
+        let (mut order, diagnostics, cap) = match self {
+            Self::Lifecycle { composite, builder } => {
+                let lifecycle = lifecycle.expect("lifecycle decisions require settled state");
+                let panel = builder.sizing.panel;
+                let picks = builder.strategy.select.as_ref().map(|select| {
+                    let mut candidates = rank_candidates(panel, composite, builder.filter_matrices, t);
+                    candidates.retain(|&(s, _)| !lifecycle.blocks_entry(s));
+                    let codes = select.grouping.as_ref().map(|group| {
+                        &panel.categorical_field(&group.field).unwrap().codes[t * n..(t + 1) * n]
+                    });
+                    select_sides(select, &candidates, codes, select.uses_buffer().then_some(drifted))
+                });
+                let mut weights = vec![0.0; n];
+                let diagnostics = builder.size(t, picks.as_ref(), &mut weights, Some(lifecycle));
+                (DynamicOrder { weights, retained: picks.and_then(|picks| picks.retained) },
+                    diagnostics, builder.strategy.budget.max_turnover)
+            }
+            Self::Buffered { candidates, builder } => {
                 let picks = select_sides(
                     builder.strategy.select.as_ref().expect("buffered targets require selection"),
                     &candidates[t],
@@ -1042,32 +1098,25 @@ impl DynamicTargets<'_> {
                     Some(drifted),
                 );
                 let mut weights = vec![0.0; n];
-                let diagnostics = builder.size(t, Some(&picks), &mut weights);
-                if apply_turnover && let Some(cap) = builder.strategy.budget.max_turnover {
-                    cap_turnover(&mut weights, drifted, cap);
-                }
-                (
-                    DynamicOrder {
-                        weights,
-                        retained: picks.retained,
-                    },
-                    diagnostics,
-                )
+                let diagnostics = builder.size(t, Some(&picks), &mut weights, None);
+                (DynamicOrder { weights, retained: picks.retained }, diagnostics, builder.strategy.budget.max_turnover)
             }
             Self::Turnover { weights, cap } => {
-                let mut weights = weights[t * n..(t + 1) * n].to_vec();
-                if apply_turnover {
-                    cap_turnover(&mut weights, drifted, *cap);
+                (DynamicOrder { weights: weights[t * n..(t + 1) * n].to_vec(), retained: None },
+                    DecisionDiagnostics::default(), Some(*cap))
+            }
+        };
+        if apply_turnover {
+            if let Some(lifecycle) = lifecycle {
+                for (s, target) in order.weights.iter_mut().enumerate() {
+                    *target = lifecycle.target_weight(s, *target, drifted[s]);
                 }
-                (
-                    DynamicOrder {
-                        weights,
-                        retained: None,
-                    },
-                    DecisionDiagnostics::default(),
-                )
+            }
+            if let Some(cap) = cap {
+                cap_turnover(&mut order.weights, drifted, cap);
             }
         }
+        (order, diagnostics)
     }
 }
 
@@ -1093,6 +1142,7 @@ struct RebalancePlan<'a> {
 struct SettlementExpressions<'a> {
     rules: Option<&'a rule::RuleOrders<'a>>,
     overlay: Option<&'a Overlay<'a>>,
+    lifecycle: Option<&'a LifecycleRules<'a>>,
     entry_atr: &'a [f64],
     track_portfolio: bool,
 }
@@ -1100,6 +1150,18 @@ struct SettlementExpressions<'a> {
 impl RebalancePlan<'_> {
     fn is_scheduled(&self, t: usize) -> bool {
         self.scheduled.is_none_or(|mask| mask[t])
+    }
+
+    fn trades(&self, desired: f64, held: f64) -> bool {
+        let change = (desired - held).abs();
+        change > orders::POSITION_TOLERANCE
+            && (desired == 0.0 || self.min_trade_weight.is_none_or(|min| change >= min))
+    }
+
+    fn decides(&self, t: usize, held: &[f64], last_filled: Option<&[f64]>, no_pending: bool) -> bool {
+        self.is_scheduled(t) || (no_pending && self.drift_trigger.zip(last_filled).is_some_and(|(threshold, target)| {
+            held.iter().zip(target).any(|(&weight, &last)| (weight - last).abs() > threshold)
+        }))
     }
 }
 
@@ -1109,6 +1171,7 @@ struct PendingRebalance {
     dynamic: Option<DynamicOrder>,
     overlay_weights: Option<Vec<f64>>,
     overlay_adjustment: bool,
+    held_symbols: Option<Vec<bool>>,
 }
 
 impl PendingRebalance {
@@ -1118,7 +1181,7 @@ impl PendingRebalance {
         targets: SignalTargets<'_>,
         weights: &[f64],
     ) -> Self {
-        Self::decision(decision_bar, fill_bar, targets, weights, true)
+        Self::decision(decision_bar, fill_bar, targets, weights, true, None)
     }
 
     fn decision(
@@ -1127,6 +1190,7 @@ impl PendingRebalance {
         targets: SignalTargets<'_>,
         weights: &[f64],
         apply_turnover: bool,
+        lifecycle: Option<&Lifecycle<'_>>,
     ) -> Self {
         let (base, observer) = match targets {
             SignalTargets::Observed {
@@ -1137,7 +1201,7 @@ impl PendingRebalance {
             _ => (targets, None),
         };
         let (dynamic, diagnostics) = if let SignalTargets::Dynamic(plan) = base {
-            let (order, diagnostics) = plan.order(decision_bar, weights, apply_turnover);
+            let (order, diagnostics) = plan.order(decision_bar, weights, apply_turnover, lifecycle);
             (Some(order), diagnostics)
         } else {
             (None, DecisionDiagnostics::default())
@@ -1158,7 +1222,14 @@ impl PendingRebalance {
             dynamic,
             overlay_weights: None,
             overlay_adjustment: false,
+            held_symbols: lifecycle.filter(|_| apply_turnover).map(|life| {
+                (0..weights.len()).map(|s| life.holds_target(s)).collect()
+            }),
         }
+    }
+
+    fn holds(&self, s: usize) -> bool {
+        self.held_symbols.as_ref().is_some_and(|mask| mask[s])
     }
 
     fn target<'a>(&'a self, targets: SignalTargets<'a>, n_symbols: usize) -> &'a [f64] {
@@ -1200,22 +1271,25 @@ impl OverlayRebalance {
         last_filled: Option<&[f64]>,
         turnover_cap: Option<f64>,
         pending: &mut VecDeque<PendingRebalance>,
+        lifecycle: Option<&Lifecycle<'_>>,
     ) {
         let changed = exposure != self.exposure;
         self.exposure = exposure;
         let Some(fill_bar) = t.checked_add(plan.lag).filter(|&fill| fill <= last_bar) else {
             return;
         };
-        let regular = plan.is_scheduled(t) || (pending.is_empty()
-            && plan.drift_trigger.zip(last_filled).is_some_and(|(threshold, target)| {
-                held.iter().zip(target).any(|(&w, &last)| (w - last).abs() > threshold)
-            }));
+        let regular = plan.decides(t, held, last_filled, pending.is_empty());
         if regular {
-            self.latest = Some(PendingRebalance::decision(t, fill_bar, targets, held, false));
+            self.latest = Some(PendingRebalance::decision(t, fill_bar, targets, held, false, lifecycle));
         }
         if (regular || changed) && let Some(latest) = &self.latest {
             let mut weights: Vec<_> = latest.target(targets, held.len()).iter()
                 .map(|weight| weight * exposure).collect();
+            if let Some(lifecycle) = lifecycle {
+                for (s, weight) in weights.iter_mut().enumerate() {
+                    *weight = lifecycle.target_weight(s, *weight, held[s]);
+                }
+            }
             if let Some(cap) = turnover_cap {
                 cap_turnover(&mut weights, held, cap);
             }
@@ -1227,6 +1301,9 @@ impl OverlayRebalance {
                 }),
                 overlay_weights: Some(weights),
                 overlay_adjustment: changed,
+                held_symbols: lifecycle.map(|life| {
+                    (0..held.len()).map(|s| life.holds_target(s)).collect()
+                }),
             });
         }
     }
@@ -1488,7 +1565,7 @@ fn simulate_with_cost(
                 let exposure = overlay.exposure(t, n_len, &state, overlay_rebalance.exposure);
                 overlay_rebalance.decide(
                     t, range.1, exposure, rebalance, signal_targets, &close_weights,
-                    last_target.as_deref(), turnover_cap, &mut pending,
+                    last_target.as_deref(), turnover_cap, &mut pending, None,
                 );
             }
         } else if let (Some(threshold), Some(last_target)) = (rebalance.drift_trigger, &last_target)
@@ -2902,6 +2979,8 @@ mod tests {
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],
@@ -2952,6 +3031,8 @@ mod tests {
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],
@@ -4009,7 +4090,7 @@ mod tests {
                 filter_matrices: &[], leg_budget: 1.0, effective_cap: 1.0,
             },
         };
-        let (order, _) = plan.order(0, &[0.3, 0.3, 0.3, 0.0], true);
+        let (order, _) = plan.order(0, &[0.3, 0.3, 0.3, 0.0], true, None);
         assert_eq!(order.weights, [0.0, 0.5, 0.5, 0.0]);
         assert_eq!(order.retained.unwrap(), [false, true, true, false]);
     }
@@ -4229,6 +4310,8 @@ mod tests {
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 2 }),
                 filters: vec![],

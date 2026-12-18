@@ -55,6 +55,8 @@ impl EngineState {
             signals: Vec::new(),
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 0 }),
                 filters: vec![],

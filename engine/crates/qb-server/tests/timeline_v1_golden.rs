@@ -140,6 +140,8 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
                 }],
                 portfolio: PortfolioConfig {
                     overlay: vec![],
+                    scale: vec![],
+                    exit: vec![],
                     direction: Some(Direction::LongOnly),
                     selection: Some(selection),
                     filters,

@@ -163,7 +163,17 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 - 持仓变量为 `pos.side`、`pos.units`、`pos.entry_price`、`pos.last_entry_price`、`pos.avg_price`、`pos.peak_price`、`pos.trough_price`、`pos.return`、`pos.bars_held`、`pos.mfe`、`pos.mae`、`pos.mfe_atr`、`pos.mae_atr`。`side` 为多头 `1`、空仓 `0`、空头 `-1`。`units` 用当前持仓绝对数量除以首次成交的实际数量。全部平仓后清空持仓状态，反手从新段开始。
 - 入场 bar 的最高价和最低价只取首次成交价与当根收盘价的较大、较小值，此后纳入有效的 bar 高低价与收盘价。`bars_held` 从入场 bar 收盘记为 1。`return`、`mfe`、`mae` 以加权均价为基准并按多空方向取值。`mae` 和 `mae_atr` 以非负数表示不利幅度。ATR 倍数使用入场 bar 固定的 Wilder ATR，窗口由 `atr_risk.atr_window` 决定，其余定仓方式用 20 根 bar。
 - 组合变量为 `portfolio.nav`、`portfolio.drawdown`、`portfolio.gross`、`portfolio.net`、`portfolio.ret(n)` 和 `portfolio.vol(n)`。净值以初始资金归一化，组合状态按决策收盘估值。`drawdown` 以非负数表示相对峰值的跌幅。`ret(n)` 是相对 n 根 bar 前的累计收益。`vol(n)` 是最近 n 根收益的样本标准差，至少需 `max(ceil(n / 2), 2)` 个有效样本，使用原周期数值。窗口接受正整数和时长字面量。样本不足返回 `NaN`。
-- `StateVars` 变量限用于规则的 `exit_*` 以及下述 `overlay`。因子注册、`signals`、`portfolio.filters` 和规则 `entry_*` 中使用状态变量会返回 HTTP 400。状态变量也禁止嵌套在 `ts_*`、`cs_*`、`group_*`、`tf`、`intraday`、`[k]`、`atr` 或 `ref` 中。
+- `StateVars` 变量可用于规则的 `exit_*`、`scale`、`exit` 与下述 `overlay`。因子注册、`signals`、`portfolio.filters` 和规则 `entry_*` 中使用状态变量会返回 HTTP 400。状态变量也禁止嵌套在 `ts_*`、`cs_*`、`group_*`、`tf`、`intraday`、`[k]`、`atr` 或 `ref` 中。
+
+#### `portfolio.scale`、`portfolio.exit` 与冷却
+
+这两个数组可省略。配置非空规则需要 `spec_version: 2` 和 `execution_overrides.accounting: "shares"`。每根 bar 收盘后，只对实仓标的计算 `when` 与条件单的 `price`。它们可读取 `pos.*`、`portfolio.*` 及行情，遵循同一套状态变量嵌套限制。`when > 0` 时触发，`NaN` 不触发。挂单从下一根 bar 起撮合。
+
+- `scale` 的 `action` 可为 `{"type":"add_units","units":2,"max_units":2.5}` 或 `{"type":"reduce","fraction":0.5}`。`unit_qty` 取该段持仓首次实际成交的数量。若首单成交 10 股、当前持有 10 股，上例最多再加 15 股。`budget` 从当前仓位和挂单占用后的剩余容量缩减新加部分。减仓按决策时的实际持仓数量乘比例提交仅减仓单。省略 `order` 使用市价单。`once: true` 在成功提交订单时消耗一次机会，仓位归零或反手时重置。成交原因记录为 `scale_add` 或 `scale_reduce`。
+- `exit` 的 `action` 可为 `{"type":"close"}` 或 `{"type":"reduce","fraction":0.5}`，生成仅减仓单。`signal` 需要 `when`，可省略 `order` 并使用市价单。多个信号同根命中时优先清仓，其次取最大减仓比例，比例相同时取最早配置的规则。成交原因记录为 `exit`。
+- `exit` 的 `order` 写法使用 `stop` 或 `limit`，可省略 `when`。每根收盘撤销该规则的未触发旧单，根据当时持仓方向和新价格重挂，例如用 `pos.peak_price * 0.92` 跟踪多头止损。价格须有限且为正，无效价格跳过并汇总告警。已触发的部分成交余单继续结算。同标的当根新挂的保护单组成 OCO，止损和止盈在同一 bar 触及时先撮合止损，成交后撤销另一腿。
+- `cooldown` 从带冷却的 `exit` **实际成交**的 bar 生效，部分成交也启动冷却。若仅挂单，冷却等待成交。`{"type":"bars","n":2}` 在成交的 bar `t` 收盘起禁入，随后两个决策 bar 仍禁入，`t+3` 收盘可再次决定入场，市价单最快在 `t+4` 成交。`{"type":"next_rebalance"}` 在严格晚于成交的首次再平衡决策 bar 上解除。若成交恰逢再平衡，跳过当次，到下一次再平衡才允许重新入场。冷却标的在截面选股前过滤，也拦截固定权重重新建仓和规则选股入场或反手。`select.rule` 只支持 `bars` 冷却。
+- 同标的同 bar 优先级为强平 > `exit` > `scale reduce` > `select.rule` 离场或入场 > `scale add` > `overlay`。强平压过其余动作。`exit` 收盘信号触发或保护单成交时跳过加仓；清仓另外压过减仓、规则选股及 overlay。缩减仓位优先于加仓。固定权重和截面选股在普通调仓日与非调仓日均检查实仓的加减仓、离场和保护单。普通调仓日以收盘后的冷却状态决定候选集。
 
 #### `portfolio.overlay`
 

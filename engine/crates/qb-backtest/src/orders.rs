@@ -181,6 +181,24 @@ impl OrderBook {
             .drain(..std::mem::take(&mut self.remainder_count));
     }
 
+    /// Preserve the triggered prefix while cancelling orders by their source or position.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&OrderSpec, bool) -> bool) {
+        let mut index = 0;
+        let mut remainders = 0;
+        self.pending.retain(|order| {
+            let triggered = index < self.remainder_count;
+            index += 1;
+            let kept = keep(order, triggered);
+            remainders += usize::from(kept && triggered);
+            kept
+        });
+        self.remainder_count = remainders;
+    }
+
+    pub(super) fn has_triggered(&self, mut matches: impl FnMut(&OrderSpec) -> bool) -> bool {
+        self.pending[..self.remainder_count].iter().any(&mut matches)
+    }
+
     /// Clear the usual remainders and retire exits with no position left to reduce.
     pub(super) fn clear_after_liquidation(&mut self, position_at: impl Fn(usize) -> Option<f64>) {
         self.clear_remainders();
@@ -188,17 +206,11 @@ impl OrderBook {
     }
 
     pub(super) fn retire_unreducible(&mut self, position_at: impl Fn(usize) -> Option<f64>) {
-        let mut index = 0;
-        let mut remainders = 0;
-        self.pending.retain(|order| {
-            let keep = !order.reduce_only
+        self.retain(|order, _| {
+            !order.reduce_only
                 || position_at(order.symbol_idx)
-                    .is_none_or(|held| order.reducible_quantity(held).is_some());
-            remainders += usize::from(keep && index < self.remainder_count);
-            index += 1;
-            keep
+                    .is_none_or(|held| order.reducible_quantity(held).is_some())
         });
-        self.remainder_count = remainders;
     }
 
     pub(super) fn has_rule_exit_remainder(&self, symbol_idx: usize) -> bool {
@@ -232,6 +244,17 @@ impl OrderBook {
         panel: &MarketPanel,
         t: usize,
         fill_price: &FillPrice,
+        settle: impl FnMut(&mut OrderSpec, f64) -> Option<OrderSettlement>,
+    ) -> Result<()> {
+        self.process_bar_prioritized(panel, t, fill_price, |_| 0, settle)
+    }
+
+    pub(super) fn process_bar_prioritized(
+        &mut self,
+        panel: &MarketPanel,
+        t: usize,
+        fill_price: &FillPrice,
+        priority: impl Fn(&OrderSpec) -> u8,
         mut settle: impl FnMut(&mut OrderSpec, f64) -> Option<OrderSettlement>,
     ) -> Result<()> {
         ensure!(t < panel.n_dates(), "order bar index {t} is out of range");
@@ -248,7 +271,9 @@ impl OrderBook {
             .enumerate()
             .map(|(i, order)| (order, i < remainder_count))
             .collect();
-        pending.sort_by_key(|(order, _)| !matches!(order.kind, OrderKind::Stop { .. }));
+        pending.sort_by_key(|(order, _)| {
+            (priority(order), !matches!(order.kind, OrderKind::Stop { .. }))
+        });
         let mut remainders = Vec::new();
         let mut cancelled_groups = HashSet::new();
         for (mut order, is_remainder) in pending {

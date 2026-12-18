@@ -467,6 +467,58 @@ pub struct OverlayRule {
     pub exposure: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ScaleAction {
+    AddUnits { units: f64, max_units: f64 },
+    Reduce { fraction: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScaleRule {
+    pub when: String,
+    pub action: ScaleAction,
+    #[serde(default)]
+    pub once: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<RuleOrderSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExitAction {
+    Close,
+    Reduce { fraction: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CooldownSpec {
+    Bars { n: u32 },
+    NextRebalance,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExitRule {
+    Signal {
+        when: String,
+        action: ExitAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<RuleOrderSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cooldown: Option<CooldownSpec>,
+    },
+    Order {
+        order: RuleOrderSpec,
+        action: ExitAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cooldown: Option<CooldownSpec>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PortfolioConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -478,6 +530,10 @@ pub struct PortfolioConfig {
     pub filters: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay: Vec<OverlayRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scale: Vec<ScaleRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit: Vec<ExitRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weighting: Option<WeightingScheme>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
