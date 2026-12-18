@@ -4,10 +4,12 @@
 pub mod disk_cache;
 pub mod panel;
 pub mod registry;
+pub mod resample;
+pub mod sessions;
 pub mod sources;
 
 pub use panel::{CategoricalColumn, MISSING_CATEGORY, MarketPanel, PanelBuilder, field_requirements};
-pub use registry::{MarketEntry, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
+pub use registry::{FieldAgg, MarketEntry, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
 pub use disk_cache::CacheStats;
 pub use sources::{DataManager, UniverseSel};
 pub use qb_schema::{Timeframe, bars_per_day};

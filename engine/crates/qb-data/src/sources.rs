@@ -3,6 +3,8 @@
 use crate::disk_cache::{CacheStats, ReadCache};
 use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
 use crate::registry::{Registry, SourceEntry, UniverseKind};
+use crate::resample::{NativeFrequency, input_window_start, resample};
+use crate::sessions::Exchange;
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::RecordBatch;
 use qb_adapter_sdk::client::AdapterProcess;
@@ -770,23 +772,42 @@ impl DataManager {
         extra_symbols: &[String],
         fields: &[String],
     ) -> Result<FactorPanel> {
+        self.factor_panel_at(source_id, universe, start, end, extra_symbols, fields, None)
+    }
+
+    /// Load or resample to the requested panel timeframe, keeping its factor-cache generation.
+    pub fn factor_panel_at(
+        &self,
+        source_id: &str,
+        universe: &UniverseSel,
+        start: Option<&str>,
+        end: Option<&str>,
+        extra_symbols: &[String],
+        fields: &[String],
+        timeframe: Option<Timeframe>,
+    ) -> Result<FactorPanel> {
         let mut source_fields: Vec<String> = fields.iter().filter(|f| !crate::panel::is_bar_field(f)).cloned().collect();
         source_fields.sort();
         source_fields.dedup();
         let mut extras: Vec<String> = extra_symbols.to_vec();
         extras.sort();
         extras.dedup();
-        let (reg, entry, generation, key) = {
+        let (reg, entry, generation, key, native, needs_resample) = {
             let reg = self.registry.read().unwrap();
             let entry = reg.source(source_id)?;
-            if !matches!(entry.frequency.as_str(), "1d" | "4h") {
-                bail!(
-                    "source '{}' is {} data: v1 的因子和回测只支持 4h / 1d 面板；1h 及更细的数据要等重采样（M5.2）",
-                    source_id,
-                    entry.frequency
-                );
+            let native = NativeFrequency::parse(&entry.frequency)?;
+            let native_timeframe = native.timeframe();
+            let timeframe = timeframe.or(native_timeframe).with_context(|| format!(
+                "source '{}' is {} data: explicitly specify timeframe as 4h, 1d, or 1w",
+                source_id, entry.frequency
+            ))?;
+            if native_timeframe.is_some_and(|native| native > timeframe) {
+                bail!("requested timeframe {timeframe} is finer than source '{}' frequency {}", source_id, entry.frequency);
             }
-            let timeframe = entry.frequency.parse::<Timeframe>().map_err(anyhow::Error::msg)?;
+            let needs_resample = Some(timeframe) != native_timeframe;
+            if needs_resample {
+                Exchange::from_market(&entry.market)?;
+            }
             let key = PanelKey {
                 source_id: source_id.to_string(),
                 timeframe,
@@ -804,7 +825,7 @@ impl DataManager {
             if let Some(panel) = cache.get(&key) {
                 return Ok(FactorPanel { panel, generation });
             }
-            (reg.clone(), entry.clone(), generation, key)
+            (reg.clone(), entry.clone(), generation, key, native, needs_resample)
         };
         let (start_ms, end_exclusive) = match (start, end) {
             (Some(start), Some(end)) => {
@@ -819,7 +840,12 @@ impl DataManager {
         // The read protocol takes inclusive date bounds. Use the UTC dates that
         // overlap the requested instants and enforce the exact window in the builder.
         let date = |millis| chrono::DateTime::from_timestamp_millis(millis).unwrap().date_naive().to_string();
-        let start_date = start_ms.map(date);
+        let input_start = if needs_resample {
+            start_ms.map(|start| input_window_start(start, key.timeframe)).transpose()?
+        } else {
+            start_ms
+        };
+        let start_date = input_start.map(date);
         let end_date = end_exclusive.map(|end| date(end - 1));
         let desc = self.describe(source_id)?;
         let t0 = std::time::Instant::now();
@@ -893,8 +919,9 @@ impl DataManager {
         });
 
         let mut fields: Vec<String> = ["open", "high", "low", "close", "volume"].iter().map(|s| s.to_string()).collect();
-        for opt in ["vwap", "dividend"] {
-            if desc.fields.iter().any(|f| f == opt) {
+        for opt in ["vwap", "dividend", "amount", "split_ratio"] {
+            let read_by_default = matches!(opt, "vwap" | "dividend") || needs_resample;
+            if read_by_default && desc.fields.iter().any(|f| f == opt) && !source_fields.iter().any(|f| f == opt) {
                 fields.push(opt.to_string());
             }
         }
@@ -914,10 +941,16 @@ impl DataManager {
         let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
         let (batches, warning_count) = self.read_cached(source_id, &entry, &req, &generation)?;
 
-        let mut builder = PanelBuilder::for_timeframe(key.timeframe);
+        // Fine intraday sources share the H4 Arrow layout, preserving the original UTC millis.
+        let mut builder = PanelBuilder::for_timeframe(native.timeframe().unwrap_or(Timeframe::H4));
         for b in &batches {
-            builder.add_batch_in_range(b, start_ms, end_exclusive)?;
+            builder.add_batch_in_range(b, input_start, end_exclusive)?;
         }
+        let resample_warnings = if needs_resample {
+            resample(&mut builder, &entry.market, native, key.timeframe, start_ms, &entry.field_aggregations)?
+        } else {
+            0
+        };
         let extra_set: BTreeSet<String> = extras.iter().cloned().collect();
         let mut panel = builder.finish(
             source_id,
@@ -937,9 +970,10 @@ impl DataManager {
                 }
                 !extra_set.contains(sym)
             },
-            warning_count,
+            warning_count + resample_warnings,
         )?;
         panel.timezone = entry.timezone;
+        panel.bars_per_year_override = entry.bars_per_year.get(&key.timeframe).copied();
         if panel.n_symbols() == 0 || panel.n_dates() == 0 {
             bail!("source '{}' returned no bars for universe '{}' in {:?}..{:?}", source_id, universe_id, start, end);
         }
@@ -1245,6 +1279,8 @@ mod factor_cache_tests {
                                 adjustment: "split".into(),
                                 path: dir.display().to_string(),
                                 adapter: "standard".into(),
+                                field_aggregations: Default::default(),
+                                bars_per_year: Default::default(),
                                 adapter_args: Default::default(),
                             },
                         );
@@ -1351,6 +1387,8 @@ mod factor_cache_tests {
                 adjustment: "raw".into(),
                 path: dir.display().to_string(),
                 adapter: "standard".into(),
+                field_aggregations: Default::default(),
+                bars_per_year: Default::default(),
                 adapter_args: Default::default(),
             },
         );

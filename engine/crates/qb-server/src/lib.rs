@@ -1243,6 +1243,8 @@ done
                     adjustment: "split".into(),
                     path: workspace.0.display().to_string(),
                     adapter: adapter.display().to_string(),
+                    field_aggregations: Default::default(),
+                    bars_per_year: Default::default(),
                     adapter_args: Default::default(),
                 });
                 registry.universes.insert(UNIVERSE.into(), UniverseEntry {
@@ -1817,6 +1819,8 @@ done
                     adjustment: "split".into(),
                     path: workspace.0.to_str().unwrap().into(),
                     adapter: adapter.to_str().unwrap().into(),
+                    field_aggregations: Default::default(),
+                    bars_per_year: Default::default(),
                     adapter_args: Default::default(),
                 });
                 registry.universes.insert(UNIVERSE.into(), UniverseEntry {
