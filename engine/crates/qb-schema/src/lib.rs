@@ -294,6 +294,31 @@ pub enum RebalanceSchedule {
     MonthlyFirst,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarPeriod {
+    Day,
+    Week,
+    Month,
+    Quarter,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RebalanceTrigger {
+    EveryNBars { n: u32 },
+    Calendar { period: CalendarPeriod, nth_bar: i32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RebalanceConfig {
+    pub schedule: RebalanceTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_trigger: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_trade_weight: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PortfolioConfig {
     pub direction: Direction,
@@ -303,6 +328,9 @@ pub struct PortfolioConfig {
     pub filters: Vec<String>,
     pub weighting: WeightingScheme,
     pub rebalance: RebalanceSchedule,
+    /// Structured rebalance trigger configuration. When set, overrides and ignores the legacy `rebalance` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebalance_config: Option<RebalanceConfig>,
     #[serde(default = "default_max_weight")]
     pub max_position_weight: f64,
     #[serde(default)]

@@ -347,6 +347,7 @@ fn bench(
                 filters: vec![],
                 weighting: WeightingScheme::Equal,
                 rebalance: schedule.clone(),
+                rebalance_config: None,
                 max_position_weight: 0.05,
                 allow_leverage: false,
             },
