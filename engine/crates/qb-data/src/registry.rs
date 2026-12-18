@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 pub const MARKETS: [&str; 4] = ["US", "CN", "HK", "CRYPTO"];
 
@@ -221,22 +222,119 @@ pub fn default_registry_path() -> PathBuf {
         .join("registry.toml")
 }
 
+fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+pub fn same_registry_path(a: &Path, b: &Path) -> bool {
+    match (normalize_absolute_path(a), normalize_absolute_path(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Resolve a local data path (or an adapter path if local custom adapters are supported later).
+fn resolve_workspace_path(workspace_root: &Path, raw: &str) -> Result<String> {
+    ensure!(!raw.is_empty(), "a path is required");
+    let path = if raw == "~" || raw.starts_with("~/") {
+        let home = dirs::home_dir().context("cannot resolve '~' without a home directory")?;
+        home.join(raw.strip_prefix("~/").unwrap_or("").trim_start_matches('/'))
+    } else {
+        workspace_root.join(raw)
+    };
+    normalize_absolute_path(&path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow!("resolved path is not valid UTF-8"))
+}
+
+fn builtin_all_universe(market: &str) -> UniverseEntry {
+    UniverseEntry {
+        name: Some(format!("{}全市场", market_label(market))),
+        market: market.into(),
+        kind: UniverseKind::All,
+        symbols: Vec::new(),
+        source: None,
+        membership: None,
+    }
+}
+
 impl Registry {
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Registry::default());
-        }
-        let raw = fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-        let mut reg: Registry = toml::from_str(&raw).map_err(|error: toml::de::Error| {
+        let mut reg = Self::read_layer(path)?.unwrap_or_default();
+        reg.add_builtin_universes();
+        reg.validate()?;
+        Ok(reg)
+    }
+
+    /// Read only declared entries. References between layers are checked against the effective view.
+    pub(crate) fn read_layer(path: &Path) -> Result<Option<Self>> {
+        let raw = match fs::read_to_string(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result.with_context(|| format!("failed to read {}", path.display()))?,
+        };
+        let reg = toml::from_str(&raw).map_err(|error: toml::de::Error| {
             let line = error.span().map(|span| raw.as_bytes()[..span.start].iter().copied().filter(|&byte| byte == b'\n').count() + 1);
             match line {
                 Some(line) => anyhow!("failed to parse {} at line {line}", path.display()),
                 None => anyhow!("failed to parse {}", path.display()),
             }
         })?;
-        reg.add_builtin_universes();
-        reg.validate()?;
-        Ok(reg)
+        Ok(Some(reg))
+    }
+
+    pub(crate) fn load_local(workspace_root: &Path, path: &Path) -> Result<Option<Self>> {
+        let Some(mut local) = Self::read_layer(path)? else { return Ok(None) };
+        for (id, source) in &local.sources {
+            ensure!(
+                source.adapter == "standard",
+                "source '{id}': 本地 registry.toml 仅允许内置标准适配器 standard"
+            );
+        }
+        for (id, source) in &mut local.sources {
+            source.resolve_workspace_paths(workspace_root)
+                .with_context(|| format!("source '{id}': invalid workspace-local path"))?;
+        }
+        Ok(Some(local))
+    }
+
+    /// Local declarations replace whole entries. Derive built-ins after resolving the effective sources.
+    pub fn merge(global: &Self, local: &Self) -> Result<Self> {
+        // Callers may pass a registry from load(), which already has derived universes.
+        let declared = |id: &str, universe: &UniverseEntry| {
+            !Self::is_builtin_universe(id, universe) || *universe != builtin_all_universe(&universe.market)
+        };
+        let mut global = global.clone();
+        let mut local = local.clone();
+        global.universes.retain(|id, universe| declared(id, universe));
+        local.universes.retain(|id, universe| declared(id, universe));
+        Self::merge_declared(&global, &local)
+    }
+
+    pub(crate) fn merge_declared(global: &Self, local: &Self) -> Result<Self> {
+        global.validate_entries()?;
+        local.validate_entries()?;
+        let mut effective = global.clone();
+        effective.sources.extend(local.sources.clone());
+        effective.markets.extend(local.markets.clone());
+        effective.universes.extend(local.universes.clone());
+        effective.add_builtin_universes();
+        effective.validate_references()?;
+        Ok(effective)
     }
 
     /// Every market with a registered source gets a 全市场 universe (`us_all`, …) without registering it:
@@ -244,14 +342,7 @@ impl Registry {
     pub fn add_builtin_universes(&mut self) {
         let markets: std::collections::BTreeSet<String> = self.sources.values().map(|s| s.market.clone()).collect();
         for m in markets {
-            self.universes.entry(builtin_all_id(&m)).or_insert_with(|| UniverseEntry {
-                name: Some(format!("{}全市场", market_label(&m))),
-                market: m.clone(),
-                kind: UniverseKind::All,
-                symbols: Vec::new(),
-                source: None,
-                membership: None,
-            });
+            self.universes.entry(builtin_all_id(&m)).or_insert_with(|| builtin_all_universe(&m));
         }
     }
 
@@ -261,12 +352,16 @@ impl Registry {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
+        let mut stored = self.clone();
+        stored.universes.retain(|id, u| !Registry::is_builtin_universe(id, u));
+        stored.write_layer(path)
+    }
+
+    pub(crate) fn write_layer(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let mut stored = self.clone();
-        stored.universes.retain(|id, u| !Registry::is_builtin_universe(id, u));
-        let body = toml::to_string_pretty(&stored)?;
+        let body = toml::to_string_pretty(self)?;
         let header = "# quant-bench data registry: shared by every research project on this machine.\n\
                       # Edit by hand or with `qb source register` / `qb universe register`. See docs/06-data-model.md.\n\n";
         let tmp = path.with_extension("toml.tmp");
@@ -276,6 +371,11 @@ impl Registry {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_entries()?;
+        self.validate_references()
+    }
+
+    fn validate_entries(&self) -> Result<()> {
         for (id, s) in &self.sources {
             check_id(id)?;
             if !MARKETS.contains(&s.market.as_str()) {
@@ -313,21 +413,28 @@ impl Registry {
                         }
                     }
                 }
-                // `all` without a source: every instrument of whichever source the request reads.
-                UniverseKind::All if u.source.is_none() => {}
-                UniverseKind::Membership | UniverseKind::All => {
-                    let src = u.source.as_deref().ok_or_else(|| anyhow!("universe '{}': type '{}' needs 'source'", id, u.kind.as_str()))?;
-                    let s = self.sources.get(src).ok_or_else(|| anyhow!("universe '{}': source '{}' is not registered", id, src))?;
-                    if s.market != u.market {
-                        bail!("universe '{}' is in market {} but source '{}' is {}", id, u.market, src, s.market);
-                    }
+                UniverseKind::Membership => ensure!(u.source.is_some(), "universe '{id}': type 'membership' needs 'source'"),
+                UniverseKind::All => {}
+            }
+        }
+        for m in self.markets.keys() {
+            if !MARKETS.contains(&m.as_str()) {
+                bail!("[markets.{}]: unknown market", m);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_references(&self) -> Result<()> {
+        for (id, u) in &self.universes {
+            if let Some(src) = u.source.as_deref().filter(|_| u.kind != UniverseKind::Static) {
+                let s = self.sources.get(src).ok_or_else(|| anyhow!("universe '{}': source '{}' is not registered", id, src))?;
+                if s.market != u.market {
+                    bail!("universe '{}' is in market {} but source '{}' is {}", id, u.market, src, s.market);
                 }
             }
         }
         for (m, e) in &self.markets {
-            if !MARKETS.contains(&m.as_str()) {
-                bail!("[markets.{}]: unknown market", m);
-            }
             if let Some(p) = &e.primary_source {
                 if !self.sources.contains_key(p) {
                     bail!("[markets.{}]: primary_source '{}' is not registered", m, p);
@@ -423,6 +530,14 @@ fn check_id(id: &str) -> Result<()> {
 }
 
 impl SourceEntry {
+    fn resolve_workspace_paths(&mut self, workspace_root: &Path) -> Result<()> {
+        self.path = resolve_workspace_path(workspace_root, &self.path)?;
+        if self.adapter != "standard" {
+            self.adapter = resolve_workspace_path(workspace_root, &self.adapter)?;
+        }
+        Ok(())
+    }
+
     /// `--key value` pairs for the adapter process: the source's own metadata plus its extra keys.
     pub fn process_args(&self) -> Vec<(String, String)> {
         let mut out = vec![
@@ -505,6 +620,61 @@ market = "US"
 type = "static"
 symbols = ["US:AAA", "US:BBB"]
 "#;
+
+    #[test]
+    fn workspace_paths_resolve_data_and_adapter_paths() {
+        let registry = temp_path("workspace-paths");
+        let root = registry.parent().unwrap().canonicalize().unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        let prices = root.join("data/prices.csv");
+        fs::write(&prices, "").unwrap();
+        for (raw, expected) in [
+            ("./data/prices.csv", prices),
+            ("../shared/p.parquet", root.parent().unwrap().join("shared/p.parquet")),
+            ("~/qb-test/../qb-never-created", dirs::home_dir().unwrap().join("qb-never-created")),
+        ] {
+            assert_eq!(Path::new(&resolve_workspace_path(&root, raw).unwrap()), expected);
+        }
+        let mut registry: Registry = toml::from_str(ONE_SOURCE).unwrap();
+        let source = registry.sources.get_mut("test_us").unwrap();
+        source.path = "./data/prices.csv".into();
+        source.adapter = "./adapters/old/../provider".into();
+        source.resolve_workspace_paths(&root).unwrap();
+        assert_eq!(Path::new(&source.path), root.join("data/prices.csv"));
+        assert_eq!(Path::new(&source.adapter), root.join("adapters/provider"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merge_replaces_entire_entries_and_derives_builtins_from_effective_sources() {
+        let mut global: Registry = toml::from_str(ONE_SOURCE).unwrap();
+        let source = global.sources.get_mut("test_us").unwrap();
+        source.adapter_args.insert("layout".into(), toml::Value::String("long".into()));
+        source.bars_per_year.insert(qb_schema::Timeframe::D1, 252.0);
+        global.markets.insert("HK".into(), MarketEntry {
+            default_benchmark: Some("HK:2800".into()),
+            ..MarketEntry::default()
+        });
+        global.add_builtin_universes();
+        let mut local: Registry = toml::from_str(ONE_SOURCE).unwrap();
+        let source = local.sources.get_mut("test_us").unwrap();
+        source.market = "HK".into();
+        source.adapter = "standard".into();
+        local.universes.clear();
+        local.markets.insert("HK".into(), MarketEntry {
+            primary_source: Some("test_us".into()),
+            ..MarketEntry::default()
+        });
+
+        let effective = Registry::merge(&global, &local).unwrap();
+        assert_eq!(effective.sources["test_us"], local.sources["test_us"]);
+        assert!(effective.sources["test_us"].adapter_args.is_empty());
+        assert!(effective.sources["test_us"].bars_per_year.is_empty());
+        assert_eq!(effective.markets["HK"], local.markets["HK"]);
+        assert_eq!(effective.universes["two"], global.universes["two"]);
+        assert!(effective.universes.contains_key("hk_all"));
+        assert!(!effective.universes.contains_key("us_all"));
+    }
 
     #[test]
     fn freeze_and_restore_only_the_listed_adapter_credentials() {

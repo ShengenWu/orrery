@@ -331,7 +331,7 @@ fn main() -> Result<()> {
         } => {
             let config = WorkspaceConfig::load(&workspace)?;
             let datasets = config.state_dir_path(&workspace).join("datasets");
-            let data = DataManager::open(&default_registry_path())?.with_datasets_dir(datasets);
+            let data = DataManager::open_for_workspace(&default_registry_path(), &workspace, datasets)?;
             let info = qb_data::dataset::register_from_file(&data, &id, name, source, &file)?;
             println!("{}", serde_json::to_string_pretty(&info)?);
             Ok(())
@@ -962,6 +962,23 @@ fn print_report(r: &qb_data::sources::ValidationReport) {
     println!("{}", if r.ok { "RESULT: PASS" } else { "RESULT: FAIL" });
 }
 
+fn open_registry_for_write(registry_path: &Path) -> Result<DataManager> {
+    let workspace = Path::new(".");
+    if workspace.join("quant-bench.toml").is_file() {
+        let config = WorkspaceConfig::load(workspace)?;
+        let datasets = config.state_dir_path(workspace).join("datasets");
+        DataManager::open_for_workspace(registry_path, workspace, datasets)
+    } else {
+        DataManager::open(registry_path)
+    }
+}
+
+fn print_registry_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
 fn source_cmd(cmd: SourceCmd) -> Result<()> {
     let reg_path = default_registry_path();
     match cmd {
@@ -1024,16 +1041,21 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
                 adapter_args.insert(k.to_string(), toml::Value::String(v.to_string()));
             }
             let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter, field_aggregations: Default::default(), bars_per_year: Default::default(), adapter_args };
-            let dm = DataManager::open(&reg_path)?;
-            let previous = dm.registry();
-            dm.update_registry(|r| {
-                r.sources.insert(id.clone(), entry);
+            let dm = open_registry_for_write(&reg_path)?;
+            let previous = dm.global_registry();
+            let (_, warnings) = dm.update_registry_with_warnings(|r| {
+                r.sources.insert(id.clone(), entry.clone());
                 if primary {
                     r.markets.entry(market.clone()).or_default().primary_source = Some(id.clone());
                 }
                 Ok(())
             })?;
-            let report = dm.validate_source(&id, None);
+            print_registry_warnings(&warnings);
+            let report = if dm.is_source_shadowed(&id) {
+                dm.validate_source_entry(&id, &entry, None)
+            } else {
+                dm.validate_source(&id, None)
+            };
             print_report(&report);
             if !report.ok && !force {
                 dm.update_registry(|r| {
@@ -1047,8 +1069,12 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
             Ok(())
         }
         SourceCmd::Remove { id } => {
-            let dm = DataManager::open(&reg_path)?;
-            dm.update_registry(|r| {
+            let dm = open_registry_for_write(&reg_path)?;
+            let local = dm.is_source_shadowed(&id);
+            let (_, warnings) = dm.update_registry_with_warnings(|r| {
+                if !r.sources.contains_key(&id) && local {
+                    bail!("source '{id}' is defined in read-only workspace-local registry.toml and has no global registration");
+                }
                 r.sources.remove(&id).ok_or_else(|| anyhow!("source '{}' is not registered", id))?;
                 for m in r.markets.values_mut() {
                     if m.primary_source.as_deref() == Some(id.as_str()) {
@@ -1057,6 +1083,7 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
                 }
                 Ok(())
             })?;
+            print_registry_warnings(&warnings);
             println!("removed '{}' (raw data untouched)", id);
             notify_daemon();
             Ok(())
@@ -1089,21 +1116,27 @@ fn universe_cmd(cmd: UniverseCmd) -> Result<()> {
             };
             let symbols: Vec<String> = symbols.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
             let entry = UniverseEntry { name, market, kind, symbols, source, membership };
-            let dm = DataManager::open(&reg_path)?;
-            dm.update_registry(|r| {
+            let dm = open_registry_for_write(&reg_path)?;
+            let (_, warnings) = dm.update_registry_with_warnings(|r| {
                 r.universes.insert(id.clone(), entry);
                 Ok(())
             })?;
+            print_registry_warnings(&warnings);
             println!("registered universe '{}' in {}", id, reg_path.display());
             notify_daemon();
             Ok(())
         }
         UniverseCmd::Remove { id } => {
-            let dm = DataManager::open(&reg_path)?;
-            dm.update_registry(|r| {
+            let dm = open_registry_for_write(&reg_path)?;
+            let local = dm.is_universe_shadowed(&id);
+            let (_, warnings) = dm.update_registry_with_warnings(|r| {
+                if !r.universes.contains_key(&id) && local {
+                    bail!("universe '{id}' is defined in read-only workspace-local registry.toml and has no global registration");
+                }
                 r.universes.remove(&id).ok_or_else(|| anyhow!("universe '{}' is not registered", id))?;
                 Ok(())
             })?;
+            print_registry_warnings(&warnings);
             println!("removed universe '{}'", id);
             notify_daemon();
             Ok(())
