@@ -1,3 +1,6 @@
+mod common;
+use common::qb_binary;
+
 use axum::{
     Router, ServiceExt,
     body::{Body, to_bytes},
@@ -53,19 +56,60 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     entries
 }
 
-fn qb_binary() -> PathBuf {
-    env::var_os("QB_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // cargo test --workspace builds qb in the target directory beside deps/.
-            env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .with_file_name(format!("qb{}", env::consts::EXE_SUFFIX))
-        })
-        .canonicalize()
-        .expect("build qb-cli or set QB_BIN for the demo workspace test")
+#[test]
+fn locates_qb_in_cargo_profiles() {
+    let root = TempDir(env::temp_dir().join(format!("qb-locate-{}", uuid::Uuid::new_v4())));
+    let qb = format!("qb{}", env::consts::EXE_SUFFIX);
+    let tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+    let file = |path: &Path, bytes: &[u8]| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    for profile in ["prebuilt/debug", "prebuilt/aarch64-apple-darwin/release", "custom-target/custom-profile"] {
+        let profile = root.0.join(profile);
+        file(&profile.join(".cargo-lock"), b"");
+        for suffix in ["deps/test-bin", "build/qb-server/abc/out/test-bin", "test-bin"] {
+            let exe = profile.join(suffix);
+            file(&exe, b"");
+            let candidate = profile.join(&qb);
+            assert_eq!(common::locate_qb_from(&exe), None);
+            file(&candidate, b"profile");
+            assert_eq!(common::locate_qb_from(&exe), Some(candidate.clone()));
+            fs::remove_file(candidate).unwrap();
+        }
+    }
+    for (target, profile) in [("tagged", "debug"), ("tagged2", "aarch64-apple-darwin/release"), ("tagged3", "custom-long-profile-name")] {
+        let target = root.0.join(target);
+        file(&target.join("CACHEDIR.TAG"), tag);
+        let profile = target.join(profile);
+        let exe = profile.join("build/pkg/hash/out/test-bin");
+        file(&exe, b"");
+        file(&profile.join(&qb), b"");
+        assert_eq!(common::locate_qb_from(&exe), Some(profile.join(&qb)));
+    }
+    let target = root.0.join("invalid");
+    let exe = target.join("debug/deps/test-bin");
+    file(&exe, b"");
+    file(&target.join("debug").join(&qb), b"");
+    assert_eq!(common::locate_qb_from(&exe), None);
+    file(&target.join("CACHEDIR.TAG"), b"Signature: wrong\n");
+    assert_eq!(common::locate_qb_from(&exe), None);
+    let outer = root.0.join("sim/usr/local/bin");
+    file(&outer.join(&qb), b"decoy");
+    let exe = outer.join("build/project/target/debug/other/test");
+    file(&exe, b"");
+    assert_eq!(common::locate_qb_from(&exe), None);
+    let profile = root.0.join("nested/target/debug");
+    let exe = profile.join("build/deps/abc/out/test-bin");
+    file(&exe, b"");
+    file(&profile.join(".cargo-lock"), b"");
+    file(&profile.join("build").join(&qb), b"decoy");
+    assert_eq!(common::locate_qb_from(&exe), None);
+    file(&profile.join(&qb), b"");
+    assert_eq!(common::locate_qb_from(&exe), Some(profile.join(&qb)));
+    let inner = profile.join("build/deps");
+    file(&inner.join(".cargo-lock"), b"");
+    assert_eq!(common::locate_qb_from(&exe), None);
 }
 
 #[test]
