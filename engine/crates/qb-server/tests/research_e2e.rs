@@ -560,7 +560,7 @@ async fn hypothesis_lifecycle_lineage_and_research_counts() {
 }
 
 #[tokio::test]
-async fn agent_requires_hypothesis_and_zero_budget_rejects_before_reading() {
+async fn agent_requires_hypothesis_and_exhausted_budget_rejects_before_reading() {
     let f = Fixture::new();
     f.hypothesis("study", None).await;
     for path in [RUNS, PREVIEW] {
@@ -589,15 +589,6 @@ async fn agent_requires_hypothesis_and_zero_budget_rejects_before_reading() {
             StatusCode::BAD_REQUEST,
         )
         .await;
-        let error = f
-            .post(
-                path,
-                Some("agent"),
-                run("not_loaded", Some("study"), true),
-                StatusCode::FORBIDDEN,
-            )
-            .await;
-        assert!(error["error"].as_str().unwrap().contains("需要人工批准"));
     }
     let error = f
         .post(
@@ -641,27 +632,56 @@ async fn agent_requires_hypothesis_and_zero_budget_rejects_before_reading() {
     assert_eq!(f.query("SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM factor_evals),
                              (SELECT count(*) FROM oos_accesses), (SELECT count(*) FROM oos_access_v2),
                              (SELECT oos_used FROM hypotheses WHERE id = 'study')"), json!([[0,0,0,0,0]]));
+
+    f.factor("signal", "close", None, StatusCode::CREATED).await;
+    f.post(
+        PREVIEW,
+        Some("agent"),
+        run("signal", Some("study"), true),
+        StatusCode::OK,
+    )
+    .await;
+    let reads = f.reads();
+    assert!(reads > 0);
+    for path in [RUNS, PREVIEW] {
+        let error = f
+            .post(
+                path,
+                Some("agent"),
+                run("not_loaded", Some("study"), true),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        assert!(error["error"].as_str().unwrap().contains("需要人工批准"));
+    }
+    assert_eq!(f.reads(), reads);
 }
 
 #[tokio::test]
 async fn agent_preview_spends_budget_and_formal_run_links_its_access() {
     let f = Fixture::new();
     f.factor("signal", "close", None, StatusCode::CREATED).await;
-    f.hypothesis("study", None).await;
-    f.grant("study").await;
+    assert_eq!(f.hypothesis("study", None).await["oos_budget"], 1);
     let request = run("signal", Some("study"), true);
     f.post(PREVIEW, Some("agent"), request.clone(), StatusCode::OK)
         .await;
     let reads = f.reads();
     assert!(reads > 0);
+    assert_eq!(
+        f.get(&format!("{HYPOTHESES}/study")).await["hypothesis"]["oos_used"],
+        1
+    );
+    // Use a different OOS window so a cache hit cannot hide a read past the budget gate.
+    let mut denied = request.clone();
+    denied["window"]["out_of_sample"][1] = json!("2024-01-12");
     f.post(
         PREVIEW,
         Some("agent"),
-        request.clone(),
+        denied.clone(),
         StatusCode::FORBIDDEN,
     )
     .await;
-    f.post(RUNS, Some("agent"), request.clone(), StatusCode::FORBIDDEN)
+    f.post(RUNS, Some("agent"), denied, StatusCode::FORBIDDEN)
         .await;
     assert_eq!(f.reads(), reads);
     assert_eq!(
@@ -713,8 +733,7 @@ async fn simultaneous_agent_requests_share_the_same_atomic_budget() {
     let f = Fixture::new();
     f.factor("signal", "close", None, StatusCode::CREATED).await;
     for (id, right_path) in [("previews", PREVIEW), ("mixed", RUNS)] {
-        f.hypothesis(id, None).await;
-        f.grant(id).await;
+        assert_eq!(f.hypothesis(id, None).await["oos_budget"], 1);
         let mut left = run("signal", Some(id), true);
         let mut right = left.clone();
         // Distinct end dates force distinct panel fetches if both pass the budget gate.
@@ -761,7 +780,6 @@ async fn simultaneous_agent_requests_share_the_same_atomic_budget() {
 async fn preflight_rejection_preserves_budget_but_calculation_failure_is_charged() {
     let f = Fixture::new();
     f.hypothesis("study", None).await;
-    f.grant("study").await;
     f.post(
         RUNS,
         Some("agent"),
@@ -836,7 +854,6 @@ async fn archive_during_oos_read_prevents_run_attachment_and_keeps_access() {
     let f = Arc::new(Fixture::new());
     f.factor("signal", "close", None, StatusCode::CREATED).await;
     f.hypothesis("study", None).await;
-    f.grant("study").await;
     let gate = f.workspace.0.join("block-read");
     fs::write(&gate, b"").unwrap();
     let running = Arc::clone(&f);

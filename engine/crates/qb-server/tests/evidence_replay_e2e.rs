@@ -616,6 +616,16 @@ async fn artifact_drift_and_agent_budget_precede_panel_and_artifact_reads() {
         sha256_hex(&fs::read(f.root.join("factor.csv")).unwrap())
     );
     f.write_artifact(true);
+    // Even a replay blocked by drift spends the default access.
+    f.request(
+        Method::POST,
+        &path,
+        Some("agent"),
+        json!({}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(f.read_count("reads"), reads);
     // A drift response would reveal an Artifact read, so denial must win.
     f.request(
         Method::POST,
@@ -628,19 +638,10 @@ async fn artifact_drift_and_agent_budget_precede_panel_and_artifact_reads() {
     assert_eq!(f.read_count("reads"), reads);
     f.post(
         "/api/v1/hypotheses/study/oos-grants",
-        json!({"delta":2,"reason":"verify replay"}),
+        json!({"delta":1,"reason":"verify replay"}),
         StatusCode::CREATED,
     )
     .await;
-    f.request(
-        Method::POST,
-        &path,
-        Some("agent"),
-        json!({}),
-        StatusCode::CONFLICT,
-    )
-    .await;
-    assert_eq!(f.read_count("reads"), reads);
 
     let allowed = f
         .request(

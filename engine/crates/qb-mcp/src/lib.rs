@@ -13,7 +13,7 @@ const GUIDES: [(&str, &str, &str); 3] = [
     ("qb://guides/register-source", "注册数据源和标的池", GUIDE_REGISTER_SOURCE),
 ];
 
-const INSTRUCTIONS: &str = "Quant-bench supports agent-native quantitative research. Create a hypothesis before evaluating a factor or running a backtest, and pass its ID as hypothesis_id. Ask a human to approve out-of-sample access before running an OOS window. Register sources and universes once, and use adapters to read data in place. Choose universe_id, source_id and window when evaluating or backtesting. Read qb://guides/register-source before registering data. For raw data outside the standard format, read qb://guides/write-adapter and use an adapter to read the original data.";
+const INSTRUCTIONS: &str = "Quant-bench supports agent-native quantitative research. Create a hypothesis before evaluating a factor or running a backtest, and pass its ID as hypothesis_id. Each new hypothesis includes one out-of-sample access by default. Further access requires human approval. Register sources and universes once, and use adapters to read data in place. Choose universe_id, source_id and window when evaluating or backtesting. Read qb://guides/register-source before registering data. For raw data outside the standard format, read qb://guides/write-adapter and use an adapter to read the original data.";
 
 /// Run a lightweight MCP JSON-RPC 2.0 stdio server proxying to a running quant-bench-engine HTTP server.
 pub async fn run_stdio_mcp(base_url: String) -> Result<()> {
@@ -410,7 +410,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_backtest",
-            "description": "Run a strategy on universe x source x window with strict T+1 execution and an optional IS/OOS split. An OOS run spends one access approved by a human.",
+            "description": "Run a strategy on universe x source x window with strict T+1 execution and an optional IS/OOS split. An OOS run spends one access from the hypothesis. Each new hypothesis includes one access by default. Further access requires human approval.",
             "inputSchema": backtest_input_schema
         },
         {
@@ -609,7 +609,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_hypothesis",
-            "description": "Create a draft hypothesis before evaluating factors or running backtests.",
+            "description": "Create a draft hypothesis before evaluating factors or running backtests. Each new hypothesis includes one out-of-sample access by default. Further access requires human approval.",
             "inputSchema": create_hypothesis_schema
         },
         {

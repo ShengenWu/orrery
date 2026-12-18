@@ -1488,7 +1488,7 @@ pub struct BarsRequest {
     pub max_rows: Option<u64>,
 }
 
-pub const DEFAULT_AGENT_OOS_BUDGET: u64 = 0;
+pub const DEFAULT_AGENT_OOS_BUDGET: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

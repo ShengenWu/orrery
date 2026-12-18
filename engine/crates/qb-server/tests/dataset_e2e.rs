@@ -969,13 +969,6 @@ async fn panel_and_factor_cache_refresh_with_downstream_categories() {
     }), StatusCode::CREATED).await;
     let hypothesis = proposal["id"].as_str().unwrap();
     let grant = format!("/api/v1/hypotheses/{hypothesis}/oos-grants");
-    f.post(
-        &grant,
-        None,
-        &json!({"delta": 1, "reason": "regression"}),
-        StatusCode::CREATED,
-    )
-    .await;
     filtered["hypothesis_id"] = json!(hypothesis);
     filtered["window"] = json!({
         "in_sample": ["2024-01-02", "2024-01-08"], "out_of_sample": ["2024-01-09", "2024-01-22"]
