@@ -107,14 +107,14 @@ impl TradingDay {
         bar: i64,
         native: NativeFrequency,
         target: Timeframe,
-    ) -> Option<(i64, Bucket)> {
+    ) -> Result<Option<(i64, Bucket)>> {
         let (actual_end, session) = match native {
             NativeFrequency::D1 => (self.close, None),
             native => {
-                let session = self
-                    .sessions
-                    .iter()
-                    .find(|session| session.contains(&bar))?;
+                let Some(session) = self.sessions.iter().find(|session| session.contains(&bar))
+                else {
+                    return Ok(None);
+                };
                 let duration = match native {
                     NativeFrequency::Intraday(duration) => duration,
                     _ => FOUR_HOURS,
@@ -124,13 +124,22 @@ impl TradingDay {
         };
         let (key, start, nominal_end) = match target {
             Timeframe::H4 => {
-                let interval = four_hour_bucket(bar, session?.clone());
+                let Some(session) = session else {
+                    return Ok(None);
+                };
+                let interval = four_hour_bucket(bar, session.clone());
+                // A crossing source bar contains prices from after the target cutoff.
+                if actual_end > interval.end {
+                    bail!(
+                        "数据源 1h bar 未与交易时段 4h 分桶边界对齐（美股需从 09:30 起算），请改用 5m/1m 数据源，或改用 1d/1w 目标周期"
+                    );
+                }
                 (interval.start, interval.start, interval.end)
             }
             Timeframe::D1 => (midnight(self.date), midnight(self.date), self.close),
             Timeframe::W1 => (self.week_start, midnight(self.date), self.week_close),
         };
-        Some((
+        Ok(Some((
             key,
             Bucket {
                 coverage: BarCoverage {
@@ -141,7 +150,7 @@ impl TradingDay {
                 nominal_end,
                 observed_end: actual_end,
             },
-        ))
+        )))
     }
 }
 
@@ -167,7 +176,7 @@ pub(crate) fn resample(
                     day.insert(TradingDay::new(exchange, bar, native)?)
                 }
             };
-            let Some((key, bucket)) = day.bucket(bar, native, target) else {
+            let Some((key, bucket)) = day.bucket(bar, native, target)? else {
                 warnings += 1;
                 continue;
             };

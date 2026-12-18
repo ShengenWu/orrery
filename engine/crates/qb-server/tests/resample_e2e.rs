@@ -17,8 +17,8 @@ use qb_schema::{BacktestPreview, BacktestRunSummary, FactorEvaluation, Timeframe
 use qb_server::{EngineState, build_router};
 use serde_json::{Value, json};
 use std::{
-    convert::Infallible, fs, future::poll_fn, os::unix::fs::PermissionsExt, path::PathBuf,
-    sync::Arc,
+    convert::Infallible, fs, future::poll_fn, ops::Range, os::unix::fs::PermissionsExt,
+    path::PathBuf, sync::Arc,
 };
 
 const START: &str = "2024-01-01";
@@ -30,15 +30,22 @@ const DAY_MINUTES: usize = 1440;
 const SYMBOLS: [&str; 6] = [
     "CRYPTO:A", "CRYPTO:B", "CRYPTO:C", "CRYPTO:D", "CRYPTO:E", "CRYPTO:F",
 ];
+const US_SYMBOLS: [&str; 3] = ["US:A", "US:B", "US:C"];
 const BAR_FIELDS: [&str; 6] = ["open", "high", "low", "close", "volume", "dividend"];
 
 /// Each native row represents the exact aggregation of its underlying five-minute rows.
-fn market_bars(minutes: usize) -> RecordBatch {
-    let rows: Vec<_> = (0..DAYS)
+fn market_bars(
+    minutes: usize,
+    symbols: &[&str],
+    days: Range<usize>,
+    session: Range<usize>,
+) -> RecordBatch {
+    let rows: Vec<_> = days
         .flat_map(|day| {
-            (0..DAY_MINUTES)
+            session
+                .clone()
                 .step_by(minutes)
-                .flat_map(move |minute| (0..SYMBOLS.len()).map(move |symbol| (day, minute, symbol)))
+                .flat_map(move |minute| (0..symbols.len()).map(move |symbol| (day, minute, symbol)))
         })
         .collect();
     let ts: ArrayRef = if minutes == DAY_MINUTES {
@@ -61,7 +68,7 @@ fn market_bars(minutes: usize) -> RecordBatch {
     fields.extend(BAR_FIELDS.map(|field| Field::new(field, DataType::Float64, false)));
     let mut columns: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|&(_, _, s)| SYMBOLS[s]),
+            rows.iter().map(|&(_, _, s)| symbols[s]),
         )),
         ts,
     ];
@@ -113,7 +120,8 @@ impl Fixture {
         fs::write(
             &registry,
             format!(
-                "[universes.crypto]\nmarket = 'CRYPTO'\ntype = 'static'\nsymbols = {SYMBOLS:?}\n"
+                "[universes.crypto]\nmarket = 'CRYPTO'\ntype = 'static'\nsymbols = {SYMBOLS:?}\n\
+                 [universes.us]\nmarket = 'US'\ntype = 'static'\nsymbols = {US_SYMBOLS:?}\n"
             ),
         )
         .unwrap();
@@ -133,6 +141,19 @@ impl Fixture {
     }
 
     fn add_source(&self, id: &str, frequency: &str, minutes: usize) {
+        let batch = market_bars(minutes, &SYMBOLS, 0..DAYS, 0..DAY_MINUTES);
+        self.add_source_with_bars(id, frequency, "CRYPTO", "UTC", &SYMBOLS, batch);
+    }
+
+    fn add_source_with_bars(
+        &self,
+        id: &str,
+        frequency: &str,
+        market: &str,
+        timezone: &str,
+        symbols: &[&str],
+        batch: RecordBatch,
+    ) {
         let dir = self.root.join(id);
         fs::create_dir(&dir).unwrap();
         let adapter = dir.join("fixture-adapter");
@@ -154,19 +175,18 @@ done
         .unwrap();
         fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
         let description = json!({"ok": true, "result": {
-            "market": "CRYPTO", "frequency": frequency, "timezone": "UTC",
+            "market": market, "frequency": frequency, "timezone": timezone,
             "currency": "USD", "adjustment": "raw", "fields": BAR_FIELDS, "natural_order": "by_time"
         }});
-        let instruments = json!({"ok": true, "result": SYMBOLS.map(|symbol| {
+        let instruments = json!({"ok": true, "result": symbols.iter().map(|symbol| {
             json!({"symbol": symbol, "start": START, "end": END})
-        })});
+        }).collect::<Vec<_>>()});
         for (name, value) in [
             ("description.json", description),
             ("instruments.json", instruments),
         ] {
             fs::write(dir.join(name), format!("{value}\n")).unwrap();
         }
-        let batch = market_bars(minutes);
         let mut writer = StreamWriter::try_new(
             fs::File::create(dir.join("bars.arrow")).unwrap(),
             &batch.schema(),
@@ -181,9 +201,9 @@ done
                     id.into(),
                     SourceEntry {
                         name: id.into(),
-                        market: "CRYPTO".into(),
+                        market: market.into(),
                         frequency: frequency.into(),
-                        timezone: "UTC".into(),
+                        timezone: timezone.into(),
                         currency: "USD".into(),
                         adjustment: "raw".into(),
                         path: dir.to_str().unwrap().into(),
@@ -240,8 +260,8 @@ done
             .1
     }
 
-    async fn panel(&mut self, source: &str, target: Timeframe) -> Vec<RecordBatch> {
-        let request = json!({"source_id": source, "timeframe": target});
+    async fn panel(&mut self, source: &str, target: Timeframe, universe: &str) -> Vec<RecordBatch> {
+        let request = json!({"source_id": source, "timeframe": target, "universe_id": universe});
         let (content_type, bytes) = self
             .request("/api/v1/panel", Some(request), StatusCode::OK)
             .await;
@@ -403,7 +423,7 @@ async fn requested_periods_reach_arrow_preview_and_saved_run() {
         ("native_h4", Timeframe::D1, DAYS),
         ("five", Timeframe::D1, DAYS),
     ] {
-        let batches = fixture.panel(source, target).await;
+        let batches = fixture.panel(source, target, "crypto").await;
         assert_eq!(
             batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
             n_bars * SYMBOLS.len()
@@ -502,7 +522,7 @@ async fn finer_and_implicit_fine_periods_return_400_and_create_no_run() {
     let runs = fixture.success("/api/v1/runs", None).await;
     assert_eq!(serde_json::from_slice::<Value>(&runs).unwrap(), json!([]));
 
-    let batches = fixture.panel("hour", Timeframe::H4).await;
+    let batches = fixture.panel("hour", Timeframe::H4, "crypto").await;
     assert_eq!(
         batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
         6 * DAYS * SYMBOLS.len()
@@ -516,6 +536,95 @@ async fn finer_and_implicit_fine_periods_return_400_and_create_no_run() {
             .timeframe,
         Some(Timeframe::H4)
     );
+}
+
+#[tokio::test]
+async fn us_hourly_inputs_cannot_cross_four_hour_boundaries() {
+    const ERROR: &str = "数据源 1h bar 未与交易时段 4h 分桶边界对齐（美股需从 09:30 起算），请改用 5m/1m 数据源，或改用 1d/1w 目标周期";
+    let mut fixture = Fixture::new();
+    // In January, NYSE trades 14:30–21:00 UTC. The clock-aligned 18:00 UTC
+    // source bar ends after the first bucket's 18:30 UTC cutoff.
+    for (id, open) in [("clock_hour", 15 * 60), ("session_hour", 14 * 60 + 30)] {
+        let bars = market_bars(60, &US_SYMBOLS, 1..5, open..21 * 60);
+        fixture.add_source_with_bars(id, "1h", "US", "America/New_York", &US_SYMBOLS, bars);
+    }
+    let request = |source, target| {
+        let mut body = backtest(source, Some(target));
+        body["universe_id"] = json!("us");
+        body["benchmark"] = json!("US:A");
+        body
+    };
+    let runs_before = fixture.success("/api/v1/runs", None).await;
+    for path in [
+        "/api/v1/runs",
+        "/api/v1/runs/preview",
+        "/api/v1/panel",
+        "/api/v1/factors/score/evaluate",
+        "/api/v1/factors/correlation",
+    ] {
+        let body = if path.starts_with("/api/v1/runs") {
+            request("clock_hour", Timeframe::H4)
+        } else {
+            json!({
+                "source_id": "clock_hour", "universe_id": "us", "timeframe": "4h",
+                "factor_ids": ["score", "reverse"], "window": [START, END]
+            })
+        };
+        let (_, bytes) = fixture
+            .request(path, Some(body), StatusCode::BAD_REQUEST)
+            .await;
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            error["error"].as_str().unwrap().contains(ERROR),
+            "{path}: {error}"
+        );
+    }
+
+    // This request includes the 18:00 UTC bar, but stops before any row in the
+    // second bucket, so the same crossing must also fail in the final bucket.
+    let tail = json!({
+        "source_id": "clock_hour", "universe_id": "us", "timeframe": "4h",
+        "start": "2024-01-02T14:30:00Z", "end": "2024-01-02T18:30:00Z"
+    });
+    let (_, bytes) = fixture
+        .request("/api/v1/panel", Some(tail), StatusCode::BAD_REQUEST)
+        .await;
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(error["error"].as_str().unwrap().contains(ERROR), "{error}");
+    assert_eq!(fixture.success("/api/v1/runs", None).await, runs_before);
+
+    for (source, target, n_bars) in [
+        ("clock_hour", Timeframe::D1, 4),
+        ("clock_hour", Timeframe::W1, 1),
+        ("session_hour", Timeframe::H4, 8),
+    ] {
+        let batches = fixture.panel(source, target, "us").await;
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            n_bars * US_SYMBOLS.len()
+        );
+        if target == Timeframe::H4 {
+            let midnight = i64::from(START_DAY + 1) * DAY_MINUTES as i64 * MINUTE_MS;
+            let ts = batches[0]
+                .column_by_name("ts")
+                .unwrap()
+                .as_primitive::<TimestampMillisecondType>();
+            assert_eq!(ts.value(0), midnight + (14 * 60 + 30) * MINUTE_MS);
+            assert_eq!(
+                ts.value(US_SYMBOLS.len()),
+                midnight + (18 * 60 + 30) * MINUTE_MS
+            );
+        }
+        if target != Timeframe::W1 {
+            let bytes = fixture.create_run(request(source, target)).await;
+            assert_eq!(
+                serde_json::from_slice::<BacktestRunSummary>(&bytes)
+                    .unwrap()
+                    .timeframe,
+                Some(target)
+            );
+        }
+    }
 }
 
 #[tokio::test]
