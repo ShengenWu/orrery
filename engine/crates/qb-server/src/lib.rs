@@ -6,6 +6,7 @@ use axum::{
     Json, Router,
     extract::{
         Path as AxPath, Query, State, WebSocketUpgrade,
+        rejection::JsonRejection,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, StatusCode},
@@ -304,6 +305,7 @@ impl EngineState {
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<qb_backtest::BacktestOutput> {
         ensure!(!is_cancelled(), BacktestCancelled);
+        qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())?;
         if let qb_schema::SelectionRule::TopNBuffer { entry_n, keep_n } = req.strategy.portfolio.selection {
             ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
             ensure!(matches!(req.strategy.portfolio.direction, qb_schema::Direction::LongOnly), "top_n_buffer requires long_only direction");
@@ -797,8 +799,31 @@ async fn import_run_handler(State(st): State<Arc<EngineState>>, Json(req): Json<
     Ok(Json(summary))
 }
 
-async fn run_backtest_handler(State(st): State<Arc<EngineState>>, Json(req): Json<BacktestRequest>) -> Result<impl IntoResponse, ApiError> {
-    let summary = blocking(&st, move |st| st.execute_backtest(req)).await?;
+fn validated_backtest_request(body: Result<Json<BacktestRequest>, JsonRejection>) -> Result<BacktestRequest, Response> {
+    let Json(req) = body.map_err(|rejection| {
+        // Axum's JSON data errors include the Serde path of the first invalid field.
+        if let JsonRejection::JsonDataError(error) = &rejection {
+            let message = error.body_text();
+            if let Some((_, field)) = message.split_once(": ")
+                && (field.starts_with("strategy.portfolio.rebalance_config.")
+                    || field.starts_with("strategy.portfolio.rebalance_config:"))
+            {
+                return err_resp(StatusCode::BAD_REQUEST, field).into_response();
+            }
+        }
+        rejection.into_response()
+    })?;
+    qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())
+        .map_err(|error| err_resp(StatusCode::BAD_REQUEST, error).into_response())?;
+    Ok(req)
+}
+
+async fn run_backtest_handler(
+    State(st): State<Arc<EngineState>>,
+    body: Result<Json<BacktestRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, Response> {
+    let req = validated_backtest_request(body)?;
+    let summary = blocking(&st, move |st| st.execute_backtest(req)).await.map_err(IntoResponse::into_response)?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -827,14 +852,15 @@ fn begin_preview(st: &EngineState, headers: &HeaderMap) -> Result<Option<Preview
 async fn preview_backtest_handler(
     State(st): State<Arc<EngineState>>,
     headers: HeaderMap,
-    Json(req): Json<BacktestRequest>,
-) -> Result<Response, ApiError> {
-    let ticket = begin_preview(&st, &headers)?;
+    body: Result<Json<BacktestRequest>, JsonRejection>,
+) -> Result<Response, Response> {
+    let req = validated_backtest_request(body)?;
+    let ticket = begin_preview(&st, &headers).map_err(IntoResponse::into_response)?;
     let running = ticket.clone();
     let preview = blocking(&st, move |st| {
         st.preview_backtest_cancellable(req, &|| running.as_ref().is_some_and(PreviewTicket::is_cancelled))
     }).await;
-    finish_preview(ticket.as_ref(), preview)
+    finish_preview(ticket.as_ref(), preview).map_err(IntoResponse::into_response)
 }
 
 fn finish_preview(
@@ -1393,6 +1419,105 @@ done
     }
 
     #[tokio::test]
+    async fn run_and_preview_return_json_400_for_invalid_rebalance_config() {
+        async fn post_json(
+            mut router: impl axum::ServiceExt<axum::extract::Request, Response = Response, Error = std::convert::Infallible>,
+            path: &str,
+            body: Value,
+        ) -> Response {
+            let request = axum::extract::Request::post(path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string())).unwrap();
+            std::future::poll_fn(|cx| router.poll_ready(cx)).await.unwrap();
+            router.call(request).await.unwrap()
+        }
+
+        let (_dir, state) = TestWorkspace::open();
+        let mut router = build_router(state);
+        let valid = json!({
+            "strategy": preview_fixture(&panel()).summary.spec,
+            "window": {"in_sample": ["2024-01-01", "2024-01-03"]}
+        });
+        for path in ["/api/v1/runs", "/api/v1/runs/preview"] {
+            for (config, field) in [
+                (json!({"schedule":{"type":"every_n_bars","n":0}}), "schedule.n"),
+                (json!({"schedule":{"type":"calendar","period":"day","nth_bar":0}}), "schedule.nth_bar"),
+                (json!({"schedule":{"type":"every_n_bars","n":1},"drift_trigger":0.0}), "drift_trigger"),
+                (json!({"schedule":{"type":"every_n_bars","n":1},"min_trade_weight":-0.1}), "min_trade_weight"),
+                (json!({"schedule":{"type":"every_n_bars","n":1},"min_trade_weight":1.0}), "min_trade_weight"),
+                (json!({"schedule":{"type":"every_n_bars","n":-1}}), "schedule"),
+                (json!({"schedule":{"type":"calendar","period":"day","nth_bar":2147483648_i64}}), "schedule"),
+                (json!({"schedule":{"type":"calendar","period":"week"}}), "schedule"),
+                (json!({"schedule":{"type":"quarterly"}}), "schedule"),
+            ] {
+                let mut body = valid.clone();
+                body["strategy"]["portfolio"]["rebalance_config"] = config;
+                let response = post_json(router.as_service(), path, body).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+                let body = body_json(response).await;
+                let error = body["error"].as_str().unwrap();
+                assert!(error.contains(&format!("rebalance_config.{field}")), "{path}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_and_structured_schedules_produce_identical_json_with_warmup() {
+        use qb_schema::{CalendarPeriod, RebalanceConfig, RebalanceSchedule, RebalanceTrigger, Timeframe};
+
+        let dates = ["2020-12-30", "2020-12-31", "2021-01-01", "2021-01-04", "2021-01-05",
+                     "2021-01-29", "2021-02-01", "2021-02-02", "2021-02-03"];
+        for (timeframe, per_day) in [(Timeframe::D1, 1), (Timeframe::H4, 2)] {
+            let n = dates.len() * per_day;
+            let prices: Vec<_> = (0..n).flat_map(|t| [100.0 + t as f64, 120.0 - t as f64]).collect();
+            let mut panel = MarketPanel::from_prices(
+                dates.iter().flat_map(|day| std::iter::repeat_n(day.to_string(), per_day)).collect(),
+                vec!["US:SPY".into(), "US:QQQ".into()], prices.clone(), prices,
+                vec![0.0; n * 2], vec![true; n * 2],
+            );
+            if timeframe == Timeframe::H4 {
+                for (t, bar) in panel.bars.iter_mut().enumerate() {
+                    *bar += (t % per_day) as i64 * 4 * 3_600_000;
+                }
+                panel.bar_to_idx = panel.bars.iter().enumerate().map(|(t, &bar)| (bar, t)).collect();
+                panel.timeframe = timeframe;
+            }
+            let ctx = qb_backtest::RunContext {
+                window: qb_schema::RunWindow {
+                    in_sample: [panel.bar_label(2 * per_day - 1), panel.bar_label(n - 1)],
+                    ..Default::default()
+                },
+                benchmark: "US:SPY".into(),
+                execution: ExecutionConfig::preset("US"),
+                cost_sensitivity_bps: vec![0.0, 13.0],
+            };
+            let factors = HashMap::from([("close".into(), (0..n).flat_map(|t| {
+                if t % 3 == 0 { [2.0, 1.0] } else { [1.0, 2.0] }
+            }).collect::<Vec<_>>())]);
+            for (legacy, period) in [
+                (RebalanceSchedule::Daily, CalendarPeriod::Day),
+                (RebalanceSchedule::WeeklyMon, CalendarPeriod::Week),
+                (RebalanceSchedule::MonthlyFirst, CalendarPeriod::Month),
+            ] {
+                let mut spec = preview_fixture(&self::panel()).summary.spec;
+                spec.portfolio.rebalance = legacy;
+                let old = qb_backtest::run_backtest(&panel, &factors, &spec, &ctx, "equivalence", 0).unwrap();
+                assert!(!old.trades.is_empty());
+                spec.portfolio.rebalance_config = Some(RebalanceConfig {
+                    schedule: RebalanceTrigger::Calendar { period, nth_bar: 1 },
+                    drift_trigger: None,
+                    min_trade_weight: None,
+                });
+                let new = qb_backtest::run_backtest(&panel, &factors, &spec, &ctx, "equivalence", 0).unwrap();
+                assert_eq!(serde_json::to_vec(&old.equity_curve).unwrap(), serde_json::to_vec(&new.equity_curve).unwrap(), "{timeframe:?} {period:?} equity");
+                assert_eq!(serde_json::to_vec(&old.trades).unwrap(), serde_json::to_vec(&new.trades).unwrap(), "{timeframe:?} {period:?} trades");
+                assert_eq!(serde_json::to_vec(&old.summary.metrics).unwrap(), serde_json::to_vec(&new.summary.metrics).unwrap(), "{timeframe:?} {period:?} metrics");
+                assert_eq!(serde_json::to_vec(&old.summary.cost_sensitivity).unwrap(), serde_json::to_vec(&new.summary.cost_sensitivity).unwrap(), "{timeframe:?} {period:?} cost grid");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn symbols_and_trades_return_totals_and_distinguish_empty_runs() {
         let (_dir, state) = TestWorkspace::open();
         let mut run = preview_fixture(&panel()).summary;
@@ -1822,7 +1947,7 @@ done
             let mut headers = HeaderMap::new();
             headers.insert(PREVIEW_SESSION_HEADER, HeaderValue::from_static("filtered"));
             headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("1"));
-            let mut in_flight = tokio::spawn(preview_backtest_handler(State(state.clone()), headers.clone(), Json(req)));
+            let mut in_flight = tokio::spawn(preview_backtest_handler(State(state.clone()), headers.clone(), Ok(Json(req))));
             let mut mark = [0];
             tokio::select! {
                 signal = tokio::time::timeout(Duration::from_secs(5), ready.read_exact(&mut mark)) => {

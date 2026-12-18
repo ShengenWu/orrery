@@ -2,9 +2,10 @@ use anyhow::{Result, anyhow, ensure};
 use chrono::Datelike;
 use qb_data::MarketPanel;
 use qb_schema::{
-    BacktestRunSummary, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice,
-    PerformanceMetrics, RebalanceSchedule, RunMetricsBundle, RunOrigin, RunWindow, SelectionRule, SnoopingGuard,
-    StrategySpec, Timeframe, TradeRecord, TradeSide, Verdict, WeightingScheme, YearlyReturnRow, bars_per_year,
+    BacktestRunSummary, CalendarPeriod, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice,
+    PerformanceMetrics, PortfolioConfig, RebalanceConfig, RebalanceSchedule, RebalanceTrigger, RunMetricsBundle,
+    RunOrigin, RunWindow, SelectionRule, SnoopingGuard, StrategySpec, Timeframe, TradeRecord, TradeSide, Verdict,
+    WeightingScheme, YearlyReturnRow, bars_per_year,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -41,6 +42,79 @@ impl fmt::Display for BacktestCancelled {
 
 impl std::error::Error for BacktestCancelled {}
 
+/// Validate the structured rebalance settings before loading inputs or running a simulation.
+pub fn validate_rebalance_config(config: Option<&RebalanceConfig>) -> Result<()> {
+    let Some(config) = config else { return Ok(()); };
+    match config.schedule {
+        RebalanceTrigger::EveryNBars { n } => ensure!(n >= 1, "rebalance_config.schedule.n must be at least 1"),
+        RebalanceTrigger::Calendar { nth_bar, .. } => ensure!(nth_bar != 0, "rebalance_config.schedule.nth_bar must be nonzero"),
+    }
+    if let Some(value) = config.drift_trigger {
+        ensure!(value.is_finite() && value > 0.0, "rebalance_config.drift_trigger must be finite and greater than 0");
+    }
+    if let Some(value) = config.min_trade_weight {
+        ensure!(value.is_finite() && (0.0..1.0).contains(&value), "rebalance_config.min_trade_weight must be finite and in [0, 1)");
+    }
+    Ok(())
+}
+
+fn rebalance_schedule(panel: &MarketPanel, portfolio: &PortfolioConfig, t_start: usize) -> Vec<bool> {
+    let schedule = match &portfolio.rebalance_config {
+        Some(config) => config.schedule.clone(),
+        None => RebalanceTrigger::Calendar {
+            period: match portfolio.rebalance {
+                RebalanceSchedule::Daily => CalendarPeriod::Day,
+                RebalanceSchedule::WeeklyMon => CalendarPeriod::Week,
+                RebalanceSchedule::MonthlyFirst => CalendarPeriod::Month,
+            },
+            nth_bar: 1,
+        },
+    };
+    let mut scheduled = vec![false; panel.n_dates()];
+    match schedule {
+        RebalanceTrigger::EveryNBars { n } => {
+            for t in (t_start..scheduled.len()).step_by(n as usize) {
+                scheduled[t] = true;
+            }
+        }
+        RebalanceTrigger::Calendar { period, nth_bar } => {
+            let period_key = |t| {
+                let date = panel.bar_date(t);
+                match period {
+                    CalendarPeriod::Day => (date.year(), date.ordinal()),
+                    CalendarPeriod::Week => {
+                        let week = date.iso_week();
+                        (week.year(), week.week())
+                    }
+                    CalendarPeriod::Month => (date.year(), date.month()),
+                    CalendarPeriod::Quarter => (date.year(), date.month0() / 3),
+                }
+            };
+            let offset = nth_bar.unsigned_abs() as usize;
+            let mut start = 0;
+            let mut key = period_key(start);
+            for end in 1..=scheduled.len() {
+                let next_key = (end < scheduled.len()).then(|| period_key(end));
+                if next_key == Some(key) {
+                    continue;
+                }
+                let len = end - start;
+                if let Some(next_key) = next_key {
+                    let decision = if nth_bar > 0 { start + offset.min(len) - 1 } else { end - offset.min(len) };
+                    scheduled[decision] = true;
+                    start = end;
+                    key = next_key;
+                } else if nth_bar > 0 && offset <= len {
+                    // The panel ends before we can know the final period's full length.
+                    scheduled[start + offset - 1] = true;
+                }
+            }
+        }
+    }
+    scheduled[t_start] = true;
+    scheduled
+}
+
 pub fn run_backtest(
     panel: &MarketPanel,
     factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
@@ -75,6 +149,7 @@ pub fn run_backtest_with_filters(
     oos_access_count: u64,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
+    validate_rebalance_config(spec.portfolio.rebalance_config.as_ref())?;
     if let SelectionRule::TopNBuffer { entry_n, keep_n } = spec.portfolio.selection {
         ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
         ensure!(matches!(spec.portfolio.direction, Direction::LongOnly), "top_n_buffer requires long_only direction");
@@ -165,23 +240,9 @@ pub fn run_backtest_with_filters(
 
     ensure!(!is_cancelled(), BacktestCancelled);
 
-    // 3. Rebalance schedule at signal-decision close `t`
-    let is_rebalance_day = |t: usize| -> bool {
-        if t == 0 {
-            return true;
-        }
-        match spec.portfolio.rebalance {
-            RebalanceSchedule::Daily => true,
-            RebalanceSchedule::WeeklyMon => panel.bar_date(t).iso_week() != panel.bar_date(t - 1).iso_week(),
-            RebalanceSchedule::MonthlyFirst => {
-                let (cur, prev) = (panel.bar_date(t), panel.bar_date(t - 1));
-                cur.month() != prev.month() || cur.year() != prev.year()
-            }
-        }
-    };
-
-    // 4. Precompute rebalance targets for stateless rules, or ranked candidates for buffered selection.
-    let mut signal_rebalance = vec![false; t_len];
+    // 3. Decision bars and precomputed targets or ranked candidates for buffered selection.
+    let signal_rebalance = rebalance_schedule(panel, &spec.portfolio, t_start);
+    let drift_trigger = spec.portfolio.rebalance_config.as_ref().and_then(|config| config.drift_trigger);
     // Per rebalance day t: (candidate_count, rank_1based_per_symbol (0 = not ranked))
     let mut day_ranks: HashMap<usize, (usize, Vec<u32>)> = HashMap::new();
 
@@ -208,10 +269,9 @@ pub fn run_backtest_with_filters(
         if (t - t_start) % 64 == 0 {
             ensure!(!is_cancelled(), BacktestCancelled);
         }
-        if !(is_rebalance_day(t) || t == t_start) {
+        if !signal_rebalance[t] && drift_trigger.is_none() {
             continue;
         }
-        signal_rebalance[t] = true;
         let mut candidates: Vec<(usize, f64)> = Vec::new();
         for s in 0..n_len {
             if !panel.is_member(t, s) {
@@ -426,25 +486,29 @@ fn run_from_weights_inner(
     origin: Option<RunOrigin>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
+    let config = spec.portfolio.rebalance_config.as_ref();
+    validate_rebalance_config(config)?;
     let exec = &ctx.execution;
-    let lag = exec.signal_lag_bars;
+    let drift_trigger = config.and_then(|config| config.drift_trigger);
+    let rebalance = RebalancePlan {
+        scheduled: signal_rebalance,
+        // Close-time drift decisions require at least one bar of execution lag.
+        lag: exec.signal_lag_bars.max(usize::from(drift_trigger.is_some())),
+        drift_trigger,
+        min_trade_weight: config.and_then(|config| config.min_trade_weight),
+    };
     let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
     let annual_days = bars_per_year(&panel.market, panel.timeframe);
     let (t_start, t_end) = window_range(panel, &ctx.window)?;
 
-    if lag < 1 {
+    if rebalance.lag != exec.signal_lag_bars {
+        warnings.push("drift_trigger requires at least one bar of execution lag; using signal_lag_bars = 1".into());
+    } else if rebalance.lag == 0 {
         warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
     }
     if total_bps <= 0.0 {
         warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
     }
-
-    // Map each scheduled fill to its signal bar. Stateless targets are already computed on that bar.
-    let exec_src_t: Vec<Option<usize>> = (0..panel.n_dates()).map(|t| {
-        t.checked_sub(lag).filter(|&src_t| {
-            (t_start..=t_end).contains(&src_t) && signal_rebalance.is_none_or(|mask| mask[src_t])
-        })
-    }).collect();
 
     let bench_idx = panel.symbol_to_idx.get(&ctx.benchmark).copied();
     if bench_idx.is_none() {
@@ -463,8 +527,7 @@ fn run_from_weights_inner(
     let sim = simulate_with_cost(
         panel,
         signal_targets,
-        &exec_src_t,
-        lag,
+        &rebalance,
         reason_at,
         &exec.fill_price,
         total_bps,
@@ -484,8 +547,7 @@ fn run_from_weights_inner(
         let s_run = simulate_with_cost(
             panel,
             signal_targets,
-            &exec_src_t,
-            lag,
+            &rebalance,
             reason_at,
             &exec.fill_price,
             bps,
@@ -807,6 +869,45 @@ enum SignalTargets<'a> {
     Buffered(&'a BufferPlan<'a>),
 }
 
+struct RebalancePlan<'a> {
+    scheduled: Option<&'a [bool]>,
+    lag: usize,
+    drift_trigger: Option<f64>,
+    min_trade_weight: Option<f64>,
+}
+
+impl RebalancePlan<'_> {
+    fn is_scheduled(&self, t: usize) -> bool {
+        self.scheduled.is_none_or(|mask| mask[t])
+    }
+}
+
+struct PendingRebalance {
+    decision_bar: usize,
+    fill_bar: usize,
+    buffered: Option<BufferOrder>,
+}
+
+impl PendingRebalance {
+    fn new(decision_bar: usize, fill_bar: usize, targets: SignalTargets<'_>, weights: &[f64]) -> Self {
+        let buffered = match targets {
+            SignalTargets::Buffered(plan) => Some(plan.order(decision_bar, weights)),
+            SignalTargets::Precomputed(_) => None,
+        };
+        Self { decision_bar, fill_bar, buffered }
+    }
+
+    fn target<'a>(&'a self, targets: SignalTargets<'a>, n_symbols: usize) -> &'a [f64] {
+        match targets {
+            SignalTargets::Precomputed(weights) => {
+                let start = self.decision_bar * n_symbols;
+                &weights[start..start + n_symbols]
+            }
+            SignalTargets::Buffered(_) => &self.buffered.as_ref().unwrap().weights,
+        }
+    }
+}
+
 struct BufferPlan<'a> {
     entry_n: usize,
     keep_n: usize,
@@ -849,12 +950,38 @@ impl BufferPlan<'_> {
     }
 }
 
+fn open_price(panel: &MarketPanel, i: usize) -> f64 {
+    let open = panel.open[i];
+    if open.is_finite() && open > 0.0 { open } else { panel.close[i] }
+}
+
+/// Mark weights held after an opening fill through this bar's close.
+fn weights_at_close(panel: &MarketPanel, t: usize, weights: &[f64]) -> Vec<f64> {
+    let mut marked = Vec::with_capacity(weights.len());
+    let mut portfolio_return = 0.0;
+    for (s, &weight) in weights.iter().enumerate() {
+        let i = panel.idx(t, s);
+        let (open, close) = (open_price(panel, i), panel.close[i]);
+        let price_ratio = close / open;
+        let value = if price_ratio.is_finite() && price_ratio > 0.0 { weight * price_ratio } else { weight };
+        portfolio_return += value - weight;
+        marked.push(value);
+    }
+    let nav = 1.0 + portfolio_return;
+    if nav <= 1e-9 {
+        return weights.to_vec();
+    }
+    for weight in &mut marked {
+        *weight /= nav;
+    }
+    marked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn simulate_with_cost(
     panel: &MarketPanel,
     signal_targets: SignalTargets<'_>,
-    exec_src_t: &[Option<usize>],
-    lag: usize,
+    rebalance: &RebalancePlan<'_>,
     reason_at: &dyn Fn(usize, usize) -> String,
     fill_price: &FillPrice,
     total_bps: f64,
@@ -875,6 +1002,8 @@ fn simulate_with_cost(
     let mut bench_peak = 1.0_f64;
     // Live portfolio weights entering bar `t` (drifted naturally by market moves on non-rebalance bars).
     let mut cur_w = vec![0.0_f64; n_len];
+    let mut last_target = rebalance.drift_trigger.map(|_| vec![0.0; n_len]);
+    let trade_epsilon = if rebalance.min_trade_weight.is_some() { 0.0 } else { 1e-4 };
     // Moving-average cost basis `(first_entry_bar_t, avg_entry_price)` per symbol.
     let mut basis: Vec<Option<(usize, f64)>> = vec![None; n_len];
     let mut realized_weights = if record_trades { vec![0.0_f64; t_len * n_len] } else { Vec::new() };
@@ -890,42 +1019,39 @@ fn simulate_with_cost(
         }
         let mut turnover = 0.0;
         let mut gross = 0.0;
-        let mut buffered_order = None;
-        let target = match signal_targets {
-            SignalTargets::Precomputed(weights) => exec_src_t[t].map(|src_t| {
-                &weights[src_t * n_len..(src_t + 1) * n_len]
-            }),
-            SignalTargets::Buffered(plan) => {
-                // Entering src_t + 1, cur_w reflects the drift through the decision bar.
-                // Prepare that bar's order now, before trades or drift for any later bar.
-                if let Some(src_t) = t.checked_add(lag.saturating_sub(1))
-                    .filter(|&fill_t| fill_t <= range.1)
-                    .and_then(|fill_t| exec_src_t[fill_t])
-                {
-                    pending.push_back(plan.order(src_t, &cur_w));
-                }
-                if exec_src_t[t].is_some() {
-                    buffered_order = Some(pending.pop_front().expect("scheduled fill must have a buffered order"));
-                }
-                buffered_order.as_ref().map(|order| order.weights.as_slice())
-            }
+        // Preserve the existing buffered-selection snapshot for scheduled runs without drift.
+        if rebalance.drift_trigger.is_none()
+            && let Some(decision_bar) = t.checked_sub(usize::from(rebalance.lag > 0))
+            && decision_bar >= range.0
+            && let Some(fill_bar) = decision_bar.checked_add(rebalance.lag)
+            && fill_bar <= range.1
+            && rebalance.is_scheduled(decision_bar)
+        {
+            pending.push_back(PendingRebalance::new(decision_bar, fill_bar, signal_targets, &cur_w));
+        }
+        let order = if pending.front().is_some_and(|order| order.fill_bar == t) {
+            pending.pop_front()
+        } else {
+            None
         };
+        let target = order.as_ref().map(|order| order.target(signal_targets, n_len));
+        if let (Some(last), Some(target)) = (&mut last_target, target) {
+            last.copy_from_slice(target);
+        }
 
         for s in 0..n_len {
             let w_old = cur_w[s];
             let px = match fill_price {
-                FillPrice::NextOpen => {
-                    let o = panel.open[t * n_len + s];
-                    if o.is_finite() && o > 0.0 { o } else { panel.close[t * n_len + s] }
-                }
+                FillPrice::NextOpen => open_price(panel, t * n_len + s),
                 FillPrice::NextClose => panel.close[t * n_len + s],
             };
             let tradable = px.is_finite() && px > 0.0;
 
             let w_new = if let Some(target) = target {
                 let desired = target[s];
-                if (desired - w_old).abs() > 1e-4 && !tradable {
-                    // Suspended / missing bar: cannot buy or sell while halted; position stays frozen.
+                let delta = (desired - w_old).abs();
+                let below_minimum = desired != 0.0 && rebalance.min_trade_weight.is_some_and(|min| delta < min);
+                if below_minimum || (delta > trade_epsilon && !tradable) {
                     w_old
                 } else {
                     desired
@@ -939,11 +1065,11 @@ fn simulate_with_cost(
             turnover += dw.abs();
             gross += w_new.abs();
 
-            if record_trades && dw.abs() > 1e-4 && tradable {
+            if record_trades && dw.abs() > trade_epsilon && tradable {
                 trade_seq += 1;
                 let side = if dw > 0.0 { TradeSide::Buy } else { TradeSide::Sell };
-                let (realized_pnl_pct, holding_days) = update_basis_on_trade(&mut basis[s], t, px, w_old, w_new);
-                let reason = if let Some(order) = &buffered_order {
+                let (realized_pnl_pct, holding_days) = update_basis_on_trade(&mut basis[s], t, px, w_old, w_new, trade_epsilon);
+                let reason = if let Some(order) = order.as_ref().and_then(|order| order.buffered.as_ref()) {
                     if w_old > 0.0 && w_new <= 0.0 {
                         "rebalance_exit"
                     } else if w_old <= 0.0 && w_new > 0.0 {
@@ -955,7 +1081,7 @@ fn simulate_with_cost(
                         "rebalance"
                     }.to_owned()
                 } else {
-                    exec_src_t[t].map(|src_t| reason_at(src_t, s)).unwrap_or_default()
+                    order.as_ref().map(|order| reason_at(order.decision_bar, s)).unwrap_or_default()
                 };
                 trades.push(TradeRecord {
                     id: format!("tr_{:05}", trade_seq),
@@ -975,6 +1101,21 @@ fn simulate_with_cost(
             cur_w[s] = w_new;
             if record_trades {
                 realized_weights[t * n_len + s] = w_new;
+            }
+        }
+
+        if let (Some(threshold), Some(last_target)) = (rebalance.drift_trigger, &last_target)
+            && let Some(fill_bar) = t.checked_add(rebalance.lag)
+            && fill_bar <= range.1
+        {
+            let scheduled = rebalance.is_scheduled(t);
+            if scheduled || pending.is_empty() {
+                // The return interval below ends on t+1. Only prices known by t close may drive this decision.
+                let marked = matches!(fill_price, FillPrice::NextOpen).then(|| weights_at_close(panel, t, &cur_w));
+                let close_weights = marked.as_deref().unwrap_or(&cur_w);
+                if scheduled || close_weights.iter().zip(last_target).any(|(&held, &last)| (held - last).abs() > threshold) {
+                    pending.push_back(PendingRebalance::new(t, fill_bar, signal_targets, close_weights));
+                }
             }
         }
 
@@ -1065,9 +1206,10 @@ fn update_basis_on_trade(
     px: f64,
     w_old: f64,
     w_new: f64,
+    trade_epsilon: f64,
 ) -> (Option<f64>, Option<usize>) {
-    let was_flat = w_old.abs() <= 1e-4;
-    let now_flat = w_new.abs() <= 1e-4;
+    let was_flat = w_old.abs() <= trade_epsilon;
+    let now_flat = w_new.abs() <= trade_epsilon;
 
     if was_flat && !now_flat {
         *slot = Some((t, px));
@@ -1422,6 +1564,268 @@ mod tests {
         let prices = prices.as_flattened().to_vec();
         let total = prices.len();
         MarketPanel::from_prices(dates, symbols, prices.clone(), prices, vec![0.0; total], vec![true; total])
+    }
+
+    fn structured_schedule(schedule: RebalanceTrigger) -> RebalanceConfig {
+        RebalanceConfig { schedule, drift_trigger: None, min_trade_weight: None }
+    }
+
+    fn full_panel_context(panel: &MarketPanel) -> RunContext {
+        let mut ctx = ctx_with_costs(vec![]);
+        ctx.window = RunWindow {
+            in_sample: [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)],
+            ..Default::default()
+        };
+        ctx
+    }
+
+    fn decision_bars(panel: &MarketPanel, spec: &StrategySpec, t_start: usize) -> Vec<usize> {
+        rebalance_schedule(panel, &spec.portfolio, t_start).into_iter().enumerate()
+            .skip(t_start).filter_map(|(t, scheduled)| scheduled.then_some(t)).collect()
+    }
+
+    #[test]
+    fn four_hour_daily_uses_first_utc_bar_and_always_starts_at_window() {
+        let mut panel = panel_from_prices(&[[100.0; 2]; 4]);
+        panel.timeframe = Timeframe::H4;
+        panel.bars = ["2024-01-01T16:00:00Z", "2024-01-01T20:00:00Z", "2024-01-02T00:00:00Z", "2024-01-02T04:00:00Z"]
+            .map(|ts| chrono::DateTime::parse_from_rfc3339(ts).unwrap().timestamp_millis()).to_vec();
+        panel.bar_to_idx = panel.bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect();
+        let factors = flip_factor(&panel);
+        let mut ctx = full_panel_context(&panel);
+        let mut spec = spec_top1("four-hour");
+        let legacy = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+        assert_eq!(decision_bars(&panel, &spec, 0), [0, 2]);
+        assert_eq!(&legacy.realized_weights[4..6], &[1.0, 0.0]);
+
+        spec.portfolio.rebalance_config = Some(structured_schedule(RebalanceTrigger::Calendar { period: CalendarPeriod::Day, nth_bar: 1 }));
+        assert_eq!(decision_bars(&panel, &spec, 0), [0, 2]);
+        assert_eq!(decision_bars(&panel, &spec, 1), [1, 2]);
+        ctx.window.in_sample[0] = panel.bar_label(1);
+        let started_late = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+        assert_eq!(&started_late.realized_weights[4..6], &[0.0, 1.0]);
+        spec.portfolio.rebalance_config = None;
+        assert_eq!(decision_bars(&panel, &spec, 1), [1, 2]);
+        let legacy_late = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+        assert_eq!(legacy_late.realized_weights, started_late.realized_weights);
+
+        spec.portfolio.rebalance_config = Some(structured_schedule(RebalanceTrigger::EveryNBars { n: 1 }));
+        assert_eq!(decision_bars(&panel, &spec, 0), [0, 1, 2, 3]);
+        ctx.window.in_sample[0] = panel.bar_label(0);
+        let every_bar = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+        assert_eq!(&every_bar.realized_weights[4..6], &[0.0, 1.0]);
+    }
+
+    #[test]
+    fn every_n_bars_anchors_at_window_start() {
+        let panel = panel_from_prices(&[[100.0; 2]; 10]);
+        let mut spec = spec_top1("every-n");
+        spec.portfolio.rebalance_config = Some(structured_schedule(RebalanceTrigger::EveryNBars { n: 3 }));
+        assert_eq!(decision_bars(&panel, &spec, 2), [2, 5, 8]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.window.in_sample[0] = panel.bar_label(2);
+        let out = run_backtest(&panel, &flip_factor(&panel), &spec, &ctx, "test", 0).unwrap();
+        let fills: Vec<_> = out.trades.iter().map(|trade| trade.date.clone()).collect();
+        assert_eq!(fills, [panel.bar_label(3), panel.bar_label(6), panel.bar_label(6), panel.bar_label(9), panel.bar_label(9)]);
+    }
+
+    #[test]
+    fn calendar_uses_warmup_iso_weeks_and_full_quarters() {
+        let dates = ["2020-12-30", "2020-12-31", "2021-01-01", "2021-01-04", "2021-01-05", "2021-04-01", "2021-04-02"];
+        let panel = MarketPanel::from_prices(dates.map(String::from).to_vec(), vec!["US:A".into()],
+            vec![100.0; 7], vec![100.0; 7], vec![0.0; 7], vec![true; 7]);
+        let mut spec = spec_top1("calendar-boundaries");
+        for (period, nth_bar, start, expected) in [
+            (CalendarPeriod::Week, 1, 1, &[1, 3, 5][..]),
+            (CalendarPeriod::Week, 2, 2, &[2, 4, 6][..]),
+            (CalendarPeriod::Quarter, 2, 3, &[3, 6][..]),
+            (CalendarPeriod::Quarter, 4, 0, &[0, 1, 4][..]),
+            (CalendarPeriod::Quarter, i32::MAX, 0, &[0, 1, 4][..]),
+            (CalendarPeriod::Quarter, -1, 0, &[0, 1, 4][..]),
+            (CalendarPeriod::Quarter, -2, 0, &[0, 3][..]),
+            (CalendarPeriod::Quarter, i32::MIN, 0, &[0, 2][..]),
+        ] {
+            spec.portfolio.rebalance_config = Some(structured_schedule(RebalanceTrigger::Calendar { period, nth_bar }));
+            assert_eq!(decision_bars(&panel, &spec, start), expected, "{period:?}, {nth_bar}, start {start}");
+        }
+    }
+
+    #[test]
+    fn invalid_rebalance_config_is_rejected_before_factors() {
+        let panel = panel_from_prices(&[[100.0; 2]; 2]);
+        let ctx = full_panel_context(&panel);
+        let empty_factors = HashMap::<String, Vec<f64>>::new();
+        let mut spec = spec_top1("invalid-rebalance");
+        let every = RebalanceTrigger::EveryNBars { n: 1 };
+        for (schedule, drift_trigger, min_trade_weight, field) in [
+            (RebalanceTrigger::EveryNBars { n: 0 }, None, None, "schedule.n"),
+            (RebalanceTrigger::Calendar { period: CalendarPeriod::Day, nth_bar: 0 }, None, None, "schedule.nth_bar"),
+            (every.clone(), Some(0.0), None, "drift_trigger"),
+            (every.clone(), Some(-0.1), None, "drift_trigger"),
+            (every.clone(), Some(f64::NAN), None, "drift_trigger"),
+            (every.clone(), Some(f64::INFINITY), None, "drift_trigger"),
+            (every.clone(), None, Some(-0.01), "min_trade_weight"),
+            (every.clone(), None, Some(1.0), "min_trade_weight"),
+            (every.clone(), None, Some(f64::NAN), "min_trade_weight"),
+            (every, None, Some(f64::INFINITY), "min_trade_weight"),
+        ] {
+            spec.portfolio.rebalance_config = Some(RebalanceConfig { schedule, drift_trigger, min_trade_weight });
+            let error = run_backtest(&panel, &empty_factors, &spec, &ctx, "test", 0).err().unwrap();
+            assert!(error.to_string().starts_with(&format!("rebalance_config.{field} ")), "{error}");
+        }
+    }
+
+    #[test]
+    fn drift_fills_after_lag_and_suppresses_duplicates_while_pending() {
+        let mut opens = [[100.0; 4]; 7];
+        opens[3..].fill([200.0, 100.0, 100.0, 100.0]);
+        let mut closes = opens;
+        closes[2][0] = 200.0;
+        let panel = MarketPanel::from_prices(
+            (1..=7).map(|d| format!("2024-01-{d:02}")).collect(),
+            (b'A'..=b'D').map(|s| format!("US:{}", s as char)).collect(),
+            opens.as_flattened().to_vec(), closes.as_flattened().to_vec(),
+            vec![0.0; 28], vec![true; 28],
+        );
+        let factors = HashMap::from([("f".into(), [
+            [4.0, 3.0, 2.0, 1.0], [4.0, 3.0, 2.0, 1.0], [3.0, 1.0, 4.0, 2.0], [2.0, 3.0, 1.0, 4.0],
+            [2.0, 3.0, 1.0, 4.0], [2.0, 3.0, 1.0, 4.0], [2.0, 3.0, 1.0, 4.0],
+        ].as_flattened().to_vec())]);
+        let mut spec = spec_top1("drift-queue");
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.signal_lag_bars = 2;
+        ctx.execution.fill_price = FillPrice::NextOpen;
+        ctx.cost_sensitivity_bps = vec![3.0, 40.0];
+        let config = structured_schedule(RebalanceTrigger::EveryNBars { n: 30 });
+
+        for selection in [SelectionRule::TopN { n: 2 }, SelectionRule::TopNBuffer { entry_n: 2, keep_n: 3 }] {
+            spec.portfolio.selection = selection;
+            spec.portfolio.rebalance_config = Some(config.clone());
+            let scheduled_only = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+            assert!(scheduled_only.trades.iter().all(|trade| trade.date == panel.bar_label(2)));
+
+            spec.portfolio.rebalance_config.as_mut().unwrap().drift_trigger = Some(0.1);
+            let drifted = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+            assert_eq!(&drifted.realized_weights[8..12], &[0.5, 0.5, 0.0, 0.0]);
+            assert_eq!(&drifted.realized_weights[16..20], &[0.5, 0.0, 0.5, 0.0]);
+            assert!(drifted.trades.iter().all(|trade| [panel.bar_label(2), panel.bar_label(4)].contains(&trade.date)));
+            assert!(drifted.trades.iter().any(|trade| trade.date == panel.bar_label(4) && trade.symbol == "US:C"));
+
+            for point in &drifted.summary.cost_sensitivity {
+                let mut independent = ctx.clone();
+                independent.execution.commission_bps = point.total_bps;
+                independent.execution.slippage_bps = 0.0;
+                independent.execution.spread_bps = 0.0;
+                independent.cost_sensitivity_bps.clear();
+                let single = run_backtest(&panel, &factors, &spec, &independent, "test", 0).unwrap();
+                assert_eq!(point.full_cagr.to_bits(), single.summary.metrics.full.cagr.to_bits());
+                assert_eq!(point.full_sharpe.to_bits(), single.summary.metrics.full.sharpe.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn drift_uses_the_current_close_for_both_fill_prices() {
+        let mut spec = spec_top1("point-in-time-drift");
+        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.rebalance_config = Some(RebalanceConfig {
+            schedule: RebalanceTrigger::EveryNBars { n: 30 },
+            drift_trigger: Some(0.1),
+            min_trade_weight: None,
+        });
+        let dates: Vec<_> = (1..=5).map(|d| format!("2024-01-{d:02}")).collect();
+        let symbols = vec!["US:A".into(), "US:B".into()];
+        let opens = [[100.0; 2], [100.0; 2], [200.0, 100.0], [200.0, 100.0], [200.0, 100.0]];
+        let factors = HashMap::from([("f".into(), vec![1.0; 10])]);
+        for (fill_price, lag, first_spike, expected_fills) in [
+            (FillPrice::NextOpen, 1, 1, &[1, 2][..]),
+            (FillPrice::NextOpen, 1, 2, &[1, 3][..]),
+            (FillPrice::NextClose, 1, 2, &[1, 3][..]),
+            (FillPrice::NextOpen, 0, 2, &[1, 3][..]),
+        ] {
+            let mut closes = [[100.0; 2]; 5];
+            closes[first_spike..].fill([200.0, 100.0]);
+            let panel = MarketPanel::from_prices(dates.clone(), symbols.clone(), opens.as_flattened().to_vec(),
+                closes.as_flattened().to_vec(), vec![0.0; 10], vec![true; 10]);
+            let mut ctx = full_panel_context(&panel);
+            ctx.execution.signal_lag_bars = lag;
+            ctx.execution.fill_price = fill_price;
+            let out = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+            let fills: Vec<_> = out.trades.iter().map(|trade| trade.date.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            assert_eq!(fills, expected_fills.iter().map(|&t| panel.bar_label(t)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn scheduled_fill_in_queue_suppresses_drift_before_its_execution() {
+        let panel = panel_from_prices(&[
+            [100.0; 3], [100.0; 3], [100.0; 3], [100.0; 3],
+            [200.0, 100.0, 100.0], [200.0, 100.0, 100.0], [200.0, 100.0, 100.0], [200.0, 100.0, 100.0],
+        ]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.fill_price = FillPrice::NextClose;
+        ctx.execution.signal_lag_bars = 2;
+        let mut spec = spec_top1("scheduled-queue");
+        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.rebalance_config = Some(RebalanceConfig {
+            schedule: RebalanceTrigger::EveryNBars { n: 3 },
+            drift_trigger: Some(0.1),
+            min_trade_weight: None,
+        });
+        let mut factors = [[3.0, 2.0, 1.0]; 8];
+        factors[4] = [3.0, 1.0, 2.0];
+        let out = run_backtest(&panel, &HashMap::from([("f".into(), factors.as_flattened())]), &spec, &ctx, "test", 0).unwrap();
+        assert!(out.trades.iter().any(|trade| trade.date == panel.bar_label(5)));
+        assert!(out.trades.iter().all(|trade| trade.date == panel.bar_label(2) || trade.date == panel.bar_label(5)));
+    }
+
+    #[test]
+    fn minimum_trade_weight_keeps_small_adjustments_in_cash_and_charges_actual_turnover() {
+        let panel = panel_from_prices(&[[100.0; 3]; 3]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.commission_bps = 100.0;
+        ctx.execution.slippage_bps = 0.0;
+        ctx.execution.spread_bps = 0.0;
+        ctx.execution.cash_rate_annual = 0.0;
+        let mut spec = spec_top1("min-trade-cash");
+        spec.portfolio.selection = SelectionRule::TopN { n: 3 };
+        spec.portfolio.weighting = WeightingScheme::SignalProportional;
+        spec.portfolio.rebalance_config = Some(RebalanceConfig {
+            schedule: RebalanceTrigger::EveryNBars { n: 1 },
+            drift_trigger: None,
+            min_trade_weight: Some(0.05),
+        });
+        let factors = HashMap::from([("f".into(), vec![0.60, 0.40, f64::NAN, 0.35, 0.43, 0.22, 1.0, 1.0, 1.0])]);
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+        let trades: Vec<_> = out.trades.iter().filter(|trade| trade.date == panel.bar_label(2)).collect();
+        assert_eq!(trades.iter().map(|trade| trade.symbol.as_str()).collect::<Vec<_>>(), ["US:A", "US:C"]);
+        for (&actual, expected) in out.realized_weights[6..9].iter().zip([0.35, 0.40, 0.22]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        assert!((out.equity_curve[2].gross_exposure - 0.97).abs() < 1e-12);
+        assert!((out.equity_curve[2].daily_return + (0.25 + 0.22) * 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn minimum_trade_weight_liquidates_even_below_the_trade_recording_epsilon() {
+        let panel = panel_from_prices(&[[100.0, 100.0], [100.0, 100.0], [0.001, 100.0]]);
+        let ctx = full_panel_context(&panel);
+        let mut spec = spec_top1("min-trade-exit");
+        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.rebalance_config = Some(RebalanceConfig {
+            schedule: RebalanceTrigger::EveryNBars { n: 1 },
+            drift_trigger: None,
+            min_trade_weight: Some(0.1),
+        });
+        let factors = HashMap::from([("f".into(), vec![1.0, 1.0, f64::NAN, 1.0, f64::NAN, 1.0])]);
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+        let exit = out.trades.iter().find(|trade| trade.date == panel.bar_label(2)).unwrap();
+        assert_eq!(exit.symbol, "US:A");
+        assert_eq!(exit.side, TradeSide::Sell);
+        assert_eq!(exit.weight_after, 0.0);
+        assert!(exit.weight_before > 0.0 && exit.weight_before < 1e-4);
+        assert_eq!(out.realized_weights[4], 0.0);
+        assert!(out.realized_weights[5] < 1.0);
     }
 
     #[test]
