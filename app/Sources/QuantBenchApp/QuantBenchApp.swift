@@ -53,6 +53,23 @@ struct QuantBenchApp: App {
             CommandGroup(after: .newItem) {
                 Button("打开工作区…") { appState.openWorkspacePanel() }
                     .keyboardShortcut("o", modifiers: .command)
+                    .disabled(appState.isExternalEngine || appState.isSwitchingWorkspace)
+                Menu("最近工作区") {
+                    ForEach(appState.recentWorkspaces) { entry in
+                        let path = (entry.path as NSString).abbreviatingWithTildeInPath
+                        if appState.recentWorkspaceValidity[entry.path] == true {
+                            Button("\(entry.name) · \(path)") { appState.openRecentWorkspace(entry) }
+                                .disabled(appState.isCurrentWorkspace(entry.url))
+                        } else {
+                            Menu {
+                                Button("移除") { appState.removeRecentWorkspace(entry.path) }
+                            } label: {
+                                Text("\(entry.name) · \(path)").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .disabled(appState.isExternalEngine || appState.isSwitchingWorkspace || appState.recentWorkspaces.isEmpty)
                 Button("在 Finder 中显示工作区") { appState.revealWorkspaceInFinder() }
             }
         }
@@ -65,12 +82,43 @@ struct QuantBenchApp: App {
     }
 }
 
+struct InFlightTaskCounts: Equatable {
+    var backtests = 0
+    var sweeps = 0
+    var subprocesses = 0
+    var agentCalls = 0
+
+    var total: Int { backtests + sweeps + subprocesses + agentCalls }
+
+    func summaryText() -> String {
+        [("回测", backtests), ("Sweep", sweeps), ("子进程", subprocesses), ("Agent 调用", agentCalls)]
+            .filter { $0.1 > 0 }
+            .map { "\($0.0) \($0.1) 项" }
+            .joined(separator: "、")
+    }
+}
+
+struct PendingWorkspaceSwitch {
+    let url: URL
+    let recentPath: String?
+    let counts: InFlightTaskCounts
+}
+
 @MainActor
 final class AppState: ObservableObject {
     private var factorEvalGen: UInt64 = 0
     private var factorCorrGen: UInt64 = 0
     let client: EngineClient
-    let engineManager = EngineProcessManager()
+    let engineManager: EngineProcessManager
+    private let preferences: UserDefaults
+    private let recentStore: RecentWorkspacesStore
+    private let defaultWorkspaceURL: URL
+    private let isSandboxed: Bool
+    private let detectMCPStatuses: () -> [AgentMCPStatus]
+    private var activeSecurityScopedURL: URL?
+    private var recoveryTask: Task<Void, Never>?
+    private var backtests = Set<UUID>()
+    private var backtestDrain: CheckedContinuation<Void, Never>?
     private let explicitExternalEngineURL: URL?
     private var didBootstrap = false
     private var isShuttingDown = false
@@ -80,6 +128,15 @@ final class AppState: ObservableObject {
     @Published private(set) var engineMode: EngineMode = .managed
     @Published private(set) var engineStartError: String?
     @Published private(set) var workspaceURL: URL
+    @Published private(set) var workspaceGeneration: UInt64 = 0
+    @Published private(set) var isSwitchingWorkspace = false
+    @Published private(set) var isWorkspaceHandoff = false
+    @Published private(set) var recentWorkspaces: [RecentWorkspace] = []
+    @Published private(set) var recentWorkspaceValidity: [String: Bool] = [:]
+    @Published var pendingWorkspaceSwitch: PendingWorkspaceSwitch?
+
+    var isExternalEngine: Bool { engineMode == .external || explicitExternalEngineURL != nil }
+    var inFlightTasks: InFlightTaskCounts { InFlightTaskCounts(backtests: backtests.count, agentCalls: agentCalls) }
 
     var mcpTarget: (workspacePath: String?, engineURL: String) {
         let path = explicitExternalEngineURL == nil ? workspaceURL.path : nil
@@ -163,20 +220,29 @@ final class AppState: ObservableObject {
 
     @Published var recentAgentLog: [String] = []
 
-    init() {
-        let env = ProcessInfo.processInfo.environment
-        explicitExternalEngineURL = Self.httpURL(env["QB_ENGINE_URL"])
-            ?? Self.httpURL(UserDefaults.standard.string(forKey: "engineURL"))
-        var path = UserDefaults.standard.string(forKey: "workspacePath")
+    init(preferences: UserDefaults = .standard, recentStore: RecentWorkspacesStore = RecentWorkspacesStore(),
+         engineManager: EngineProcessManager? = nil, client: EngineClient? = nil,
+         defaultWorkspaceURL: URL = EngineProcessManager.defaultWorkspaceURL,
+         environment: [String: String] = ProcessInfo.processInfo.environment,
+         detectMCPStatuses: @escaping () -> [AgentMCPStatus] = AgentMCPManager.detectAll) {
+        self.preferences = preferences
+        self.recentStore = recentStore
+        self.engineManager = engineManager ?? EngineProcessManager()
+        self.client = client ?? EngineClient()
+        self.defaultWorkspaceURL = defaultWorkspaceURL
+        self.detectMCPStatuses = detectMCPStatuses
+        isSandboxed = RecentWorkspacesStore.isSandboxed(environment: environment)
+        explicitExternalEngineURL = Self.httpURL(environment["QB_ENGINE_URL"])
+            ?? Self.httpURL(preferences.string(forKey: "engineURL"))
+        var path = preferences.string(forKey: "workspacePath")
         #if DEBUG
-        if let override = env["QB_WORKSPACE"], !override.isEmpty { path = override }
+        if let override = environment["QB_WORKSPACE"], !override.isEmpty { path = override }
         #endif
         if let path, !path.isEmpty {
-            workspaceURL = URL(fileURLWithPath: path, isDirectory: true)
+            workspaceURL = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
         } else {
-            workspaceURL = EngineProcessManager.defaultWorkspaceURL
+            workspaceURL = defaultWorkspaceURL
         }
-        client = EngineClient()
     }
 
     private static func httpURL(_ value: String?) -> URL? {
@@ -187,14 +253,185 @@ final class AppState: ObservableObject {
     }
 
     func openWorkspacePanel() {
+        guard !isExternalEngine, !isSwitchingWorkspace else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.directoryURL = workspaceURL
         guard panel.runModal() == .OK, let chosen = panel.url else { return }
-        UserDefaults.standard.set(chosen.path, forKey: "workspacePath")
-        statusBanner = "已选择工作区，重启应用后生效"
+        requestSwitchWorkspace(to: chosen)
+    }
+
+    func isCurrentWorkspace(_ url: URL) -> Bool {
+        canUseWorkspace && EngineProcessManager.canonical(url) == EngineProcessManager.canonical(workspaceURL)
+    }
+
+    func openRecentWorkspace(_ entry: RecentWorkspace) {
+        requestSwitchWorkspace(to: entry.url, recentPath: entry.path)
+    }
+
+    func removeRecentWorkspace(_ path: String) {
+        recentWorkspaces = recentStore.remove(path: path)
+        recentWorkspaceValidity = recentStore.validateAll()
+    }
+
+    private func refreshRecentWorkspaces() {
+        recentWorkspaces = recentStore.load()
+        recentWorkspaceValidity = recentStore.validateAll()
+    }
+
+    private func accessWorkspace(_ url: URL) -> URL? {
+        isSandboxed && url.startAccessingSecurityScopedResource() ? url : nil
+    }
+
+    func requestSwitchWorkspace(to url: URL, recentPath: String? = nil) {
+        if isExternalEngine {
+            statusBanner = "外连引擎模式不支持热切换工作区"
+            return
+        }
+        guard !isSwitchingWorkspace, !isShuttingDown, pendingWorkspaceSwitch == nil,
+              !isCurrentWorkspace(url) else { return }
+        let scoped = accessWorkspace(url)
+        defer { scoped?.stopAccessingSecurityScopedResource() }
+        guard RecentWorkspacesStore.isValidWorkspace(at: url) else {
+            refreshRecentWorkspaces()
+            statusBanner = "工作区目录或 quant-bench.toml 不存在"
+            return
+        }
+        let counts = inFlightTasks
+        if counts.total > 0 {
+            pendingWorkspaceSwitch = PendingWorkspaceSwitch(url: url, recentPath: recentPath, counts: counts)
+        } else {
+            Task { await performWorkspaceSwitch(to: url, recentPath: recentPath) }
+        }
+    }
+
+    func confirmWorkspaceSwitch(_ request: PendingWorkspaceSwitch) {
+        pendingWorkspaceSwitch = nil
+        Task { await performWorkspaceSwitch(to: request.url, recentPath: request.recentPath, confirmed: true) }
+    }
+
+    func performWorkspaceSwitch(to target: URL, recentPath: String? = nil, confirmed: Bool = false) async {
+        guard !isExternalEngine, !isSwitchingWorkspace, !isShuttingDown, !isCurrentWorkspace(target) else { return }
+        let counts = inFlightTasks
+        if !confirmed, counts.total > 0 {
+            pendingWorkspaceSwitch = PendingWorkspaceSwitch(url: target, recentPath: recentPath, counts: counts)
+            return
+        }
+        isSwitchingWorkspace = true
+        defer {
+            isWorkspaceHandoff = false
+            isSwitchingWorkspace = false
+        }
+        var scoped = accessWorkspace(target)
+        defer { scoped?.stopAccessingSecurityScopedResource() }
+        let result = await engineManager.switchWorkspace(to: target, initIfMissing: false) {
+            isWorkspaceHandoff = true
+            workspaceGeneration &+= 1
+            isConnected = false
+            isAgentLive = false
+            agentWorking = false
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            uiContextSyncTask?.cancel()
+            uiContextSyncTask = nil
+            agentIdle?.cancel()
+            agentIdle = nil
+            isRecoveringEngine = false
+            didRetryDisconnect = false
+            await client.cancelInFlightRequests()
+            await drainBacktests()
+        }
+        guard !isShuttingDown else { return }
+        switch result {
+        case .success(let connection):
+            activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
+            activeSecurityScopedURL = scoped
+            scoped = nil
+            resetWorkspaceState()
+            workspaceURL = target.standardizedFileURL
+            applyConnection(connection)
+            preferences.set(workspaceURL.path, forKey: "workspacePath")
+            recentWorkspaces = recentStore.recordOpened(target, replacing: recentPath)
+            let generation = workspaceGeneration
+            await refreshAll()
+            guard isCurrentGeneration(generation) else { return }
+            attachEvents()
+            refreshAgentMCPStatuses()
+            recentWorkspaces = recentStore.recordOpened(target, name: workspace?.name)
+            recentWorkspaceValidity = recentStore.validateAll()
+        case .failure(let error):
+            if isWorkspaceHandoff {
+                resetWorkspaceState()
+                engineStartError = error.message
+                initialLoadDone = true
+            }
+            statusBanner = error.message
+            refreshRecentWorkspaces()
+        }
+    }
+
+    func beginBacktest() -> UUID? {
+        guard canUseWorkspace, !isWorkspaceHandoff else { return nil }
+        let id = UUID()
+        backtests.insert(id)
+        return id
+    }
+
+    func endBacktest(_ id: UUID) {
+        guard backtests.remove(id) != nil, backtests.isEmpty else { return }
+        backtestDrain?.resume()
+        backtestDrain = nil
+    }
+
+    private func drainBacktests() async {
+        guard !backtests.isEmpty else { return }
+        await withCheckedContinuation { backtestDrain = $0 }
+    }
+
+    private func resetWorkspaceState() {
+        workspace = nil
+        sources = []
+        isLoadingSources = false
+        factors = []
+        selectedFactorId = nil
+        factorEval = nil
+        factorEvalError = nil
+        isEvaluating = false
+        evalUniverseId = nil
+        evalSourceId = nil
+        evalWindow = .all
+        compareFactorIds = []
+        factorCorr = nil
+        factorCorrError = nil
+        isCorrelating = false
+        compareRunIds = []
+        runs = []
+        selectedRunId = nil
+        equityCurves = [:]
+        runSymbols = [:]
+        selectedSymbol = "US:SPY"
+        chartSourceId = nil
+        chartError = nil
+        isLoadingChart = false
+        chartFactorId = nil
+        chartBundle = nil
+        chartFocusRange = nil
+        selectedTradeId = nil
+        visibleRange = nil
+        brushedRange = nil
+        recentAgentLog = []
+        recentAgentActions = []
+        agentCalls = 0
+        agentWorking = false
+        agentTool = nil
+        gazePulseToken = 0
+        showSymbolSearch = false
+        showNewFactor = false
+        showComposer = false
+        showRegisterSource = false
+        showRegisterUniverse = false
     }
 
     func revealWorkspaceInFinder() {
@@ -202,7 +439,7 @@ final class AppState: ObservableObject {
     }
 
     func openEngineLog() {
-        let log = EngineProcessManager.logURL
+        let log = engineManager.engineLogURL
         if FileManager.default.fileExists(atPath: log.path) {
             NSWorkspace.shared.open(log)
         } else {
@@ -249,114 +486,158 @@ final class AppState: ObservableObject {
         runs.first(where: { $0.runId == selectedRunId }) ?? runs.first
     }
 
+    private var canUseWorkspace: Bool { !isShuttingDown && client.isReady && engineStartError == nil }
+
+    func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        canUseWorkspace && workspaceGeneration == generation && !Task.isCancelled
+    }
+
+    private var canInitializeWorkspace: Bool {
+        EngineProcessManager.canonical(workspaceURL) == EngineProcessManager.canonical(defaultWorkspaceURL)
+    }
+
     func bootstrap() async {
         guard !didBootstrap, !isShuttingDown else { return }
         didBootstrap = true
-        engineManager.onManagedExit = { [weak self] _ in
-            Task { @MainActor in await self?.recoverEngineOnce() }
-        }
-        _ = EngineProcessManager.syncStableQbSymlink()
+        let generation = workspaceGeneration
+        engineManager.syncStableQbSymlink()
         refreshAgentMCPStatuses()
+        refreshRecentWorkspaces()
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshAgentMCPStatuses()
+                guard let self, !self.isShuttingDown else { return }
+                self.refreshAgentMCPStatuses()
+                self.refreshRecentWorkspaces()
             }
         }
-        let result = await engineManager.startIfNeeded(workspace: workspaceURL, explicitURL: explicitExternalEngineURL)
-        guard !isShuttingDown else { return }
+        let savedPath = workspaceURL.path
+        let target = recentWorkspaces.first { $0.path == savedPath }?.url ?? workspaceURL
+        var scoped = accessWorkspace(target)
+        defer { scoped?.stopAccessingSecurityScopedResource() }
+        let initialize = EngineProcessManager.canonical(target) == EngineProcessManager.canonical(defaultWorkspaceURL)
+        let result = await engineManager.startIfNeeded(workspace: target, explicitURL: explicitExternalEngineURL,
+                                                       initIfMissing: initialize)
+        guard !isShuttingDown, workspaceGeneration == generation else { return }
         switch result {
         case .success(let connection):
-            client.baseURL = connection.baseURL
-            engineMode = connection.mode
-            engineStartError = nil
+            workspaceURL = target.standardizedFileURL
+            activeSecurityScopedURL = scoped
+            scoped = nil
+            applyConnection(connection)
         case .failure(let error):
-            engineStartError = error.message
-            isConnected = false
-            statusBanner = error.message
-            initialLoadDone = true
+            reportStartFailure(error)
             return
         }
 
         await refreshAll()
-        guard !isShuttingDown, !didRetryDisconnect else { return }
+        guard isCurrentGeneration(generation), !didRetryDisconnect else { return }
+        if RecentWorkspacesStore.isValidWorkspace(at: target), let workspace {
+            recentWorkspaces = recentStore.recordOpened(target, name: workspace.name, replacing: savedPath)
+            recentWorkspaceValidity = recentStore.validateAll()
+            if workspaceURL.path != savedPath { preferences.set(workspaceURL.path, forKey: "workspacePath") }
+        }
         attachEvents()
     }
 
+    private func applyConnection(_ connection: EngineConnection) {
+        client.connect(to: connection.baseURL)
+        engineMode = connection.mode
+        engineStartError = nil
+        statusBanner = nil
+        let generation = workspaceGeneration
+        engineManager.onManagedExit = { [weak self] _ in self?.scheduleRecovery(generation: generation) }
+    }
+
+    private func reportStartFailure(_ error: EngineStartError) {
+        engineStartError = error.message
+        isConnected = false
+        statusBanner = error.message
+        initialLoadDone = true
+    }
+
     private func attachEvents() {
+        let generation = workspaceGeneration
         let isRetryConnection = didRetryDisconnect
         client.connectEvents(
             onEvent: { [weak self] data in
-                Task { @MainActor in
-                    guard let self, !self.isShuttingDown,
-                          self.didRetryDisconnect == isRetryConnection else { return }
-                    self.handleEvent(data)
-                }
+                guard let self, self.isCurrentGeneration(generation),
+                      self.didRetryDisconnect == isRetryConnection else { return }
+                self.handleEvent(data)
             },
             onStatus: { [weak self] ok in
-                Task { @MainActor in
-                    guard let self, !self.isShuttingDown,
-                          self.didRetryDisconnect == isRetryConnection else { return }
-                    self.isAgentLive = ok
-                    guard !ok else { return }
-                    self.agentWorking = false
-                    if self.isConnected && self.engineMode != .external
-                        && !self.isRecoveringEngine && !self.didRetryDisconnect {
-                        Task { [weak self] in await self?.recoverEngineOnce() }
-                    }
-                    if self.engineMode != .external { self.isConnected = false }
-                }
+                guard let self, self.isCurrentGeneration(generation),
+                      self.didRetryDisconnect == isRetryConnection else { return }
+                self.isAgentLive = ok
+                guard !ok else { return }
+                self.agentWorking = false
+                self.agentTool = nil
+                self.agentCalls = 0
+                self.agentIdle?.cancel()
+                if self.isConnected { self.scheduleRecovery(generation: generation) }
+                if !self.isExternalEngine { self.isConnected = false }
             }
         )
     }
 
-    private func recoverEngineOnce() async {
-        guard !isShuttingDown, !isRecoveringEngine, !didRetryDisconnect,
-              engineMode != .external else { return }
+    private func scheduleRecovery(generation: UInt64) {
+        guard isCurrentGeneration(generation), !isExternalEngine, !didRetryDisconnect,
+              recoveryTask == nil else { return }
+        recoveryTask = Task { [weak self] in
+            guard let self, self.isCurrentGeneration(generation), !Task.isCancelled else { return }
+            await self.recoverEngineOnce(generation: generation)
+            if self.workspaceGeneration == generation { self.recoveryTask = nil }
+        }
+    }
+
+    private func recoverEngineOnce(generation: UInt64) async {
+        guard isCurrentGeneration(generation), !isRecoveringEngine, !didRetryDisconnect else { return }
         isRecoveringEngine = true
         didRetryDisconnect = true
-        defer { isRecoveringEngine = false }
+        defer { if workspaceGeneration == generation { isRecoveringEngine = false } }
         isConnected = false
         isAgentLive = false
         agentWorking = false
         client.disconnectEvents()
 
-        let result = await engineManager.startIfNeeded(workspace: workspaceURL, explicitURL: nil)
-        guard !isShuttingDown else { return }
+        let result = await engineManager.startIfNeeded(workspace: workspaceURL, explicitURL: nil,
+                                                       initIfMissing: canInitializeWorkspace)
+        guard isCurrentGeneration(generation), !Task.isCancelled else { return }
         switch result {
         case .success(let connection):
-            client.baseURL = connection.baseURL
-            engineMode = connection.mode
-            engineStartError = nil
-            statusBanner = nil
+            applyConnection(connection)
             await refreshAll()
-            if !isShuttingDown && isConnected { attachEvents() }
+            if isCurrentGeneration(generation), isConnected { attachEvents() }
         case .failure(let error):
-            engineStartError = error.message
-            isConnected = false
-            statusBanner = error.message
-            initialLoadDone = true
+            reportStartFailure(error)
         }
     }
 
     func shutdownEngine() {
         isShuttingDown = true
+        workspaceGeneration &+= 1
+        recoveryTask?.cancel()
+        uiContextSyncTask?.cancel()
+        agentIdle?.cancel()
         client.disconnectEvents()
         engineManager.stopManagedEngine()
+        activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
+        activeSecurityScopedURL = nil
     }
 
     func refreshAll() async {
-        guard engineStartError == nil else { return }
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
         let startedAfterRetry = didRetryDisconnect
         do {
             async let wsReq = client.fetchWorkspace()
             async let facReq = client.fetchFactors()
             async let runsReq = client.fetchRuns()
             let (ws, fetchedFactors, fetchedRuns) = try await (wsReq, facReq, runsReq)
-            guard !isShuttingDown, didRetryDisconnect == startedAfterRetry else { return }
+            guard isCurrentGeneration(generation), didRetryDisconnect == startedAfterRetry else { return }
 
             self.workspace = ws
             self.isConnected = true
@@ -382,7 +663,7 @@ final class AppState: ObservableObject {
             case .strategies:
                 if let rid = selectedRunId {
                     await loadEquity(runId: rid)
-                    await loadRunSymbols(runId: rid)
+                    if isCurrentGeneration(generation) { await loadRunSymbols(runId: rid) }
                 }
             case .chart:
                 await loadChart()
@@ -390,39 +671,48 @@ final class AppState: ObservableObject {
                 await loadSources()
             }
         } catch {
-            guard !isShuttingDown, didRetryDisconnect == startedAfterRetry else { return }
+            guard isCurrentGeneration(generation), didRetryDisconnect == startedAfterRetry else { return }
             self.isConnected = false
             self.statusBanner = "无法连接引擎 (\(client.baseURL.absoluteString))：\(error.localizedDescription)"
         }
-        initialLoadDone = true
+        if isCurrentGeneration(generation) { initialLoadDone = true }
     }
 
     func loadEquity(runId: String) async {
-        if let eq = try? await client.fetchEquityCurve(runId: runId) {
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
+        if let eq = try? await client.fetchEquityCurve(runId: runId), isCurrentGeneration(generation) {
             equityCurves[runId] = eq
         }
     }
 
     func loadRunSymbols(runId: String) async {
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
         if runSymbols[runId] == nil,
-           let symbols = try? await client.fetchRunSymbols(runId: runId, sortBy: "pnl") {
+           let symbols = try? await client.fetchRunSymbols(runId: runId, sortBy: "pnl"),
+           isCurrentGeneration(generation) {
             runSymbols[runId] = symbols
         }
     }
 
     func setRunVerdict(runId: String, verdict: String, reason: String = "") async {
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
         do {
             let updated = try await client.updateVerdict(runId: runId, verdict: verdict, reason: reason)
+            guard isCurrentGeneration(generation) else { return }
             if let idx = runs.firstIndex(where: { $0.runId == runId }) {
                 runs[idx] = updated
             }
         } catch {
-            statusBanner = error.localizedDescription
+            if isCurrentGeneration(generation) { statusBanner = error.localizedDescription }
         }
     }
 
     /// Open K-line for a specific run and instrument (or pick the run's most actively traded instrument if nil).
     func openChartForRun(_ run: BacktestRunSummary, symbol: String? = nil) {
+        guard canUseWorkspace else { return }
         selectedRunId = run.runId
         if let src = run.sourceId, !src.isEmpty {
             chartSourceId = src
@@ -434,7 +724,7 @@ final class AppState: ObservableObject {
             selectedSymbol = first.symbol
         }
         selectedTab = .chart
-        Task { await loadChart() }
+        workspaceTask { _ in await self.loadChart() }
     }
 
     /// Whether a run's universe can contain the instrument (same market; listed, for a fixed list).
@@ -449,19 +739,23 @@ final class AppState: ObservableObject {
     }
 
     func loadSources() async {
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
         isLoadingSources = true
-        defer { isLoadingSources = false }
-        if let list = try? await client.fetchSources(probe: true) {
+        defer { if workspaceGeneration == generation { isLoadingSources = false } }
+        if let list = try? await client.fetchSources(probe: true), isCurrentGeneration(generation) {
             sources = list
         }
     }
 
     func evaluateSelectedFactor(factorId: String) async {
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
         if selectedFactorId != factorId { selectedFactorId = factorId }
         factorEvalGen &+= 1
         let gen = factorEvalGen
         isEvaluating = true
-        defer { if factorEvalGen == gen { isEvaluating = false } }
+        defer { if workspaceGeneration == generation, factorEvalGen == gen { isEvaluating = false } }
         do {
             let result = try await client.evaluateFactor(
                 id: factorId,
@@ -469,11 +763,11 @@ final class AppState: ObservableObject {
                 sourceId: evalSourceId,
                 window: evalWindow.range(endingAt: workspaceDataEnd)
             )
-            guard factorEvalGen == gen && selectedFactorId == factorId else { return }
+            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId else { return }
             factorEval = result
             factorEvalError = nil
         } catch {
-            guard factorEvalGen == gen && selectedFactorId == factorId else { return }
+            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId else { return }
             factorEval = nil
             factorEvalError = error.localizedDescription
         }
@@ -481,11 +775,13 @@ final class AppState: ObservableObject {
     }
 
     func correlateFactors(_ ids: [String]) async {
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
         if compareFactorIds != ids { compareFactorIds = ids }
         factorCorrGen &+= 1
         let gen = factorCorrGen
         isCorrelating = true
-        defer { if factorCorrGen == gen { isCorrelating = false } }
+        defer { if workspaceGeneration == generation, factorCorrGen == gen { isCorrelating = false } }
         do {
             let r = try await client.factorCorrelation(
                 ids: ids,
@@ -493,24 +789,28 @@ final class AppState: ObservableObject {
                 sourceId: evalSourceId,
                 window: evalWindow.range(endingAt: workspaceDataEnd)
             )
-            guard factorCorrGen == gen && compareFactorIds == ids else { return }
+            guard isCurrentGeneration(generation), factorCorrGen == gen, compareFactorIds == ids else { return }
             factorCorr = r
             factorCorrError = nil
         } catch {
-            guard factorCorrGen == gen && compareFactorIds == ids else { return }
+            guard isCurrentGeneration(generation), factorCorrGen == gen, compareFactorIds == ids else { return }
             factorCorr = nil
             factorCorrError = error.localizedDescription
         }
     }
 
     func compareRuns(_ ids: [String]) async {
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
         if compareRunIds != ids { compareRunIds = ids }
         for id in ids where equityCurves[id] == nil {
+            guard isCurrentGeneration(generation) else { return }
             await loadEquity(runId: id)
         }
     }
 
     func toggleCompareFactor(_ id: String) {
+        guard canUseWorkspace else { return }
         var set: Set<String> = compareFactorIds.count >= 2
             ? Set(compareFactorIds)
             : (selectedFactorId.map { [$0] } ?? [])
@@ -522,19 +822,20 @@ final class AppState: ObservableObject {
         let ordered = factors.map(\.id).filter(set.contains)
         if ordered.count >= 2 {
             if compareFactorIds != ordered { compareFactorIds = ordered }
-            Task { await correlateFactors(ordered) }
+            workspaceTask { _ in await self.correlateFactors(ordered) }
         } else {
             if !compareFactorIds.isEmpty { compareFactorIds = [] }
             if factorCorr != nil { factorCorr = nil }
             if factorCorrError != nil { factorCorrError = nil }
             if let remaining = ordered.first {
                 if selectedFactorId != remaining { selectedFactorId = remaining }
-                Task { await evaluateSelectedFactor(factorId: remaining) }
+                workspaceTask { _ in await self.evaluateSelectedFactor(factorId: remaining) }
             }
         }
     }
 
     func toggleCompareRun(_ id: String) {
+        guard canUseWorkspace else { return }
         var set: Set<String> = compareRunIds.count >= 2
             ? Set(compareRunIds)
             : (selectedRunId.map { [$0] } ?? [])
@@ -546,14 +847,14 @@ final class AppState: ObservableObject {
         let ordered = runs.map(\.runId).filter(set.contains)
         if ordered.count >= 2 {
             if compareRunIds != ordered { compareRunIds = ordered }
-            Task { await compareRuns(ordered) }
+            workspaceTask { _ in await self.compareRuns(ordered) }
         } else {
             if !compareRunIds.isEmpty { compareRunIds = [] }
             if let remaining = ordered.first {
                 if selectedRunId != remaining { selectedRunId = remaining }
-                Task {
-                    await loadEquity(runId: remaining)
-                    await loadChart()
+                workspaceTask { generation in
+                    await self.loadEquity(runId: remaining)
+                    if self.isCurrentGeneration(generation) { await self.loadChart() }
                 }
             }
         }
@@ -566,21 +867,25 @@ final class AppState: ObservableObject {
     }
 
     func loadChart() async {
-        guard !selectedSymbol.isEmpty else { return }
+        guard canUseWorkspace, !selectedSymbol.isEmpty else { return }
+        let generation = workspaceGeneration
         // Cross-sectional sub-chart factors need a universe: the run's, else the evaluation universe.
         let universe = selectedRun?.universeId.flatMap { $0.isEmpty ? nil : $0 } ?? effectiveEvalUniverse?.id
         isLoadingChart = true
-        defer { isLoadingChart = false }
+        defer { if workspaceGeneration == generation { isLoadingChart = false } }
         do {
-            chartBundle = try await client.fetchChartBundle(
+            let bundle = try await client.fetchChartBundle(
                 instrumentId: selectedSymbol,
                 sourceId: chartSourceId,
                 universeId: universe,
                 runId: selectedRunId,
                 factorId: chartFactorId
             )
+            guard isCurrentGeneration(generation) else { return }
+            chartBundle = bundle
             chartError = nil
         } catch {
+            guard isCurrentGeneration(generation) else { return }
             chartError = error.localizedDescription
         }
         await syncUiContext()
@@ -588,14 +893,16 @@ final class AppState: ObservableObject {
 
     /// Jump to an instrument's K-line (from ⌘K search or an Agent).
     func openInstrument(_ id: String, sourceId: String?) {
+        guard canUseWorkspace else { return }
         selectedSymbol = id
         chartSourceId = sourceId
         if let run = selectedRun, !runCanHold(run, id) { selectedRunId = nil }
         selectedTab = .chart
-        Task { await loadChart() }
+        workspaceTask { _ in await self.loadChart() }
     }
 
     func focusTrade(_ trade: TradeRecord) {
+        guard canUseWorkspace else { return }
         selectedTradeId = trade.id
         if let date = QB.parseBarTime(trade.date) {
             let cal = Calendar.current
@@ -607,14 +914,16 @@ final class AppState: ObservableObject {
                 ]
             }
         }
-        Task { await syncUiContext() }
+        workspaceTask { _ in await self.syncUiContext() }
     }
 
     func syncUiContext() async {
+        guard canUseWorkspace else { return }
+        let generation = workspaceGeneration
         uiContextSyncTask?.cancel()
         uiContextSyncTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard let self, !Task.isCancelled else { return }
+            guard let self, self.isCurrentGeneration(generation) else { return }
             let ctx = UiContext(
                 activeTab: self.selectedTab.rawValue,
                 sourceId: self.chartBundle?.sourceId ?? self.chartSourceId,
@@ -631,36 +940,59 @@ final class AppState: ObservableObject {
     }
 
     func refreshAgentMCPStatuses() {
-        agentMCPStatuses = AgentMCPManager.detectAll()
+        agentMCPStatuses = detectMCPStatuses()
     }
 
     func jumpToAgentAction(_ action: AgentActionEvent) {
+        guard canUseWorkspace else { return }
         switch action.target {
         case .factor(let id):
             compareFactorIds = []
             selectedTab = .factors
-            Task { await evaluateSelectedFactor(factorId: id) }
+            workspaceTask { _ in await self.evaluateSelectedFactor(factorId: id) }
         case .run(let id):
             compareRunIds = []
             selectedRunId = id
             selectedTab = .strategies
-            Task {
-                await loadEquity(runId: id)
-                await loadChart()
+            workspaceTask { generation in
+                await self.loadEquity(runId: id)
+                if self.isCurrentGeneration(generation) { await self.loadChart() }
             }
         case .chart(let symbol, let date):
             selectedSymbol = symbol
             selectedTab = .chart
-            Task {
-                await loadChart()
+            workspaceTask { generation in
+                await self.loadChart()
+                guard self.isCurrentGeneration(generation) else { return }
                 if let date, let d = QB.date(date) {
                     let cal = Calendar.current
                     if let from = cal.date(byAdding: .day, value: -35, to: d),
                        let to = cal.date(byAdding: .day, value: 35, to: d) {
-                        chartFocusRange = [QB.dateParser.string(from: from), QB.dateParser.string(from: to)]
+                        self.chartFocusRange = [QB.dateParser.string(from: from), QB.dateParser.string(from: to)]
                     }
                 }
             }
+        }
+    }
+
+    private func workspaceTask(_ operation: @escaping @MainActor (UInt64) async -> Void) {
+        let generation = workspaceGeneration
+        Task { [weak self] in
+            guard self?.isCurrentGeneration(generation) == true else { return }
+            await operation(generation)
+        }
+    }
+
+    private func reloadRuns(selectFirst: Bool) {
+        workspaceTask { generation in
+            guard let runs = try? await self.client.fetchRuns(), self.isCurrentGeneration(generation) else { return }
+            self.runs = runs
+            guard selectFirst, let first = runs.first else { return }
+            self.selectedRunId = first.runId
+            await self.loadEquity(runId: first.runId)
+            guard self.isCurrentGeneration(generation) else { return }
+            await self.loadRunSymbols(runId: first.runId)
+            if self.isCurrentGeneration(generation) { await self.loadChart() }
         }
     }
 
@@ -686,7 +1018,7 @@ final class AppState: ObservableObject {
             if !fid.isEmpty {
                 recordAgentAction(AgentActionEvent(label: fname, iconName: "function", target: .factor(fid)))
             }
-            Task { await refreshAll() }
+            workspaceTask { _ in await self.refreshAll() }
         case "run_completed":
             let rObj = obj["run"] as? [String: Any]
             let rid = (rObj?["run_id"] as? String) ?? ""
@@ -695,19 +1027,9 @@ final class AppState: ObservableObject {
             if !rid.isEmpty {
                 recordAgentAction(AgentActionEvent(label: rname, iconName: "chart.line.uptrend.xyaxis", target: .run(rid)))
             }
-            Task {
-                self.runs = (try? await client.fetchRuns()) ?? self.runs
-                if let first = self.runs.first {
-                    self.selectedRunId = first.runId
-                    await self.loadEquity(runId: first.runId)
-                    await self.loadRunSymbols(runId: first.runId)
-                    await self.loadChart()
-                }
-            }
+            reloadRuns(selectFirst: true)
         case "verdict_updated":
-            Task {
-                self.runs = (try? await client.fetchRuns()) ?? self.runs
-            }
+            reloadRuns(selectFirst: false)
         case "annotation_added":
             let aObj = obj["annotation"] as? [String: Any]
             let sym = (aObj?["symbol"] as? String) ?? selectedSymbol
@@ -715,7 +1037,7 @@ final class AppState: ObservableObject {
             let title = (aObj?["title"] as? String) ?? "K 线批注"
             recentAgentLog.insert("批注 \(sym)：\(title)", at: 0)
             recordAgentAction(AgentActionEvent(label: "\(sym) · \(title)", iconName: "text.bubble", target: .chart(symbol: sym, date: time)))
-            Task { await loadChart() }
+            workspaceTask { _ in await self.loadChart() }
         case "agent_activity":
             agentActivity(tool: obj["tool"] as? String, active: obj["active"] as? Bool ?? false)
             return
@@ -746,9 +1068,10 @@ final class AppState: ObservableObject {
             agentCalls = max(0, agentCalls - 1)
             guard agentCalls == 0 else { return }
             agentIdle?.cancel()
+            let generation = workspaceGeneration
             agentIdle = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(4))
-                guard let self, !Task.isCancelled, self.agentCalls == 0 else { return }
+                guard let self, self.isCurrentGeneration(generation), self.agentCalls == 0 else { return }
                 self.agentWorking = false
                 self.agentTool = nil
             }
@@ -767,20 +1090,22 @@ final class AppState: ObservableObject {
         if let tid = cmd.highlightTradeId { selectedTradeId = tid }
         if let ids = cmd.compareFactorIds, ids.count >= 2 {
             if cmd.tab == nil { selectedTab = .factors }
-            Task { await correlateFactors(ids) }
+            workspaceTask { _ in await self.correlateFactors(ids) }
         }
         if let ids = cmd.compareRunIds, ids.count >= 2 {
             if cmd.tab == nil { selectedTab = .strategies }
-            Task { await compareRuns(ids) }
+            workspaceTask { _ in await self.compareRuns(ids) }
         }
         if let msg = cmd.message {
             statusBanner = "Agent: \(msg)"
             recentAgentLog.insert("Focus: \(msg)", at: 0)
         }
         // Zoom after the new data is in, so the chart's fit-to-data does not undo it.
-        Task {
-            await loadChart()
-            if let range = cmd.visibleRange, range.count == 2 { chartFocusRange = range }
+        workspaceTask { generation in
+            await self.loadChart()
+            if self.isCurrentGeneration(generation), let range = cmd.visibleRange, range.count == 2 {
+                self.chartFocusRange = range
+            }
         }
     }
 }
