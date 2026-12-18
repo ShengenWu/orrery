@@ -508,6 +508,7 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
     let strategyName: String
     let universeId: String?
     let sourceId: String?
+    let timeframe: String?
     let window: RunWindow?
     let benchmark: String?
     let execution: ExecutionConfig?
@@ -531,7 +532,7 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
         case strategyName = "strategy_name"
         case universeId = "universe_id"
         case sourceId = "source_id"
-        case window, benchmark, execution, spec
+        case window, benchmark, execution, spec, timeframe
         case parentRunId = "parent_run_id"
         case changeNote = "change_note"
         case createdAt = "created_at"
@@ -673,7 +674,7 @@ struct SubSeries: Codable, Identifiable, Hashable {
 
 struct ChartBundle: Codable, Hashable {
     let sourceId: String
-    /// `1d`, or `1m` / `5m` / `1h` (candle time = UTC epoch seconds).
+    /// Daily and weekly candles use dates, native 4h uses RFC3339, and finer intraday uses UTC epoch seconds.
     var frequency: String = "1d"
     var timezone: String = "America/New_York"
     let symbol: String
@@ -685,7 +686,7 @@ struct ChartBundle: Codable, Hashable {
     let overlays: [SubSeries]
     let subSeries: [SubSeries]
 
-    var isIntraday: Bool { frequency != "1d" }
+    var isIntraday: Bool { !frequency.isEmpty && frequency != "1d" && frequency != "1w" }
 
     enum CodingKeys: String, CodingKey {
         case symbol, candles, trades, annotations, overlays, frequency, timezone

@@ -241,6 +241,10 @@ final class AppState: ObservableObject {
         return workspace?.source(id)?.name ?? id
     }
 
+    func sourceTimezone(_ id: String?) -> String {
+        sources.first(where: { $0.id == id })?.timezone ?? workspace?.source(id)?.timezone ?? "UTC"
+    }
+
     var selectedRun: BacktestRunSummary? {
         runs.first(where: { $0.runId == selectedRunId }) ?? runs.first
     }
@@ -593,13 +597,13 @@ final class AppState: ObservableObject {
 
     func focusTrade(_ trade: TradeRecord) {
         selectedTradeId = trade.id
-        if let date = ISO8601DateFormatter.yyyyMMdd.date(from: trade.date) {
+        if let date = QB.parseBarTime(trade.date) {
             let cal = Calendar.current
             if let from = cal.date(byAdding: .day, value: -45, to: date),
                let to = cal.date(byAdding: .day, value: 45, to: date) {
                 chartFocusRange = [
-                    ISO8601DateFormatter.yyyyMMdd.string(from: from),
-                    ISO8601DateFormatter.yyyyMMdd.string(from: to)
+                    QB.dateParser.string(from: from),
+                    QB.dateParser.string(from: to)
                 ]
             }
         }
@@ -815,15 +819,6 @@ enum EvalWindow: String, CaseIterable, Identifiable {
         guard let e = QB.date(end), let s = Calendar.current.date(byAdding: .year, value: -years, to: e) else { return nil }
         return [QB.dateParser.string(from: s), end]
     }
-}
-
-extension ISO8601DateFormatter {
-    static let yyyyMMdd: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        f.locale = Locale(identifier: "en_US_POSIX")
-        return f
-    }()
 }
 
 extension View {

@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 enum AppearanceMode: String, CaseIterable, Identifiable {
     case dark = "dark"
@@ -82,21 +83,59 @@ enum QB {
         String(format: "%.\(digits)f", v)
     }
 
-    static let dateParser: DateFormatter = ISO8601DateFormatter.yyyyMMdd
+    static let dateParser: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
 
-    /// Fast pure-Swift parser for `YYYY-MM-DD` (~5ns integer math vs ~3µs NSDateFormatter ICU lock),
-    /// anchored at 12:00 UTC so calendar year/month/day labels match across timezones.
+    private static let barTime = Date.ISO8601FormatStyle()
+    private static let fractionalBarTime = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let utc = TimeZone(secondsFromGMT: 0)!
+    private static let barTimeFormatters = OSAllocatedUnfairLock(initialState: [TimeZone: DateFormatter]())
+
     static func date(_ s: String) -> Date? {
-        if let fast = fastParseYMD(s) {
-            return fast
-        }
-        return dateParser.date(from: s)
+        parseBarTime(s)
     }
 
+    static func parseBarTime(_ s: String) -> Date? {
+        if s.utf8.count == 10 { return fastParseYMD(s) }
+        return s.utf8.withContiguousStorageIfAvailable { bytes -> Date? in
+            let end = bytes.count
+            guard end >= 20, bytes[10] == 84 else { return nil } // T
+            let zulu = bytes[end - 1] == 90 // Z
+            let zone = zulu ? end - 1 : end - 6
+            guard zone >= 19,
+                  zulu || ((bytes[zone] == 43 || bytes[zone] == 45) && bytes[end - 3] == 58) else { return nil }
+            if zone == 19 { return try? barTime.parse(s) }
+            guard zone > 20, bytes[19] == 46,
+                  bytes[20..<zone].allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return try? fractionalBarTime.parse(s)
+        } ?? nil
+    }
+
+    static func formatBarTime(_ raw: String, timezone: String?) -> String {
+        if raw.utf8.count == 10 { return raw }
+        guard let date = parseBarTime(raw) else { return raw }
+        let zone = timezone.flatMap(TimeZone.init(identifier:)) ?? utc
+        let formatter = barTimeFormatters.withLock { formatters in
+            if let formatter = formatters[zone] { return formatter }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = zone
+            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            formatters[zone] = formatter
+            return formatter
+        }
+        return formatter.string(from: date)
+    }
+
+    /// Fast pure-Swift parser for `YYYY-MM-DD`, anchored at 12:00 UTC.
     private static func fastParseYMD(_ s: String) -> Date? {
         let utf8 = s.utf8
         return utf8.withContiguousStorageIfAvailable { buf -> Date? in
-            guard buf.count >= 10, buf[4] == 45, buf[7] == 45 else { return nil }
+            guard buf.count == 10, buf[4] == 45, buf[7] == 45 else { return nil }
             let d0 = Int(buf[0]) - 48, d1 = Int(buf[1]) - 48, d2 = Int(buf[2]) - 48, d3 = Int(buf[3]) - 48
             let m0 = Int(buf[5]) - 48, m1 = Int(buf[6]) - 48
             let a0 = Int(buf[8]) - 48, a1 = Int(buf[9]) - 48

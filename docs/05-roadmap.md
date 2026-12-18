@@ -77,7 +77,8 @@
 - [ ] **M5.6 订单**：止损单、限价单、`vwap_next`、同一 bar 内成交顺序。
 - [ ] **M5.7 成本与融资**：最低佣金、冲击成本、成交额占比上限、资金费率、融券费、**分红与总回报口径**（[12](12-quantdinger-hands-on-comparison.md) §4）、期货换月。
 - [ ] **M5.8 市场约束**：涨跌停、A 股 T+1、整手、最小成交额、可卖空。
-- [ ] **M5.9 App**：4h K 线与时间显示。
+- [x] **M5.9a App**：4h K 线解析与时间显示（`chart.html` RFC3339 对齐、`QB.parseBarTime`、按数据源时区显示与 `timeframe` 标签）。
+- [ ] **M5.9b App**：账户新字段与交易原因展示、开空/平空标识、K 线页时间周期切换（待 M5.5–M5.8 与 M6.6）。
 
 ## M6：StrategySpec v2
 详见 [13](13-strategy-spec-v2-blueprint.md) §4。
