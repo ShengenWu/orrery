@@ -630,3 +630,134 @@ async fn native_four_hour_http_windows_use_utc_bounds() {
             .contains("in_sample end < out_of_sample start in UTC")
     );
 }
+
+#[tokio::test]
+async fn native_four_hour_artifact_history_can_extend_beyond_engine_windows() {
+    let fixture = Fixture::new();
+    fixture.add_source("native", "4h", false);
+    let mut app = build_router(fixture.state.clone());
+    let window = ["1970-01-01", "1970-01-01"];
+    let artifact = fixture.root.join("history.csv");
+    let mut writer = csv::Writer::from_path(&artifact).unwrap();
+    writer.write_record(["date", "symbol", "score"]).unwrap();
+    // This row is earlier than the engine's warm-up history.
+    writer
+        .write_record(["1968-01-01T00:00:00Z", "CRYPTO:A", "100.0"])
+        .unwrap();
+    for (step, date) in LABELS.iter().enumerate() {
+        for (s, symbol) in SYMBOLS.iter().enumerate() {
+            writer
+                .write_record([*date, *symbol, &price(step, s).to_string()])
+                .unwrap();
+        }
+    }
+    writer.flush().unwrap();
+
+    let panel = fixture
+        .state
+        .data
+        .factor_panel(
+            "native",
+            &UniverseSel::Registered("crypto".into()),
+            Some(window[0]),
+            Some(window[1]),
+            &[],
+            &[],
+        )
+        .unwrap();
+    let (matrix, outside) = panel
+        .load_artifact(&artifact, "date", "symbol", "score")
+        .unwrap();
+    assert_eq!(panel.n_dates(), 6);
+    assert_eq!(
+        outside,
+        1 + (LABELS.len() - panel.n_dates()) * SYMBOLS.len()
+    );
+    assert_eq!(matrix, panel.close);
+
+    fs::write(
+        fixture.root.join("misaligned.csv"),
+        "date,symbol,score\n1970-01-01T05:00:00Z,CRYPTO:A,100.0\n",
+    )
+    .unwrap();
+    for (id, path) in [
+        ("historical_score", "history.csv"),
+        ("misaligned_score", "misaligned.csv"),
+    ] {
+        let registered: Value = json_response(
+            &mut app,
+            "/api/v1/factors",
+            Some(json!({
+                "id": id, "name": id, "source": {
+                    "type": "artifact", "path": path, "date_col": "date", "symbol_col": "symbol", "value_col": "score",
+                }
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+        assert_eq!(registered["id"], id);
+    }
+
+    let factor_request = json!({
+        "source_id": "native", "window": window, "forward_days": 1, "quantiles": 4,
+    });
+    let eval: FactorEvaluation = json_response(
+        &mut app,
+        "/api/v1/factors/historical_score/evaluate",
+        Some(factor_request.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        eval.ic_series
+            .iter()
+            .map(|point| point.date.as_str())
+            .collect::<Vec<_>>(),
+        LABELS[1..5],
+    );
+    let err: Value = json_response(
+        &mut app,
+        "/api/v1/factors/misaligned_score/evaluate",
+        Some(factor_request),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap()
+            .contains("is not aligned to a panel bar start"),
+        "{err}"
+    );
+
+    let mut request = backtest_request(window);
+    request["strategy"]["signals"][0]["factor_id"] = json!("historical_score");
+    let run: BacktestRunSummary =
+        json_response(&mut app, "/api/v1/runs", Some(request), StatusCode::CREATED).await;
+    assert_eq!(run.timeframe, Some(Timeframe::H4));
+    let equity: Vec<EquityPoint> = json_response(
+        &mut app,
+        &format!("/api/v1/runs/{}/equity", run.run_id),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        equity
+            .iter()
+            .map(|point| point.date.as_str())
+            .collect::<Vec<_>>(),
+        LABELS[1..7],
+    );
+    let trades: Vec<TradeRecord> = json_response(
+        &mut app,
+        &format!("/api/v1/runs/{}/trades", run.run_id),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        (trades[0].symbol.as_str(), trades[0].date.as_str()),
+        ("CRYPTO:D", LABELS[2])
+    );
+}
