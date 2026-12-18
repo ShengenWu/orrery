@@ -257,6 +257,14 @@
       "description": "IANA timezone of the source (e.g. `America/New_York`, `Asia/Shanghai`, `UTC`).",
       "type": "string"
     },
+    "total_trades": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "trades": {
       "items": {
         "$ref": "#/definitions/TradeRecord"

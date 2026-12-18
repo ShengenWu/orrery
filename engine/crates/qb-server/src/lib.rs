@@ -1,17 +1,18 @@
 mod import;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use axum::{
     Json, Router,
     extract::{
         Path as AxPath, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::StatusCode,
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
 use futures_util::{SinkExt, StreamExt};
+use qb_backtest::BacktestCancelled;
 use qb_data::{DataManager, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig, sources::FactorPanel};
 use qb_schema::{
     AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
@@ -22,12 +23,69 @@ use qb_store::Store;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 
 /// Calendar days of history loaded before a window so rolling factors (up to ~250 bars) are warm on day one.
 const WARMUP_DAYS: i64 = 400;
+const PREVIEW_SESSION_LIMIT: usize = 256;
+const PREVIEW_SESSION_HEADER: &str = "x-qb-preview-session";
+const PREVIEW_GEN_HEADER: &str = "x-qb-preview-gen";
+const TOTAL_COUNT_HEADER: &str = "x-total-count";
+
+#[derive(Default)]
+struct PreviewSessions {
+    sessions: HashMap<Vec<u8>, PreviewSession>,
+    tick: u128,
+}
+
+struct PreviewSession {
+    latest: Arc<AtomicU64>,
+    last_tick: u128,
+}
+
+#[derive(Clone)]
+struct PreviewTicket {
+    latest: Arc<AtomicU64>,
+    generation: u64,
+}
+
+impl PreviewTicket {
+    fn is_cancelled(&self) -> bool {
+        self.latest.load(Ordering::Relaxed) != self.generation
+    }
+}
+
+impl PreviewSessions {
+    fn begin(&mut self, session: &[u8], generation: u64) -> Result<PreviewTicket, BacktestCancelled> {
+        self.tick += 1;
+        let latest = if let Some(entry) = self.sessions.get_mut(session) {
+            entry.last_tick = self.tick;
+            if generation <= entry.latest.load(Ordering::Relaxed) {
+                return Err(BacktestCancelled);
+            }
+            entry.latest.store(generation, Ordering::Relaxed);
+            entry.latest.clone()
+        } else {
+            if self.sessions.len() == PREVIEW_SESSION_LIMIT {
+                let oldest = self.sessions.iter()
+                    .min_by_key(|(_, entry)| entry.last_tick)
+                    .map(|(key, _)| key.clone())
+                    .unwrap();
+                self.sessions.remove(&oldest);
+            }
+            let latest = Arc::new(AtomicU64::new(generation));
+            self.sessions.insert(session.to_vec(), PreviewSession {
+                latest: latest.clone(),
+                last_tick: self.tick,
+            });
+            latest
+        };
+        Ok(PreviewTicket { latest, generation })
+    }
+}
 
 pub struct EngineState {
     pub workspace_root: PathBuf,
@@ -36,6 +94,7 @@ pub struct EngineState {
     pub store: Store,
     pub ui_context: RwLock<UiContext>,
     pub events_tx: broadcast::Sender<EngineEvent>,
+    preview_sessions: Mutex<PreviewSessions>,
 }
 
 /// Universe, source and market a request resolved to.
@@ -78,6 +137,7 @@ impl EngineState {
                 ..Default::default()
             }),
             events_tx,
+            preview_sessions: Mutex::default(),
         }))
     }
 
@@ -190,19 +250,32 @@ impl EngineState {
         qb_factor::compute_factor_cached(self.data.factor_cache(), panel, factor, &self.workspace_root)
     }
 
-    fn factor_matrices(&self, panel: &FactorPanel, ids: impl Iterator<Item = String>) -> Result<HashMap<String, Arc<Vec<f64>>>> {
+    fn factor_matrices(
+        &self,
+        panel: &FactorPanel,
+        ids: impl Iterator<Item = String>,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<HashMap<String, Arc<Vec<f64>>>> {
         let mut out = HashMap::new();
         for id in ids {
             if out.contains_key(&id) {
                 continue;
             }
+            ensure!(!is_cancelled(), BacktestCancelled);
             let f = self.factor(&id)?;
             out.insert(id, self.compute_factor(panel, &f)?);
         }
         Ok(out)
     }
 
-    fn simulate_request(&self, req: &BacktestRequest, run_id: &str, persist_oos_count: bool) -> Result<qb_backtest::BacktestOutput> {
+    fn simulate_request(
+        &self,
+        req: &BacktestRequest,
+        run_id: &str,
+        persist_oos_count: bool,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<qb_backtest::BacktestOutput> {
+        ensure!(!is_cancelled(), BacktestCancelled);
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let reg = self.data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
@@ -229,7 +302,7 @@ impl EngineState {
             std::slice::from_ref(&benchmark),
             &fields,
         )?;
-        let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()))?;
+        let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()), is_cancelled)?;
         let ctx = qb_backtest::RunContext {
             window: req.window.clone(),
             benchmark,
@@ -242,7 +315,8 @@ impl EngineState {
             0
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
-        qb_backtest::run_backtest(&panel, &factor_mats, &req.strategy, &ctx, run_id, oos_count)
+        ensure!(!is_cancelled(), BacktestCancelled);
+        qb_backtest::run_backtest_cancellable(&panel, &factor_mats, &req.strategy, &ctx, run_id, oos_count, is_cancelled)
     }
 
     pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
@@ -251,7 +325,7 @@ impl EngineState {
             chrono::Utc::now().format("%Y%m%d_%H%M%S"),
             &uuid::Uuid::new_v4().simple().to_string()[..6]
         );
-        let output = self.simulate_request(&req, &run_id, true)?;
+        let output = self.simulate_request(&req, &run_id, true, &|| false)?;
         self.store.save_run(&output.summary, &output.equity_curve, &output.trades)?;
         let _ = self.events_tx.send(EngineEvent::RunCompleted { run: output.summary.clone() });
         Ok(output.summary)
@@ -259,7 +333,15 @@ impl EngineState {
 
     /// Run a backtest in memory without saving to SQLite or incrementing counters (for UI Live Sandbox).
     pub fn preview_backtest(&self, req: BacktestRequest) -> Result<BacktestPreview> {
-        let output = self.simulate_request(&req, "preview", false)?;
+        self.preview_backtest_cancellable(req, &|| false)
+    }
+
+    fn preview_backtest_cancellable(
+        &self,
+        req: BacktestRequest,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<BacktestPreview> {
+        let output = self.simulate_request(&req, "preview", false, is_cancelled)?;
         Ok(BacktestPreview {
             summary: output.summary,
             equity_curve: output.equity_curve,
@@ -299,9 +381,12 @@ impl EngineState {
             let c = p.symbol_candles(&sym)?;
             (Some(p), c)
         };
-        let trades = match run_id {
-            Some(rid) if !intraday => self.store.query_trades(rid, Some(&sym), None, None, 2000)?,
-            _ => Vec::new(),
+        let (trades, total_trades) = match run_id {
+            Some(rid) if !intraday => {
+                let (trades, total) = self.store.query_trades_page(rid, Some(&sym), None, None, 0, 2000)?;
+                (trades, Some(total))
+            }
+            _ => (Vec::new(), None),
         };
         let annotations = self.store.list_annotations(Some(&sym), run_id)?;
 
@@ -362,6 +447,7 @@ impl EngineState {
             run_id: run_id.map(str::to_string),
             candles,
             trades,
+            total_trades,
             annotations,
             overlays,
             sub_series,
@@ -378,7 +464,13 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&st))
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{:#}", e)))
+        .map_err(|e| {
+            if e.is::<BacktestCancelled>() {
+                preview_superseded()
+            } else {
+                err_resp(StatusCode::BAD_REQUEST, format!("{:#}", e))
+            }
+        })
 }
 
 pub fn build_router(state: Arc<EngineState>) -> Router {
@@ -403,6 +495,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/runs/{run_id}", get(get_run_handler))
         .route("/api/v1/runs/{run_id}/equity", get(get_equity_handler))
         .route("/api/v1/runs/{run_id}/trades", get(get_trades_handler))
+        .route("/api/v1/runs/{run_id}/symbols", get(get_symbols_handler))
         .route("/api/v1/runs/{run_id}/verdict", patch(update_verdict_handler))
         .route("/api/v1/chart/{instrument_id}", get(get_chart_handler))
         .route("/api/v1/annotations", get(list_annotations_handler).post(add_annotation_handler))
@@ -646,9 +739,50 @@ async fn run_backtest_handler(State(st): State<Arc<EngineState>>, Json(req): Jso
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
-async fn preview_backtest_handler(State(st): State<Arc<EngineState>>, Json(req): Json<BacktestRequest>) -> Result<impl IntoResponse, ApiError> {
-    let preview = blocking(&st, move |st| st.preview_backtest(req)).await?;
-    Ok(Json(preview))
+fn preview_superseded() -> ApiError {
+    err_resp(StatusCode::CONFLICT, "preview_superseded")
+}
+
+fn begin_preview(st: &EngineState, headers: &HeaderMap) -> Result<Option<PreviewTicket>, ApiError> {
+    match (headers.get(PREVIEW_SESSION_HEADER), headers.get(PREVIEW_GEN_HEADER)) {
+        (None, None) => Ok(None),
+        (Some(session), Some(generation)) => {
+            let session = session.as_bytes();
+            if session.is_empty() || session.len() > 128 {
+                return Err(err_resp(StatusCode::BAD_REQUEST, "preview session must contain 1–128 bytes"));
+            }
+            let generation = generation.to_str().ok().and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "preview generation must be a u64"))?;
+            st.preview_sessions.lock().unwrap().begin(session, generation)
+                .map(Some)
+                .map_err(|_| preview_superseded())
+        }
+        _ => Err(err_resp(StatusCode::BAD_REQUEST, "both preview headers are required")),
+    }
+}
+
+async fn preview_backtest_handler(
+    State(st): State<Arc<EngineState>>,
+    headers: HeaderMap,
+    Json(req): Json<BacktestRequest>,
+) -> Result<Response, ApiError> {
+    let ticket = begin_preview(&st, &headers)?;
+    let running = ticket.clone();
+    let preview = blocking(&st, move |st| {
+        st.preview_backtest_cancellable(req, &|| running.as_ref().is_some_and(PreviewTicket::is_cancelled))
+    }).await;
+    finish_preview(ticket.as_ref(), preview)
+}
+
+fn finish_preview(
+    ticket: Option<&PreviewTicket>,
+    preview: Result<BacktestPreview, ApiError>,
+) -> Result<Response, ApiError> {
+    let response = preview.map(|preview| Json(preview).into_response());
+    if ticket.is_some_and(PreviewTicket::is_cancelled) {
+        return Err(preview_superseded());
+    }
+    response
 }
 
 async fn get_run_handler(
@@ -674,6 +808,7 @@ struct TradesQuery {
     symbol: Option<String>,
     year: Option<i32>,
     sort_by: Option<String>,
+    offset: Option<usize>,
     limit: Option<usize>,
 }
 
@@ -682,17 +817,52 @@ async fn get_trades_handler(
     AxPath(run_id): AxPath<String>,
     Query(q): Query<TradesQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let trades = st
-        .store
-        .query_trades(
+    let (trades, total) = tokio::task::spawn_blocking(move || {
+        st.store.query_trades_page(
             &run_id,
             q.symbol.as_deref(),
             q.year,
             q.sort_by.as_deref(),
+            q.offset.unwrap_or(0),
             q.limit.unwrap_or(500),
         )
+    }).await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(trades))
+    Ok(([(TOTAL_COUNT_HEADER, total.to_string())], Json(trades)))
+}
+
+#[derive(Deserialize)]
+struct SymbolsQuery {
+    sort_by: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_symbols_handler(
+    State(st): State<Arc<EngineState>>,
+    AxPath(run_id): AxPath<String>,
+    Query(q): Query<SymbolsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !matches!(q.sort_by.as_deref(), None | Some("pnl" | "count")) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "sort_by must be pnl or count"));
+    }
+    let rows = tokio::task::spawn_blocking(move || st.store.summarize_run_symbols(&run_id, q.sort_by.as_deref()))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| {
+            let status = if e.is::<qb_store::InvalidRunId>() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_resp(status, e)
+        })?;
+    let mut rows = rows.ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "run not found"))?;
+    let total = rows.len();
+    if let Some(limit) = q.limit {
+        rows.truncate(limit.clamp(1, 5000));
+    }
+    Ok(([(TOTAL_COUNT_HEADER, total.to_string())], Json(rows)))
 }
 
 #[derive(Deserialize)]
@@ -853,4 +1023,246 @@ async fn handle_ws(socket: WebSocket, st: Arc<EngineState>) {
         }
     }
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::HeaderValue;
+    use qb_data::MarketPanel;
+    use qb_schema::{TradeRecord, TradeSide};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    struct TestWorkspace(PathBuf);
+
+    impl TestWorkspace {
+        fn open() -> (Self, Arc<EngineState>) {
+            let dir = Self(std::env::temp_dir().join(format!("qb-server-{}", uuid::Uuid::new_v4())));
+            std::fs::create_dir(&dir.0).unwrap();
+            std::fs::write(dir.0.join("quant-bench.toml"), "[workspace]\nname = 'Test'\n").unwrap();
+            let state = EngineState::load_with_registry(&dir.0, &dir.0.join("registry.toml")).unwrap();
+            (dir, state)
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn panel() -> Arc<MarketPanel> {
+        Arc::new(MarketPanel::from_prices(
+            vec!["2024-01-01".into(), "2024-01-02".into(), "2024-01-03".into()],
+            vec!["US:SPY".into()],
+            vec![9.0, 10.0, 11.0],
+            vec![10.0, 11.0, 12.0],
+            vec![0.0; 3],
+            vec![true; 3],
+        ))
+    }
+
+    fn preview_fixture(panel: &MarketPanel) -> BacktestPreview {
+        let strategy = serde_json::from_value(json!({
+            "id": "test", "name": "Test",
+            "signals": [{"factor_id": "close", "weight": 1.0}],
+            "portfolio": {"direction":"long_only","selection":{"type":"top_n","n":1},
+                "weighting":"equal","rebalance":"daily"}
+        })).unwrap();
+        let context = qb_backtest::RunContext {
+            window: qb_schema::RunWindow {
+                in_sample: [panel.dates[0].clone(), panel.dates[2].clone()],
+                ..Default::default()
+            },
+            benchmark: "US:SPY".into(),
+            execution: ExecutionConfig::preset("US"),
+            cost_sensitivity_bps: vec![],
+        };
+        let factors = HashMap::from([("close".into(), &panel.close)]);
+        let run = qb_backtest::run_backtest(panel, &factors, &strategy, &context, "test", 0).unwrap();
+        BacktestPreview { summary: run.summary, equity_curve: run.equity_curve }
+    }
+
+    async fn body_json(response: Response) -> Value {
+        let bytes = to_bytes(response.into_body(), 10 * 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn symbols_and_trades_return_totals_and_distinguish_empty_runs() {
+        let (_dir, state) = TestWorkspace::open();
+        let mut run = preview_fixture(&panel()).summary;
+        run.run_id = "empty".into();
+        state.store.save_run(&run, &[], &[]).unwrap();
+
+        run.run_id = "many".into();
+        let trades: Vec<_> = (0..5102).map(|id| TradeRecord {
+            id: format!("{id:04}"),
+            run_id: run.run_id.clone(),
+            date: "2024-01-02".into(),
+            symbol: if id < 5100 { "US:SPY" } else { "US:QQQ" }.into(),
+            side: TradeSide::Sell,
+            price: 10.0,
+            weight_before: 0.5,
+            weight_after: 0.25,
+            weight_delta: -0.25,
+            realized_pnl_pct: Some(0.0),
+            holding_days: Some(1),
+            reason: String::new(),
+        }).collect();
+        state.store.save_run(&run, &[], &trades).unwrap();
+
+        let symbols = |id: &str, sort: Option<&str>, limit| {
+            get_symbols_handler(
+                State(state.clone()), AxPath(id.to_owned()),
+                Query(SymbolsQuery { sort_by: sort.map(str::to_owned), limit }),
+            )
+        };
+        let response = symbols("many", Some("count"), Some(0)).await.unwrap().into_response();
+        assert_eq!(response.headers()[TOTAL_COUNT_HEADER], "2");
+        let payload = body_json(response).await;
+        assert_eq!(payload.as_array().unwrap().len(), 1);
+        assert_eq!(payload[0]["trade_count"], 5100);
+        assert_eq!(payload[0]["win_rate"], 0.0);
+        assert_eq!(payload[0]["ending_weight"], 0.25);
+        let response = symbols("empty", None, None).await.unwrap().into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[TOTAL_COUNT_HEADER], "0");
+        assert_eq!(body_json(response).await, json!([]));
+        for (id, sort, status) in [
+            ("missing", None, StatusCode::NOT_FOUND),
+            ("a.b", None, StatusCode::BAD_REQUEST),
+            ("many", Some("date"), StatusCode::BAD_REQUEST),
+        ] {
+            assert_eq!(symbols(id, sort, None).await.err().unwrap().0, status);
+        }
+
+        for (id, offset, total, expected) in [
+            ("many", 5098, "5100", vec!["5098", "5099"]),
+            ("many", 5100, "5100", vec![]),
+            ("missing", 0, "0", vec![]),
+        ] {
+            let response = get_trades_handler(
+                State(state.clone()), AxPath(id.into()),
+                Query(TradesQuery {
+                    symbol: Some("us:spy".into()), year: Some(2024), sort_by: Some("pnl_desc".into()),
+                    offset: Some(offset), limit: Some(2),
+                }),
+            ).await.unwrap().into_response();
+            assert_eq!(response.headers()[TOTAL_COUNT_HEADER], total);
+            let payload = body_json(response).await;
+            let ids: Vec<_> = payload.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_headers_and_final_response_enforce_latest_generation() {
+        let (_dir, state) = TestWorkspace::open();
+        let mut headers = HeaderMap::new();
+        assert!(begin_preview(&state, &headers).unwrap().is_none());
+        assert_eq!(finish_preview(None, Ok(preview_fixture(&panel()))).unwrap().status(), StatusCode::OK);
+        headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("0"));
+        assert_eq!(begin_preview(&state, &headers).err().unwrap().0, StatusCode::BAD_REQUEST);
+        for session in [String::new(), "x".repeat(129)] {
+            headers.insert(PREVIEW_SESSION_HEADER, session.parse().unwrap());
+            assert_eq!(begin_preview(&state, &headers).err().unwrap().0, StatusCode::BAD_REQUEST);
+        }
+        headers.insert("X-QB-Preview-Session", HeaderValue::from_static("session"));
+        headers.remove(PREVIEW_GEN_HEADER);
+        assert_eq!(begin_preview(&state, &headers).err().unwrap().0, StatusCode::BAD_REQUEST);
+        for invalid in ["-1", "1.0", "18446744073709551616", " "] {
+            headers.insert(PREVIEW_GEN_HEADER, invalid.parse().unwrap());
+            assert_eq!(begin_preview(&state, &headers).err().unwrap().0, StatusCode::BAD_REQUEST);
+        }
+        headers.insert("X-QB-Preview-Gen", HeaderValue::from_static("0"));
+        let old = begin_preview(&state, &headers).unwrap().unwrap();
+        let duplicate = begin_preview(&state, &headers).err().unwrap().into_response();
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(duplicate).await, json!({"error":"preview_superseded"}));
+
+        let completed = preview_fixture(&panel());
+        headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("1"));
+        let current = begin_preview(&state, &headers).unwrap().unwrap();
+        assert_eq!(finish_preview(Some(&current), Ok(completed.clone())).unwrap().status(), StatusCode::OK);
+        for late in [Ok(completed), Err(err_resp(StatusCode::BAD_REQUEST, "old error"))] {
+            let response = finish_preview(Some(&old), late).unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(body_json(response).await, json!({"error":"preview_superseded"}));
+        }
+        headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("0"));
+        assert_eq!(begin_preview(&state, &headers).err().unwrap().0, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn preview_sessions_keep_a_bounded_lru_and_isolate_generations() {
+        let mut sessions = PreviewSessions::default();
+        let first = sessions.begin(b"keep", 0).unwrap();
+        let evicted = sessions.begin(b"evict", u64::MAX).unwrap();
+        for id in 2..PREVIEW_SESSION_LIMIT {
+            sessions.begin(&id.to_be_bytes(), 0).unwrap();
+        }
+        let current = sessions.begin(b"keep", 1).unwrap();
+        assert!(first.is_cancelled());
+        let other = sessions.begin(b"new", 0).unwrap();
+        assert_eq!(sessions.sessions.len(), PREVIEW_SESSION_LIMIT);
+        assert!(!sessions.sessions.contains_key(&b"evict"[..]));
+        assert!(!evicted.is_cancelled());
+        assert!(!current.is_cancelled());
+        assert!(!other.is_cancelled());
+        assert!(sessions.begin(b"keep", 1).is_err());
+        assert!(!sessions.begin(b"evict", 0).unwrap().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn superseded_factor_work_leaves_only_completed_matrices_in_cache() {
+        let (_dir, state) = TestWorkspace::open();
+        let cache = state.data.factor_cache();
+        let panel = cache.snapshot(panel());
+        let register = |expression: &str| state.register_factor(serde_json::from_value(json!({
+            "id": expression, "name": expression, "version": "1.0.0", "category": "test",
+            "source": {"type": "dsl", "expression": expression}
+        })).unwrap()).unwrap();
+        let close = register("close");
+        let open = register("open");
+        let old = state.preview_sessions.lock().unwrap().begin(b"session", 0).unwrap();
+        let (reached_next, reached) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some(reached_next));
+        let wait = Mutex::new(wait);
+        let work_panel = panel.clone();
+        let work_state = state.clone();
+        let work = tokio::spawn(async move {
+            blocking(&work_state, move |state| {
+                let checks = std::sync::atomic::AtomicUsize::new(0);
+                state.factor_matrices(&work_panel, ["close".into(), "open".into()].into_iter(), &|| {
+                    if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                        gate.lock().unwrap().take().unwrap().send(()).unwrap();
+                        wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    old.is_cancelled()
+                })
+            }).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), reached).await.unwrap().unwrap();
+        let new = state.preview_sessions.lock().unwrap().begin(b"session", 1).unwrap();
+        release.send(()).unwrap();
+        let response = work.await.unwrap().unwrap_err().into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await, json!({"error":"preview_superseded"}));
+        let completed = cache.get_or_compute(&panel, &close.source, None, || panic!("completed matrix lost")).unwrap();
+        assert_eq!(completed.as_slice(), panel.close);
+        let mut filled = false;
+        let fresh = cache.get_or_compute(&panel, &open.source, None, || {
+            assert!(!new.is_cancelled());
+            filled = true;
+            Ok(panel.open.clone())
+        }).unwrap();
+        assert!(filled, "superseded preview computed the next factor");
+        assert_eq!(fresh.as_slice(), panel.open);
+        // Check that the new request consumes the complete matrix inserted above.
+        assert!(Arc::ptr_eq(&fresh, &state.compute_factor(&panel, &open).unwrap()));
+    }
 }

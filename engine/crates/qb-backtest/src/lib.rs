@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use chrono::{Datelike, NaiveDate};
 use qb_data::MarketPanel;
 use qb_schema::{
@@ -7,6 +7,7 @@ use qb_schema::{
     StrategySpec, TradeRecord, TradeSide, Verdict, WeightingScheme, YearlyReturnRow, trading_days_per_year,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 pub struct BacktestOutput {
     pub summary: BacktestRunSummary,
@@ -29,6 +30,17 @@ pub struct RunContext {
     pub cost_sensitivity_bps: Vec<f64>,
 }
 
+#[derive(Debug)]
+pub struct BacktestCancelled;
+
+impl fmt::Display for BacktestCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("backtest cancelled")
+    }
+}
+
+impl std::error::Error for BacktestCancelled {}
+
 pub fn run_backtest(
     panel: &MarketPanel,
     factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
@@ -36,6 +48,18 @@ pub fn run_backtest(
     ctx: &RunContext,
     run_id: &str,
     oos_access_count: u64,
+) -> Result<BacktestOutput> {
+    run_backtest_cancellable(panel, factor_matrices, spec, ctx, run_id, oos_access_count, &|| false)
+}
+
+pub fn run_backtest_cancellable(
+    panel: &MarketPanel,
+    factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
+    spec: &StrategySpec,
+    ctx: &RunContext,
+    run_id: &str,
+    oos_access_count: u64,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
     if spec.signals.is_empty() {
         return Err(anyhow!("strategy '{}' must specify at least one signal", spec.id));
@@ -75,6 +99,8 @@ pub fn run_backtest(
         }
     }
 
+    ensure!(!is_cancelled(), BacktestCancelled);
+
     // 2. Rolling 20-day volatility for InvVol20d weighting
     let vol20 = if matches!(spec.portfolio.weighting, WeightingScheme::InvVol20d) {
         let mut vol20 = vec![f64::NAN; total];
@@ -110,6 +136,8 @@ pub fn run_backtest(
     } else {
         Vec::new()
     };
+
+    ensure!(!is_cancelled(), BacktestCancelled);
 
     // 3. Rebalance schedule at signal-decision close `t`
     let parsed_dates: Vec<Option<NaiveDate>> = panel
@@ -154,6 +182,9 @@ pub fn run_backtest(
     let effective_cap = spec.portfolio.max_position_weight.clamp(1e-4, 1.0).min(leg_budget);
 
     for t in t_start..=t_end {
+        if (t - t_start) % 64 == 0 {
+            ensure!(!is_cancelled(), BacktestCancelled);
+        }
         if !(is_rebalance_day(t) || t == t_start) {
             continue;
         }
@@ -274,6 +305,7 @@ pub fn run_backtest(
         oos_access_count,
         warnings,
         None,
+        is_cancelled,
     )?;
     out.composite_signal = composite;
     Ok(out)
@@ -308,7 +340,7 @@ pub fn run_from_weights_with_reason(
     warnings: Vec<String>,
     origin: Option<RunOrigin>,
 ) -> Result<BacktestOutput> {
-    run_from_weights_inner(panel, signal_weights, None, reason_at, spec, ctx, run_id, oos_access_count, warnings, origin)
+    run_from_weights_inner(panel, signal_weights, None, reason_at, spec, ctx, run_id, oos_access_count, warnings, origin, &|| false)
 }
 
 /// Like `run_from_weights`, with an explicit `signal_rebalance` mask indicating on which signal dates
@@ -340,6 +372,7 @@ pub fn run_from_weights_scheduled(
         oos_access_count,
         warnings,
         origin,
+        &|| false,
     )
 }
 
@@ -355,6 +388,7 @@ fn run_from_weights_inner(
     oos_access_count: u64,
     mut warnings: Vec<String>,
     origin: Option<RunOrigin>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
@@ -416,12 +450,14 @@ fn run_from_weights_inner(
         run_id,
         true,
         range,
-    );
+        is_cancelled,
+    )?;
 
     // Cost sensitivity grid
     let mut cost_sensitivity = Vec::new();
     let has_oos = ctx.window.has_oos();
     for &bps in &ctx.cost_sensitivity_bps {
+        ensure!(!is_cancelled(), BacktestCancelled);
         let s_run = simulate_with_cost(
             panel,
             &exec_targets,
@@ -435,7 +471,8 @@ fn run_from_weights_inner(
             run_id,
             false,
             range,
-        );
+            is_cancelled,
+        )?;
         let full_m = compute_metrics(&s_run.equity_curve, None, None, &s_run.trades, false, annual_days, rf_annual);
         let oos_m = if has_oos {
             compute_metrics(
@@ -752,7 +789,8 @@ fn simulate_with_cost(
     run_id: &str,
     record_trades: bool,
     range: (usize, usize),
-) -> SimResult {
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<SimResult> {
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
     let cost_rate = total_bps / 10_000.0;
@@ -772,6 +810,9 @@ fn simulate_with_cost(
     let mut trade_seq = 0usize;
 
     for t in range.0..=range.1 {
+        if (t - range.0) % 256 == 0 {
+            ensure!(!is_cancelled(), BacktestCancelled);
+        }
         let mut turnover = 0.0;
         let mut gross = 0.0;
         let do_rebalance = exec_rebalance[t];
@@ -902,11 +943,11 @@ fn simulate_with_cost(
         });
     }
 
-    SimResult {
+    Ok(SimResult {
         equity_curve,
         trades,
         realized_weights,
-    }
+    })
 }
 
 /// Update moving-average cost basis on a trade and return `(realized_pnl_pct, holding_days)` whenever
@@ -1256,6 +1297,29 @@ mod tests {
             f[t * n + 1] = -f[t * n];
         }
         HashMap::from([("f".to_string(), f)])
+    }
+
+    #[test]
+    fn backtest_can_cancel_at_signal_volatility_rebalance_and_cost_checkpoints() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let panel = synthetic_panel(false);
+        let factors = flip_factor(&panel);
+        let mut spec = spec_top1("cancel");
+        spec.portfolio.weighting = WeightingScheme::InvVol20d;
+        let ctx = ctx_with_costs(vec![0.0, 5.0]);
+
+        // This window fits within one rebalance and one simulation check interval.
+        // Check signal, volatility, rebalance, base simulation, and both cost passes.
+        for checkpoint in 0..8 {
+            let calls = AtomicUsize::new(0);
+            let cancel = || calls.fetch_add(1, Ordering::Relaxed) == checkpoint;
+            let result = run_backtest_cancellable(&panel, &factors, &spec, &ctx, "test", 0, &cancel);
+            assert!(result.err().unwrap().is::<BacktestCancelled>(), "checkpoint {checkpoint}");
+            assert_eq!(calls.load(Ordering::Relaxed), checkpoint + 1);
+        }
+        let result = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+        assert_eq!(result.summary.cost_sensitivity.len(), 2);
     }
 
     #[test]

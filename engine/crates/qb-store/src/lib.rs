@@ -7,11 +7,13 @@ mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
 use qb_schema::{
-    BacktestRunSummary, ChartAnnotation, EquityPoint, FactorSource, FactorSpec, TradeRecord,
-    Verdict,
+    BacktestRunSummary, ChartAnnotation, EquityPoint, FactorSource, FactorSpec, RunSymbolSummary,
+    TradeRecord, Verdict,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -99,16 +101,41 @@ impl Drop for ReadConnection<'_> {
     }
 }
 
+#[derive(Debug)]
+pub struct InvalidRunId(String);
+
+impl fmt::Display for InvalidRunId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid run_id {:?}: expected 1–128 ASCII letters, digits, underscores or hyphens",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidRunId {}
+
 fn validate_run_id(id: &str) -> Result<()> {
-    ensure!(
-        !id.is_empty()
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
-        "invalid run_id {id:?}: expected 1–128 ASCII letters, digits, underscores or hyphens",
-    );
-    Ok(())
+    if !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        Ok(())
+    } else {
+        Err(InvalidRunId(id.to_owned()).into())
+    }
+}
+
+fn descending_pnl(a: Option<f64>, b: Option<f64>) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => b.total_cmp(&a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 fn run_json(conn: &Connection, run_id: &str) -> Result<Option<BacktestRunSummary>> {
@@ -458,9 +485,11 @@ impl Store {
     }
 
     pub fn get_equity_curve(&self, run_id: &str) -> Result<Vec<EquityPoint>> {
-        self.read_run_column(run_id, columnar::EQUITY, migration::legacy_equity, |file| {
-            Ok(columnar::read_equity(file)?.0)
-        })
+        Ok(self
+            .read_run_column(run_id, columnar::EQUITY, migration::legacy_equity, |file| {
+                Ok(columnar::read_equity(file)?.0)
+            })?
+            .unwrap_or_default())
     }
 
     pub fn query_trades(
@@ -471,10 +500,21 @@ impl Store {
         sort_by: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TradeRecord>> {
-        let mut trades =
-            self.read_run_column(run_id, columnar::TRADES, migration::legacy_trades, |file| {
-                Ok(columnar::read_trades(file, run_id)?.0)
-            })?;
+        Ok(self
+            .query_trades_page(run_id, symbol, year, sort_by, 0, limit)?
+            .0)
+    }
+
+    pub fn query_trades_page(
+        &self,
+        run_id: &str,
+        symbol: Option<&str>,
+        year: Option<i32>,
+        sort_by: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<TradeRecord>, usize)> {
+        let mut trades = self.read_trades(run_id)?.unwrap_or_default();
         let symbol = symbol.map(str::to_uppercase);
         let year = year.map(|year| format!("{year:04}-"));
         let by_pnl = matches!(sort_by, Some("pnl_asc" | "pnl_desc"));
@@ -496,12 +536,67 @@ impl Store {
                     order
                 }
             } else {
-                std::cmp::Ordering::Equal
+                Ordering::Equal
             };
             pnl_order.then_with(|| (&a.date, &a.id).cmp(&(&b.date, &b.id)))
         });
+        let total = trades.len();
+        trades.drain(..offset.min(total));
         trades.truncate(limit.clamp(1, 5000));
-        Ok(trades)
+        Ok((trades, total))
+    }
+
+    pub fn summarize_run_symbols(
+        &self,
+        run_id: &str,
+        sort_by: Option<&str>,
+    ) -> Result<Option<Vec<RunSymbolSummary>>> {
+        let Some(trades) = self.read_trades(run_id)? else {
+            return Ok(None);
+        };
+        let mut groups: HashMap<String, Vec<TradeRecord>> = HashMap::new();
+        for trade in trades {
+            groups.entry(trade.symbol.clone()).or_default().push(trade);
+        }
+        let mut rows: Vec<_> = groups
+            .into_iter()
+            .map(|(symbol, mut trades)| {
+                trades.sort_by(|a, b| (&a.date, &a.id).cmp(&(&b.date, &b.id)));
+                let mut closed_count = 0;
+                let mut wins = 0;
+                let mut compounded = 1.0;
+                for pnl in trades.iter().filter_map(|trade| trade.realized_pnl_pct) {
+                    closed_count += 1;
+                    wins += usize::from(pnl > 0.0);
+                    compounded *= 1.0 + pnl;
+                }
+                RunSymbolSummary {
+                    symbol,
+                    trade_count: trades.len(),
+                    closed_count,
+                    win_rate: (closed_count != 0).then(|| wins as f64 / closed_count as f64),
+                    cum_realized_pnl: (closed_count != 0).then_some(compounded - 1.0),
+                    ending_weight: trades.last().map(|trade| trade.weight_after).unwrap_or(0.0),
+                }
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| {
+            let pnl = || descending_pnl(a.cum_realized_pnl, b.cum_realized_pnl);
+            let count = || b.trade_count.cmp(&a.trade_count);
+            let order = if sort_by == Some("count") {
+                count().then_with(pnl)
+            } else {
+                pnl().then_with(count)
+            };
+            order.then_with(|| a.symbol.cmp(&b.symbol))
+        });
+        Ok(Some(rows))
+    }
+
+    fn read_trades(&self, run_id: &str) -> Result<Option<Vec<TradeRecord>>> {
+        self.read_run_column(run_id, columnar::TRADES, migration::legacy_trades, |file| {
+            Ok(columnar::read_trades(file, run_id)?.0)
+        })
     }
 
     fn read_run_column<T>(
@@ -510,7 +605,7 @@ impl Store {
         column: &str,
         legacy: impl FnOnce(&Connection, &str) -> Result<Vec<T>>,
         parquet: impl FnOnce(File) -> Result<Vec<T>>,
-    ) -> Result<Vec<T>> {
+    ) -> Result<Option<Vec<T>>> {
         validate_run_id(run_id)?;
         let file = {
             let _publication = self.publication.read().unwrap();
@@ -523,15 +618,17 @@ impl Store {
                 )
                 .optional()?;
             match storage.as_deref() {
-                None => return Ok(Vec::new()),
-                Some("sqlite") => return legacy(&conn, run_id),
+                None => return Ok(None),
+                Some("sqlite") => return legacy(&conn, run_id).map(Some),
                 Some("parquet") => {}
                 Some(other) => bail!("unknown storage {other:?} for run {run_id}"),
             }
             drop(conn);
             run_files::open_column(&self.runs.join(run_id), column)?
         };
-        parquet(file).with_context(|| format!("read {column} for run {run_id}"))
+        parquet(file)
+            .map(Some)
+            .with_context(|| format!("read {column} for run {run_id}"))
     }
 
     pub fn add_annotation(&self, ann: &ChartAnnotation) -> Result<()> {
