@@ -1,8 +1,50 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs};
+
+fn python_with_pyarrow() -> Option<PathBuf> {
+    let python = env::var_os("QB_PYTHON")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let stock =
+                PathBuf::from(env::var_os("HOME")?).join("miniconda3/envs/stock/bin/python");
+            stock.is_file().then_some(stock)
+        })
+        .unwrap_or_else(|| PathBuf::from("python3"));
+    let output = match Command::new(&python)
+        .args([
+            "-B",
+            "-c",
+            "import platform, sys, pyarrow; print(sys.executable, platform.python_version(), 'PyArrow', pyarrow.__version__)",
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if python == Path::new("python3") && error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping qb strategy scaffold Python test: python3 not found");
+            return None;
+        }
+        Err(error) => panic!("could not run {}: {error}", python.display()),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.lines().last() == Some("ModuleNotFoundError: No module named 'pyarrow'")
+    {
+        eprintln!(
+            "skipping qb strategy scaffold Python test: {} has no PyArrow",
+            python.display()
+        );
+        return None;
+    }
+    assert!(output.status.success(), "{}: {stderr}", python.display());
+    eprintln!(
+        "running qb strategy scaffold Python test with {}",
+        String::from_utf8_lossy(&output.stdout).trim()
+    );
+    Some(python)
+}
 
 struct TempDir(PathBuf);
 
@@ -93,8 +135,10 @@ if template != 'pairs':
 
 #[test]
 fn generates_three_templates_and_loads_them_with_python() {
+    let Some(python) = python_with_pyarrow() else {
+        return;
+    };
     let dir = TempDir::new();
-    let python = std::env::var_os("QB_PYTHON").unwrap_or_else(|| "python3".into());
     let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sdk/python/src");
     for (template, id, lookback) in [
         ("pairs", "pair_A", 60),
