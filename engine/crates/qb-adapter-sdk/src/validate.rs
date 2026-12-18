@@ -2,8 +2,8 @@
 //! and the engine's per-batch checks.
 
 use crate::{
-    Adapter, InstrumentEntry, MARKETS, REQUIRED_FIELDS, ReadRequest, SourceDescription, date_from_days, read_collect,
-    split_symbol,
+    Adapter, InstrumentEntry, MARKETS, REQUIRED_FIELDS, ReadRequest, SourceDescription, date_from_days, is_reserved_field,
+    read_collect, split_symbol,
 };
 use anyhow::Result;
 use arrow_array::cast::AsArray;
@@ -12,7 +12,7 @@ use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use chrono::{Datelike, Weekday};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// One actionable problem found in adapter output.
@@ -75,6 +75,21 @@ pub fn validate_description(desc: &SourceDescription) -> Vec<Issue> {
             out.push(issue("required_field", None, None, Some(f), "field declared in describe().fields", "missing"));
         }
     }
+    let mut names = HashSet::new();
+    for name in &desc.fields {
+        if matches!(name.as_str(), "symbol" | "ts") {
+            out.push(issue("categorical_field", None, None, Some(name), "a numeric field distinct from symbol and ts", "a reserved column"));
+        } else if !names.insert(name) {
+            out.push(issue("categorical_field", None, None, Some(name), "a unique numeric field", "a duplicate declaration"));
+        }
+    }
+    for name in &desc.categorical_fields {
+        if is_reserved_field(name) {
+            out.push(issue("categorical_field", None, None, Some(name), "a non-reserved categorical field", "a reserved column"));
+        } else if !names.insert(name) {
+            out.push(issue("categorical_field", None, None, Some(name), "a unique categorical field disjoint from numeric fields", "a duplicate declaration"));
+        }
+    }
     out
 }
 
@@ -113,8 +128,13 @@ impl StreamValidator {
             return;
         }
         for f in schema.fields().iter().skip(2) {
-            if f.data_type() != &DataType::Float64 {
-                self.issues.push(issue("column_type", None, None, Some(f.name()), "Float64", format!("{:?}", f.data_type())));
+            let expected = if desc.categorical_fields.iter().any(|c| c == f.name()) {
+                DataType::Utf8
+            } else {
+                DataType::Float64
+            };
+            if f.data_type() != &expected {
+                self.issues.push(issue("column_type", None, None, Some(f.name()), format!("{:?}", expected), format!("{:?}", f.data_type())));
             }
         }
         let syms = sym_col.as_string::<i32>();
@@ -130,7 +150,7 @@ impl StreamValidator {
                 chrono::DateTime::from_timestamp_millis(v).map(|d| d.to_rfc3339()).unwrap_or_default()
             }
         };
-        let col = |name: &str| batch.column_by_name(name).map(|c| c.as_primitive::<Float64Type>().clone());
+        let col = |name: &str| batch.column_by_name(name).and_then(|c| c.as_primitive_opt::<Float64Type>());
         let (open, high, low, close, volume) = (col("open"), col("high"), col("low"), col("close"), col("volume"));
 
         for i in 0..batch.num_rows() {
@@ -168,10 +188,10 @@ impl StreamValidator {
             }
             self.last_ts.insert(sym.to_string(), ts);
 
-            let get = |a: &Option<arrow_array::PrimitiveArray<Float64Type>>| -> Option<f64> {
-                a.as_ref().and_then(|a| if a.is_null(i) { None } else { Some(a.value(i)) })
+            let get = |a: Option<&arrow_array::PrimitiveArray<Float64Type>>| -> Option<f64> {
+                a.and_then(|a| if a.is_null(i) { None } else { Some(a.value(i)) })
             };
-            let (o, h, l, c, v) = (get(&open), get(&high), get(&low), get(&close), get(&volume));
+            let (o, h, l, c, v) = (get(open), get(high), get(low), get(close), get(volume));
             for (name, val) in [("open", o), ("high", h), ("low", l), ("close", c)] {
                 match val {
                     Some(x) if x.is_finite() && x > 0.0 => {}
@@ -242,8 +262,9 @@ pub fn self_test<A: Adapter + ?Sized>(adapter: &A, opts: &HashMap<String, String
     }
 
     // 1) Full history of a few symbols.
+    let fields: Vec<String> = desc.fields.iter().chain(&desc.categorical_fields).cloned().collect();
     for sym in sample_symbols(&instruments, opts.get("symbols").map(String::as_str)) {
-        let req = ReadRequest { symbols: Some(vec![sym.clone()]), ..Default::default() };
+        let req = ReadRequest { symbols: Some(vec![sym.clone()]), fields: fields.clone(), ..Default::default() };
         let t = Instant::now();
         let batches = read_collect(adapter, &desc, &req)?;
         let (rows, issues) = validate_batches(&desc, &req, &batches);
@@ -266,7 +287,7 @@ pub fn self_test<A: Adapter + ?Sized>(adapter: &A, opts: &HashMap<String, String
                 symbols: None,
                 start: Some(start.format("%Y-%m-%d").to_string()),
                 end: Some(last_end.to_string()),
-                fields: Vec::new(),
+                fields,
             };
             let t = Instant::now();
             let batches = read_collect(adapter, &desc, &req)?;

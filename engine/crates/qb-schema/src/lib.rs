@@ -43,6 +43,9 @@ pub struct SourceInfo {
     pub adapter: String,
     /// Bar fields the adapter provides (empty until the adapter has been started).
     pub fields: Vec<String>,
+    /// Categorical (string) bar fields the adapter provides (disjoint from `fields`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categorical_fields: Vec<String>,
     /// `by_symbol` / `by_time`.
     pub natural_order: Option<String>,
     /// Point-in-time membership tables the adapter can serve.
