@@ -242,6 +242,16 @@ fn tool_definitions() -> Value {
     let mut backtest_input_schema = mcp_input_schema(&exported, "BacktestRequest", &[]);
     backtest_input_schema["properties"]["hypothesis_id"]["description"] = json!("ID of an open hypothesis. Use create_hypothesis before the first trial.");
     backtest_input_schema["required"].as_array_mut().unwrap().push(json!("hypothesis_id"));
+    let mut sweep_input_schema = mcp_input_schema(&exported, "CreateSweepRequest", &[]);
+    sweep_input_schema["properties"]["base"] = backtest_input_schema.clone();
+    sweep_input_schema["properties"]["max_combinations"]["minimum"] = json!(1);
+    sweep_input_schema["properties"]["max_combinations"]["maximum"] =
+        json!(qb_schema::DEFAULT_SWEEP_MAX_COMBOS);
+    let sweep_id_schema = json!({
+        "type": "object",
+        "required": ["sweep_id"],
+        "properties": { "sweep_id": { "type": "string" } },
+    });
     let import_input_schema = mcp_input_schema(&exported, "ImportRunRequest", &[]);
     let create_hypothesis_schema = mcp_input_schema(&exported, "CreateHypothesisRequest", &[]);
     let hypothesis_id_schema = json!({ "type": "string", "description": "ID of the hypothesis." });
@@ -565,6 +575,28 @@ fn tool_definitions() -> Value {
                 }
             }
         }
+    ]);
+    tools.as_array_mut().unwrap().extend([
+        json!({
+            "name": "create_sweep",
+            "description": "Start an asynchronous in-sample grid or walk-forward sweep. Pass base.hypothesis_id and poll get_sweep for rows, statistics and a two-axis grid heatmap. Both variants are limited to 256 combinations or folds for agents.",
+            "inputSchema": sweep_input_schema
+        }),
+        json!({
+            "name": "get_sweep",
+            "description": "Get a sweep's status, child run rows, metric distributions and optional heatmap.",
+            "inputSchema": sweep_id_schema.clone()
+        }),
+        json!({
+            "name": "list_sweeps",
+            "description": "List saved sweeps, newest first.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "cancel_sweep",
+            "description": "Request cancellation of a running sweep. Returns its current summary and is idempotent after it finishes.",
+            "inputSchema": sweep_id_schema
+        }),
     ]);
     let Value::Array(research_tools) = json!([
         {
@@ -971,6 +1003,26 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             post("/api/v1/runs/import").json(&body).send().await?
         }
         "list_runs" => get("/api/v1/runs").send().await?,
+        "create_sweep" => post("/api/v1/sweeps").json(&args).send().await?,
+        "list_sweeps" => get("/api/v1/sweeps").send().await?,
+        "get_sweep" | "cancel_sweep" => {
+            let id = s("sweep_id");
+            if id.trim().is_empty() {
+                bail!("{name} requires sweep_id");
+            }
+            let mut target = reqwest::Url::parse(&url("/api/v1/sweeps"))?;
+            let method = {
+                let mut path = target.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?;
+                path.push(&id);
+                if name == "cancel_sweep" {
+                    path.push("cancel");
+                    reqwest::Method::POST
+                } else {
+                    reqwest::Method::GET
+                }
+            };
+            request(method, target.into()).send().await?
+        }
         "get_run_evidence" => get(&run_resource("evidence")?).send().await?,
         "replay_run" => {
             let mut body = json!({"allow_artifact_drift": args.get("allow_artifact_drift").and_then(Value::as_bool).unwrap_or(false)});
@@ -1365,7 +1417,7 @@ mod tests {
             "get_chart_bundle", "get_run_symbols", "query_trades", "list_hypotheses",
             "create_hypothesis", "get_hypothesis", "archive_hypothesis", "create_finding",
             "list_factor_evals", "get_trial_counts", "get_run_evidence", "replay_run",
-            "get_run_dsr",
+            "get_run_dsr", "create_sweep", "get_sweep", "list_sweeps", "cancel_sweep",
         ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }
@@ -1386,6 +1438,12 @@ mod tests {
         assert!(strat_props["portfolio"]["properties"]["selection"]["properties"].get("type").is_some());
         let win_req = bt["inputSchema"]["properties"]["window"]["required"].as_array().unwrap();
         assert_eq!(win_req, &[json!("in_sample")], "out_of_sample should be optional in RunWindow");
+
+        let sweep = arr.iter().find(|t| t["name"] == "create_sweep").unwrap();
+        let props = &sweep["inputSchema"]["properties"];
+        assert!(props["base"]["required"].as_array().unwrap().contains(&json!("hypothesis_id")));
+        assert_eq!(props["kind"]["properties"]["type"]["enum"], json!(["grid", "walk_forward"]));
+        assert_eq!(props["max_combinations"]["maximum"], 256);
 
         let rf = arr.iter().find(|t| t["name"] == "register_factor").unwrap();
         let src_props = &rf["inputSchema"]["properties"]["source"]["properties"];
@@ -1481,6 +1539,10 @@ mod tests {
             ("get_trial_counts", "GET /api/v1/trials", json!({}), None),
             ("get_run_dsr", "GET /api/v1/runs/saved/dsr", json!({"run_id":"saved"}), None),
             ("get_run_dsr", "GET /api/v1/runs/study%2F2024/dsr?segment=out_of_sample", json!({"run_id":"study/2024","segment":"out_of_sample"}), None),
+            ("create_sweep", "POST /api/v1/sweeps", json!({"base":{"hypothesis_id":"study"},"kind":{"type":"grid"}}), Some(json!({"base":{"hypothesis_id":"study"},"kind":{"type":"grid"}}))),
+            ("get_sweep", "GET /api/v1/sweeps/study%2F2024", json!({"sweep_id":"study/2024"}), None),
+            ("list_sweeps", "GET /api/v1/sweeps", json!({}), None),
+            ("cancel_sweep", "POST /api/v1/sweeps/study/cancel", json!({"sweep_id":"study"}), None),
             ("get_run_evidence", "GET /api/v1/runs/saved/evidence", json!({"run_id":"saved"}), None),
             ("replay_run", "POST /api/v1/runs/saved/replay", json!({"run_id":"saved","allow_artifact_drift":true}), Some(json!({"allow_artifact_drift":true}))),
             ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),

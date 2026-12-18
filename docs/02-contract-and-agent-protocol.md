@@ -520,7 +520,7 @@ MCP 发往引擎的请求统一带 `X-QB-Actor: agent`，并继续带 `X-QB-Agen
 | 列出因子评估，可按 `hypothesis_id`、`factor_id` 筛选 | `GET /api/v1/factor-evals` | `list_factor_evals` |
 | 读取工作区试验计数 | `GET /api/v1/trials` | `get_trial_counts` |
 
-Agent 提交正式回测、回测预览或因子评估时须提供 `hypothesis_id`。Human 可省略，提供的课题必须存在且未归档。首个成功保存的回测或评估会将课题从 `draft` 转为 `active`。追加 `supported` 或 `rejected` 的 Finding 才能形成结论，`inconclusive` 保持原状态。更改已有结论时，`supersedes` 须指向同一课题下的旧 Finding。归档课题仍可查询历史记录，归档后拒绝新增试验和 Finding。研究对象没有 DELETE 路由。
+Agent 提交正式回测、回测预览或因子评估时须提供 `hypothesis_id`。Human 可省略，提供的课题必须存在且未归档。首个成功保存的回测、评估或通过预检的 Sweep 会将课题从 `draft` 转为 `active`。追加 `supported` 或 `rejected` 的 Finding 才能形成结论，`inconclusive` 保持原状态。更改已有结论时，`supersedes` 须指向同一课题下的旧 Finding。归档课题仍可查询历史记录，归档后拒绝新增试验和 Finding。研究对象没有 DELETE 路由。
 
 新课题的 agent 样本外额度为 0。Human 可批准正整数 `delta`，并填写非空的 `reason`。Agent 对批准接口的请求返回 HTTP 403。每次 agent 正式回测或预览显式包含样本外窗口时，引擎在第一次读取样本外面板前，在同个 SQLite 事务中确认剩余额度、扣减一次并向 `oos_accesses` 追加访问记录。额度不足时返回 HTTP 403「需要人工批准」，请求不读取面板。扣款后即使读取、计算或保存失败也不退款。访问日志保留课题、访问类型、窗口、发起方和时间，成功保存的正式运行会在同个保存事务里补上 `run_id`。
 
@@ -532,7 +532,7 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 
 ### 2.6 多重检验校正（M8.4）
 
-通过 `GET /api/v1/runs/{id}/dsr` 或 MCP `get_run_dsr` 读取 `DsrReport`。可选 `segment` 接受 `full`（默认）、`in_sample` 和 `out_of_sample`。无效分段返回 HTTP 400，运行不存在返回 HTTP 404。读取报告不消耗样本外访问额度。
+通过 `GET /api/v1/runs/{id}/dsr` 或 MCP `get_run_dsr` 读取 `DsrReport`。可选 `segment` 接受 `full`（默认）、`in_sample` 和 `out_of_sample`。无效分段返回 HTTP 400，运行不存在返回 HTTP 404。带证据的运行缺失私有 `replay_inputs` 或冻结输入无效时返回 HTTP 409。读取报告不消耗样本外访问额度。
 
 - 分段先按闭区间选取净值，再用段内相邻净值计算逐 bar 收益，前一点净值不大于零时该期收益为零。`bars` 是实际收益数 \(T\)，因此有 \(k\) 个净值点的分段有 \(k-1\) 个收益（\(k\ge 1\)）。`bar_sharpe` 使用样本标准差，并按运行周期从 `cash_rate_annual` 复利折算逐 bar 无风险利率。年化频率使用运行的市场与周期，原生回测也读取数据源当前登记的频率覆盖值。`kurtosis` 是原始峰度 γ₄，正态分布的值为 3。
 - 家族与全局校正分别使用对应范围的研究回测与因子评估试验数。`replay` 和 `robustness` 既不增加试验数，也不参与估计方差。家族方差使用同一 `family` 至少两个有效逐 bar 夏普值的正样本方差，每个运行使用自己的分段边界、周期和利率。否则回退到 \(1/(T-1)\)。未关联课题的运行以一次试验计算家族 PSR，全局 DSR 仍使用工作区试验数。
@@ -550,3 +550,22 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 - 重放继承原运行的课题，以本次请求的身份保存，并标记 `purpose = replay`。Agent 必须具备原课题，有样本外窗口时在读取行情、Artifact 或 Dataset 内容前原子扣减该课题额度，并记录访问。预检通过数据源声明及 Dataset 元数据校验面板字段，普通请求引用未知字段时返回 HTTP 400 并保留额度。重放计入样本外访问记录，工作区和课题族试验次数保持不变。
 
 摘要的 [execution_assumptions](../spec/ExecutionAssumptionsSummary.schema.json) 提供实际周期、核算模式、成交价、信号延迟、基础费率和执行配置标记。证据保存 [完整执行假设](../spec/ExecutionAssumptionsFull.schema.json)，含账户、融资、冲击、参与率与解析后的市场约束。两处均披露按本次配置及数据触发的已知局限。
+
+### 2.8 参数扫描与滚动前推（M8.3）
+
+| 操作 | REST | MCP |
+|---|---|---|
+| 提交 [CreateSweepRequest](../spec/CreateSweepRequest.schema.json)，返回 HTTP 202 和 [SweepSummary](../spec/SweepSummary.schema.json) | `POST /api/v1/sweeps` | `create_sweep` |
+| 按创建时间从新到旧列出扫描 | `GET /api/v1/sweeps` | `list_sweeps` |
+| 读取 [SweepDetail](../spec/SweepDetail.schema.json)，包括组合、统计及可选热力图 | `GET /api/v1/sweeps/{id}` | `get_sweep` |
+| 请求取消并返回当前摘要，终态可以重复调用 | `POST /api/v1/sweeps/{id}/cancel` | `cancel_sweep` |
+
+提交的 `base` 使用 [BacktestRequest](../spec/BacktestRequest.schema.json)。两个样本外端点均须为空，半填窗口也返回 HTTP 400。MCP 以 Agent 身份调用，须提供 `base.hypothesis_id`，组合或折数上限为 256。Human 默认上限为 256，可用 `max_combinations` 调整至 1–1000。Human 提供课题时，课题必须存在且未归档。通过预检并保存扫描后，关联课题从 `draft` 转为 `active`。扫描只在样本内运行，样本外额度与访问记录保持原值。
+
+- `kind.type = "grid"` 对 `axes` 取笛卡尔积。每轴的 `pointer` 是相对 `base.strategy` 的 RFC 6901 JSON Pointer，例如 `/portfolio/select/long/n`。路径须已存在、互不重复，`values` 须非空。引擎先校验组合数，再逐项替换、解析并校验展开的策略。全部组合共用数据源、标的池和周期。首轴索引变化最快，两个轴时以首轴作列、第二轴作行，缺失或未完成单元格为 `null`。
+- `kind.type = "walk_forward"` 按共享面板的实际样本内 bar 编号切分，`train_bars`、`test_bars`、`step_bars` 均为正整数。第 `k` 折的训练结束索引（不含）为 `train_bars + k * step_bars`，测试从该索引开始并取 `test_bars` 根 bar。`anchored = true` 时训练从首根样本内 bar 开始，否则训练保留固定长度。每行记录训练与测试的闭区间。子运行只在该折测试段计算业绩和产生成交，训练段与更早历史为因子提供输入，策略参数沿用提交值。底层回测至少需要两根 bar 来计算业绩，单 bar 测试折会记录运算失败。
+- 静态校验失败返回 HTTP 400。滚动前推完成静态校验后，经正常缓存加载一次含预热的样本内主面板，在计算因子前核实折数。零折或超限返回 HTTP 400，并报告实际 bar 数和折数，扫描、课题和试验记录保持原值。
+- 工作项共享一次主面板读取和哈希，并按周期共享粗周期面板。读取计划覆盖所有组合所需字段、额外标的和最长预热跨度。同一盘中引用在扫描内复用计算结果。默认并发为 CPU 线程数的一半，范围为 1–4，可请求更低值。以 512 MiB 为预算，按面板大小和并发度估算内存开销并逐级降至串行。
+- 成功子运行按研究用途保存，带 `sweep_id`、`combo_index` 和 `evidence_sha256`。每次成功各计入工作区和关联假设族一次试验。共用的读取计划纳入参数哈希，重放时恢复相同的面板投影和预热起点，并使用原先子运行的交易窗口。`GET /api/v1/runs` 默认包含扫描子运行，可用 `sweep_id` 仅选指定扫描，或用 `exclude_sweep_children=true` 排除所有扫描子运行。
+- 统计仅使用 `completed` 行中的有限值。对升序排列的 `n` 个值使用 R-7 分位数，在零基位置 `(n-1)*p` 的两侧线性插值。返回样本数、最小值、25% 分位数、中位数、75% 分位数、最大值。
+- 单个运行失败会记录行错误，其余组合可继续。有成功项且未取消时扫描结束为 `completed`，全部失败时为 `failed`。引擎受理取消后跳过排队组合，并尝试中止运算中的组合，已经保存的子运行保留。取消处理完成时状态为 `cancelled`。重启时将遗留的 `running` 扫描及其待处理行标为 `failed`，保留已完成的子运行。查询或取消不存在的扫描返回 HTTP 404。
