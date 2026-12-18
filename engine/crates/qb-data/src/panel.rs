@@ -259,7 +259,7 @@ impl MarketPanel {
             let d = rec.get(d_idx).unwrap_or("").trim();
             let s = rec.get(s_idx).unwrap_or("").trim();
             let v: f64 = rec.get(v_idx).unwrap_or("").trim().parse().unwrap_or(f64::NAN);
-            let bar = self.artifact_bar_index(artifact_text_bar(d, self.timeframe), path)?;
+            let bar = self.artifact_bar_index(artifact_text_bar_legacy_prefix(d, self.timeframe), path)?;
             match (bar, self.resolve_symbol(s)) {
                 (Some(ti), Some(si)) => mat[ti * n + si] = v,
                 _ => outside += 1,
@@ -395,7 +395,7 @@ fn artifact_text_bar(text: &str, timeframe: Timeframe) -> Option<i64> {
     artifact_timestamp_bar(ts, timeframe)
 }
 
-fn parquet_artifact_text_bar(text: &str, timeframe: Timeframe) -> Option<i64> {
+fn artifact_text_bar_legacy_prefix(text: &str, timeframe: Timeframe) -> Option<i64> {
     let text = text.trim();
     if timeframe != Timeframe::H4 && text.is_char_boundary(10) {
         if let Some(bar) = daily_bar_millis(&text[..10]) {
@@ -429,10 +429,10 @@ fn extract_artifact_bars(col: &dyn Array, timeframe: Timeframe, path: &Path) -> 
             .map(|days| days.map(|days| i64::from(days) * MILLIS_PER_DAY))
             .collect(),
         DataType::Utf8 => col.as_string::<i32>().iter()
-            .map(|text| parquet_artifact_text_bar(text?, timeframe))
+            .map(|text| artifact_text_bar_legacy_prefix(text?, timeframe))
             .collect(),
         DataType::LargeUtf8 => col.as_string::<i64>().iter()
-            .map(|text| parquet_artifact_text_bar(text?, timeframe))
+            .map(|text| artifact_text_bar_legacy_prefix(text?, timeframe))
             .collect(),
         DataType::Timestamp(unit, _) => match unit {
             TimeUnit::Second => timestamps::<TimestampSecondType>(col, timeframe),
@@ -1357,10 +1357,12 @@ mod tests {
             assert_eq!(scan_artifact_coverage(&path, "date", "symbol").unwrap().date_range, ["2024-01-02", "2024-01-02"]);
         }
         fs::write(&csv, format!("date,symbol,score\n{},US:AAA,1\n{},US:AAA,2\n", texts[0], texts[1])).unwrap();
-        let panel = artifact_fixture_panel(Timeframe::D1, vec![jan2, jan2 + MILLIS_PER_DAY]);
-        let (matrix, outside) = panel.load_artifact(&csv, "date", "symbol", "score").unwrap();
-        assert!(matrix[0].is_nan());
-        assert_eq!((matrix[1], outside), (2.0, 1));
+        for timeframe in [Timeframe::D1, Timeframe::W1] {
+            let panel = artifact_fixture_panel(timeframe, vec![jan2, jan2 + MILLIS_PER_DAY]);
+            let (matrix, outside) = panel.load_artifact(&csv, "date", "symbol", "score").unwrap();
+            assert_eq!((matrix[0], outside), (2.0, 0));
+            assert!(matrix[1].is_nan());
+        }
         fs::remove_file(path).unwrap();
         fs::remove_file(csv).unwrap();
     }

@@ -1,5 +1,15 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Timeframe": {
+      "enum": [
+        "4h",
+        "1d",
+        "1w"
+      ],
+      "type": "string"
+    }
+  },
   "description": "Request to evaluate a factor on a universe x source x window.",
   "properties": {
     "forward_days": {
@@ -21,6 +31,17 @@
         "string",
         "null"
       ]
+    },
+    "timeframe": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Timeframe"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Target bar timeframe. Defaults to the source's native frequency (`1d` or `4h`)."
     },
     "universe_id": {
       "default": null,

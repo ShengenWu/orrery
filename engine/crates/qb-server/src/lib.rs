@@ -1275,6 +1275,7 @@ done
             assert!(panel.resolve_symbol(SPY).is_none());
             let evaluated = state.evaluate_factor("scaled", &FactorEvalRequest {
                 source_id: Some(SOURCE.into()),
+                timeframe: None,
                 universe_id: Some(UNIVERSE.into()),
                 window: None,
                 forward_days: 1,
@@ -1292,6 +1293,7 @@ done
             let correlation = state.factor_correlation(&FactorCorrelationRequest {
                 factor_ids: vec!["scaled".into(), "qqq".into()],
                 source_id: Some(SOURCE.into()),
+                timeframe: None,
                 universe_id: Some(UNIVERSE.into()),
                 window: None,
                 forward_days: 1,
