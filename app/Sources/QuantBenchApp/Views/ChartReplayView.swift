@@ -230,9 +230,27 @@ struct ChartReplayView: View {
                 Text("交易记录").font(.headline)
                 if let b = appState.chartBundle {
                     let countLabel = currentIndex.map { "\($0 + 1) / \(trades.count) 笔" } ?? "\(trades.count) 笔"
-                    Text("\(b.symbol) · \(countLabel)")
+                    if let total = b.totalTrades, total > b.trades.count {
+                        HStack(spacing: 0) {
+                            if appState.brushedRange?.count == 2 {
+                                Text("\(b.symbol) · \(countLabel)")
+                                Text(" · \(b.trades.count)/\(total)")
+                                    .foregroundStyle(.orange)
+                            } else {
+                                let truncated = currentIndex.map { "\($0 + 1) / \(b.trades.count) 笔 · 共 \(total)" }
+                                    ?? "\(b.trades.count) / \(total) 笔"
+                                Text("\(b.symbol) · ")
+                                Text(truncated)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(b.symbol) · \(countLabel)")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 if !trades.isEmpty, appState.selectedTab == .chart {

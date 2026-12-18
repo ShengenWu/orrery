@@ -578,6 +578,31 @@ struct TradeRecord: Codable, Identifiable, Hashable {
     }
 }
 
+struct RunSymbolSummary: Codable, Identifiable, Hashable {
+    let symbol: String
+    let tradeCount: Int
+    let closedCount: Int
+    let winRate: Double?
+    let cumRealizedPnl: Double?
+    let endingWeight: Double
+
+    var id: String { symbol }
+
+    enum CodingKeys: String, CodingKey {
+        case symbol
+        case tradeCount = "trade_count"
+        case closedCount = "closed_count"
+        case winRate = "win_rate"
+        case cumRealizedPnl = "cum_realized_pnl"
+        case endingWeight = "ending_weight"
+    }
+
+    /// For rows fetched in PnL order, stable count sorting preserves the server's PnL and symbol tie-breaks.
+    static func orderedByTradeCount(_ pnlOrderedRows: [Self]) -> [Self] {
+        pnlOrderedRows.sorted { $0.tradeCount > $1.tradeCount }
+    }
+}
+
 struct OhlcvBar: Codable, Hashable {
     let time: String
     let open: Double
@@ -621,6 +646,7 @@ struct ChartBundle: Codable, Hashable {
     let runId: String?
     let candles: [OhlcvBar]
     let trades: [TradeRecord]
+    var totalTrades: Int?
     let annotations: [ChartAnnotation]
     let overlays: [SubSeries]
     let subSeries: [SubSeries]
@@ -631,6 +657,7 @@ struct ChartBundle: Codable, Hashable {
         case symbol, candles, trades, annotations, overlays, frequency, timezone
         case sourceId = "source_id"
         case runId = "run_id"
+        case totalTrades = "total_trades"
         case subSeries = "sub_series"
     }
 
@@ -643,6 +670,7 @@ struct ChartBundle: Codable, Hashable {
         runId = try c.decodeIfPresent(String.self, forKey: .runId)
         candles = try c.decode([OhlcvBar].self, forKey: .candles)
         trades = try c.decode([TradeRecord].self, forKey: .trades)
+        totalTrades = try c.decodeIfPresent(Int.self, forKey: .totalTrades)
         annotations = try c.decode([ChartAnnotation].self, forKey: .annotations)
         overlays = try c.decode([SubSeries].self, forKey: .overlays)
         subSeries = try c.decode([SubSeries].self, forKey: .subSeries)
