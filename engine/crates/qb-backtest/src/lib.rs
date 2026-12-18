@@ -6,7 +6,7 @@ use qb_schema::{
     PerformanceMetrics, RebalanceSchedule, RunMetricsBundle, RunOrigin, RunWindow, SelectionRule, SnoopingGuard,
     StrategySpec, TradeRecord, TradeSide, Verdict, WeightingScheme, YearlyReturnRow, trading_days_per_year,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
 pub struct BacktestOutput {
@@ -61,6 +61,24 @@ pub fn run_backtest_cancellable(
     oos_access_count: u64,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
+    run_backtest_with_filters(panel, factor_matrices, &[], spec, ctx, run_id, oos_access_count, is_cancelled)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_backtest_with_filters(
+    panel: &MarketPanel,
+    factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
+    filter_matrices: &[&[f64]],
+    spec: &StrategySpec,
+    ctx: &RunContext,
+    run_id: &str,
+    oos_access_count: u64,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<BacktestOutput> {
+    if let SelectionRule::TopNBuffer { entry_n, keep_n } = spec.portfolio.selection {
+        ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
+        ensure!(matches!(spec.portfolio.direction, Direction::LongOnly), "top_n_buffer requires long_only direction");
+    }
     if spec.signals.is_empty() {
         return Err(anyhow!("strategy '{}' must specify at least one signal", spec.id));
     }
@@ -68,6 +86,14 @@ pub fn run_backtest_cancellable(
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
     let total = t_len * n_len;
+    ensure!(
+        filter_matrices.len() == spec.portfolio.filters.len(),
+        "expected {} filter matrices, got {}",
+        spec.portfolio.filters.len(), filter_matrices.len()
+    );
+    for (i, values) in filter_matrices.iter().enumerate() {
+        ensure!(values.len() == total, "filter matrix {i} has length {}; expected {total}", values.len());
+    }
 
     // The panel may start before the window (warm-up history for rolling factors): trade only inside it.
     let (t_start, t_end) = window_range(panel, &ctx.window)?;
@@ -169,8 +195,7 @@ pub fn run_backtest_cancellable(
         }
     };
 
-    // 4. Compute target weights only on rebalance days; store compact rank metadata for lazy reason formatting.
-    let mut signal_weights = vec![0.0_f64; total];
+    // 4. Precompute rebalance targets for stateless rules, or ranked candidates for buffered selection.
     let mut signal_rebalance = vec![false; t_len];
     // Per rebalance day t: (candidate_count, rank_1based_per_symbol (0 = not ranked))
     let mut day_ranks: HashMap<usize, (usize, Vec<u32>)> = HashMap::new();
@@ -180,6 +205,19 @@ pub fn run_backtest_cancellable(
         _ => 1.0,
     };
     let effective_cap = spec.portfolio.max_position_weight.clamp(1e-4, 1.0).min(leg_budget);
+    let mut buffer = match spec.portfolio.selection {
+        SelectionRule::TopNBuffer { entry_n, keep_n } => Some(BufferPlan {
+            entry_n,
+            keep_n,
+            candidates: vec![Vec::new(); t_len],
+            weighting: &spec.portfolio.weighting,
+            leg_budget,
+            effective_cap,
+            vol20: &vol20,
+        }),
+        _ => None,
+    };
+    let mut signal_weights = if buffer.is_none() { vec![0.0_f64; total] } else { Vec::new() };
 
     for t in t_start..=t_end {
         if (t - t_start) % 64 == 0 {
@@ -194,12 +232,21 @@ pub fn run_backtest_cancellable(
             if !panel.is_member(t, s) {
                 continue;
             }
-            let v = composite[t * n_len + s];
-            if v.is_finite() && panel.close[t * n_len + s].is_finite() {
+            let i = t * n_len + s;
+            let v = composite[i];
+            if v.is_finite() && panel.close[i].is_finite() && filter_matrices.iter().all(|fm| {
+                let fv = fm[i];
+                fv.is_finite() && fv > 0.0
+            }) {
                 candidates.push((s, v));
             }
         }
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        if let Some(buffer) = &mut buffer {
+            buffer.candidates[t] = candidates;
+            continue;
+        }
 
         let mut target = vec![0.0_f64; n_len];
         let m = candidates.len();
@@ -226,6 +273,7 @@ pub fn run_backtest_cancellable(
                     .filter(|(_, (_, v))| *v >= *min_score)
                     .map(|(r, &(s, v))| (s, v, r + 1))
                     .collect(),
+                SelectionRule::TopNBuffer { .. } => unreachable!("buffered candidates are resolved in simulation"),
             };
 
             assign_weights(
@@ -296,7 +344,10 @@ pub fn run_backtest_cancellable(
 
     let mut out = run_from_weights_inner(
         panel,
-        &signal_weights,
+        match &buffer {
+            Some(buffer) => SignalTargets::Buffered(buffer),
+            None => SignalTargets::Precomputed(&signal_weights),
+        },
         Some(&signal_rebalance),
         &reason_fn,
         spec,
@@ -340,7 +391,7 @@ pub fn run_from_weights_with_reason(
     warnings: Vec<String>,
     origin: Option<RunOrigin>,
 ) -> Result<BacktestOutput> {
-    run_from_weights_inner(panel, signal_weights, None, reason_at, spec, ctx, run_id, oos_access_count, warnings, origin, &|| false)
+    run_from_weights_inner(panel, SignalTargets::Precomputed(signal_weights), None, reason_at, spec, ctx, run_id, oos_access_count, warnings, origin, &|| false)
 }
 
 /// Like `run_from_weights`, with an explicit `signal_rebalance` mask indicating on which signal dates
@@ -363,7 +414,7 @@ pub fn run_from_weights_scheduled(
     };
     run_from_weights_inner(
         panel,
-        signal_weights,
+        SignalTargets::Precomputed(signal_weights),
         signal_rebalance,
         &reason_fn,
         spec,
@@ -379,7 +430,7 @@ pub fn run_from_weights_scheduled(
 #[allow(clippy::too_many_arguments)]
 fn run_from_weights_inner(
     panel: &MarketPanel,
-    signal_weights: &[f64],
+    signal_targets: SignalTargets<'_>,
     signal_rebalance: Option<&[bool]>,
     reason_at: &dyn Fn(usize, usize) -> String,
     spec: &StrategySpec,
@@ -390,9 +441,6 @@ fn run_from_weights_inner(
     origin: Option<RunOrigin>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
-    let t_len = panel.n_dates();
-    let n_len = panel.n_symbols();
-    let total = t_len * n_len;
     let exec = &ctx.execution;
     let lag = exec.signal_lag_bars;
     let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
@@ -406,22 +454,12 @@ fn run_from_weights_inner(
         warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
     }
 
-    // Shift target weights & rebalance flags by execution lag so signal at `src_t` executes at `t = src_t + lag`.
-    let mut exec_targets = vec![0.0_f64; total];
-    let mut exec_rebalance = vec![false; t_len];
-    let mut exec_src_t: Vec<Option<usize>> = vec![None; t_len];
-    for t in lag..t_len {
-        let src_t = t - lag;
-        if src_t >= t_start && src_t <= t_end {
-            let reb = signal_rebalance.map(|m| m[src_t]).unwrap_or(true);
-            exec_rebalance[t] = reb;
-            if reb {
-                exec_targets[t * n_len..(t + 1) * n_len]
-                    .copy_from_slice(&signal_weights[src_t * n_len..(src_t + 1) * n_len]);
-                exec_src_t[t] = Some(src_t);
-            }
-        }
-    }
+    // Map each scheduled fill to its signal bar. Stateless targets are already computed on that bar.
+    let exec_src_t: Vec<Option<usize>> = (0..panel.n_dates()).map(|t| {
+        t.checked_sub(lag).filter(|&src_t| {
+            (t_start..=t_end).contains(&src_t) && signal_rebalance.is_none_or(|mask| mask[src_t])
+        })
+    }).collect();
 
     let bench_idx = panel.symbol_to_idx.get(&ctx.benchmark).copied();
     if bench_idx.is_none() {
@@ -439,9 +477,9 @@ fn run_from_weights_inner(
     };
     let sim = simulate_with_cost(
         panel,
-        &exec_targets,
-        &exec_rebalance,
+        signal_targets,
         &exec_src_t,
+        lag,
         reason_at,
         &exec.fill_price,
         total_bps,
@@ -460,9 +498,9 @@ fn run_from_weights_inner(
         ensure!(!is_cancelled(), BacktestCancelled);
         let s_run = simulate_with_cost(
             panel,
-            &exec_targets,
-            &exec_rebalance,
+            signal_targets,
             &exec_src_t,
+            lag,
             reason_at,
             &exec.fill_price,
             bps,
@@ -775,12 +813,60 @@ struct SimResult {
     realized_weights: Vec<f64>,
 }
 
+#[derive(Clone, Copy)]
+enum SignalTargets<'a> {
+    Precomputed(&'a [f64]),
+    Buffered(&'a BufferPlan<'a>),
+}
+
+struct BufferPlan<'a> {
+    entry_n: usize,
+    keep_n: usize,
+    candidates: Vec<Vec<(usize, f64)>>,
+    weighting: &'a WeightingScheme,
+    leg_budget: f64,
+    effective_cap: f64,
+    vol20: &'a [f64],
+}
+
+struct BufferOrder {
+    weights: Vec<f64>,
+    retained: Vec<bool>,
+}
+
+impl BufferPlan<'_> {
+    fn order(&self, src_t: usize, drifted: &[f64]) -> BufferOrder {
+        let candidates = &self.candidates[src_t];
+        let mut selected = Vec::new();
+        let mut retained = vec![false; drifted.len()];
+        for (rank, &(s, score)) in candidates.iter().take(self.keep_n).enumerate() {
+            if drifted[s] > 0.0 {
+                retained[s] = true;
+                selected.push((s, score, rank + 1));
+                if selected.len() == self.entry_n {
+                    break;
+                }
+            }
+        }
+        let vacancies = self.entry_n - selected.len();
+        selected.extend(candidates.iter().enumerate()
+            .filter(|(_, (s, _))| !retained[*s])
+            .take(vacancies)
+            .map(|(rank, &(s, score))| (s, score, rank + 1)));
+
+        let mut weights = vec![0.0; drifted.len()];
+        assign_weights(&selected, 1.0, self.leg_budget, self.weighting, self.effective_cap,
+            self.vol20, src_t, drifted.len(), &mut weights);
+        BufferOrder { weights, retained }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn simulate_with_cost(
     panel: &MarketPanel,
-    exec_targets: &[f64],
-    exec_rebalance: &[bool],
+    signal_targets: SignalTargets<'_>,
     exec_src_t: &[Option<usize>],
+    lag: usize,
     reason_at: &dyn Fn(usize, usize) -> String,
     fill_price: &FillPrice,
     total_bps: f64,
@@ -808,6 +894,7 @@ fn simulate_with_cost(
     let mut equity_curve = Vec::with_capacity(range.1.saturating_sub(range.0) + 1);
     let mut trades = Vec::new();
     let mut trade_seq = 0usize;
+    let mut pending = VecDeque::new();
 
     for t in range.0..=range.1 {
         if (t - range.0) % 256 == 0 {
@@ -815,7 +902,26 @@ fn simulate_with_cost(
         }
         let mut turnover = 0.0;
         let mut gross = 0.0;
-        let do_rebalance = exec_rebalance[t];
+        let mut buffered_order = None;
+        let target = match signal_targets {
+            SignalTargets::Precomputed(weights) => exec_src_t[t].map(|src_t| {
+                &weights[src_t * n_len..(src_t + 1) * n_len]
+            }),
+            SignalTargets::Buffered(plan) => {
+                // Entering src_t + 1, cur_w reflects the drift through the decision bar.
+                // Prepare that bar's order now, before trades or drift for any later bar.
+                if let Some(src_t) = t.checked_add(lag.saturating_sub(1))
+                    .filter(|&fill_t| fill_t <= range.1)
+                    .and_then(|fill_t| exec_src_t[fill_t])
+                {
+                    pending.push_back(plan.order(src_t, &cur_w));
+                }
+                if exec_src_t[t].is_some() {
+                    buffered_order = Some(pending.pop_front().expect("scheduled fill must have a buffered order"));
+                }
+                buffered_order.as_ref().map(|order| order.weights.as_slice())
+            }
+        };
 
         for s in 0..n_len {
             let w_old = cur_w[s];
@@ -828,17 +934,17 @@ fn simulate_with_cost(
             };
             let tradable = px.is_finite() && px > 0.0;
 
-            let w_new = if !do_rebalance {
-                // Non-rebalance bar: hold drifted weight with zero turnover.
-                w_old
-            } else {
-                let desired = exec_targets[t * n_len + s];
+            let w_new = if let Some(target) = target {
+                let desired = target[s];
                 if (desired - w_old).abs() > 1e-4 && !tradable {
                     // Suspended / missing bar: cannot buy or sell while halted; position stays frozen.
                     w_old
                 } else {
                     desired
                 }
+            } else {
+                // Non-rebalance bar: hold drifted weight with zero turnover.
+                w_old
             };
 
             let dw = w_new - w_old;
@@ -849,7 +955,20 @@ fn simulate_with_cost(
                 trade_seq += 1;
                 let side = if dw > 0.0 { TradeSide::Buy } else { TradeSide::Sell };
                 let (realized_pnl_pct, holding_days) = update_basis_on_trade(&mut basis[s], t, px, w_old, w_new);
-                let reason = exec_src_t[t].map(|src_t| reason_at(src_t, s)).unwrap_or_default();
+                let reason = if let Some(order) = &buffered_order {
+                    if w_old > 0.0 && w_new <= 0.0 {
+                        "rebalance_exit"
+                    } else if w_old <= 0.0 && w_new > 0.0 {
+                        "entry"
+                    } else if order.retained[s] {
+                        "buffer_keep"
+                    } else {
+                        // An intervening fill may have opened this name after the decision bar.
+                        "rebalance"
+                    }.to_owned()
+                } else {
+                    exec_src_t[t].map(|src_t| reason_at(src_t, s)).unwrap_or_default()
+                };
                 trades.push(TradeRecord {
                     id: format!("tr_{:05}", trade_seq),
                     run_id: run_id.to_string(),
@@ -1226,6 +1345,7 @@ mod tests {
             portfolio: PortfolioConfig {
                 direction: Direction::LongOnly,
                 selection: SelectionRule::TopN { n: 1 },
+                filters: vec![],
                 weighting: WeightingScheme::Equal,
                 rebalance: RebalanceSchedule::Daily,
                 max_position_weight: 1.0,
@@ -1268,6 +1388,7 @@ mod tests {
             portfolio: PortfolioConfig {
                 direction: Direction::LongOnly,
                 selection: SelectionRule::TopN { n: 1 },
+                filters: vec![],
                 weighting: WeightingScheme::Equal,
                 rebalance: RebalanceSchedule::Daily,
                 max_position_weight: 1.0,
@@ -1298,6 +1419,135 @@ mod tests {
             f[t * n + 1] = -f[t * n];
         }
         HashMap::from([("f".to_string(), f)])
+    }
+
+    fn panel_from_prices<const N: usize>(prices: &[[f64; N]]) -> MarketPanel {
+        let dates = (1..=prices.len()).map(|day| format!("2024-01-{day:02}")).collect();
+        let symbols = (0..N).map(|s| format!("US:{}", (b'A' + s as u8) as char)).collect();
+        let prices = prices.as_flattened().to_vec();
+        let total = prices.len();
+        MarketPanel::from_prices(dates, symbols, prices.clone(), prices, vec![0.0; total], vec![true; total])
+    }
+
+    #[test]
+    fn top_n_buffer_rejects_invalid_limits_and_direction() {
+        let panel = synthetic_panel(false);
+        let factors = flip_factor(&panel);
+        let ctx = ctx_with_costs(vec![]);
+        let mut spec = spec_top1("buffer");
+        for (entry_n, keep_n, direction, expected) in [
+            (0, 4, Direction::LongOnly, "1 <= entry_n <= keep_n"),
+            (5, 4, Direction::LongOnly, "1 <= entry_n <= keep_n"),
+            (2, 4, Direction::LongShort, "long_only"),
+        ] {
+            spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n, keep_n };
+            spec.portfolio.direction = direction;
+            let error = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn top_n_buffer_keeps_then_replaces_incumbents_and_records_trade_reasons() {
+        let panel = panel_from_prices(&[
+            [100.0; 5], [100.0; 5], [120.0, 100.0, 100.0, 100.0, 100.0], [120.0; 5],
+        ]);
+        let scores = [
+            [5.0, 4.0, 3.0, 2.0, 1.0], // A, B, C, D, E
+            [4.0, 2.0, 5.0, 3.0, 1.0], // C, A, D, B, E
+            [4.0, 1.0, 5.0, 3.0, 2.0], // C, A, D, E, B
+            [0.0; 5],
+        ];
+        let factors = HashMap::from([("f".into(), scores.as_flattened())]);
+        let mut spec = spec_top1("buffer");
+        spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n: 2, keep_n: 4 };
+        let mut ctx = ctx_with_costs(vec![0.0, 125.0]);
+        let result = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+        assert_eq!(&result.realized_weights[5..15], [0.5, 0.5, 0.0, 0.0, 0.0].repeat(2));
+        assert_eq!(&result.realized_weights[15..20], &[0.5, 0.0, 0.5, 0.0, 0.0]);
+        let reasons_on = |t: usize| result.trades.iter().filter(|tr| tr.date == panel.dates[t])
+            .map(|tr| (tr.symbol.as_str(), tr.reason.as_str())).collect::<Vec<_>>();
+        assert_eq!(reasons_on(1), [("US:A", "entry"), ("US:B", "entry")]);
+        assert_eq!(reasons_on(2), [("US:A", "buffer_keep"), ("US:B", "buffer_keep")]);
+        assert!(reasons_on(3).contains(&("US:B", "rebalance_exit")));
+        assert!(reasons_on(3).contains(&("US:C", "entry")));
+
+        // A fresh run with each total cost must agree with the corresponding grid replay.
+        ctx.cost_sensitivity_bps.clear();
+        ctx.execution.slippage_bps = 0.0;
+        ctx.execution.spread_bps = 0.0;
+        for point in result.summary.cost_sensitivity {
+            ctx.execution.commission_bps = point.total_bps;
+            let replay = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
+            assert_eq!(point.full_cagr, replay.summary.metrics.full.cagr);
+            assert_eq!(point.full_sharpe, replay.summary.metrics.full.sharpe);
+        }
+    }
+
+    #[test]
+    fn top_n_buffer_truncates_excess_held_names_in_rank_order() {
+        let plan = BufferPlan {
+            entry_n: 2,
+            keep_n: 4,
+            candidates: vec![vec![(3, 4.0), (2, 3.0), (1, 2.0), (0, 1.0)]],
+            weighting: &WeightingScheme::Equal,
+            leg_budget: 1.0,
+            effective_cap: 1.0,
+            vol20: &[],
+        };
+        let order = plan.order(0, &[0.3, 0.3, 0.3, 0.0]);
+        assert_eq!(order.weights, [0.0, 0.5, 0.5, 0.0]);
+        assert_eq!(order.retained, [false, true, true, false]);
+    }
+
+    #[test]
+    fn top_n_buffer_uses_actual_decision_bar_holdings_with_lag() {
+        let mut panel = panel_from_prices(&[[100.0; 3]; 5]);
+        let scores = [[3.0, 2.0, 1.0], [2.0, 3.0, 1.0], [2.0, 1.0, 3.0], [0.0; 3], [0.0; 3]];
+        let factors = HashMap::from([("f".into(), scores.as_flattened())]);
+        let mut spec = spec_top1("lagged-buffer");
+        spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 };
+        spec.portfolio.max_position_weight = 0.5;
+        let mut ctx = ctx_with_costs(vec![]);
+        ctx.execution.signal_lag_bars = 2;
+        let run = |panel: &MarketPanel| run_backtest(panel, &factors, &spec, &ctx, "test", 0).unwrap();
+
+        let result = run(&panel);
+        // Decision 1 sees no fills and picks B. Decision 2 sees A, while B will fill on day 3.
+        assert_eq!(&result.realized_weights[6..], &[0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0]);
+        let first_fill = 2 * panel.n_symbols();
+        panel.open_to_next_open_ret[first_fill] = -1.0;
+        let written_down = run(&panel);
+        // The day-2 fill is still recorded, but A's drifted weight is zero before decision 2.
+        assert_eq!(written_down.realized_weights[6], 0.5);
+        assert_eq!(&written_down.realized_weights[12..], &[0.0, 0.0, 0.5]);
+        panel.open_to_next_open_ret[first_fill] = 0.0;
+        panel.open[first_fill] = 0.0;
+        panel.close[first_fill] = 0.0;
+        let halted = run(&panel);
+        assert_eq!(halted.realized_weights[6], 0.0);
+        assert_eq!(&halted.realized_weights[12..], &[0.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn filters_require_aligned_matrices_and_intersect_before_ranking() {
+        let mut panel = panel_from_prices(&[[100.0; 12]; 2]);
+        panel.member[8] = false;
+        panel.close[9] = f64::NAN;
+        let scores = [[2.0, 2.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 3.0, 3.0, f64::NAN], [1.0; 12]];
+        let factors = HashMap::from([("f".into(), scores.as_flattened())]);
+        let first = [[1.0, 1.0, 0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0, 1.0, 1.0, 1.0, 1.0], [0.0; 12]];
+        let second = [[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0], [0.0; 12]];
+        let mut spec = spec_top1("filters");
+        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.filters = vec!["first".into(), "second".into()];
+        let ctx = ctx_with_costs(vec![]);
+        let run = |filters: &[&[f64]]| run_backtest_with_filters(&panel, &factors, filters, &spec, &ctx, "test", 0, &|| false);
+        assert!(run(&[]).err().unwrap().to_string().contains("expected 2 filter matrices"));
+        assert!(run(&[first.as_flattened(), &second[0]]).err().unwrap().to_string().contains("expected 24"));
+        let result = run(&[first.as_flattened(), second.as_flattened()]).unwrap();
+        let traded: Vec<_> = result.trades.iter().map(|tr| (tr.symbol.as_str(), tr.reason.as_str())).collect();
+        assert_eq!(traded, [("US:A", "rank=2/3, score=2.000, f=2.00"), ("US:K", "rank=1/3, score=3.000, f=3.00")]);
     }
 
     #[test]
@@ -1464,6 +1714,7 @@ mod tests {
             portfolio: PortfolioConfig {
                 direction: Direction::LongOnly,
                 selection: SelectionRule::TopN { n: 2 },
+                filters: vec![],
                 weighting: WeightingScheme::Equal,
                 rebalance: RebalanceSchedule::MonthlyFirst,
                 max_position_weight: 1.0,

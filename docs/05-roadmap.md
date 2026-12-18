@@ -63,7 +63,7 @@
 ## M5：探索层与策略表达力
 详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §4。
 - [ ] **Python 桥（`quant-bench-py`）**：Arrow IPC 零拷贝读取引擎面板（同一数据源、标的池、时间窗与 PIT 规则）；分析结果一键保存为 `Factor` / `Run` / `Finding`；同一 SDK 支持用 Python 编写数据适配器。
-- [ ] **分阶段 StrategySpec（一）**：`selection` 改为筛选链（双重排序）；`TopNBuffer { entry_n, keep_n }` 换手缓冲。
+- [x] **分阶段 StrategySpec（一）**包含 `filters` 筛选链（双重排序）与 `TopNBuffer { entry_n, keep_n }` 换手缓冲。
 - [ ] **分阶段 StrategySpec（二）**：组合状态变量（`portfolio.*`、`pos.*`、`ref(...)`）；`overlay` 仓位调节与 `exit` 逐日离场规则；每笔交易记录触发原因并在 K 线复盘展示。
 
 ## M6：研究纪律与自主研究

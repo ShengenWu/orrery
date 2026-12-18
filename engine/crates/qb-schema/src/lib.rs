@@ -275,6 +275,7 @@ pub enum SelectionRule {
     TopN { n: usize },
     TopPct { pct: f64 },
     Threshold { min_score: f64 },
+    TopNBuffer { entry_n: usize, keep_n: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -297,6 +298,9 @@ pub enum RebalanceSchedule {
 pub struct PortfolioConfig {
     pub direction: Direction,
     pub selection: SelectionRule,
+    /// DSL filter expressions evaluated on decision bar `t`; a symbol passes iff every filter evaluates to `> 0.0` (`NaN` fails).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<String>,
     pub weighting: WeightingScheme,
     pub rebalance: RebalanceSchedule,
     #[serde(default = "default_max_weight")]

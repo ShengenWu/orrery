@@ -137,15 +137,20 @@ struct SelectionRuleSpec: Codable, Hashable {
     let n: Int?
     let pct: Double?
     let minScore: Double?
+    let entryN: Int?
+    let keepN: Int?
 
     enum CodingKeys: String, CodingKey {
         case type, n, pct
         case minScore = "min_score"
+        case entryN = "entry_n"
+        case keepN = "keep_n"
     }
 
     var label: String {
         switch type {
         case "top_n": return "Top \(n ?? 0)"
+        case "top_n_buffer": return "Top \(entryN ?? 0)（留 \(keepN ?? 0)）"
         case "top_pct": return "前 \(QB.pct(pct ?? 0, digits: 0))"
         case "threshold": return "阈值 ≥ \(QB.num(minScore ?? 0))"
         default: return type
@@ -156,13 +161,14 @@ struct SelectionRuleSpec: Codable, Hashable {
 struct PortfolioConfigSpec: Codable, Hashable {
     let direction: String
     let selection: SelectionRuleSpec
+    let filters: [String]?
     let weighting: String
     let rebalance: String
     let maxPositionWeight: Double?
     let allowLeverage: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case direction, selection, weighting, rebalance
+        case direction, selection, filters, weighting, rebalance
         case maxPositionWeight = "max_position_weight"
         case allowLeverage = "allow_leverage"
     }

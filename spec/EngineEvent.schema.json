@@ -548,6 +548,13 @@
         "direction": {
           "$ref": "#/definitions/Direction"
         },
+        "filters": {
+          "description": "DSL filter expressions evaluated on decision bar `t`; a symbol passes iff every filter evaluates to `> 0.0` (`NaN` fails).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "max_position_weight": {
           "default": 1.0,
           "format": "double",
@@ -735,6 +742,32 @@
           },
           "required": [
             "min_score",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "keep_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n_buffer"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "entry_n",
+            "keep_n",
             "type"
           ],
           "type": "object"
