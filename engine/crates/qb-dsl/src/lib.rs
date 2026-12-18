@@ -350,6 +350,7 @@ struct Parser<'a> {
     categorical_fields: HashSet<&'a str>,
     inside_intraday: bool,
     tf_target: Option<Timeframe>,
+    literal_count: u32,
     // The budget includes every expanded binding RHS and the expanded body.
     expanded_nodes: Option<usize>,
 }
@@ -600,6 +601,7 @@ impl Parser<'_> {
                     "lag index must be a non-negative integer or a duration literal".into(),
                 )),
             };
+            self.literal_count += 1;
             if !matches!(self.bump(), Token::RBracket) {
                 return Err(DslError::Parse("expected ']' after lag index literal".into()));
             }
@@ -615,6 +617,7 @@ impl Parser<'_> {
         match self.bump() {
             Token::Number { value, .. } => {
                 self.add_nodes(1)?;
+                self.literal_count += 1;
                 Ok(Expr::Number(value))
             }
             Token::Str(value) => {
@@ -656,6 +659,7 @@ impl Parser<'_> {
                             return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW));
                         }
                         args[arity - 1] = parse_duration(&name, value)?;
+                        self.literal_count += 1;
                     }
                     Ok(Expr::Call { name, args })
                 } else if let Some(size) = self.bindings.get(&name).map(|(_, size)| *size) {
@@ -683,13 +687,13 @@ impl Parser<'_> {
 }
 
 pub fn parse(expression: &str) -> Result<Expr, DslError> {
-    parse_with_bindings(expression, HashSet::new()).map(|(expr, _)| expr)
+    parse_with_bindings(expression, HashSet::new()).map(|(expr, _, _)| expr)
 }
 
 fn parse_with_bindings(
     expression: &str,
     categorical_fields: HashSet<&str>,
-) -> Result<(Expr, Vec<String>), DslError> {
+) -> Result<(Expr, Vec<String>, u32), DslError> {
     let tokens = tokenize(expression)?;
     let mut parser = Parser {
         expanded_nodes: tokens.contains(&Token::Let).then_some(0),
@@ -700,6 +704,7 @@ fn parse_with_bindings(
         categorical_fields,
         inside_intraday: false,
         tf_target: None,
+        literal_count: 0,
     };
     while matches!(parser.peek(), Token::Let) {
         parser.parse_binding()?;
@@ -711,7 +716,7 @@ fn parse_with_bindings(
     validate_no_lookahead(&expr, false, None, false)?;
     let mut names: Vec<_> = parser.bindings.into_keys().collect();
     names.sort_unstable();
-    Ok((expr, names))
+    Ok((expr, names, parser.literal_count))
 }
 
 fn parse_duration(func: &str, literal: &str) -> Result<Expr, DslError> {
@@ -903,6 +908,8 @@ fn validate_no_lookahead(
 /// What an expression needs from the data, derived from its AST.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
+    /// Count of numeric and duration literals in the parsed AST (used for M8 parameter counting).
+    pub literal_count: u32,
     /// Panel fields the expression reads, sorted (e.g. `["close", "volume"]`).
     pub fields: Vec<String>,
     /// Raw source fields those need (`ret` needs `close`, `adv20` needs `close` and `volume`).
@@ -1011,11 +1018,12 @@ fn intraday_warmup(expr: &Expr) -> Result<usize, DslError> {
 
 /// Parse an expression and derive its data requirements, scope and reference symbols.
 pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
-    let ast = parse(expression)?;
+    let (ast, _, literal_count) = parse_with_bindings(expression, HashSet::new())?;
     let mut walk = AnalysisWalk::default();
     walk.visit(&ast, None, &mut Vec::new())?;
     let main = walk.panels.remove(&None).unwrap_or_default();
     Ok(Analysis {
+        literal_count,
         requires: main.requirements(),
         fields: main.fields.into_iter().collect(),
         cross_sectional: walk.cross_sectional,
@@ -1195,7 +1203,7 @@ pub fn eval_with_context(
         .flat_map(|p| p.categorical.keys().filter(|name| p.field(name).is_none()))
         .map(String::as_str)
         .collect();
-    let (ast, bindings) = parse_with_bindings(expression, categorical_fields)?;
+    let (ast, bindings, _) = parse_with_bindings(expression, categorical_fields)?;
     check_bindings(panel, &bindings)?;
     Ok(Evaluator::new(panel, ctx, &ast)
         .eval_numeric(&ast, "formula result")?
@@ -2237,6 +2245,22 @@ fn check_arity(func: &str, args: &[Expr], expected: usize) -> Result<(), DslErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_count_tracks_source_expressions_before_expansion() {
+        for (expression, expected) in [
+            ("close", 0),
+            ("ts_mean(close, 20)", 1),
+            ("let w = 20; ts_mean(close, w) + ts_std(close, w)", 1),
+            ("ts_mean(close, 60d) + close[5] * 0.5", 3),
+            ("ref('US:SPY', ts_mean(close, 10))", 1),
+            ("tf('1w', let w = 2; ts_mean(close, w) + ts_std(close, w))", 1),
+            ("intraday('5m', close[0] * 2, 'mean')", 2),
+            ("let unused = ts_mean(close, 60d); close[1w]", 2),
+        ] {
+            assert_eq!(analyze(expression).unwrap().literal_count, expected, "{expression}");
+        }
+    }
 
     #[test]
     fn intraday_dependencies_expand_bindings_and_deduplicate() {
