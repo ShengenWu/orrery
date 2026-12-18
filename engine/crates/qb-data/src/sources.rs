@@ -77,33 +77,81 @@ struct SourceHandle {
     last_error: Mutex<Option<String>>,
 }
 
-/// Shared by installed sources, frozen sources, and registry candidates undergoing probes.
+/// Process control independent of the worker protocol and its I/O locks.
+pub trait RevocableProcess: Send + Sync {
+    fn terminate(&self) -> std::io::Result<bool>;
+    fn try_reap(&self) -> std::io::Result<bool>;
+}
+
+impl RevocableProcess for AdapterProcessControl {
+    fn terminate(&self) -> std::io::Result<bool> {
+        AdapterProcessControl::terminate(self)
+    }
+
+    fn try_reap(&self) -> std::io::Result<bool> {
+        AdapterProcessControl::try_reap(self)
+    }
+}
+
+/// Shared by strategies, installed and frozen sources, and registry candidates undergoing probes.
 #[derive(Default)]
 struct WorkspaceExecution {
     observation: u64,
     generation: u64,
     // Some(None) is a trusted workspace without a local registry.
     digest: Option<Option<String>>,
-    processes: Vec<Weak<AdapterProcessControl>>,
+    processes: Vec<Weak<dyn RevocableProcess>>,
+}
+
+impl WorkspaceExecution {
+    fn spawn<T, C: RevocableProcess + 'static>(
+        &mut self, spawn: impl FnOnce() -> Result<(T, Arc<C>)>,
+    ) -> Result<T> {
+        self.processes.retain(|control| control.strong_count() > 0);
+        let (process, control) = spawn()?;
+        self.processes.push(Arc::downgrade(&control) as Weak<dyn RevocableProcess>);
+        Ok(process)
+    }
 }
 
 #[derive(Clone)]
-struct WorkspaceGrant {
+pub struct WorkspaceGrant {
     workspace: Arc<Mutex<WorkspaceExecution>>,
     generation: u64,
 }
 
 impl WorkspaceGrant {
-    fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.generation == self.workspace.lock().unwrap().generation
+    }
+
+    /// Register an auxiliary process under the same generation as its parent operation.
+    /// The closure may only launch the process and must leave protocol I/O to the caller.
+    pub fn spawn_trusted_process<T, C: RevocableProcess + 'static>(
+        &self, label: &str, spawn: impl FnOnce() -> Result<(T, Arc<C>)>,
+    ) -> Result<T> {
+        let mut state = self.workspace.lock().unwrap();
+        if self.generation != state.generation || state.digest.is_none() {
+            drop(state);
+            bail!(untrusted_process(label));
+        }
+        state.spawn(spawn)
     }
 }
 
-fn stop_revoked_processes(processes: Vec<Weak<AdapterProcessControl>>) {
+fn untrusted_process(label: &str) -> SourceDisabledError {
+    SourceDisabledError {
+        source_id: label.into(),
+        status: SourceStatus::Unavailable,
+        detail: format!("workspace is untrusted; cannot launch '{label}'; review and run qb workspace trust"),
+    }
+}
+
+fn stop_revoked_processes(processes: Vec<Weak<dyn RevocableProcess>>) {
     let mut processes: Vec<_> = processes.into_iter().filter_map(|control| control.upgrade()).collect();
     for control in &processes {
         if let Err(error) = control.terminate() {
-            tracing::warn!(%error, "could not signal a revoked workspace adapter");
+            tracing::warn!(%error, "could not signal a revoked workspace process");
         }
     }
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -114,7 +162,7 @@ fn stop_revoked_processes(processes: Vec<Weak<AdapterProcessControl>>) {
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            tracing::warn!(count = processes.len(), "timed out waiting for revoked workspace adapters to exit");
+            tracing::warn!(count = processes.len(), "timed out waiting for revoked workspace processes to exit");
             break;
         }
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -151,10 +199,7 @@ impl AdapterExecution {
             self.authorize(id, entry)?;
             unreachable!("a revoked generation cannot become active again");
         }
-        let (process, control) = spawn()?;
-        workspace.processes.retain(|control| control.strong_count() > 0);
-        workspace.processes.push(Arc::downgrade(&control));
-        Ok(process)
+        workspace.spawn(spawn)
     }
 }
 
@@ -1120,6 +1165,22 @@ impl DataManager {
         self.registry.read().unwrap().grant.as_ref().is_some_and(|grant| grant.is_active())
     }
 
+    /// Launch and register a process atomically with respect to trust revocation.
+    /// The caller must retain the control and perform protocol I/O after this returns.
+    pub fn spawn_trusted_process<T, C: RevocableProcess + 'static>(
+        &self, label: &str, spawn: impl FnOnce() -> Result<(T, Arc<C>)>,
+    ) -> Result<(T, WorkspaceGrant)> {
+        let mut state = self.workspace_execution.lock().unwrap();
+        if state.digest.is_none() {
+            drop(state);
+            bail!(untrusted_process(label));
+        }
+        let process = state.spawn(spawn)?;
+        let grant = WorkspaceGrant { workspace: self.workspace_execution.clone(), generation: state.generation };
+        drop(state);
+        Ok((process, grant))
+    }
+
     pub fn require_trusted_workspace(&self) -> Result<()> {
         ensure!(self.is_workspace_trusted(), "workspace is untrusted; review and run qb workspace trust");
         Ok(())
@@ -1374,26 +1435,30 @@ impl DataManager {
 
     /// Keep the last valid declarations on error, revoking execution if their trust no longer holds.
     pub fn reload(&self) -> Result<()> {
-        self.observe_workspace()?;
-        let _reload = self.reload_lock.lock().unwrap();
         for _ in 0..REGISTRY_ATTEMPTS {
             let (local, trust, grant) = self.observe_workspace()?;
+            let reload = self.reload_lock.lock().unwrap();
             let generation = self.registry.read().unwrap().generation;
             let mut next = RegistryLayers::new(self.read_global_registry()?, local)?;
             next.grant = grant;
             next.trust = trust;
+            next.check_reload_grant()?;
             self.probe_registry(&mut next, None, None)?;
+            // Observing a changed digest can signal both resident and candidate processes.
+            drop(reload);
             let observed = self.observe_workspace();
             next.check_reload_grant()?;
             let (_, disk_trust, _) = observed?;
             if next.trust != disk_trust || !same_declared_registry(&next.global, &self.read_global_registry()?) {
                 continue;
             }
+            let reload = self.reload_lock.lock().unwrap();
             let mut layers = self.registry.write().unwrap();
             next.check_reload_grant()?;
             if layers.generation == generation {
                 let retired = self.install_registry(&mut layers, next, true);
                 drop(layers);
+                drop(reload);
                 drop(retired);
                 return Ok(());
             }

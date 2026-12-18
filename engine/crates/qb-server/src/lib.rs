@@ -1331,17 +1331,17 @@ impl EngineState {
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         ensure!(!is_cancelled(), BacktestCancelled);
-        let (mut output, snapshot) = if let Some(local) = subprocess {
-            let (output, snapshot) = local.run(
+        let (mut output, snapshot, authorization) = if let Some(local) = subprocess {
+            let (output, snapshot, authorization) = local.run(
                 self, &panel, &factor_mats, &filter_mats, &strategy, &ctx,
                 &instruments, run_id, oos_count, persist_oos_count, is_cancelled, replay,
             )?;
-            (output, Some(snapshot))
+            (output, Some(snapshot), Some(authorization))
         } else {
             (qb_backtest::run_resolved_strategy_with_state(
                 &panel, &factor_mats, &filter_mats, &rule_mats, &state_expressions,
                 &strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
-            )?, None)
+            )?, None, None)
         };
         output.summary.snooping_guard.compliance_warnings.extend(instrument_warning);
         let capture = if persist_oos_count {
@@ -1353,9 +1353,12 @@ impl EngineState {
                 req, &output.summary, &panel, reg.source(&b.source_id)?,
                 universe.clone(), universe_source, signal_factors, &filter_specs, &expressions,
                 panels, artifacts, artifact_drifts, shared.as_deref(), cut,
-                if shared.is_none() { warmup.frozen() } else { None }, snapshot,
+                if shared.is_none() { warmup.frozen() } else { None }, snapshot, authorization,
             )?)
         } else {
+            if let Some(authorization) = authorization {
+                authorization.check(self, &output, false)?;
+            }
             None
         };
         Ok((output, oos_access, capture))
@@ -1396,7 +1399,7 @@ impl EngineState {
     }
 
     fn publish_backtest(&self, output: &mut qb_backtest::BacktestOutput, access: Option<i64>, capture: evidence::RunCapture) -> Result<()> {
-        capture.save(&self.store, output, access)?;
+        capture.save(self, output, access)?;
         let _ = self.events_tx.send(EngineEvent::RunCompleted { run: output.summary.clone() });
         Ok(())
     }

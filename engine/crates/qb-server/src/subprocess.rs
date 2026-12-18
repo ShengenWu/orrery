@@ -11,15 +11,16 @@ use qb_backtest::orders::{OrderKind, OrderSpec, TimeInForce};
 use qb_backtest::{
     BacktestOutput, StrategyBar, StrategyCallback, StrategyCallbackFailure, StrategyDecision,
 };
-use qb_data::{DataManager, MarketPanel};
+use qb_data::{DataManager, MarketPanel, RevocableProcess, SourceDisabledError, WorkspaceGrant};
 use qb_schema::{
     AccountingMode, EquityPoint, LocalStrategyInfo, Sha256, SubprocessSnapshot, SubprocessSpec,
     Timeframe, TradeRecord, sha256_hex,
 };
 use qb_strategy_host::{
-    BarHeader, End, Handshake, HostConfig, HostError, PROTOCOL_VERSION, PortfolioSnapshot,
-    PositionSnapshot, StepDecision, StrategyCapability, StrategyHost, StrategyOrder,
-    StrategyOrderKind, StrategyTimeInForce, bar_slice_schema, hash_packages, validate_params,
+    BarHeader, End, Handshake, HostConfig, HostError, PROTOCOL_VERSION, PendingStrategyHost,
+    PortfolioSnapshot, PositionSnapshot, StepDecision, StrategyCapability, StrategyHost,
+    StrategyOrder, StrategyOrderKind, StrategyProcessControl, StrategyTimeInForce,
+    bar_slice_schema, hash_packages, validate_params,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +53,80 @@ impl std::error::Error for Untrusted {}
 pub(super) fn require_trust(data: &DataManager) -> Result<()> {
     data.require_trusted_workspace()
         .map_err(|_| Untrusted.into())
+}
+
+#[derive(Debug)]
+struct TrustRevoked;
+
+impl std::fmt::Display for TrustRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("workspace trust was revoked (untrusted); review and run qb workspace trust")
+    }
+}
+
+impl std::error::Error for TrustRevoked {}
+
+fn check_grant(grant: &WorkspaceGrant) -> Result<()> {
+    ensure!(grant.is_active(), TrustRevoked);
+    Ok(())
+}
+
+struct StrategyControl(Arc<StrategyProcessControl>);
+
+impl RevocableProcess for StrategyControl {
+    fn terminate(&self) -> io::Result<bool> {
+        self.0.terminate()
+    }
+
+    fn try_reap(&self) -> io::Result<bool> {
+        self.0.try_reap()
+    }
+}
+
+struct RegisteredStrategy {
+    pending: PendingStrategyHost,
+    control: Arc<StrategyControl>,
+}
+
+impl RegisteredStrategy {
+    fn spawn(config: HostConfig) -> Result<(Self, Arc<StrategyControl>)> {
+        let (pending, process) = StrategyHost::spawn_with_control(config)?;
+        let control = Arc::new(StrategyControl(process));
+        Ok((
+            Self {
+                pending,
+                control: control.clone(),
+            },
+            control,
+        ))
+    }
+}
+
+/// Request-local state for the last trust check at publication.
+pub(super) struct RunAuthorization {
+    grant: WorkspaceGrant,
+    stderr: String,
+}
+
+impl RunAuthorization {
+    pub(super) fn check(
+        &self,
+        st: &EngineState,
+        output: &BacktestOutput,
+        persist: bool,
+    ) -> Result<()> {
+        check_grant(&self.grant).map_err(|error| {
+            runtime_failure(
+                st,
+                &output.summary.run_id,
+                persist,
+                error,
+                &output.equity_curve,
+                &output.trades,
+                &self.stderr,
+            )
+        })
+    }
 }
 
 pub(super) fn reject_launch_keys(value: &Value) -> Result<()> {
@@ -558,6 +633,7 @@ fn discover(workspace: &Path) -> Result<Vec<LocalStrategyInfo>> {
 
 struct Worker<'a> {
     host: StrategyHost,
+    grant: &'a WorkspaceGrant,
     panel: &'a MarketPanel,
     schema: SchemaRef,
     symbols: Vec<usize>,
@@ -638,6 +714,7 @@ impl Worker<'_> {
 
 impl StrategyCallback for Worker<'_> {
     fn decide(&mut self, bar: StrategyBar) -> Result<StrategyDecision> {
+        check_grant(self.grant)?;
         let batches = self.batches(bar.bar_range)?;
         let header = BarHeader {
             bar_index: bar.bar_index,
@@ -673,7 +750,9 @@ impl StrategyCallback for Worker<'_> {
             membership_removed: bar.membership_removed,
             state: BTreeMap::new(),
         };
-        Ok(match self.host.step(&header, &self.schema, &batches)? {
+        let decision = self.host.step(&header, &self.schema, &batches)?;
+        check_grant(self.grant)?;
+        Ok(match decision {
             StepDecision::TargetWeights {
                 weights,
                 reasons,
@@ -705,7 +784,7 @@ print('{"type":"end_ack"}', flush=True)
 "#;
 
 impl LocalStrategy {
-    fn python_version(&self, data: &DataManager, python: &str) -> Result<Vec<String>> {
+    fn python_version(&self, grant: &WorkspaceGrant, python: &str) -> Result<Vec<String>> {
         let config = self.host_config(vec![
             python.into(),
             "-I".into(),
@@ -713,8 +792,14 @@ impl LocalStrategy {
             "-c".into(),
             PYTHON_VERSION_WORKER.into(),
         ]);
-        require_trust(data)?;
-        let mut host = StrategyHost::spawn(config)?;
+        let RegisteredStrategy {
+            pending,
+            control: _control,
+        } = grant.spawn_trusted_process(&self.snapshot.strategy_id, || {
+            RegisteredStrategy::spawn(config)
+        })?;
+        check_grant(grant)?;
+        let mut host = pending.start()?;
         let hello = Handshake {
             protocol_version: PROTOCOL_VERSION,
             timeframe: Timeframe::D1,
@@ -727,10 +812,12 @@ impl LocalStrategy {
             seed: Some(0),
         };
         let ack = host.handshake(&hello)?;
+        check_grant(grant)?;
         host.end(&End {
             final_bar_index: None,
             reason: "complete".into(),
         })?;
+        check_grant(grant)?;
         Ok(ack.packages)
     }
 
@@ -749,7 +836,7 @@ impl LocalStrategy {
         persist: bool,
         is_cancelled: &(dyn Fn() -> bool + Sync),
         replay: Option<&super::evidence::ReplayPlan>,
-    ) -> Result<(BacktestOutput, SubprocessSnapshot)> {
+    ) -> Result<(BacktestOutput, SubprocessSnapshot, RunAuthorization)> {
         let (_, end) = qb_backtest::window_range(panel, &ctx.window)?;
         let mut categorical = Vec::new();
         let mut columns = Vec::new();
@@ -797,62 +884,86 @@ impl LocalStrategy {
         let fail = |error, equity: &[EquityPoint], trades: &[TradeRecord], stderr: &str| {
             runtime_failure(st, run_id, persist, error, equity, trades, stderr)
         };
-        require_trust(&st.data)?;
-        let mut host =
-            StrategyHost::spawn(config).map_err(|error| fail(error.into(), &[], &[], ""))?;
-        let ack = host
-            .handshake(&hello)
-            .map_err(|error| fail(error.into(), &[], &[], &host.stderr_tail()))?;
-        if ack.capability == StrategyCapability::Orders
-            && strategy.execution().accounting != Some(AccountingMode::Shares)
-        {
-            return Err(fail(
-                OrdersRequireShares.into(),
-                &[],
-                &[],
-                &host.stderr_tail(),
-            ));
-        }
-        let mut packages = ack.packages;
-        if let Some(python) = &self.python
-            && !packages.iter().any(|package| {
-                package
-                    .strip_prefix("python==")
-                    .is_some_and(|version| !version.is_empty())
+        let (
+            RegisteredStrategy {
+                pending,
+                control: _control,
+            },
+            grant,
+        ) = st
+            .data
+            .spawn_trusted_process(&self.snapshot.strategy_id, || {
+                RegisteredStrategy::spawn(config)
             })
-        {
-            packages.extend(self.python_version(&st.data, python).map_err(|error| {
-                if error.is::<Untrusted>() {
+            .map_err(|error| {
+                if error.is::<SourceDisabledError>() {
                     error
                 } else {
-                    fail(error, &[], &[], &host.stderr_tail())
+                    fail(error, &[], &[], "")
                 }
-            })?);
-        }
-        ensure!(
-            packages
-                .iter()
-                .all(|package| !package.contains(['\n', '\r', '\0'])),
+            })?;
+        let fail = |error, equity, trades, stderr| {
             fail(
-                anyhow!("invalid strategy dependency list"),
-                &[],
-                &[],
-                &host.stderr_tail()
+                check_grant(&grant).err().unwrap_or(error),
+                equity,
+                trades,
+                stderr,
             )
-        );
-        (self.snapshot.deps, self.snapshot.deps_hash) = hash_packages(&packages);
-        self.snapshot.code_version = ack.code_version;
-        if let Some(replay) = replay {
-            replay.check_strategy_snapshot(&self.snapshot)?;
+        };
+        let mut host = pending
+            .start()
+            .map_err(|error| fail(error.into(), &[], &[], ""))?;
+        let negotiation = (|| -> Result<()> {
+            check_grant(&grant)?;
+            let ack = host.handshake(&hello)?;
+            check_grant(&grant)?;
+            ensure!(
+                ack.capability != StrategyCapability::Orders
+                    || strategy.execution().accounting == Some(AccountingMode::Shares),
+                OrdersRequireShares
+            );
+            let mut packages = ack.packages;
+            if let Some(python) = &self.python
+                && !packages.iter().any(|package| {
+                    package
+                        .strip_prefix("python==")
+                        .is_some_and(|version| !version.is_empty())
+                })
+            {
+                packages.extend(self.python_version(&grant, python)?);
+            }
+            ensure!(
+                packages
+                    .iter()
+                    .all(|package| !package.contains(['\n', '\r', '\0'])),
+                "invalid strategy dependency list"
+            );
+            (self.snapshot.deps, self.snapshot.deps_hash) = hash_packages(&packages);
+            self.snapshot.code_version = ack.code_version;
+            check_grant(&grant)
+        })();
+        if let Err(error) = negotiation {
+            return Err(fail(error, &[], &[], &host.stop_with_stderr()));
+        }
+        if let Some(replay) = replay
+            && let Err(error) = replay.check_strategy_snapshot(&self.snapshot)
+        {
+            let tail = host.stop_with_stderr();
+            return Err(if grant.is_active() {
+                error
+            } else {
+                fail(error, &[], &[], &tail)
+            });
         }
         let mut worker = Worker {
             host,
+            grant: &grant,
             panel,
             schema,
             symbols,
             columns,
         };
-        let mut out = qb_backtest::run_resolved_strategy_with_callback(
+        let simulation = qb_backtest::run_resolved_strategy_with_callback(
             panel,
             filters,
             strategy,
@@ -863,32 +974,36 @@ impl LocalStrategy {
             is_cancelled,
             self.lookback(),
             &mut worker,
-        )
-        .map_err(|error| match error.downcast::<StrategyCallbackFailure>() {
-            Ok(failure) => fail(
-                failure.error,
-                &failure.equity,
-                &failure.trades,
-                &worker.host.stderr_tail(),
-            ),
-            Err(error) if error.is::<qb_backtest::BacktestCancelled>() => error,
-            Err(error) => fail(error, &[], &[], &worker.host.stderr_tail()),
-        })?;
-        let tail = worker.host.stderr_tail();
-        worker
-            .host
-            .end(&End {
-                final_bar_index: Some(end),
-                reason: "complete".into(),
-            })
-            .map_err(|error| fail(error.into(), &out.equity_curve, &out.trades, &tail))?;
+        );
+        let mut out = match simulation {
+            Ok(out) => out,
+            Err(error) => {
+                let tail = worker.host.stop_with_stderr();
+                return Err(match error.downcast::<StrategyCallbackFailure>() {
+                    Ok(failure) => fail(failure.error, &failure.equity, &failure.trades, &tail),
+                    Err(error)
+                        if error.is::<qb_backtest::BacktestCancelled>() && grant.is_active() =>
+                    {
+                        error
+                    }
+                    Err(error) => fail(error, &[], &[], &tail),
+                });
+            }
+        };
+        let (result, stderr) = worker.host.end_with_stderr(&End {
+            final_bar_index: Some(end),
+            reason: "complete".into(),
+        });
+        result.map_err(|error| fail(error.into(), &out.equity_curve, &out.trades, &stderr))?;
         out.summary
             .spec
             .subprocess
             .as_mut()
             .expect("subprocess run")
             .params = self.snapshot.params.clone();
-        Ok((out, self.snapshot))
+        let authorization = RunAuthorization { grant, stderr };
+        authorization.check(st, &out, persist)?;
+        Ok((out, self.snapshot, authorization))
     }
 }
 
@@ -948,6 +1063,7 @@ fn runtime_failure(
             HostError::Protocol { stderr_tail, .. } | HostError::WorkerError { stderr_tail, .. },
         ) => (StatusCode::UNPROCESSABLE_ENTITY, stderr_tail.as_str()),
         None if error.is::<OrdersRequireShares>() => (StatusCode::BAD_REQUEST, tail),
+        None if error.is::<TrustRevoked>() => (StatusCode::CONFLICT, tail),
         None => (StatusCode::UNPROCESSABLE_ENTITY, tail),
     };
     let start = tail.ceil_char_boundary(tail.len().saturating_sub(STDERR_LIMIT));
@@ -976,7 +1092,11 @@ fn runtime_failure(
                     detail["error"].as_str().unwrap()
                 ));
                 return RunFailure {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    status: if status == StatusCode::CONFLICT {
+                        status
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    },
                     body,
                 }
                 .into();
