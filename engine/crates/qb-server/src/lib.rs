@@ -1,4 +1,5 @@
 mod bars;
+mod datasets;
 mod evidence;
 mod import;
 mod panel;
@@ -131,6 +132,7 @@ struct InlineExpression {
     factor: FactorSpec,
     extra_symbols: Vec<String>,
     auxiliary_fields: Vec<String>,
+    intraday_fields: Vec<String>,
 }
 
 impl InlineExpression {
@@ -138,8 +140,8 @@ impl InlineExpression {
         // The auxiliary panels have their own projections. Check them before debit as well.
         let auxiliary_fields = analysis.coarse_refs.into_iter()
             .flat_map(|coarse| coarse.requires)
-            .chain(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires))
             .collect();
+        let intraday_fields = analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires).collect();
         Self {
             factor: FactorSpec {
                 id: format!("__{category}:{expression}"),
@@ -157,6 +159,7 @@ impl InlineExpression {
             },
             extra_symbols: analysis.extra_symbols,
             auxiliary_fields,
+            intraday_fields,
         }
     }
 }
@@ -323,7 +326,7 @@ impl EngineState {
         let config = WorkspaceConfig::load(workspace_root)?;
         let state_dir = config.state_dir_path(workspace_root);
         let store = Store::open(&state_dir)?;
-        let data = DataManager::open(registry_path)?;
+        let data = DataManager::open(registry_path)?.with_datasets_dir(state_dir.join("datasets"));
         if let Some(u) = &config.workspace.default_universe {
             if data.registry().universes.get(u).is_none() {
                 tracing::warn!("default_universe '{}' is not registered in {}", u, registry_path.display());
@@ -802,15 +805,12 @@ impl EngineState {
                 "the static universe",
             )?;
         }
-        if strategy.categorical_fields().next().is_some() {
-            let desc = self.data.describe(&binding.source_id)?;
-            for field in strategy.categorical_fields() {
-                ensure!(
-                    desc.categorical_fields.iter().any(|name| name == field),
-                    "'{field}' must be a categorical field in source '{}'",
-                    binding.source_id,
-                );
-            }
+        for field in strategy.categorical_fields() {
+            ensure!(
+                self.data.is_known_categorical_field(&binding.source_id, field)?,
+                "'{field}' must be a categorical field in source '{}' or a dataset",
+                binding.source_id,
+            );
         }
         let execution = strategy.execution();
         validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
@@ -861,6 +861,7 @@ impl EngineState {
         let mut fields: Vec<String> = Vec::new();
         let agent_oos = actor == Some(Actor::Agent) && w.has_oos();
         let mut auxiliary_fields = BTreeSet::new();
+        let mut intraday_fields = BTreeSet::new();
         if execution.max_participation.is_some() {
             let desc = data.describe(&b.source_id)?;
             ensure!(
@@ -887,7 +888,7 @@ impl EngineState {
                 Self::validate_factor_analysis(data, &b.source_id, timeframe, &analysis)?;
                 if agent_oos {
                     auxiliary_fields.extend(analysis.coarse_refs.into_iter().flat_map(|coarse| coarse.requires));
-                    auxiliary_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
+                    intraday_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
                 }
                 extra_symbols.extend(analysis.extra_symbols);
                 fields.extend(analysis.requires);
@@ -903,6 +904,7 @@ impl EngineState {
             let inline = InlineExpression::new(expression, "filter", analysis);
             if agent_oos {
                 auxiliary_fields.extend(inline.auxiliary_fields);
+                intraday_fields.extend(inline.intraday_fields);
             }
             extra_symbols.extend(inline.extra_symbols);
             fields.extend(inline.factor.requires.iter().cloned());
@@ -911,6 +913,7 @@ impl EngineState {
         for inline in rules.values() {
             if agent_oos {
                 auxiliary_fields.extend(inline.auxiliary_fields.iter().cloned());
+                intraday_fields.extend(inline.intraday_fields.iter().cloned());
             }
             extra_symbols.extend(inline.extra_symbols.iter().cloned());
             fields.extend(inline.factor.requires.iter().cloned());
@@ -938,7 +941,11 @@ impl EngineState {
         }
         let mut dividend_warning = DividendWarning::default();
         let oos_access = if agent_oos {
-            research::check_oos_source(data, &b.source_id, timeframe, fields.iter().chain(&auxiliary_fields))?;
+            let dataset_fields = data.dataset_field_names()?;
+            let adapter_fields = fields.iter().chain(&auxiliary_fields)
+                .filter(|field| !dataset_fields.contains(*field))
+                .chain(&intraday_fields);
+            research::check_oos_source(data, &b.source_id, timeframe, adapter_fields)?;
             ensure!(!is_cancelled(), BacktestCancelled);
             let hypothesis = req.hypothesis_id.as_deref().ok_or_else(|| anyhow!("缺少 hypothesis_id"))?;
             let kind = if persist_oos_count { OosAccessKind::Run } else { OosAccessKind::Preview };
@@ -1249,6 +1256,7 @@ fn operation_error(error: anyhow::Error) -> ApiError {
 
 pub fn build_router(state: Arc<EngineState>) -> Router {
     Router::new()
+        .merge(datasets::router())
         .merge(research::router())
         .route("/api/v1/health", get(health))
         .route("/api/v1/workspace", get(get_workspace))
