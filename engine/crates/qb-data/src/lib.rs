@@ -17,7 +17,7 @@ pub use panel::{CategoricalColumn, MISSING_CATEGORY, MarketPanel, PanelBuilder, 
 pub use registry::{FieldAgg, MarketEntry, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
 pub use disk_cache::CacheStats;
 pub use indicators::wilder_atr;
-pub use sources::{DataManager, SourceDisabledError, UniverseSel};
+pub use sources::{DataManager, RevocableProcess, SourceDisabledError, UniverseSel, WorkspaceGrant};
 pub use qb_schema::{Timeframe, bars_per_day};
 
 use anyhow::{Context, Result};

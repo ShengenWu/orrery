@@ -130,8 +130,27 @@ pub struct StrategyHost {
     last_pushed_bar: Option<usize>,
 }
 
+/// A forked worker whose protocol transport has not started yet.
+pub struct PendingStrategyHost(StrategyHost);
+
+impl PendingStrategyHost {
+    pub fn start(mut self) -> Result<StrategyHost> {
+        self.0
+            .process
+            .start_transport(self.0.config.stderr_capacity)?;
+        Ok(self.0)
+    }
+}
+
 impl StrategyHost {
     pub fn spawn(config: HostConfig) -> Result<Self> {
+        Self::spawn_with_control(config)?.0.start()
+    }
+
+    /// Fork and create the stdio endpoints. Start the transport and handshake separately.
+    pub fn spawn_with_control(
+        config: HostConfig,
+    ) -> Result<(PendingStrategyHost, Arc<StrategyProcessControl>)> {
         let (program, args) = config
             .command
             .split_first()
@@ -145,13 +164,18 @@ impl StrategyHost {
         if let Some(working_dir) = &config.working_dir {
             command.current_dir(working_dir);
         }
-        Ok(Self {
-            process: WorkerProcess::spawn(command, config.stderr_capacity)?,
-            config,
-            capability: None,
-            known_symbols: BTreeSet::new(),
-            last_pushed_bar: None,
-        })
+        let process = WorkerProcess::spawn(command)?;
+        let control = process.control.clone();
+        Ok((
+            PendingStrategyHost(Self {
+                process,
+                config,
+                capability: None,
+                known_symbols: BTreeSet::new(),
+                last_pushed_bar: None,
+            }),
+            control,
+        ))
     }
 
     pub fn stderr_tail(&self) -> String {
@@ -254,7 +278,23 @@ impl StrategyHost {
         })
     }
 
-    pub fn end(mut self, msg: &End) -> Result<EndAck> {
+    pub fn end(self, msg: &End) -> Result<EndAck> {
+        self.end_with_stderr(msg).0
+    }
+
+    /// Finish the protocol and return the stderr tail after draining the transport.
+    pub fn end_with_stderr(mut self, msg: &End) -> (Result<EndAck>, String) {
+        let result = self.finish(msg);
+        (result, self.stderr_tail())
+    }
+
+    /// Stop the worker and return the stderr tail after draining the transport.
+    pub fn stop_with_stderr(mut self) -> String {
+        let _ = self.process.cleanup();
+        self.stderr_tail()
+    }
+
+    fn finish(&mut self, msg: &End) -> Result<EndAck> {
         self.with_cleanup_on_error(|host| {
             let deadline = Deadline::new(HostStage::End, host.config.step_timeout);
             let WorkerMessage::EndAck(ack) =
@@ -262,7 +302,7 @@ impl StrategyHost {
             else {
                 return Err(HostError::protocol("expected end_ack"));
             };
-            let _ = host.process.stdin.shutdown(Shutdown::Write);
+            let _ = host.process.control.stdin.shutdown(Shutdown::Write);
             loop {
                 let remaining = deadline.remaining()?;
                 if host.process.has_exited()? {
@@ -437,114 +477,61 @@ struct Request {
     written: mpsc::SyncSender<io::Result<()>>,
 }
 
-struct WorkerProcess {
-    child: Option<Child>,
-    group: Arc<Mutex<Option<u32>>>,
-    stdout_too_long: Arc<AtomicBool>,
+/// Owns the child until it can be reaped, independently of protocol I/O.
+pub struct StrategyProcessControl {
+    state: Mutex<ControlledChild>,
     stdin: UnixStream,
     stdout: UnixStream,
-    stderr: UnixStream,
-    requests: Option<mpsc::SyncSender<Request>>,
-    responses: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
-    writer: Option<JoinHandle<()>>,
-    stdout_reader: Option<JoinHandle<()>>,
-    stderr_reader: Option<JoinHandle<()>>,
-    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
 }
 
-impl WorkerProcess {
-    fn spawn(mut command: Command, stderr_capacity: usize) -> io::Result<Self> {
-        // Socket pairs supply ordinary blocking stdio to the worker, with a shutdown
-        // handle on the host side to interrupt I/O even when another process holds a descriptor.
-        let (stdin, child_stdin) = UnixStream::pair()?;
-        let (stdout, child_stdout) = UnixStream::pair()?;
-        let (stderr, child_stderr) = UnixStream::pair()?;
-        let child = command
-            .process_group(0)
-            .stdin(Stdio::from(OwnedFd::from(child_stdin)))
-            .stdout(Stdio::from(OwnedFd::from(child_stdout)))
-            .stderr(Stdio::from(OwnedFd::from(child_stderr)))
-            .spawn()?;
-        drop(command);
+struct ControlledChild {
+    child: Option<Child>,
+    signalled: bool,
+    exit_status: Option<ExitStatus>,
+}
 
-        let (send_request, receive_request) = mpsc::sync_channel::<Request>(1);
-        let (send_response, receive_response) = mpsc::sync_channel(1);
-        let mut process = Self {
-            group: Arc::new(Mutex::new(Some(child.id()))),
-            stdout_too_long: Arc::new(AtomicBool::new(false)),
-            child: Some(child),
-            stdin,
-            stdout,
-            stderr,
-            requests: Some(send_request),
-            responses: Some(receive_response),
-            writer: None,
-            stdout_reader: None,
-            stderr_reader: None,
-            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+impl StrategyProcessControl {
+    /// Signal the group once while the leader's PID is still reserved.
+    pub fn terminate(&self) -> io::Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        if state.signalled {
+            return Ok(false);
+        }
+        let Some(child) = state.child.as_mut() else {
+            return Ok(false);
         };
-
-        let stdin = process.stdin.try_clone()?;
-        process.writer = Some(thread::Builder::new().name("strategy-stdin".into()).spawn(
-            move || {
-                let mut stdin = BufWriter::new(stdin);
-                for request in receive_request {
-                    let result = write_request(&mut stdin, &request);
-                    let failed = result.is_err();
-                    if request.written.send(result).is_err() || failed {
-                        break;
-                    }
-                }
-            },
-        )?);
-        let stdout = process.stdout.try_clone()?;
-        let group = Arc::clone(&process.group);
-        let stdout_too_long = Arc::clone(&process.stdout_too_long);
-        process.stdout_reader = Some(
-            thread::Builder::new()
-                .name("strategy-stdout".into())
-                .spawn(move || {
-                    let mut stdout = BufReader::new(stdout);
-                    loop {
-                        let mut line = Vec::new();
-                        let result = (&mut stdout)
-                            .take((MAX_STDOUT_LINE + 1) as u64)
-                            .read_until(b'\n', &mut line);
-                        let oversized = line.len() > MAX_STDOUT_LINE;
-                        if oversized {
-                            stdout_too_long.store(true, Ordering::Release);
-                            // Signal while the leader PID is still reserved, even if the
-                            // host is blocked sending an Arrow stream to the worker.
-                            if let Some(pid) = *group.lock().unwrap() {
-                                kill_group(pid);
-                            }
-                        }
-                        let done = oversized || !matches!(result, Ok(count) if count > 0);
-                        if send_response.send(result.map(|_| line)).is_err() || done {
-                            break;
-                        }
-                    }
-                })?,
-        );
-        let stderr = process.stderr.try_clone()?;
-        let stderr_tail = Arc::clone(&process.stderr_tail);
-        process.stderr_reader = Some(
-            thread::Builder::new()
-                .name("strategy-stderr".into())
-                .spawn(move || drain_stderr(stderr, &stderr_tail, stderr_capacity))?,
-        );
-        Ok(process)
+        if !kill_group(child.id()) {
+            child.kill()?;
+        }
+        state.signalled = true;
+        // An escaped descendant can still hold stdio open after the group dies.
+        let _ = self.stdin.shutdown(Shutdown::Write);
+        let _ = self.stdout.shutdown(Shutdown::Read);
+        Ok(true)
     }
 
-    fn stderr_tail(&self) -> String {
-        let tail: Vec<_> = self.stderr_tail.lock().unwrap().iter().copied().collect();
-        String::from_utf8_lossy(&tail).into_owned()
+    /// Reap a signalled leader without waiting. Keep its PID reserved until signalling.
+    pub fn try_reap(&self) -> io::Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        if !state.signalled {
+            return Ok(false);
+        }
+        let Some(child) = state.child.as_mut() else {
+            return Ok(true);
+        };
+        let Some(status) = child.try_wait()? else {
+            return Ok(false);
+        };
+        state.exit_status = Some(status);
+        state.child = None;
+        Ok(true)
     }
 
     fn has_exited(&self) -> io::Result<bool> {
-        // Leave the group leader unreaped until after the final group signal. Its
-        // reserved PID prevents the group ID from being reused in the meantime.
-        let child = self.child.as_ref().ok_or_else(closed_transport)?;
+        let state = self.state.lock().unwrap();
+        let Some(child) = state.child.as_ref() else {
+            return Ok(true);
+        };
         let output = Command::new("/bin/ps")
             .args(["-o", "stat=", "-p", &child.id().to_string()])
             .env("LC_ALL", "C")
@@ -559,24 +546,136 @@ impl WorkerProcess {
         Ok(output.stdout.trim_ascii().starts_with(b"Z"))
     }
 
-    fn cleanup(&mut self) -> io::Result<Option<ExitStatus>> {
-        let Some(mut child) = self.child.take() else {
-            return Ok(None);
-        };
-        let status = {
-            let mut group = self.group.lock().unwrap();
-            if !kill_group(child.id()) {
-                let _ = child.kill();
+    fn wait_reaped(&self) -> io::Result<Option<ExitStatus>> {
+        loop {
+            match self.try_reap() {
+                Ok(true) => return Ok(self.state.lock().unwrap().exit_status),
+                Ok(false) => thread::sleep(EXIT_POLL_INTERVAL),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             }
-            let status = child.wait();
-            *group = None;
-            status
-        };
+        }
+    }
+}
 
+struct WorkerProcess {
+    control: Arc<StrategyProcessControl>,
+    stdout_too_long: Arc<AtomicBool>,
+    stderr: UnixStream,
+    requests: Option<mpsc::SyncSender<Request>>,
+    responses: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    writer: Option<JoinHandle<()>>,
+    stdout_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
+    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+}
+
+impl WorkerProcess {
+    fn spawn(mut command: Command) -> io::Result<Self> {
+        // Socket pairs supply ordinary blocking stdio to the worker, with a shutdown
+        // handle on the host side to interrupt I/O even when another process holds a descriptor.
+        let (stdin, child_stdin) = UnixStream::pair()?;
+        let (stdout, child_stdout) = UnixStream::pair()?;
+        let (stderr, child_stderr) = UnixStream::pair()?;
+        let child = command
+            .process_group(0)
+            .stdin(Stdio::from(OwnedFd::from(child_stdin)))
+            .stdout(Stdio::from(OwnedFd::from(child_stdout)))
+            .stderr(Stdio::from(OwnedFd::from(child_stderr)))
+            .spawn()?;
+        drop(command);
+
+        Ok(Self {
+            control: Arc::new(StrategyProcessControl {
+                state: Mutex::new(ControlledChild {
+                    child: Some(child),
+                    signalled: false,
+                    exit_status: None,
+                }),
+                stdin,
+                stdout,
+            }),
+            stdout_too_long: Arc::new(AtomicBool::new(false)),
+            stderr,
+            requests: None,
+            responses: None,
+            writer: None,
+            stdout_reader: None,
+            stderr_reader: None,
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+        })
+    }
+
+    fn start_transport(&mut self, stderr_capacity: usize) -> io::Result<()> {
+        let (send_request, receive_request) = mpsc::sync_channel::<Request>(1);
+        let (send_response, receive_response) = mpsc::sync_channel(1);
+        self.requests = Some(send_request);
+        self.responses = Some(receive_response);
+        let stdin = self.control.stdin.try_clone()?;
+        self.writer = Some(thread::Builder::new().name("strategy-stdin".into()).spawn(
+            move || {
+                let mut stdin = BufWriter::new(stdin);
+                for request in receive_request {
+                    let result = write_request(&mut stdin, &request);
+                    let failed = result.is_err();
+                    if request.written.send(result).is_err() || failed {
+                        break;
+                    }
+                }
+            },
+        )?);
+        let stdout = self.control.stdout.try_clone()?;
+        let control = self.control.clone();
+        let stdout_too_long = self.stdout_too_long.clone();
+        self.stdout_reader = Some(
+            thread::Builder::new()
+                .name("strategy-stdout".into())
+                .spawn(move || {
+                    let mut stdout = BufReader::new(stdout);
+                    loop {
+                        let mut line = Vec::new();
+                        let result = (&mut stdout)
+                            .take((MAX_STDOUT_LINE + 1) as u64)
+                            .read_until(b'\n', &mut line);
+                        let oversized = line.len() > MAX_STDOUT_LINE;
+                        if oversized {
+                            stdout_too_long.store(true, Ordering::Release);
+                            // Signal while the leader PID is still reserved, even if the
+                            // host is blocked sending an Arrow stream to the worker.
+                            let _ = control.terminate();
+                        }
+                        let done = oversized || !matches!(result, Ok(count) if count > 0);
+                        if send_response.send(result.map(|_| line)).is_err() || done {
+                            break;
+                        }
+                    }
+                })?,
+        );
+        let stderr = self.stderr.try_clone()?;
+        let stderr_tail = self.stderr_tail.clone();
+        self.stderr_reader = Some(
+            thread::Builder::new()
+                .name("strategy-stderr".into())
+                .spawn(move || drain_stderr(stderr, &stderr_tail, stderr_capacity))?,
+        );
+        Ok(())
+    }
+
+    fn stderr_tail(&self) -> String {
+        let tail: Vec<_> = self.stderr_tail.lock().unwrap().iter().copied().collect();
+        String::from_utf8_lossy(&tail).into_owned()
+    }
+
+    fn has_exited(&self) -> io::Result<bool> {
+        self.control.has_exited()
+    }
+
+    fn cleanup(&mut self) -> io::Result<Option<ExitStatus>> {
+        let terminated = self.control.terminate();
         self.requests.take();
         self.responses.take();
-        let _ = self.stdin.shutdown(Shutdown::Both);
-        let _ = self.stdout.shutdown(Shutdown::Both);
+        let _ = self.control.stdin.shutdown(Shutdown::Both);
+        let _ = self.control.stdout.shutdown(Shutdown::Both);
         if let Some(reader) = self.stdout_reader.take() {
             let _ = reader.join();
         }
@@ -593,7 +692,8 @@ impl WorkerProcess {
                 let _ = writer.join();
             }
         }
-        status.map(Some)
+        terminated?;
+        self.control.wait_reaped()
     }
 }
 

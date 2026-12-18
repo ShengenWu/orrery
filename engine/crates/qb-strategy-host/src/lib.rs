@@ -7,5 +7,7 @@ pub mod protocol;
 
 pub use evidence::{hash_directory, hash_packages};
 #[cfg(unix)]
-pub use host::{HostConfig, HostError, HostStage, StrategyHost};
+pub use host::{
+    HostConfig, HostError, HostStage, PendingStrategyHost, StrategyHost, StrategyProcessControl,
+};
 pub use protocol::*;

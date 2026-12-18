@@ -411,6 +411,7 @@ pub(super) struct RunCapture {
     inputs: ReplayInputs,
     artifact_drifts: Vec<String>,
     dataset_drifts: Vec<String>,
+    authorization: Option<super::subprocess::RunAuthorization>,
 }
 
 impl RunCapture {
@@ -432,6 +433,7 @@ impl RunCapture {
         sweep_cut: Option<SweepCut>,
         warmup: Option<Warmup>,
         subprocess: Option<SubprocessSnapshot>,
+        authorization: Option<super::subprocess::RunAuthorization>,
     ) -> Result<Self> {
         let auxiliary_panels = panels.universes;
         let (assumptions, full) = execution_assumptions(
@@ -521,23 +523,29 @@ impl RunCapture {
             inputs,
             artifact_drifts,
             dataset_drifts: panels.dataset_drifts,
+            authorization,
         })
     }
 
     pub(super) fn save(
         self,
-        store: &Store,
+        st: &EngineState,
         output: &mut BacktestOutput,
         access: Option<i64>,
     ) -> Result<()> {
         output.summary.execution_assumptions = Some(self.assumptions);
-        store.save_run_with_evidence(
+        let evidence = serde_json::to_vec_pretty(&self.evidence)?;
+        let inputs = serde_json::to_value(self.inputs)?;
+        if let Some(authorization) = self.authorization {
+            authorization.check(st, output, true)?;
+        }
+        st.store.save_run_with_evidence(
             &mut output.summary,
             &output.equity_curve,
             &output.trades,
             access,
-            &serde_json::to_vec_pretty(&self.evidence)?,
-            &serde_json::to_value(self.inputs)?,
+            &evidence,
+            &inputs,
         )
     }
 }
