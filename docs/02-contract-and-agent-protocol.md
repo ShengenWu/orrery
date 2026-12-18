@@ -30,8 +30,26 @@
 
 `shortable` 默认在 US 和 HK 为 `true`，在 CN、CRYPTO 及其他市场为 `false`。适配器可覆盖该值。标的列表不可用或缺少相应字段时，账户使用市场预设。
 
+#### 分类型 `Dataset`
+
+分类型 Dataset 是工作区内独立注册的标签表，按全局标的 ID（如 `US:AAPL`）和标签生效时间对齐到行情面板。例如，`my_sector` 可以供 `group_rank(close, my_sector)`、`cs_neutralize(close, my_sector)`、`filters`、`select.rank.group_by` 和 `budget.max_group_weight` 使用，后者也适用于 `select.rule`。回测、因子评估和因子相关性请求会自动加载所需标签。
+
+- `POST /api/v1/datasets?id=<id>&source=<说明>[&name=<名称>]` 上传 `application/vnd.apache.arrow.stream` 原始 Arrow IPC stream。成功返回 `201 Created` 和 `DatasetInfo`。ID 须非空，允许 ASCII 字母、数字、`-` 和 `_`。
+- `GET /api/v1/datasets` 返回工作区的 Dataset 列表。`GET /api/v1/datasets/{id}` 返回单个 `DatasetInfo`，合法 ID 未注册时返回 `404`。
+- `qb dataset register --workspace . --id sectors --file labels.parquet --source vendor --name "行业标签"` 使用相同校验和归档逻辑，可读取 Parquet 或 Arrow IPC stream（`.arrow`、`.ipc`），输出 `DatasetInfo` JSON。`--source` 缺省为 `cli`，`--workspace` 缺省为当前目录。CLI 直接写入配置的工作区状态目录，运行中的服务下一次请求即可读取。
+
+Arrow 表须含非空值的 `symbol: Utf8` 和 `ts: Date32` 或 `ts: Timestamp(Millisecond, UTC)`，以及至少一个可空的 `Utf8` 标签列。`Date32` 以当天 00:00 UTC 生效。标签列名须非空且互异，键列、标准或派生 bar 字段及 `member` 为保留名。其他 Dataset 和注册数据源声明的数值、分类字段一并参与查重。注册只通过适配器 `describe` 查询声明。无法描述的数据源会记警告并跳过，此时唯一性检查覆盖可描述的数据源。任何字段冲突、无效 schema、键空值或重复的 `(symbol, ts)` 均返回 `400`。
+
+引擎按 `(symbol, ts)` 排序并归档到 `<storage.state_dir>/datasets/<id>/data.parquet`，同目录下的 `dataset.toml` 记录按字母序排列的字段、行数、来源、时间和 Parquet 原始字节的 SHA-256。覆盖同一 ID 保留 `created_at`，并提交带有新 `updated_at` 的版本。
+
+对最终面板每根 bar 的每个标的，取满足 `ts_ms < panel.bar_ends[t]` 的最后一条标签记录。排他端点确保 CRYPTO 的 2024-01-02 日线可以读到当天任意盘中生效的记录，恰在 2024-01-03 00:00 UTC 生效的标签从次日才可见。显式 `null` 清除原标签。找不到符合时间条件的记录或最新记录为 `null` 时，使用缺失编码。
+
+Dataset 与原生分类列一样为池内和池外标的保留有效标签。选股和截面算子根据当根 bar 的成员资格决定参与标的。标的移出动态池后，未平仓的持仓仍按标签计入分组额度。
+
+`PanelKey` 包含请求字段，以及实际引用的 Dataset ID 和内容哈希。Parquet 内容变化后，下一次相关请求会重建面板，使用已有的面板实例标识重新计算相应因子。`FactorSpec` 和 `FactorCache` 沿用原有字段和键定义。
+
 ### 1.2 `FactorSpec`（因子定义）
-统一抽象“引擎内 DSL 因子”和“外部物化因子”。因子**不绑定任何数据源**：DSL 因子只引用标准字段，引擎从表达式自动推导 `requires`（所需字段）与 `scope`（`time_series` / `cross_sectional`）；外部因子注册时记录 `coverage`（覆盖的市场、标的与日期），只能在覆盖范围内使用。
+统一抽象“引擎内 DSL 因子”和“外部物化因子”。引擎从 DSL 表达式自动推导 `requires`（所需字段）与 `scope`（`time_series` / `cross_sectional`），运行时从数据源或工作区 Dataset 解析字段。外部因子注册时记录 `coverage`（覆盖的市场、标的与日期），只能在覆盖范围内使用。
 
 ```json
 {
@@ -110,7 +128,7 @@
 
 - `select.type: "rank"` 至少指定 `long` 或 `short`。显式规则先从高分端选多头，再从剩余候选的低分端选空头，两侧严格互斥。空头 `threshold` 比较取负后的分数。两侧都支持 `top_n_buffer`。缓冲规则在本侧前 `keep_n` 名中优先保留同向持仓，再按排名补足至 `entry_n`，要求 `1 <= entry_n <= keep_n`。
 - `match_long` 仅用于 `select.short`，须配置多头且两侧均不可用缓冲。候选数 `m >= 2` 时从全体候选的低分端取 `max(1, min(入选多头数, floor(m / 2)))` 只。若两侧重叠，空头权重覆盖多头权重，沿用 v1 `long_short` 的行为。候选少于两只时不开空。
-- 分组选股须同时配置 `group_by` 和正整数 `per_group_n`，且 `group_by` 须为数据源声明的非空分类字段。每组先预留高分端最多 `per_group_n` 名给多头，再从组内剩余候选的低分端为短边预留同样数量。合并各组的候选池后分别应用全局多空规则。分类缺失的候选会被跳过，运行摘要汇总受影响的格数和决策 bar 数。分组与任一侧的 `top_n_buffer` 或 `match_long` 互斥。
+- 分组选股须同时配置 `group_by` 和正整数 `per_group_n`，且 `group_by` 须为数据源或工作区 Dataset 提供的非空分类字段。每组先预留高分端最多 `per_group_n` 名给多头，再从组内剩余候选的低分端为短边预留同样数量。合并各组的候选池后分别应用全局多空规则。分类缺失的候选会被跳过，运行摘要汇总受影响的格数和决策 bar 数。分组与任一侧的 `top_n_buffer` 或 `match_long` 互斥。
 - `equal` 按等权，`signal` 按绝对得分（下限 `1e-4`），`inv_vol` 按窗口内样本波动率的倒数分配。三种策略都将权重归一化到本侧预算，并在单票触顶时把超出部分分配给未触顶的标的。
 - `risk_parity` 使用 `window` 和可选的 `cov`。缺省 `diag` 与同窗 `inv_vol` 完全一致。`full` 用决策 bar 及其之前窗口内所有入选标的均有有效收益的 bar 估计样本协方差，对角加上平均方差的 `1e-8` 倍，再用循环坐标下降求等风险贡献并应用同一侧预算。单侧超过 300 个标的、完整行少于 `max(10, floor(window / 2))`、协方差无效或 500 轮内未收敛时退回 `diag`。
 - `vol_target` 对本侧每只入选标的，用目标年化波动率 `annual` 除以 `window` 内样本波动率的年化值，再除以本侧入选数。年化系数为有效每年 bar 数的平方根。无有效正波动率的标的权重归零。
@@ -137,7 +155,7 @@
 4. 对缩放后的权重再次施加单票上限，然后按字段名顺序施加 `max_group_weight` 中的各分类上限。每组以 `sum(abs(weight))` 计算敞口，超限时组内等比缩减，分类缺失的标的免于该字段约束。截断释放的权重留作现金。
 5. `max_turnover` 使用双边换手 `sum(abs(w_new - w_old))`，其中 `w_old` 是决策时漂移后的实际权重。目标超限时从 `w_old` 向 `w_new` 线性插值。实际持仓已漂移超限时，插值目标仍可能超出第 3、4 步的边界。换手上限约束决策目标，决策到成交之间的价格变动可使实际成交换手不同。强平和穿仓平仓独立执行。
 
-`gross_max`、`max_position_weight`、`max_turnover`、`target_vol.annual`、`target_vol.max_leverage` 和每个分组上限均须为有限正数。`max_group_weight` 的键须为数据源声明的非空分类字段。v1 与只配置基础总敞口和单票上限的归一化定仓沿用第 1 步。`vol_target`、`atr_risk` 和 `fixed` 始终应用第 3、4 步的默认总敞口和已配置的单票上限，余量留作现金。各类汇总告警只统计主模拟的决策，按类型写入 `summary.snooping_guard.compliance_warnings`，成本敏感性网格独立计算。
+`gross_max`、`max_position_weight`、`max_turnover`、`target_vol.annual`、`target_vol.max_leverage` 和每个分组上限均须为有限正数。`max_group_weight` 的键须为数据源或工作区 Dataset 提供的非空分类字段。v1 与只配置基础总敞口和单票上限的归一化定仓沿用第 1 步。`vol_target`、`atr_risk` 和 `fixed` 始终应用第 3、4 步的默认总敞口和已配置的单票上限，余量留作现金。各类汇总告警只统计主模拟的决策，按类型写入 `summary.snooping_guard.compliance_warnings`，成本敏感性网格独立计算。
 
 设置 `portfolio.rebalance_config` 后，引擎按其中的 `schedule` 调仓，v1 的 `portfolio.rebalance` 仍须提供。v2 缺省使用每日第一根 bar。
 
