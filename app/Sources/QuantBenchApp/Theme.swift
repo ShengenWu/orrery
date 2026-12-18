@@ -83,6 +83,68 @@ enum QB {
         String(format: "%.\(digits)f", v)
     }
 
+    private static let tradeReasons = [
+        "entry_rank": "排序入选", "entry_rule": "规则入场", "buffer_keep": "缓冲持有",
+        "rebalance_exit": "调仓离场", "rule_exit": "规则离场", "stop": "止损触发",
+        "limit": "限价触发", "scale_add": "加仓", "scale_reduce": "减仓", "overlay": "敞口调节",
+        "budget": "预算约束", "drift": "漂移调仓", "liquidation": "保证金强平", "subprocess": "子进程策略"
+    ]
+
+    static func formatTradeReason(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "—" }
+        let parts = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let label = tradeReasons[String(parts[0])] else { return raw }
+        guard parts.count == 2 else { return label }
+        let index = parts[1]
+        guard !index.isEmpty, index.utf8.allSatisfy({ (48...57).contains($0) }) else { return raw }
+        return "\(label) #\(index)"
+    }
+
+    static func tradeDirection(_ trade: TradeRecord) -> String {
+        let before = trade.weightBefore
+        let after = trade.weightAfter
+        let direction: String
+        switch trade.side {
+        case "buy" where before >= 0 && after > before: direction = "开多"
+        case "buy" where before < 0 && after <= 0 && after > before: direction = "平空"
+        case "sell" where before <= 0 && after < before: direction = "开空"
+        case "sell" where before > 0 && after >= 0 && after < before: direction = "平多"
+        case "buy": direction = "买"
+        case "sell": direction = "卖"
+        default: direction = "—"
+        }
+        return trade.partial == true ? "\(direction) · 部分" : direction
+    }
+
+    static func equitySampleIndices(
+        _ points: [EquityPoint], preserving series: [KeyPath<EquityPoint, Double>] = [\.equity]
+    ) -> [Int] {
+        let limit = 500
+        guard points.count > limit else { return Array(points.indices) }
+        let bucketCount = (limit - 2) / (2 * series.count)
+        let interiorCount = points.count - 2
+        var selected = [0]
+        for bucket in 0..<bucketCount {
+            let start = 1 + bucket * interiorCount / bucketCount
+            let end = 1 + (bucket + 1) * interiorCount / bucketCount
+            var extrema: Set<Int> = []
+            for path in series {
+                var low = start
+                var high = start
+                for index in (start + 1)..<end {
+                    let value = points[index][keyPath: path]
+                    if value < points[low][keyPath: path] { low = index }
+                    if value > points[high][keyPath: path] { high = index }
+                }
+                extrema.insert(low)
+                extrema.insert(high)
+            }
+            selected.append(contentsOf: extrema.sorted())
+        }
+        selected.append(points.count - 1)
+        return selected
+    }
+
     static let dateParser: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -100,9 +162,9 @@ enum QB {
     }
 
     static func parseBarTime(_ s: String) -> Date? {
-        if s.utf8.count == 10 { return fastParseYMD(s) }
-        return s.utf8.withContiguousStorageIfAvailable { bytes -> Date? in
+        if let parsed = s.utf8.withContiguousStorageIfAvailable({ bytes -> Date? in
             let end = bytes.count
+            if end == 10 { return fastParseYMD(bytes) }
             guard end >= 20, bytes[10] == 84 else { return nil } // T
             let zulu = bytes[end - 1] == 90 // Z
             let zone = zulu ? end - 1 : end - 6
@@ -112,7 +174,9 @@ enum QB {
             guard zone > 20, bytes[19] == 46,
                   bytes[20..<zone].allSatisfy({ (48...57).contains($0) }) else { return nil }
             return try? fractionalBarTime.parse(s)
-        } ?? nil
+        }) { return parsed }
+        if s.utf8.count == 10 { return dateParser.date(from: s) }
+        return (try? barTime.parse(s)) ?? (try? fractionalBarTime.parse(s))
     }
 
     static func formatBarTime(_ raw: String, timezone: String?) -> String {
@@ -132,30 +196,27 @@ enum QB {
     }
 
     /// Fast pure-Swift parser for `YYYY-MM-DD`, anchored at 12:00 UTC.
-    private static func fastParseYMD(_ s: String) -> Date? {
-        let utf8 = s.utf8
-        return utf8.withContiguousStorageIfAvailable { buf -> Date? in
-            guard buf.count == 10, buf[4] == 45, buf[7] == 45 else { return nil }
-            let d0 = Int(buf[0]) - 48, d1 = Int(buf[1]) - 48, d2 = Int(buf[2]) - 48, d3 = Int(buf[3]) - 48
-            let m0 = Int(buf[5]) - 48, m1 = Int(buf[6]) - 48
-            let a0 = Int(buf[8]) - 48, a1 = Int(buf[9]) - 48
-            guard (0...9).contains(d0), (0...9).contains(d1), (0...9).contains(d2), (0...9).contains(d3),
-                  (0...9).contains(m0), (0...9).contains(m1),
-                  (0...9).contains(a0), (0...9).contains(a1) else { return nil }
-            let y = d0 * 1000 + d1 * 100 + d2 * 10 + d3
-            let m = m0 * 10 + m1
-            let d = a0 * 10 + a1
-            guard (1...12).contains(m), (1...31).contains(d) else { return nil }
-            var yr = y
-            if m <= 2 { yr -= 1 }
-            let era = (yr >= 0 ? yr : yr - 399) / 400
-            let yoe = yr - era * 400
-            let mp = m + (m > 2 ? -3 : 9)
-            let doy = (153 * mp + 2) / 5 + d - 1
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-            let days = era * 146097 + doe - 719468
-            return Date(timeIntervalSince1970: TimeInterval(days * 86400 + 43200))
-        } ?? nil
+    private static func fastParseYMD(_ buf: UnsafeBufferPointer<UInt8>) -> Date? {
+        guard buf.count == 10, buf[4] == 45, buf[7] == 45 else { return nil }
+        let d0 = Int(buf[0]) - 48, d1 = Int(buf[1]) - 48, d2 = Int(buf[2]) - 48, d3 = Int(buf[3]) - 48
+        let m0 = Int(buf[5]) - 48, m1 = Int(buf[6]) - 48
+        let a0 = Int(buf[8]) - 48, a1 = Int(buf[9]) - 48
+        guard (0...9).contains(d0), (0...9).contains(d1), (0...9).contains(d2), (0...9).contains(d3),
+              (0...9).contains(m0), (0...9).contains(m1),
+              (0...9).contains(a0), (0...9).contains(a1) else { return nil }
+        let y = d0 * 1000 + d1 * 100 + d2 * 10 + d3
+        let m = m0 * 10 + m1
+        let d = a0 * 10 + a1
+        guard (1...12).contains(m), (1...31).contains(d) else { return nil }
+        var yr = y
+        if m <= 2 { yr -= 1 }
+        let era = (yr >= 0 ? yr : yr - 399) / 400
+        let yoe = yr - era * 400
+        let mp = m + (m > 2 ? -3 : 9)
+        let doy = (153 * mp + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146097 + doe - 719468
+        return Date(timeIntervalSince1970: TimeInterval(days * 86400 + 43200))
     }
 }
 

@@ -73,7 +73,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
         /// What the page shows now; the page itself reports drags, so only push changes made in Swift.
         var shownBrush: [String]?
         private var shownBrushMode = false
-        private var lastRenderedKey: String = ""
+        private var renderedBundle: ChartBundle?
         private var lastFocusKey: String = ""
         private var lastSelectedTradeId: String? = nil
         private var lastPaletteKey: String = ""
@@ -130,15 +130,23 @@ struct TradingViewChartWebView: NSViewRepresentable {
                     completionHandler: nil
                 )
             }
-            if let bundle = pendingBundle {
-                let key = "\(bundle.sourceId)|\(bundle.symbol)|\(bundle.runId ?? "")|\(bundle.trades.count)|\(bundle.annotations.count)|\(bundle.subSeries.first?.id ?? "")"
-                if key != lastRenderedKey {
-                    lastRenderedKey = key
-                    if let data = try? JSONEncoder().encode(bundle),
-                       let jsonStr = String(data: data, encoding: .utf8) {
-                        webView.evaluateJavaScript("window.qbChart && window.qbChart.setBundle(\(jsonStr));", completionHandler: nil)
+            if pendingBundle != renderedBundle {
+                if let bundle = pendingBundle {
+                    let labels = bundle.trades.reduce(into: [String: String]()) { labels, trade in
+                        labels[trade.id] = "\(QB.tradeDirection(trade)) · \(QB.formatTradeReason(trade.reason))"
                     }
+                    let encoder = JSONEncoder()
+                    if let data = try? encoder.encode(bundle), let labelData = try? encoder.encode(labels) {
+                        let json = String(decoding: data, as: UTF8.self)
+                        let labelJSON = String(decoding: labelData, as: UTF8.self)
+                        webView.evaluateJavaScript("window.qbChart && window.qbChart.setBundle(\(json), \(labelJSON));", completionHandler: nil)
+                        renderedBundle = bundle
+                    }
+                } else {
+                    webView.evaluateJavaScript("window.qbChart && window.qbChart.setBundle({});", completionHandler: nil)
+                    renderedBundle = nil
                 }
+                lastFocusKey = ""
             }
             if pendingSelectedTradeId != lastSelectedTradeId {
                 lastSelectedTradeId = pendingSelectedTradeId

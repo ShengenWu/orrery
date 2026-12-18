@@ -14,6 +14,7 @@
     overflow: hidden;
     background: transparent;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    font-variant-numeric: tabular-nums;
   }
   #root {
     display: flex;
@@ -119,6 +120,7 @@
     <div id="legend-bar">
       <span id="legend"></span>
       <div id="overlay-toggles"></div>
+      <span id="trade-readout"></span>
     </div>
     <div id="brush"></div>
   </div>
@@ -130,6 +132,7 @@
   const subEl = document.getElementById('sub-chart');
   const legendBarEl = document.getElementById('legend-bar');
   const legendEl = document.getElementById('legend');
+  const tradeReadoutEl = document.getElementById('trade-readout');
   const overlayTogglesEl = document.getElementById('overlay-toggles');
   const subLegendEl = document.getElementById('sub-legend');
 
@@ -139,6 +142,9 @@
   let subMeta = null;      // { name, byTime, lastVal }
   let rawCandles = [];
   let allTrades = [];
+  let tradesByTime = new Map();
+  let tradeLabels = {};
+  let hoveredTradeTime = null;
   let allAnnotations = [];
   let selectedTradeId = null;
   let lastRangeTimer = null;
@@ -275,7 +281,7 @@
         color: isBuy ? upColor : downColor,
         shape: isBuy ? 'arrowUp' : 'arrowDown',
         size: isSel ? 2 : 1,
-        text: isSel ? (isBuy ? '买' : '卖') : '',
+        text: isSel ? tradeLabels[tr.id] : '',
       };
     });
 
@@ -295,6 +301,13 @@
       return a.time < b.time ? -1 : a.time > b.time ? 1 : 0;
     });
     candleSeries.setMarkers(markers);
+    updateTradeReadout();
+  }
+
+  function updateTradeReadout() {
+    const trades = tradesByTime.get(hoveredTradeTime) || [];
+    const trade = trades.find(tr => tr.id === selectedTradeId) || trades[0];
+    tradeReadoutEl.textContent = trade ? tradeLabels[trade.id] || '' : '';
   }
 
   function init() {
@@ -333,6 +346,8 @@
     });
 
     mainChart.subscribeCrosshairMove(param => {
+      hoveredTradeTime = param && param.time ? (intraday ? param.time : label(param.time)) : null;
+      updateTradeReadout();
       if (!param || !param.time) {
         updateLegendReadouts(null, null);
         return;
@@ -345,7 +360,7 @@
     mainChart.subscribeClick(param => {
       if (!param || !param.time) return;
       const t = intraday ? param.time : label(param.time);
-      const sameBar = allTrades.filter(tr => tv(tr.date) === t);
+      const sameBar = tradesByTime.get(t) || [];
       if (!sameBar.length) return;
       const curIdx = sameBar.findIndex(tr => tr.id === selectedTradeId);
       const hit = sameBar[(curIdx + 1) % sameBar.length];
@@ -442,7 +457,7 @@
     if (mainChart || !hasSize()) return !!mainChart;
     init();
     if (pendingThemeArgs) { window.qbChart.setTheme(...pendingThemeArgs); }
-    if (pendingBundle) { const b = pendingBundle; pendingBundle = null; window.qbChart.setBundle(b); }
+    if (pendingBundle) { const b = pendingBundle; pendingBundle = null; window.qbChart.setBundle(...b); }
     if (pendingSelectedTrade !== undefined) { const s = pendingSelectedTrade; pendingSelectedTrade = undefined; window.qbChart.setSelectedTrade(s); }
     if (pendingFocus) { const f = pendingFocus; pendingFocus = null; window.qbChart.focusRange(f[0], f[1]); }
     return true;
@@ -464,8 +479,8 @@
       selectedTradeId = tradeId || null;
       refreshMarkers();
     },
-    setBundle(bundle) {
-      if (!ensureChart()) { pendingBundle = bundle; return; }
+    setBundle(bundle, labels = {}) {
+      if (!ensureChart()) { pendingBundle = [bundle, labels]; return; }
       const nextTz = bundle.timezone || 'America/New_York';
       if (nextTz !== sourceTz) {
         sourceTz = nextTz;
@@ -536,6 +551,14 @@
 
       // Trade markers + Agent annotations
       allTrades = bundle.trades || [];
+      tradeLabels = labels;
+      hoveredTradeTime = null;
+      tradesByTime = new Map();
+      for (const trade of allTrades) {
+        const time = tv(trade.date);
+        if (!tradesByTime.has(time)) tradesByTime.set(time, []);
+        tradesByTime.get(time).push(trade);
+      }
       allAnnotations = bundle.annotations || [];
       refreshMarkers();
 
@@ -551,7 +574,7 @@
             layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: colors.text, fontSize: 10 },
             grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
             rightPriceScale: { borderColor: colors.border },
-            timeScale: { borderColor: colors.border },
+            timeScale: { borderColor: colors.border, timeVisible: intraday, secondsVisible: false },
           });
           subLineSeries = subChart.addAreaSeries({
             lineColor: 'rgba(120,170,255,0.9)',
@@ -570,6 +593,7 @@
             subLegendEl.textContent = Number.isFinite(sv) ? `${subMeta.name}   ${sv.toFixed(4)}` : subMeta.name;
           });
         }
+        subChart.applyOptions({ timeScale: { timeVisible: intraday, secondsVisible: false } });
         const spts = sub.points || [];
         const byTime = new Map();
         spts.forEach(p => byTime.set(label(tv(p.date)), p.value));
@@ -578,7 +602,8 @@
           byTime,
           lastVal: spts.length ? spts[spts.length - 1].value : NaN,
         };
-        subLineSeries.setData(spts.map(p => ({ time: tv(p.date), value: p.value })));
+        subLineSeries.setData(spts.map(p => Number.isFinite(p.value)
+          ? { time: tv(p.date), value: p.value } : { time: tv(p.date) }));
       } else {
         subMeta = null;
         subLegendEl.textContent = '';

@@ -39,8 +39,10 @@ struct OverviewView: View {
     @State private var sandboxOpen = false
     @State private var sandboxSignals: [SandboxSignal] = []
     @State private var sandboxTopN: Int = 5
+    @State private var sandboxShortTopN: Int = 5
     @State private var sandboxWeighting: String = "inv_vol20d"
     @State private var sandboxRebalance: String = "weekly_mon"
+    @State private var sandboxRebalanceBar: Int = 1
     @State private var sandboxSlippage: Double = 5.0
     @State private var sandboxPreview: BacktestPreview?
     @State private var sandboxError: String?
@@ -53,17 +55,19 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             if let run = appState.selectedRun {
-                let unsupportedReason = run.spec.flatMap { Self.unsupportedSandboxReason(for: $0) }
-                let showPreview = sandboxOpen && unsupportedReason == nil
+                let showPreview = sandboxOpen && canPreviewSandbox(run)
                 let activeSummary = (showPreview ? sandboxPreview?.summary : nil) ?? run
                 VStack(alignment: .leading, spacing: 20) {
                     header(run)
 
                     if sandboxOpen, canSandbox(run) {
-                        sandboxPanel(baseRun: run, unsupportedReason: unsupportedReason)
+                        sandboxPanel(baseRun: run)
                     }
 
                     keyNumbers(activeSummary)
+                    let lastPoint = showPreview && sandboxPreview != nil
+                        ? sandboxPreview?.equityCurve.last : appState.equityCurves[run.runId]?.last
+                    if let lastPoint { accountNumbers(lastPoint) }
 
                     if !cachedBasePoints.isEmpty {
                         let previewPts = showPreview ? cachedPreviewPoints : nil
@@ -345,10 +349,33 @@ struct OverviewView: View {
         }
     }
 
+    @ViewBuilder
+    private func accountNumbers(_ point: EquityPoint) -> some View {
+        if point.cash != nil || point.marginUsed != nil || point.netExposure != nil {
+            HStack(spacing: 18) {
+                if let cash = point.cash { Text("现金 \(QB.num(cash))") }
+                if let margin = point.marginUsed { Text("保证金 \(QB.num(margin))") }
+                if let net = point.netExposure { Text("净敞口 \(QB.signedPct(net))") }
+                Text("总敞口 \(QB.pct(point.grossExposure))")
+            }
+            .font(.callout.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+    }
+
     // MARK: Live Sandbox
 
     private func canSandbox(_ run: BacktestRunSummary) -> Bool {
-        run.origin == nil && !(run.spec?.signals.isEmpty ?? true) && run.window != nil
+        run.origin == nil && run.spec != nil && run.window != nil
+    }
+
+    private func canPreviewSandbox(_ run: BacktestRunSummary) -> Bool {
+        guard let spec = run.spec, spec.json["subprocess"]?.isPresent != true else { return false }
+        return (spec.specVersion ?? 1) <= 2
+    }
+
+    private func canEditSignals(_ spec: StrategySpecSummary) -> Bool {
+        spec.rankSelection != nil || (spec.specVersion != 2 && !spec.signals.isEmpty)
     }
 
     private func advancePreviewGeneration() -> UInt64 {
@@ -368,52 +395,28 @@ struct OverviewView: View {
 
     private func resetSandbox(from run: BacktestRunSummary) {
         clearSandboxPreview()
-        guard let spec = run.spec,
-              let selection = spec.portfolio.selection,
-              let weighting = spec.portfolio.weighting,
-              let rebalance = spec.portfolio.rebalance else { return }
+        guard let spec = run.spec else { return }
         sandboxSignals = spec.signals.map { SandboxSignal(factorId: $0.factorId, weight: $0.weight) }
-        sandboxTopN = max(1, selection.n ?? 5)
-        sandboxWeighting = weighting
-        sandboxRebalance = rebalance
+        sandboxTopN = spec.rankSelection?["long"]?.object?["n"]?.positiveInt ?? spec.portfolio.selection?.n ?? 5
+        sandboxShortTopN = spec.rankSelection?["short"]?.object?["n"]?.positiveInt ?? 5
+        sandboxWeighting = spec.portfolio.weighting ?? "equal"
+        sandboxRebalance = spec.portfolio.rebalance ?? "daily"
+        let schedule = spec.portfolio.rebalanceConfig?.schedule
+        sandboxRebalanceBar = schedule?.n ?? schedule?.nthBar ?? 1
         sandboxSlippage = run.execution?.slippageBps ?? 5.0
     }
 
-    private static func unsupportedSandboxReason(for spec: StrategySpecSummary) -> String? {
-        let portfolio = spec.portfolio
-        guard spec.specVersion != 2, let selection = portfolio.selection,
-              portfolio.direction != nil, portfolio.weighting != nil, portfolio.rebalance != nil else {
-            return "暂不支持 v2 策略沙盒"
-        }
-        if let schedule = portfolio.rebalanceConfig?.schedule {
-            switch schedule.type {
-            case "every_n_bars" where schedule.n != nil,
-                 "calendar" where schedule.period != nil && schedule.nthBar != nil:
-                break
-            default:
-                return "暂不支持调仓规则：\(schedule.type)"
-            }
-        }
-        switch selection.type {
-        case "top_n", "top_pct", "threshold":
-            return nil
-        case "top_n_buffer":
-            return selection.entryN != nil && selection.keepN != nil ? nil : "top_n_buffer 缺少参数"
-        default:
-            return "暂不支持选股规则：\(selection.type)"
-        }
-    }
-
-    private func sandboxPanel(baseRun: BacktestRunSummary, unsupportedReason: String?) -> some View {
+    private func sandboxPanel(baseRun: BacktestRunSummary) -> some View {
+        let canPreview = canPreviewSandbox(baseRun)
         let unusedFactors = appState.factors.filter { f in !sandboxSignals.contains(where: { $0.factorId == f.id }) }
-        let hasChanges = sandboxPreview != nil && unsupportedReason == nil
+        let hasChanges = sandboxPreview != nil && canPreview
         let summary = sandboxPreview?.summary
         let market = appState.workspace?.universe(summary?.universeId)?.market
         let saveSource = appState.backtestSource(summary?.sourceId, market: market)
 
         return Panel(title: "调参沙盒", detail: hasChanges ? "实时预览中（未落库）" : nil) {
             HStack(spacing: 8) {
-                if unsupportedReason == nil && isPreviewing {
+                if canPreview && isPreviewing {
                     ProgressView().controlSize(.small)
                 }
                 if hasChanges {
@@ -431,10 +434,16 @@ struct OverviewView: View {
                 }
             }
         } content: {
-            if let unsupportedReason {
-                FactTag(text: unsupportedReason)
-            } else {
-                VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 14) {
+                if let spec = baseRun.spec, !spec.readOnlySandboxTags.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 6) {
+                            ForEach(spec.readOnlySandboxTags, id: \.self) { FactTag(text: $0) }
+                        }
+                    }
+                    .scrollIndicators(.hidden)
+                }
+                if canPreview, let spec = baseRun.spec, canEditSignals(spec) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach($sandboxSignals) { $sig in
                             let fname = appState.factors.first(where: { $0.id == sig.factorId })?.name ?? sig.factorId
@@ -480,9 +489,9 @@ struct OverviewView: View {
                             .fixedSize()
                         }
                     }
-
                     Divider()
-
+                }
+                if canPreview {
                     sandboxControls(baseRun: baseRun)
 
                     if let sandboxError = sandboxError ?? saveSource?.statusDetail {
@@ -497,24 +506,47 @@ struct OverviewView: View {
 
     private func sandboxControls(baseRun: BacktestRunSummary) -> some View {
         let selection = Group {
-            if baseRun.spec?.portfolio.selection?.type == "top_n" {
-                Stepper("Top \(sandboxTopN)", value: $sandboxTopN, in: 1...50)
+            let rank = baseRun.spec?.rankSelection
+            let long = rank?["long"]?.object
+            let legacy = baseRun.spec?.portfolio.selection
+            if long?["type"]?.string == "top_n" || legacy?.type == "top_n" {
+                let original = long?["n"]?.positiveInt ?? legacy?.n ?? 5
+                Stepper(rank == nil ? "Top \(sandboxTopN)" : "多头 Top \(sandboxTopN)",
+                        value: $sandboxTopN, in: 1...max(50, original))
                     .font(.callout.monospacedDigit())
                     .fixedSize()
                     .onChange(of: sandboxTopN) { _, _ in schedulePreview(baseRun: baseRun) }
             }
+            if let short = rank?["short"]?.object, short["type"]?.string == "top_n" {
+                Stepper("空头 Top \(sandboxShortTopN)", value: $sandboxShortTopN, in: 1...max(50, short["n"]?.positiveInt ?? 5))
+                .font(.callout.monospacedDigit())
+                .fixedSize()
+                .onChange(of: sandboxShortTopN) { _, _ in schedulePreview(baseRun: baseRun) }
+            }
         }
 
-        let weighting = Picker("加权", selection: $sandboxWeighting) {
-            Text("等权").tag("equal")
-            Text("20日低波").tag("inv_vol20d")
-            Text("信号强度").tag("signal_proportional")
+        let weighting = Group {
+            if baseRun.spec?.portfolio.weighting != nil {
+                Picker("加权", selection: $sandboxWeighting) {
+                    Text("等权").tag("equal")
+                    Text("20日低波").tag("inv_vol20d")
+                    Text("信号强度").tag("signal_proportional")
+                }
+                .monospacedDigit()
+                .fixedSize()
+                .onChange(of: sandboxWeighting) { _, _ in schedulePreview(baseRun: baseRun) }
+            }
         }
-        .fixedSize()
-        .onChange(of: sandboxWeighting) { _, _ in schedulePreview(baseRun: baseRun) }
 
         let rebalance = Group {
-            if baseRun.spec?.portfolio.rebalanceConfig == nil {
+            if let schedule = baseRun.spec?.portfolio.rebalanceConfig?.schedule,
+               let key = schedule.editableBarKey {
+                Stepper(key == "n" ? "每 \(sandboxRebalanceBar) 根调仓" : "调仓 · 第 \(sandboxRebalanceBar) 根",
+                        value: $sandboxRebalanceBar, in: 1...Int(UInt32.max))
+                .font(.callout.monospacedDigit())
+                .fixedSize()
+                .onChange(of: sandboxRebalanceBar) { _, _ in schedulePreview(baseRun: baseRun) }
+            } else if baseRun.spec?.portfolio.rebalance != nil && baseRun.spec?.portfolio.rebalanceConfig == nil {
                 Picker("调仓", selection: $sandboxRebalance) {
                     Text("每日").tag("daily")
                     Text("每周一").tag("weekly_mon")
@@ -532,14 +564,14 @@ struct OverviewView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-            Slider(value: $sandboxSlippage, in: 0...30, step: 1)
+            Slider(value: $sandboxSlippage, in: 0...max(30, baseRun.execution?.slippageBps ?? 0), step: 1)
                 .frame(width: 110)
                 .onChange(of: sandboxSlippage) { _, _ in schedulePreview(baseRun: baseRun) }
-            Text("\(Int(sandboxSlippage)) bp")
+            Text("\(QB.num(sandboxSlippage, digits: 1)) bp")
                 .font(.callout.monospacedDigit())
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .frame(width: 44, alignment: .trailing)
+                .frame(minWidth: 48, alignment: .trailing)
         }
 
         return ViewThatFits(in: .horizontal) {
@@ -563,61 +595,30 @@ struct OverviewView: View {
     }
 
     private func buildSandboxPayload(baseRun: BacktestRunSummary, forCommit: Bool) -> [String: Any]? {
-        guard let spec = baseRun.spec, let w = baseRun.window,
-              Self.unsupportedSandboxReason(for: spec) == nil,
-              let selection = spec.portfolio.selection, let direction = spec.portfolio.direction,
-              let rebalance = spec.portfolio.rebalance else { return nil }
-        let activeSignals = sandboxSignals.filter { abs($0.weight) > 1e-6 }
-        guard !activeSignals.isEmpty else { return nil }
-
-        let selectionDict: [String: Any]
-        switch selection.type {
-        case "top_n":
-            selectionDict = ["type": "top_n", "n": sandboxTopN]
-        case "top_n_buffer":
-            guard let entryN = selection.entryN, let keepN = selection.keepN else { return nil }
-            selectionDict = ["type": "top_n_buffer", "entry_n": entryN, "keep_n": keepN]
-        case "top_pct":
-            selectionDict = ["type": "top_pct", "pct": selection.pct ?? 0.2]
-        case "threshold":
-            selectionDict = ["type": "threshold", "min_score": selection.minScore ?? 0.0]
-        default:
-            return nil
+        guard let spec = baseRun.spec, let w = baseRun.window, canPreviewSandbox(baseRun) else { return nil }
+        var signals: [JSONValue]?
+        if canEditSignals(spec) {
+            guard sandboxSignals.contains(where: { abs($0.weight) > 1e-6 }) else { return nil }
+            let originals = spec.json["signals"]?.array ?? []
+            signals = sandboxSignals.map { signal in
+                var fields = originals.first { $0.object?["factor_id"]?.string == signal.factorId }?.object ?? [:]
+                fields["factor_id"] = .string(signal.factorId)
+                fields["weight"] = .number(signal.weight)
+                return .object(fields)
+            }
         }
-
-        let label = selection.type == "top_n" ? "Top \(sandboxTopN)" : selection.label
-        let note = "沙盒调参 · \(label) · \(Int(sandboxSlippage))bp"
+        let note = "沙盒调参 · 滑点 \(QB.num(sandboxSlippage, digits: 1)) bp"
         let stratName = forCommit ? "\(baseRun.strategyName) (调参)" : baseRun.strategyName
-        var portfolioDict: [String: Any] = [
-            "direction": direction,
-            "selection": selectionDict,
-            "weighting": sandboxWeighting,
-            "rebalance": spec.portfolio.rebalanceConfig == nil ? sandboxRebalance : rebalance,
-            "max_position_weight": spec.portfolio.maxPositionWeight ?? 0.35,
-            "allow_leverage": spec.portfolio.allowLeverage ?? false
-        ]
-        if let filters = spec.portfolio.filters, !filters.isEmpty {
-            portfolioDict["filters"] = filters
-        }
-        if let config = spec.portfolio.rebalanceConfig {
-            guard let data = try? JSONEncoder().encode(config),
-                  let encoded = try? JSONSerialization.jsonObject(with: data) else { return nil }
-            portfolioDict["rebalance_config"] = encoded
-        }
+        let strategy = spec.sandboxStrategy(
+            name: stratName, parentRunId: baseRun.runId, changeNote: note, signals: signals,
+            topN: sandboxTopN, shortTopN: sandboxShortTopN, weighting: sandboxWeighting,
+            rebalance: sandboxRebalance, rebalanceBar: sandboxRebalanceBar, slippage: sandboxSlippage
+        )
+        guard let data = try? JSONEncoder().encode(strategy),
+              let strategyJSON = try? JSONSerialization.jsonObject(with: data) else { return nil }
 
         var payload: [String: Any] = [
-            "strategy": [
-                "id": spec.id,
-                "name": stratName,
-                "parent_run_id": baseRun.runId,
-                "change_note": note,
-                "signals": activeSignals.map { ["factor_id": $0.factorId, "weight": $0.weight] },
-                "portfolio": portfolioDict,
-                "execution_overrides": [
-                    "slippage_bps": sandboxSlippage
-                ],
-                "created_by": "human:sandbox"
-            ] as [String: Any],
+            "strategy": strategyJSON,
             "window": [
                 "in_sample": w.inSample,
                 "out_of_sample": w.outOfSample
@@ -627,17 +628,19 @@ struct OverviewView: View {
         if let uid = baseRun.universeId, !uid.isEmpty { payload["universe_id"] = uid }
         if let sid = baseRun.sourceId, !sid.isEmpty { payload["source_id"] = sid }
         if let bench = baseRun.benchmark, !bench.isEmpty { payload["benchmark"] = bench }
+        if let timeframe = baseRun.timeframe { payload["timeframe"] = timeframe }
         return payload
     }
 
     private func schedulePreview(baseRun: BacktestRunSummary) {
-        if let spec = baseRun.spec,
-           Self.unsupportedSandboxReason(for: spec) != nil {
+        if !canPreviewSandbox(baseRun) {
             clearSandboxPreview()
             return
         }
 
         let gen = advancePreviewGeneration()
+        sandboxPreview = nil
+        cachedPreviewPoints = nil
         let sessionId = previewSessionId
         guard let payload = buildSandboxPayload(baseRun: baseRun, forCommit: false) else {
             isPreviewing = false
@@ -660,7 +663,7 @@ struct OverviewView: View {
                 )
                 guard isCurrentPreview(gen, runId: baseRun.runId) else { return }
                 sandboxPreview = res
-                cachedPreviewPoints = Self.dated(res.equityCurve, timeframe: res.summary.timeframe)
+                cachedPreviewPoints = Self.dated(res.equityCurve)
             } catch {
                 guard isCurrentPreview(gen, runId: baseRun.runId), !(error is CancellationError) else { return }
                 let failure = error as NSError
@@ -722,7 +725,7 @@ struct OverviewView: View {
         let key = "\(run.runId)|\(raw.count)|\(raw.last?.date ?? "")"
         guard key != cachedBaseKey else { return }
         cachedBaseKey = key
-        cachedBasePoints = Self.dated(raw, timeframe: run.timeframe)
+        cachedBasePoints = Self.dated(raw)
     }
 
     // MARK: Detail grid
@@ -743,7 +746,7 @@ struct OverviewView: View {
                         AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { v in
                             AxisGridLine().foregroundStyle(.primary.opacity(0.06))
                             AxisValueLabel {
-                                if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)) }
+                                if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)).monospacedDigit() }
                             }
                         }
                     }
@@ -775,7 +778,7 @@ struct OverviewView: View {
                         AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
                             AxisGridLine().foregroundStyle(.primary.opacity(0.06))
                             AxisValueLabel {
-                                if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)) }
+                                if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)).monospacedDigit() }
                             }
                         }
                     }
@@ -868,7 +871,10 @@ struct OverviewView: View {
                     .padding(.bottom, 4)
 
                     ForEach(displayedRows) { row in
-                        TradedSymbolRow(row: row, maxAbsPnl: maxAbsPnl) {
+                        TradedSymbolRow(
+                            row: row, maxAbsPnl: maxAbsPnl,
+                            runId: run.runId, timezone: appState.sourceTimezone(run.sourceId)
+                        ) {
                             appState.openChartForRun(run, symbol: row.symbol)
                         }
                     }
@@ -888,22 +894,12 @@ struct OverviewView: View {
 
     // MARK: Helpers
 
-    private static func dated(_ raw: [EquityPoint], timeframe: String?) -> [DatedEquity] {
-        let step = timeframe == "4h" ? 1 : max(1, raw.count / 500)
-        var out: [DatedEquity] = []
-        out.reserveCapacity(raw.count / step + 1)
-        var i = 0
-        while i < raw.count {
-            let p = raw[i]
-            if let d = QB.date(p.date) {
-                out.append(DatedEquity(id: i, date: d, label: p.date, equity: p.equity, benchmark: p.benchmarkEquity, drawdown: p.drawdown))
-            }
-            i += step
+    private static func dated(_ raw: [EquityPoint]) -> [DatedEquity] {
+        QB.equitySampleIndices(raw, preserving: [\.equity, \.benchmarkEquity, \.drawdown]).compactMap { index in
+            let p = raw[index]
+            guard let date = QB.date(p.date) else { return nil }
+            return DatedEquity(id: index, date: date, label: p.date, equity: p.equity, benchmark: p.benchmarkEquity, drawdown: p.drawdown)
         }
-        if let last = raw.last, out.last?.label != last.date, let d = QB.date(last.date) {
-            out.append(DatedEquity(id: raw.count - 1, date: d, label: last.date, equity: last.equity, benchmark: last.benchmarkEquity, drawdown: last.drawdown))
-        }
-        return out
     }
 
     fileprivate static func nearest(_ pts: [DatedEquity], to d: Date) -> DatedEquity? {
@@ -1002,7 +998,7 @@ private struct EquityChartSection: View {
                 AxisMarks(position: .trailing) { v in
                     AxisGridLine().foregroundStyle(.primary.opacity(0.06))
                     AxisValueLabel {
-                        if let d = v.as(Double.self) { Text(String(format: "%.1f×", d)) }
+                        if let d = v.as(Double.self) { Text(String(format: "%.1f×", d)).monospacedDigit() }
                     }
                 }
             }
@@ -1058,8 +1054,11 @@ private struct EquityChartSection: View {
 private struct TradedSymbolRow: View {
     let row: RunSymbolSummary
     let maxAbsPnl: Double
+    let runId: String
+    let timezone: String
     let action: () -> Void
     @State private var isHovered = false
+    @State private var showTradeDetails = false
 
     private static let barMaxWidth: CGFloat = 160
 
@@ -1129,7 +1128,63 @@ private struct TradedSymbolRow: View {
             )
             .contentShape(Rectangle())
         }
+        .contextMenu {
+            Button("最近成交") { showTradeDetails = true }
+        }
+        .popover(isPresented: $showTradeDetails) {
+            RecentTradeDetails(runId: runId, symbol: row.symbol, count: row.tradeCount, timezone: timezone)
+        }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+private struct RecentTradeDetails: View {
+    @EnvironmentObject private var appState: AppState
+    let runId: String
+    let symbol: String
+    let count: Int
+    let timezone: String
+    @State private var trades: [TradeRecord]?
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("\(symbol) · 最近成交").font(.headline.monospacedDigit())
+            if let error {
+                Text(error).foregroundStyle(QB.statusError)
+            } else if let trades {
+                if trades.isEmpty { Text("—").foregroundStyle(.secondary) }
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                    ForEach(trades) { trade in
+                        GridRow {
+                            Text(QB.formatBarTime(trade.date, timezone: timezone))
+                            Text(QB.tradeDirection(trade))
+                            Text(QB.num(trade.price)).gridColumnAlignment(.trailing)
+                            Text(QB.formatTradeReason(trade.reason)).help(trade.reason)
+                        }
+                        .font(.callout.monospacedDigit())
+                    }
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .padding(14)
+        .task(id: runId) {
+            trades = nil
+            error = nil
+            let generation = appState.workspaceGeneration
+            do {
+                let recent = try await appState.client.fetchTrades(
+                    runId: runId, symbol: symbol, limit: 8, offset: max(0, count - 8)
+                )
+                guard !Task.isCancelled, appState.isCurrentGeneration(generation) else { return }
+                trades = Array(recent.reversed())
+            } catch {
+                guard !Task.isCancelled, appState.isCurrentGeneration(generation) else { return }
+                self.error = error.localizedDescription
+            }
+        }
     }
 }

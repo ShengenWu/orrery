@@ -134,10 +134,7 @@ struct ContentView: View {
             let generation = appState.workspaceGeneration
             Task {
                 guard appState.isCurrentGeneration(generation) else { return }
-                if newTab == .chart,
-                   appState.chartBundle == nil
-                   || appState.chartBundle?.symbol != appState.selectedSymbol
-                   || appState.chartBundle?.runId != appState.selectedRunId {
+                if newTab == .chart, appState.replayBundle == nil {
                     await appState.loadChart()
                 } else if newTab == .factors, appState.factorEval == nil, let fid = appState.selectedFactorId {
                     await appState.evaluateSelectedFactor(factorId: fid)
@@ -489,7 +486,7 @@ struct InspectorPanel: View {
 
     var body: some View {
         Form {
-            if let bundle = appState.chartBundle, !bundle.annotations.isEmpty {
+            if let bundle = appState.replayBundle, !bundle.annotations.isEmpty {
                 Section("Agent 批注 · \(bundle.symbol)") {
                     ForEach(bundle.annotations) { ann in
                         VStack(alignment: .leading, spacing: 3) {

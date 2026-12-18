@@ -182,12 +182,13 @@ final class EngineClient {
         return try await request(req)
     }
 
-    func fetchChartBundle(instrumentId: String, sourceId: String?, universeId: String?, runId: String?, factorId: String?) async throws -> ChartBundle {
+    func fetchChartBundle(instrumentId: String, sourceId: String?, universeId: String?, runId: String?, factorId: String?, timeframe: String? = nil) async throws -> ChartBundle {
         var items: [URLQueryItem] = []
         if let sourceId { items.append(URLQueryItem(name: "source", value: sourceId)) }
         if let universeId { items.append(URLQueryItem(name: "universe", value: universeId)) }
         if let runId { items.append(URLQueryItem(name: "run_id", value: runId)) }
         if let factorId { items.append(URLQueryItem(name: "factor_id", value: factorId)) }
+        if let timeframe { items.append(URLQueryItem(name: "timeframe", value: timeframe)) }
         return try await getQuery("/api/v1/chart/\(instrumentId)", items)
     }
 

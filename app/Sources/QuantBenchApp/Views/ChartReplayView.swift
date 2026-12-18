@@ -28,7 +28,7 @@ struct ChartReplayView: View {
         Binding(
             get: { appState.selectedTradeId },
             set: { id in
-                guard let id, let tr = appState.chartBundle?.trades.first(where: { $0.id == id }) else { return }
+                guard let id, let tr = appState.replayBundle?.trades.first(where: { $0.id == id }) else { return }
                 appState.focusTrade(tr)
             }
         )
@@ -40,10 +40,18 @@ struct ChartReplayView: View {
                 controls
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
+                if let runTimeframe = appState.chartRunTimeframe, appState.chartTimeframe != runTimeframe {
+                    Text("切换周期后不显示成交标记")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
                 Divider()
                 TradingViewChartWebView(
                     isActive: appState.selectedTab == .chart,
-                    bundle: appState.chartBundle,
+                    bundle: appState.replayBundle,
                     focusRange: appState.chartFocusRange,
                     selectedTradeId: appState.selectedTradeId,
                     priceMode: priceMode,
@@ -57,6 +65,7 @@ struct ChartReplayView: View {
                     },
                     onMarkerSelected: { tradeId, _ in
                         Task { @MainActor in
+                            guard appState.replayBundle?.trades.contains(where: { $0.id == tradeId }) == true else { return }
                             appState.selectedTradeId = tradeId
                             await appState.syncUiContext()
                         }
@@ -95,19 +104,14 @@ struct ChartReplayView: View {
         }
         .onChange(of: appState.selectedSymbol) { _, _ in
             appState.brushedRange = nil
-            if appState.selectedTab == .chart { Task { await appState.loadChart() } }
         }
-        .onChange(of: appState.selectedRunId) { _, _ in
-            if appState.selectedTab == .chart { Task { await appState.loadChart() } }
-        }
-        .onChange(of: appState.chartFactorId) { _, _ in
+        .onChange(of: appState.chartRequest) { _, _ in
             if appState.selectedTab == .chart { Task { await appState.loadChart() } }
         }
         .onChange(of: range) { _, r in apply(r) }
     }
 
     private var controls: some View {
-        let recentBarsOnly = intraday && appState.chartBundle?.frequency != "4h"
         return HStack(spacing: 14) {
             Button {
                 appState.showSymbolSearch = true
@@ -122,7 +126,7 @@ struct ChartReplayView: View {
 
             Picker("数据源", selection: Binding(
                 get: { appState.chartSourceId },
-                set: { appState.selectChartSource($0); Task { await appState.loadChart() } }
+                set: { appState.selectChartSource($0) }
             )) {
                 Text(appState.sourceName(appState.defaultChartSourceId)).tag(String?.none)
                 let list = appState.chartSources(forMarket: market)
@@ -132,6 +136,16 @@ struct ChartReplayView: View {
                 }
             }
             .fixedSize()
+
+            if !appState.chartTimeframes.isEmpty {
+                Picker("周期", selection: Binding(
+                    get: { appState.chartTimeframe },
+                    set: { appState.selectChartTimeframe($0) }
+                )) {
+                    ForEach(appState.chartTimeframes, id: \.self) { Text($0).monospacedDigit().tag($0) }
+                }
+                .fixedSize()
+            }
 
             Picker("叠加策略", selection: Binding(
                 get: { overlayRuns.contains(where: { $0.runId == appState.selectedRunId }) ? appState.selectedRunId : nil },
@@ -144,7 +158,6 @@ struct ChartReplayView: View {
                 }
             }
             .frame(maxWidth: 300)
-            .disabled(recentBarsOnly)
 
             Picker("副图因子", selection: $appState.chartFactorId) {
                 Text("无").tag(String?.none)
@@ -154,7 +167,6 @@ struct ChartReplayView: View {
                 }
             }
             .frame(maxWidth: 240)
-            .disabled(recentBarsOnly)
 
             Spacer()
 
@@ -183,11 +195,11 @@ struct ChartReplayView: View {
             .toggleStyle(.button)
             .help("框选（或按住 Shift 拖动）")
 
-            if let b = appState.chartBundle, b.isIntraday {
+            if let b = appState.replayBundle, b.isIntraday {
                 FactTag(text: "\(b.frequency) · \(b.candles.count) 根")
             } else {
                 Picker("区间", selection: $range) {
-                    ForEach(RangeChoice.allCases) { Text($0.rawValue).tag($0) }
+                    ForEach(RangeChoice.allCases) { Text($0.rawValue).monospacedDigit().tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -198,15 +210,15 @@ struct ChartReplayView: View {
 
     private var market: String? { appState.marketOf(appState.selectedSymbol) }
 
-    private var intraday: Bool { appState.chartBundle?.isIntraday ?? false }
+    private var intraday: Bool { appState.replayBundle?.isIntraday ?? false }
 
     private var chartTimezone: String {
-        appState.chartBundle?.timezone ?? appState.sourceTimezone(appState.chartSourceId ?? appState.defaultChartSourceId)
+        appState.replayBundle?.timezone ?? appState.sourceTimezone(appState.chartRequest?.sourceId)
     }
 
     /// Trades inside the selected range, or all of them.
     private var visibleTrades: [TradeRecord]? {
-        guard let trades = appState.chartBundle?.trades else { return nil }
+        guard let trades = appState.replayBundle?.trades else { return nil }
         guard let b = appState.brushedRange, b.count == 2 else { return trades }
         let timezone = chartTimezone
         return trades.filter {
@@ -232,7 +244,7 @@ struct ChartReplayView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
                 Text("交易记录").font(.headline)
-                if let b = appState.chartBundle {
+                if let b = appState.replayBundle {
                     let countLabel = currentIndex.map { "\($0 + 1) / \(trades.count) 笔" } ?? "\(trades.count) 笔"
                     if let total = b.totalTrades, total > b.trades.count {
                         HStack(spacing: 0) {
@@ -271,12 +283,18 @@ struct ChartReplayView: View {
                     }
                     .width(min: intraday ? 118 : 86, ideal: intraday ? 128 : 90)
                     TableColumn("方向") { tr in
-                        Text(tr.side == "buy" ? "买入" : "卖出")
+                        Text(QB.tradeDirection(tr))
                             .foregroundStyle(tr.side == "buy" ? QB.gain : QB.loss)
                     }
-                    .width(min: 40, ideal: 46)
+                    .width(min: 72, ideal: 80)
                     TableColumn("成交价") { tr in Text(String(format: "%.2f", tr.price)).monospacedDigit() }
                         .width(min: 64, ideal: 72)
+                    TableColumn("数量") { tr in
+                        Text(tr.quantity.map { $0.formatted(.number.precision(.fractionLength(0...6))) } ?? "—")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .width(min: 66, ideal: 76)
                     TableColumn("仓位变化") { tr in
                         Text(String(format: "%.0f%% → %.0f%%", tr.weightBefore * 100, tr.weightAfter * 100))
                             .monospacedDigit()
@@ -292,8 +310,8 @@ struct ChartReplayView: View {
                     }
                     .width(min: 72, ideal: 80)
                     TableColumn("信号依据") { tr in
-                        Text(tr.reason)
-                            .font(.callout.monospaced())
+                        Text(QB.formatTradeReason(tr.reason))
+                            .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .help(tr.reason)
                     }
@@ -308,7 +326,7 @@ struct ChartReplayView: View {
     }
 
     private func apply(_ r: RangeChoice) {
-        guard let candles = appState.chartBundle?.candles,
+        guard let candles = appState.replayBundle?.candles,
               let lastStr = candles.last?.time,
               let firstStr = candles.first?.time else { return }
         if let years = r.years, let lastDate = QB.date(lastStr),
