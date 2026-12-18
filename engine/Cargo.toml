@@ -4,6 +4,7 @@ members = [
     "crates/qb-adapter-sdk",
     "crates/qb-adapter-standard",
     "crates/qb-schema",
+    "crates/qb-strategy-host",
     "crates/qb-data",
     "crates/qb-dsl",
     "crates/qb-factor",
@@ -48,6 +49,7 @@ dirs = "6"
 qb-adapter-sdk = { path = "crates/qb-adapter-sdk" }
 qb-adapter-standard = { path = "crates/qb-adapter-standard" }
 qb-schema = { path = "crates/qb-schema" }
+qb-strategy-host = { path = "crates/qb-strategy-host" }
 qb-data = { path = "crates/qb-data" }
 qb-dsl = { path = "crates/qb-dsl" }
 qb-factor = { path = "crates/qb-factor" }

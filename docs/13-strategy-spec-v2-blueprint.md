@@ -263,7 +263,7 @@
     "params": {"lambda": 0.5, "retrain_every": 63},
     "seed": 7
   },
-  "portfolio": {"budget": {"gross_max": 2.0}, "rebalance": {"schedule": {"type": "every_n_bars", "n": 5}}}
+  "portfolio": {"budget": {"gross_max": 2.0}, "rebalance_config": {"schedule": {"type": "every_n_bars", "n": 5}}}
 }
 ```
 - 子进程取代 `select` 与 `sizing`，也可以直接输出订单。`budget`、`exit`、`overlay`、执行与账务仍由引擎施加。
