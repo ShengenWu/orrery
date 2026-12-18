@@ -317,9 +317,9 @@ fn register(
     for (source_id, description) in manager.dataset_registration_descriptions() {
         match description {
             Ok(desc) => {
-                for field in desc.fields.iter().chain(&desc.categorical_fields) {
+                for field in crate::events::declared_fields(&desc) {
                     ensure!(
-                        !layout.labels.contains_key(field),
+                        !layout.labels.contains_key(&field),
                         "dataset field '{field}' is already declared by source '{source_id}'"
                     );
                 }

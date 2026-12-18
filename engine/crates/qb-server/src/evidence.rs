@@ -10,7 +10,7 @@ use qb_data::{
     DataManager, MarketPanel, SourceEntry, Timeframe, UniverseEntry, UniverseKind, UniverseSel,
     dataset::PinnedDatasets,
     registry::redact_source_entry,
-    sources::{FactorPanel, membership_sha256},
+    sources::{FactorPanel, ResolvedEvents, membership_sha256},
 };
 use qb_schema::{
     AccountingMode, Actor, ArtifactSnapshot, BacktestRequest, BacktestRunSummary, DatasetSnapshot,
@@ -68,6 +68,8 @@ pub(super) struct ReplayInputs {
     auxiliary_symbols: BTreeMap<Timeframe, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     universe_source: Option<FrozenSource>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    event_sources: BTreeMap<String, FrozenSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_read: Option<SharedReadPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,7 +78,7 @@ pub(super) struct ReplayInputs {
     sweep_cut: Option<SweepCut>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct FrozenSource {
     snapshot: serde_json::Value,
     redacted_keys: Vec<String>,
@@ -97,9 +99,11 @@ pub(super) struct ReplayPlan {
 #[derive(Clone)]
 pub(super) struct RunPanels {
     pub(super) datasets: Arc<PinnedDatasets>,
+    pub(super) events: ResolvedEvents,
     capture: bool,
     universes: BTreeMap<Timeframe, UniverseSnapshot>,
     used_datasets: BTreeMap<String, DatasetSnapshot>,
+    used_events: BTreeMap<String, FrozenSource>,
     dataset_coarse_hashes: Vec<PanelSnapshotHash>,
     dataset_drifts: Vec<String>,
 }
@@ -122,6 +126,26 @@ impl RunPanels {
                 !desc.fields.contains(field) && !desc.categorical_fields.contains(field)
             });
         }
+        // The pinned Dataset versions establish precedence over event fields.
+        // Consult only frozen Datasets on replay when a frozen catalog is present.
+        let events = if !unknown.is_empty() && data.registry().sources.values().any(|entry| !entry.kind.is_bars()) {
+            let names = if frozen.is_empty() {
+                data.dataset_field_names()?
+            } else {
+                let mut names = BTreeSet::new();
+                for version in frozen {
+                    let dataset = data.get_dataset(&version.id)
+                        .map_err(|error| DatasetDrift(format!("{error:#}")))?
+                        .ok_or_else(|| DatasetDrift(format!("dataset '{}' is missing", version.id)))?;
+                    names.extend(dataset.fields);
+                }
+                names
+            };
+            data.resolve_event_fields(source, unknown.iter().copied().filter(|field| !names.contains(*field)))?
+        } else {
+            ResolvedEvents::default()
+        };
+        unknown.retain(|field| !events.contains_field(field));
         let datasets = match data.pin_datasets(&unknown, frozen) {
             Ok(datasets) => datasets,
             Err(error) if replay.is_some() => return Err(DatasetDrift(format!("{error:#}")).into()),
@@ -136,9 +160,11 @@ impl RunPanels {
         }
         Ok(Self {
             datasets: Arc::new(datasets),
+            events,
             capture,
             universes: BTreeMap::new(),
             used_datasets: BTreeMap::new(),
+            used_events: BTreeMap::new(),
             dataset_coarse_hashes: Vec::new(),
             dataset_drifts: Vec::new(),
         })
@@ -187,7 +213,7 @@ impl RunPanels {
                     .entry(timeframe)
                     .or_insert_with(|| snapshot.clone());
             }
-            if !panel.dataset_snapshots().is_empty() {
+            if !panel.dataset_snapshots().is_empty() || !panel.event_sources().is_empty() {
                 self.dataset_coarse_hashes
                     .push(panel.snapshot_hash().clone());
             }
@@ -196,6 +222,12 @@ impl RunPanels {
             self.used_datasets
                 .entry(version.id.clone())
                 .or_insert_with(|| version.clone());
+        }
+        for (id, entry) in panel.event_sources() {
+            self.used_events.entry(id.clone()).or_insert_with(|| {
+                let (snapshot, redacted_keys) = redact_source_entry(entry);
+                FrozenSource { snapshot, redacted_keys }
+            });
         }
     }
 }
@@ -413,6 +445,7 @@ impl RunCapture {
                 let (snapshot, redacted_keys) = redact_source_entry(entry);
                 FrozenSource { snapshot, redacted_keys }
             }),
+            event_sources: panels.used_events,
             shared_read: shared.map(|shared| shared.plan.clone()),
             sweep_cut,
             warmup,
@@ -616,6 +649,10 @@ pub(super) fn replay(
         // Legacy evidence stores frozen membership/symbols but no auxiliary command.
         (None, id) => id.and_then(|id| st.data.source_entry(id).ok().map(|entry| (id.to_owned(), entry))),
     };
+    let event_sources = inputs.event_sources.iter().map(|(id, frozen)| {
+        let (entry, _) = st.data.restore_frozen_source(id, &frozen.snapshot, &frozen.redacted_keys)?;
+        Ok((id.clone(), entry))
+    }).collect::<Result<BTreeMap<_, _>>>()?;
     let universe = evidence.universe_snapshot;
     ensure!(
         universe.kind == inputs.universe.kind.as_str()
@@ -637,14 +674,19 @@ pub(super) fn replay(
     )?;
     strategy.validate_native_signals()?;
     ensure!(strategy.execution() == &full.execution, InvalidRunEvidence);
-    let data = st.data.from_snapshot(
+    let data = st.data.from_snapshot_with_events(
         &evidence.source_id,
         source,
         &universe.id,
         inputs.universe.clone(),
         auxiliary,
+        event_sources,
     )?;
     st.check_backtest_sources(&evidence.source_id, &universe.id, Some(&inputs.universe))?;
+    for id in inputs.event_sources.keys() {
+        st.data.require_active_source_if_registered(id)?;
+        data.require_active_source(id)?;
+    }
     let backtest = BacktestRequest {
         strategy: original.spec.clone(),
         universe_id: Some(universe.id.clone()),

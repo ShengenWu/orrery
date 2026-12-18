@@ -23,10 +23,10 @@ use futures_util::{SinkExt, StreamExt};
 use qb_backtest::{BacktestCancelled, ResolvedStrategy, resolve_strategy, resolve_timeframe};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, Timeframe, UniverseEntry, UniverseSel, WorkspaceConfig};
 use qb_data::panel::{bar_window_bounds, bar_window_start_date};
-use qb_data::sources::{DividendWarning, FactorPanel, builder_for_source};
+use qb_data::sources::{DividendWarning, FactorPanel, ResolvedEvents, builder_for_source};
 use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
-    Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, ChartValuePoint,
+    Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, BarsRequest, ChartAnnotation, ChartBundle, ChartValuePoint,
     EngineEvent, ExecutionConfig, ExitRule, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo, StrategySpec,
     FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo,
@@ -497,24 +497,27 @@ impl EngineState {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
-        let (extra_symbols, param_count) = match &factor.source {
+        let (extra_symbols, param_count, coarse_fields) = match &factor.source {
             qb_schema::FactorSource::Dsl { expression } => {
                 let analysis = qb_dsl::analyze(expression)?;
                 Self::validate_intraday_source(&self.data, &b.source_id, &analysis.intraday_refs)?;
-                (analysis.extra_symbols, Some(analysis.literal_count))
+                (analysis.extra_symbols, Some(analysis.literal_count), analysis.coarse_refs.into_iter().flat_map(|reference| reference.requires).collect::<Vec<_>>())
             }
-            qb_schema::FactorSource::Artifact { .. } => (Vec::new(), None),
+            qb_schema::FactorSource::Artifact { .. } => (Vec::new(), None, Vec::new()),
         };
+        let mut inputs = evidence::RunPanels::pin(&self.data, &b.source_id, factor.requires.iter().chain(&coarse_fields), None, false)?;
         let mut dividend_warning = DividendWarning::default();
-        let panel = self.data.factor_panel_at_with_dividend_warning(
+        let panel = self.data.factor_panel_with_inputs(
             &b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols,
-            &factor.requires, req.timeframe, &mut dividend_warning,
+            &factor.requires, req.timeframe, &mut dividend_warning, Some(&inputs.datasets), Some(&inputs.events),
         )?;
         let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
         let (mat, expr_hash) = match &factor.source {
             qb_schema::FactorSource::Dsl { expression } => {
                 let normalized = expression.split_whitespace().collect::<Vec<_>>().join(" ");
-                let mat = self.compute_factor(&panel, &factor, &universe, request_window, &mut dividend_warning)?;
+                let mat = self.compute_factor_in(
+                    &self.data, &panel, &factor, &universe, request_window, &[], &mut dividend_warning, Some(&mut inputs), None,
+                )?;
                 (mat, qb_schema::sha256_hex(normalized.as_bytes()))
             }
             qb_schema::FactorSource::Artifact { .. } => research::compute_artifact_eval(self, &panel, factor)?,
@@ -553,20 +556,30 @@ impl EngineState {
         let factors: Vec<FactorSpec> = req.factor_ids.iter().map(|id| self.factor(id)).collect::<Result<_>>()?;
         let fields: Vec<String> = factors.iter().flat_map(|f| f.requires.iter().cloned()).collect();
         let mut extra_symbols = Vec::new();
+        let mut coarse_fields = Vec::new();
         for factor in &factors {
-            extra_symbols.extend(self.factor_extra_symbols(factor, &b.source_id)?);
+            if let qb_schema::FactorSource::Dsl { expression } = &factor.source {
+                let analysis = qb_dsl::analyze(expression)?;
+                Self::validate_intraday_source(&self.data, &b.source_id, &analysis.intraday_refs)?;
+                extra_symbols.extend(analysis.extra_symbols);
+                coarse_fields.extend(analysis.coarse_refs.into_iter().flat_map(|reference| reference.requires));
+            }
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
+        let mut inputs = evidence::RunPanels::pin(&self.data, &b.source_id, fields.iter().chain(&coarse_fields), None, false)?;
         let mut dividend_warning = DividendWarning::default();
-        let panel = self.data.factor_panel_at_with_dividend_warning(
+        let panel = self.data.factor_panel_with_inputs(
             &b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols,
-            &fields, req.timeframe, &mut dividend_warning,
+            &fields, req.timeframe, &mut dividend_warning, Some(&inputs.datasets), Some(&inputs.events),
         )?;
         let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
         let mut mats = Vec::new();
         for f in &factors {
-            mats.push((f.id.clone(), self.compute_factor(&panel, f, &universe, request_window, &mut dividend_warning)?));
+            let mat = self.compute_factor_in(
+                &self.data, &panel, f, &universe, request_window, &[], &mut dividend_warning, Some(&mut inputs), None,
+            )?;
+            mats.push((f.id.clone(), mat));
         }
         let window = match &req.window {
             Some(w) => w.clone(),
@@ -628,7 +641,7 @@ impl EngineState {
                 (None, None)
             };
             coarse_ref.extra_symbols.extend_from_slice(coarse_extra_symbols);
-            let coarse_panel = data.factor_panel_with_datasets(
+            let coarse_panel = data.factor_panel_with_inputs(
                 &panel.source_id,
                 universe,
                 start.as_deref(),
@@ -638,6 +651,7 @@ impl EngineState {
                 Some(timeframe),
                 dividend_warning,
                 panels.as_ref().map(|panels| panels.datasets.as_ref()),
+                panels.as_ref().map(|panels| &panels.events),
             )?;
             if let Some(panels) = panels.as_deref_mut() {
                 panels.observe(&coarse_panel, Some(timeframe));
@@ -937,7 +951,7 @@ impl EngineState {
         for field in strategy.categorical_fields() {
             ensure!(
                 self.data.is_known_categorical_field(&binding.source_id, field)?,
-                "'{field}' must be a categorical field in source '{}' or a dataset",
+                "'{field}' must be a categorical field in source '{}', an event source, or a Dataset",
                 binding.source_id,
             );
         }
@@ -1099,11 +1113,23 @@ impl EngineState {
         &self, data: &DataManager, b: &Binding, timeframe: Timeframe, expressions: &RuleExpressions,
         inputs: &BacktestInputs, datasets: &qb_data::dataset::PinnedDatasets,
     ) -> Result<()> {
+        if expressions.rules.is_empty() && expressions.states.is_empty() {
+            return Ok(());
+        }
+        let events = data.resolve_event_fields(&b.source_id, inputs.fields.iter().chain(&inputs.auxiliary_fields)
+            .filter(|field| !datasets.contains_field(field)))?;
+        self.validate_strategy_projections_with_events(data, b, timeframe, expressions, inputs, datasets, &events)
+    }
+
+    fn validate_strategy_projections_with_events(
+        &self, data: &DataManager, b: &Binding, timeframe: Timeframe, expressions: &RuleExpressions,
+        inputs: &BacktestInputs, datasets: &qb_data::dataset::PinnedDatasets, events: &ResolvedEvents,
+    ) -> Result<()> {
         if !expressions.rules.is_empty() || !expressions.states.is_empty() {
             let description = data.describe(&b.source_id)?;
             let mut categorical = description.categorical_fields;
             categorical.extend(inputs.fields.iter().chain(&inputs.auxiliary_fields)
-                .filter(|field| datasets.contains_field(field)).cloned());
+                .filter(|field| datasets.contains_field(field) || events.is_categorical(field)).cloned());
             for expression in expressions.rules.keys().chain(expressions.states.keys()) {
                 qb_dsl::validate_strategy_expression(expression, &b.market, timeframe, &categorical)?;
             }
@@ -1113,7 +1139,7 @@ impl EngineState {
                 // Check these names from the projection before reading OOS bars.
                 let mut projection = MarketPanel::from_prices(vec![], vec![], vec![], vec![], vec![], vec![]);
                 projection.extra.extend(inputs.fields.iter().filter(|field| {
-                    description.fields.contains(field) && !categorical.contains(field)
+                    (description.fields.contains(field) || events.contains_field(field)) && !categorical.contains(field)
                 }).map(|field| (field.clone(), Vec::new())));
                 for state in expressions.states.values() {
                     state.compiled.validate_main_bindings(&projection)?;
@@ -1179,14 +1205,14 @@ impl EngineState {
         } else {
             evidence::RunPanels::pin(data, &b.source_id, panel_fields(), replay, persist_oos_count)?
         };
-        self.validate_strategy_projections(data, &b, timeframe, &expressions, &inputs, &panels.datasets)?;
+        self.validate_strategy_projections_with_events(data, &b, timeframe, &expressions, &inputs, &panels.datasets, &panels.events)?;
         let calculation = shared.as_ref().map(|shared| {
             check_sources(&b)?;
             shared.calculate(data, req, cut.as_ref())
         }).transpose()?;
         let oos_access = if agent_oos {
-            research::check_oos_source(
-                data, &b.source_id, timeframe, panel_fields(), &inputs.intraday_fields, &panels.datasets,
+            research::check_oos_source_with_events(
+                data, &b.source_id, timeframe, panel_fields(), &inputs.intraday_fields, &panels.datasets, &panels.events,
             )?;
             check_sources(&b)?;
             ensure!(!is_cancelled(), BacktestCancelled);
@@ -1208,9 +1234,9 @@ impl EngineState {
         let panel = if let Some(calculation) = &calculation {
             calculation.main.clone()
         } else {
-            let panel = data.factor_panel_with_datasets(
+            let panel = data.factor_panel_with_inputs(
                 &b.source_id, &universe, Some(&start), Some(w.end()), &extra_symbols, &fields,
-                Some(timeframe), &mut dividend_warning, Some(&panels.datasets),
+                Some(timeframe), &mut dividend_warning, Some(&panels.datasets), Some(&panels.events),
             )?;
             panels.observe(&panel, None);
             panel
@@ -1595,7 +1621,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/factors/{id}/evaluate", post(evaluate_factor_handler))
         .route("/api/v1/factors/correlation", post(factor_correlation_handler))
         .route("/api/v1/panel", post(panel::export_panel_handler))
-        .route("/api/v1/bars", post(bars::export_bars_handler))
+        .route("/api/v1/bars", post(export_bars_handler))
         .route("/api/v1/runs", get(list_runs).post(run_backtest_handler))
         .route("/api/v1/runs/preview", post(preview_backtest_handler))
         .route("/api/v1/runs/import", post(import_run_handler))
@@ -1612,6 +1638,15 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .layer(axum::middleware::from_fn_with_state(state.clone(), agent_activity))
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+async fn export_bars_handler(
+    State(st): State<Arc<EngineState>>, req: Result<Json<BarsRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    if let Ok(Json(req)) = &req && !req.source_id.trim().is_empty() {
+        st.data.require_bars_source(&req.source_id).map_err(operation_error)?;
+    }
+    bars::export_bars_handler(State(st), req).await
 }
 
 /// Requests made by the MCP server carry `x-qb-agent-tool`; announce start and end so the app

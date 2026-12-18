@@ -42,7 +42,7 @@ HTTP 和 CLI 注册或删除数据源、标的池，以及设置市场主数据�
 
 `GET /api/v1/sources` 和 `GET /api/v1/workspace` 保留当前工作区的所有数据源。`SourceInfo.status` 可为 `active`、`conflict` 或 `unavailable`。可用源省略 `status`。停用源的 `status_detail` 给出原因及处理办法，`conflicting_fields` 在有冲突时给出按字母排列、去重的字段名。无说明或冲突字段时省略相应字段。
 
-配置了至少一个 Dataset 的工作区在启动与 `POST /api/v1/registry/reload` 时，在注册表锁外并行探测两层合并后的数据源。探测使用独立进程，超时默认 5 秒，可通过 `QB_ADAPTER_PROBE_TIMEOUT_MS` 设置。没有 Dataset 时保持适配器懒启动。全局和本地数据源与 Dataset 字段冲突时，仅在此工作区停用。探测失败时标记 `unavailable`，首次实际使用会在锁外重新探测一次，列表与登记校验不会消耗这次机会。重载会重新探测。使用停用源读取数据或标的池、评估因子、计算相关性、回测与重放时返回 HTTP `409`，`error` 原样使用 `status_detail`。
+配置了至少一个 Dataset 的工作区在启动与 `POST /api/v1/registry/reload` 时，在注册表锁外并行探测两层合并后的 Bars 源。探测使用独立进程，超时默认 5 秒，可通过 `QB_ADAPTER_PROBE_TIMEOUT_MS` 设置。事件源在解析候选字段、显式探测或登记校验时按需探测。没有 Dataset 时 Bars 适配器保持懒启动。全局和本地数据源与 Dataset 字段冲突时，仅在此工作区停用。Bars 源启动探测失败时标记 `unavailable`，首次实际使用会在锁外重新探测一次，列表与登记校验不会消耗这次机会。重载会刷新探测状态。使用停用源读取数据或标的池、评估因子、计算相关性、回测与重放时返回 HTTP `409`，`error` 原样使用 `status_detail`。
 
 #### 工作区信任模型
 
@@ -75,6 +75,17 @@ Arrow 表须含非空值的 `symbol: Utf8` 和 `ts: Date32` 或 `ts: Timestamp(M
 Dataset 与原生分类列一样为池内和池外标的保留有效标签。选股和截面算子根据当根 bar 的成员资格决定参与标的。标的移出动态池后，未平仓的持仓仍按标签计入分组额度。
 
 `PanelKey` 包含请求字段，以及实际引用的 Dataset ID 和内容哈希。Parquet 内容变化后，下一次相关请求会重建面板，使用已有的面板实例标识重新计算相应因子。`FactorSpec` 和 `FactorCache` 沿用原有字段和键定义。
+
+#### 事件型数据源（M7.3b）
+
+注册表与适配器 `describe` 均声明 `kind = "events"`，`frequency` 可为 `"events"` 或省略。缺省 `kind` 为 `"bars"`。事件源与 Bars 源共用健康检查和工作区信任规则。行情面板、回测、因子评估、相关性及 `POST /api/v1/bars` 的主源必须是 Bars 源。
+
+- 每批 Arrow IPC 包含非空 `symbol: Utf8` 和 `event_time: Timestamp(Millisecond, UTC)`。`available_at` 存在时必须为同一时间戳型且整列非空。只有整列缺失且注册表显式配置了正整数 `delay`（`m`、`h`、`d`、`w`）时，才用带溢出检查的 `event_time + delay` 计算可见时刻。适配器按 `available_at` 的 UTC 日期执行包含首尾的读请求。由 `delay` 合成的源按 `event_time` 的 UTC 日期执行请求，引擎相应提前读起点并按毫秒过滤。
+- `fields` 声明可空的 `Float64` 数值，`categorical_fields` 声明可空的 `Utf8` 分类，两者合计至少一列。事件列名及其派生的 `<field>_count` 在生效的源和工作区 Dataset 之间全局唯一。事件字段保留标准 bar 字段、`symbol`、`ts`、`event_time`、`available_at`、`member` 和 `_count` 后缀。DSL 直接按字段名引用，既有主源字段和 Dataset 保有解析优先级。纯 Bars 请求无需探测事件源。
+- 同一标的在 `(bar_ends[t-1], bar_ends[t]]` 内到达的行归入 `t`，第 0 根 bar 的计数区间为 `[bars[0], bar_ends[0]]`。最后一根 bar 之后的可见时间超出窗口。同桶按 `(available_at, event_time, 流内行序)` 升序；修订保留为单独观测，原先可见的历史结果保持不变。`tf` 按目标周期的 bar 结束时间重新对齐。
+- 数值聚合跳过 null 和非有限值，支持 `last`（默认）、`first`、`sum`、`mean`、`max`、`min`。分类取最后一个非 null 值，可用于分组运算和选股。每个数值字段及显式请求计数的分类字段对应一个 `Float64` `<field>_count`，无有效值时为 `0.0`。
+- 值列默认稀疏，`ffill_max_age` 可配置正整数 bar 数或目标周期支持的 `Nd`、`Nw`。窗口内从最近一次有效观测的 bar 起计龄，超过上限恢复缺值。读起点回溯到前序交易时段，以前序 bar 收盘边界计算预取观测年龄。`bars[0]` 之前的有效观测可在限龄内提供起始值，首 bar 的 `_count` 只统计起点及之后到达的观测，后续 bar 的 `_count` 也始终只反映本桶。
+- 缓存键记录实际引用的事件源 ID 和配置 SHA-256。正式回测在私有重放输入中冻结实际使用的脱敏事件源配置，主面板和相关粗周期面板的逐标哈希覆盖事件列。重放重读并对齐事件数据，依照当前健康状态及信任设置恢复适配器。未授信工作区中，自定义冻结事件源须与当前全局同 ID 配置逐字段相等。无事件源的既有证据保持原参数哈希。
 
 ### 1.2 `FactorSpec`（因子定义）
 统一抽象“引擎内 DSL 因子”和“外部物化因子”。引擎从 DSL 表达式自动推导 `requires`（所需字段）与 `scope`（`time_series` / `cross_sectional`），运行时从数据源或工作区 Dataset 解析字段。外部因子注册时记录 `coverage`（覆盖的市场、标的与日期），只能在覆盖范围内使用。
@@ -584,7 +595,7 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 
 ### 2.7 冻结证据与重放（M8.2）
 
-正式回测和重放在运行目录保存 `evidence.json`，与净值、成交文件同代发布。运行摘要的 `evidence_sha256` 对应该文件的原始字节。证据包含引擎版本、策略及参数哈希、绑定的数据源、按实际读取跨度冻结的标的池、主要面板的逐标 SHA-256，以及实际计算使用的 Artifact 文件哈希。使用 Dataset 时，`datasets` 记录主面板和粗面板实际读取的 Dataset ID 和 Parquet SHA-256，`dataset_coarse_hashes` 记录引用了 Dataset 的粗面板哈希。同一次计算的各面板使用固定版本，重放会为新运行保存当次实际读取的版本。历史证据可省略这两个字段。PIT 标的池保存与读取期（含预热）相交的原始成员区间和成员表来源。回测预览仅返回内存结果。
+正式回测和重放在运行目录保存 `evidence.json`，与净值、成交文件同代发布。运行摘要的 `evidence_sha256` 对应该文件的原始字节。证据包含引擎版本、策略及参数哈希、绑定的数据源、按实际读取跨度冻结的标的池、主要面板的逐标 SHA-256，以及实际计算使用的 Artifact 文件哈希。使用 Dataset 时，`datasets` 记录主面板和粗面板实际读取的 Dataset ID 和 Parquet SHA-256。`dataset_coarse_hashes` 记录引用了 Dataset 或事件字段的粗面板哈希。同一次计算的各面板使用固定版本，重放会为新运行保存当次实际读取的版本。历史证据可省略这两个字段。PIT 标的池保存与读取期（含预热）相交的原始成员区间和成员表来源。回测预览仅返回内存结果。
 
 - `GET /api/v1/runs/{id}/evidence` 返回 [RunEvidence](../spec/RunEvidence.schema.json)。运行或历史证据不存在时返回 HTTP 404。已保存摘要哈希的证据丢失或校验失败时返回 HTTP 409。
 - `POST /api/v1/runs/{id}/replay` 接收 [ReplayRequest](../spec/ReplayRequest.schema.json)，按原策略、因子定义、窗口、基准和实际执行配置重建数据，并保存父级为原运行的新运行。重放使用新读取的数据，返回 [ReplayResult](../spec/ReplayResult.schema.json)，逐标列出面板差异，比较净值、日收益和摘要指标。证据校验失败或 Artifact 文件发生漂移时返回 HTTP 409。传入 `{"allow_artifact_drift":true}` 可使用仍可读取的新版 Artifact，结果列出发生漂移的因子和警告。
