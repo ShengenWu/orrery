@@ -6,7 +6,7 @@ use crate::registry::{Registry, SourceEntry, UniverseKind};
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::RecordBatch;
 use qb_adapter_sdk::client::AdapterProcess;
-use qb_adapter_sdk::validate::{Issue, StreamValidator};
+use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
 use qb_schema::{Coverage, FactorSource, InstrumentInfo, SourceInfo};
 use std::collections::{BTreeSet, HashMap};
@@ -461,6 +461,9 @@ impl DataManager {
                 h.entry.frequency
             );
         }
+        if let Some(issue) = validate_description(&d).into_iter().find(|issue| issue.rule == "categorical_field") {
+            bail!("source '{}': invalid adapter description: {}", id, issue);
+        }
         *h.desc.lock().unwrap() = Some(d.clone());
         Ok(d)
     }
@@ -514,8 +517,7 @@ impl DataManager {
     }
 
     /// `read`, through the on-disk cache. The key covers the source entry, the adapter binary, the
-    /// instrument list (new data changes it) and the request, so a hit is the same bars the adapter
-    /// would return now.
+    /// instrument list (new data changes it), the request and the categorical field declarations.
     fn read_cached(&self, id: &str, entry: &SourceEntry, req: &ReadRequest, generation: &Arc<()>) -> Result<(Vec<RecordBatch>, usize)> {
         let key = (|| -> Result<String> {
             let entry_bytes = toml::to_string(entry)?.into_bytes();
@@ -531,7 +533,8 @@ impl DataManager {
                 inst.push(1);
             }
             let req_bytes = serde_json::to_vec(req)?;
-            Ok(ReadCache::key(&[b"read-v1", id.as_bytes(), &entry_bytes, &exe_stamp, &lead_bytes, &inst, &req_bytes]))
+            let categorical_fields = serde_json::to_vec(&self.describe(id)?.categorical_fields)?;
+            Ok(ReadCache::key(&[b"read-v2", id.as_bytes(), &entry_bytes, &exe_stamp, &lead_bytes, &inst, &req_bytes, &categorical_fields]))
         })();
         let key = match key {
             Ok(k) => Some(k),
@@ -656,6 +659,7 @@ impl DataManager {
             path: entry.path.clone(),
             adapter: entry.adapter.clone(),
             fields: Vec::new(),
+            categorical_fields: Vec::new(),
             natural_order: None,
             memberships: Vec::new(),
             coverage: None,
@@ -676,6 +680,7 @@ impl DataManager {
         };
         if let Some(d) = desc {
             info.fields = d.fields.clone();
+            info.categorical_fields = d.categorical_fields.clone();
             info.natural_order = Some(serde_json::to_value(d.natural_order)?.as_str().unwrap_or_default().to_string());
             info.memberships = d.memberships.clone();
         }
@@ -874,14 +879,16 @@ impl DataManager {
                 fields.push(opt.to_string());
             }
         }
-        let missing: Vec<&String> = source_fields.iter().filter(|f| !desc.fields.contains(f)).collect();
+        let missing: Vec<&String> = source_fields.iter()
+            .filter(|f| !desc.fields.contains(f) && !desc.categorical_fields.contains(f))
+            .collect();
         if !missing.is_empty() {
-            let declared: Vec<&String> = desc.fields.iter().filter(|f| !crate::panel::is_bar_field(f)).collect();
             bail!(
-                "source '{}' has no field {} (source fields: {})",
+                "source '{}' has no field {} (numeric fields: {}; categorical fields: {})",
                 source_id,
                 missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-                if declared.is_empty() { "none".to_string() } else { declared.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ") }
+                desc.fields.join(", "),
+                desc.categorical_fields.join(", ")
             );
         }
         fields.extend(source_fields.iter().cloned());
@@ -988,7 +995,7 @@ impl DataManager {
                 return r;
             }
         };
-        for i in qb_adapter_sdk::validate::validate_description(&desc) {
+        for i in validate_description(&desc) {
             r.errors.push(i.to_string());
         }
         r.description = Some(desc.clone());
@@ -1013,16 +1020,17 @@ impl DataManager {
                 idx.into_iter().map(|i| list[i].symbol.clone()).collect()
             }
         };
+        let fields: Vec<String> = desc.fields.iter().chain(&desc.categorical_fields).cloned().collect();
         let mut reads: Vec<(String, ReadRequest)> = picks
             .iter()
-            .map(|s| (format!("{} full history", s), ReadRequest { symbols: Some(vec![s.clone()]), ..Default::default() }))
+            .map(|s| (format!("{} full history", s), ReadRequest { symbols: Some(vec![s.clone()]), fields: fields.clone(), ..Default::default() }))
             .collect();
         if let Some(last) = list.iter().map(|e| e.end.as_str()).max() {
             if let Ok(end) = chrono::NaiveDate::parse_from_str(last, "%Y-%m-%d") {
                 let start = (end - chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
                 reads.push((
                     format!("all instruments {}..{}", start, last),
-                    ReadRequest { symbols: None, start: Some(start), end: Some(last.to_string()), fields: Vec::new() },
+                    ReadRequest { symbols: None, start: Some(start), end: Some(last.to_string()), fields },
                 ));
             }
         }

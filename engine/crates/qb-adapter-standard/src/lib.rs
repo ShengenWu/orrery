@@ -11,19 +11,20 @@ mod tests;
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Float64Type, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType,
+    ArrowDictionaryKeyType, Date32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, DictionaryArray, LargeStringArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, TimeUnit};
 use chrono::NaiveDate;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use qb_adapter_sdk::{
     Adapter, AdapterArgs, Bar, BarSink, InstrumentEntry, NaturalOrder, OPTIONAL_FIELDS,
-    REQUIRED_FIELDS, ReadRequest, SourceDescription, Ts, date_from_days,
+    REQUIRED_FIELDS, ReadRequest, SourceDescription, Ts, date_from_days, is_reserved_field,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
@@ -48,6 +49,9 @@ struct DirectoryIndex {
     files: Vec<FileStamp>,
     instruments: Vec<InstrumentEntry>,
 }
+
+type EmitRow<'a> =
+    dyn for<'batch> FnMut(&str, Ts, &Bar, &dyn Fn(&str) -> Option<&'batch str>) -> Result<()> + 'a;
 
 pub struct StandardAdapter {
     root: PathBuf,
@@ -85,6 +89,7 @@ impl StandardAdapter {
                 currency: need("currency")?,
                 adjustment: need("adjustment")?,
                 fields: Vec::new(),
+                categorical_fields: Vec::new(),
                 natural_order: if layout == Layout::PerSymbol {
                     NaturalOrder::BySymbol
                 } else {
@@ -93,7 +98,7 @@ impl StandardAdapter {
                 memberships: Vec::new(),
             },
         };
-        adapter.desc.fields = adapter.detect_fields()?;
+        (adapter.desc.fields, adapter.desc.categorical_fields) = adapter.detect_fields()?;
         Ok(adapter)
     }
 
@@ -157,7 +162,7 @@ impl StandardAdapter {
                 fixed.as_deref(),
                 &[],
                 None,
-                &mut |symbol, ts, _| {
+                &mut |symbol, ts, _, _| {
                     let date = ts_date_string(ts);
                     let (start, end) = ranges
                         .entry(symbol.to_string())
@@ -192,9 +197,22 @@ impl StandardAdapter {
         Ok(index)
     }
 
-    fn detect_fields(&self) -> Result<Vec<String>> {
+    fn detect_fields(&self) -> Result<(Vec<String>, Vec<String>)> {
         let first = self.data_files()?.into_iter().next().unwrap().path;
-        let cols = column_names(&first)?;
+        let mut categorical_fields = Vec::new();
+        let cols: Vec<String> = if ext(&first).as_deref() == Some("parquet") {
+            let builder = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&first)?)?;
+            let mut seen = HashSet::new();
+            for field in builder.schema().fields() {
+                let name = field.name();
+                if !is_reserved_field(name) && is_category_type(field.data_type()) && seen.insert(name) {
+                    categorical_fields.push(name.clone());
+                }
+            }
+            builder.schema().fields().iter().map(|f| f.name().clone()).collect()
+        } else {
+            csv::Reader::from_path(&first)?.headers()?.iter().map(str::to_string).collect()
+        };
         let mut fields = Vec::new();
         for f in REQUIRED_FIELDS {
             if !cols.iter().any(|c| c == f) {
@@ -221,7 +239,7 @@ impl StandardAdapter {
                 first.display()
             );
         }
-        Ok(fields)
+        Ok((fields, categorical_fields))
     }
 
     fn symbol_for_file(&self, p: &Path) -> String {
@@ -229,14 +247,14 @@ impl StandardAdapter {
         format!("{}:{}", self.desc.market, code)
     }
 
-    /// Read rows of one file, calling `f(symbol, ts, bar)` for each.
+    /// Read rows of one file, passing a borrowed category lookup for each row.
     fn scan_file(
         &self,
         p: &Path,
         fixed_symbol: Option<&str>,
         fields: &[String],
         prune: Option<&ReadRequest>,
-        f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+        f: &mut EmitRow<'_>,
     ) -> Result<()> {
         match ext(p).as_deref() {
             Some("parquet") => self.scan_parquet(p, fixed_symbol, fields, prune, f),
@@ -251,14 +269,26 @@ impl StandardAdapter {
         fixed_symbol: Option<&str>,
         fields: &[String],
         prune: Option<&ReadRequest>,
-        f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+        f: &mut EmitRow<'_>,
     ) -> Result<()> {
         let file = fs::File::open(p)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let mut category_fields = Vec::new();
+        for name in &self.desc.categorical_fields {
+            if !fields.contains(name) {
+                continue;
+            }
+            if let Ok(field) = builder.schema().field_with_name(name) {
+                if !is_category_type(field.data_type()) {
+                    return Err(category_type_error(p, name, field.data_type()));
+                }
+                category_fields.push(name.as_str());
+            }
+        }
         let reader = parquet_reader(builder, fixed_symbol, fields, prune)?;
         for batch in reader {
             let batch = batch?;
-            emit_batch(&batch, fixed_symbol, p, f)?;
+            emit_batch(&batch, fixed_symbol, p, &category_fields, f)?;
         }
         Ok(())
     }
@@ -268,7 +298,7 @@ impl StandardAdapter {
         req: &ReadRequest,
         fields: &[String],
         prune: bool,
-        emit: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+        emit: &mut EmitRow<'_>,
     ) -> Result<()> {
         for file in self.data_files()? {
             let fixed =
@@ -284,9 +314,9 @@ impl StandardAdapter {
                 fixed.as_deref(),
                 fields,
                 prune.then_some(req),
-                &mut |symbol, ts, bar| {
+                &mut |symbol, ts, bar, category| {
                     if req.wants_symbol(symbol) && req.wants_date_str(&ts_date_string(ts)) {
-                        emit(symbol, ts, bar)?;
+                        emit(symbol, ts, bar, category)?;
                     }
                     Ok(())
                 },
@@ -299,7 +329,7 @@ impl StandardAdapter {
         &self,
         p: &Path,
         fixed_symbol: Option<&str>,
-        f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+        f: &mut EmitRow<'_>,
     ) -> Result<()> {
         let mut rdr = csv::Reader::from_path(p)?;
         let headers = rdr.headers()?.clone();
@@ -365,7 +395,7 @@ impl StandardAdapter {
                 (None, Some(i)) => rec.get(i).unwrap_or("").to_string(),
                 (None, None) => bail!("{}: missing 'symbol' column", p.display()),
             };
-            f(&sym, ts, &bar)?;
+            f(&sym, ts, &bar, &|_| None)?;
         }
         Ok(())
     }
@@ -404,19 +434,78 @@ fn ext(p: &Path) -> Option<String> {
         .map(|e| e.to_ascii_lowercase())
 }
 
-fn column_names(p: &Path) -> Result<Vec<String>> {
-    match ext(p).as_deref() {
-        Some("parquet") => {
-            let b = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(p)?)?;
-            Ok(b.schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect())
-        }
-        _ => {
-            let mut rdr = csv::Reader::from_path(p)?;
-            Ok(rdr.headers()?.iter().map(str::to_string).collect())
+fn is_category_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 => true,
+        DataType::Dictionary(_, value) => matches!(value.as_ref(), DataType::Utf8 | DataType::LargeUtf8),
+        _ => false,
+    }
+}
+
+fn category_type_error(path: &Path, name: &str, actual: &DataType) -> anyhow::Error {
+    anyhow!(
+        "{}: categorical column '{}' must be Utf8, LargeUtf8, or a dictionary of those types, got {:?}",
+        path.display(),
+        name,
+        actual
+    )
+}
+
+trait CategoryKeys {
+    fn key_at(&self, row: usize) -> Option<usize>;
+}
+
+impl<K: ArrowDictionaryKeyType> CategoryKeys for DictionaryArray<K> {
+    fn key_at(&self, row: usize) -> Option<usize> {
+        self.key(row)
+    }
+}
+
+enum CategoryValues<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+}
+
+struct CategoryArray<'a> {
+    keys: Option<&'a dyn CategoryKeys>,
+    values: CategoryValues<'a>,
+}
+
+impl<'a> CategoryArray<'a> {
+    fn new(column: &'a dyn Array) -> Option<Self> {
+        let (keys, values) = match column.data_type() {
+            DataType::Dictionary(key, _) => {
+                let keys: &dyn CategoryKeys = match key.as_ref() {
+                    DataType::Int8 => column.as_dictionary::<Int8Type>(),
+                    DataType::Int16 => column.as_dictionary::<Int16Type>(),
+                    DataType::Int32 => column.as_dictionary::<Int32Type>(),
+                    DataType::Int64 => column.as_dictionary::<Int64Type>(),
+                    DataType::UInt8 => column.as_dictionary::<UInt8Type>(),
+                    DataType::UInt16 => column.as_dictionary::<UInt16Type>(),
+                    DataType::UInt32 => column.as_dictionary::<UInt32Type>(),
+                    DataType::UInt64 => column.as_dictionary::<UInt64Type>(),
+                    _ => return None,
+                };
+                (Some(keys), column.as_any_dictionary().values().as_ref())
+            }
+            _ => (None, column),
+        };
+        let values = match values.data_type() {
+            DataType::Utf8 => CategoryValues::Utf8(values.as_string::<i32>()),
+            DataType::LargeUtf8 => CategoryValues::LargeUtf8(values.as_string::<i64>()),
+            _ => return None,
+        };
+        Some(Self { keys, values })
+    }
+
+    fn get(&self, row: usize) -> Option<&'a str> {
+        let idx = match self.keys {
+            Some(keys) => keys.key_at(row)?,
+            None => row,
+        };
+        match self.values {
+            CategoryValues::Utf8(values) => (!values.is_null(idx)).then(|| values.value(idx)),
+            CategoryValues::LargeUtf8(values) => (!values.is_null(idx)).then(|| values.value(idx)),
         }
     }
 }
@@ -468,7 +557,8 @@ fn emit_batch(
     batch: &RecordBatch,
     fixed_symbol: Option<&str>,
     p: &Path,
-    f: &mut dyn FnMut(&str, Ts, &Bar) -> Result<()>,
+    category_fields: &[&str],
+    f: &mut EmitRow<'_>,
 ) -> Result<()> {
     let ts_col = batch
         .column_by_name("ts")
@@ -504,6 +594,14 @@ fn emit_batch(
             cols.insert(name, c.as_primitive::<Float64Type>().clone());
         }
     }
+    let mut categories = Vec::new();
+    for &name in category_fields {
+        if let Some(column) = batch.column_by_name(name) {
+            let values = CategoryArray::new(column.as_ref())
+                .ok_or_else(|| category_type_error(p, name, column.data_type()))?;
+            categories.push((name, values));
+        }
+    }
     for i in 0..batch.num_rows() {
         let get = |n: &str| {
             cols.get(n)
@@ -525,7 +623,10 @@ fn emit_batch(
             (None, Some(s)) => s,
             _ => unreachable!(),
         };
-        f(sym, ts[i], &bar)?;
+        let category = |name: &str| {
+            categories.iter().find(|(field, _)| *field == name).and_then(|(_, values)| values.get(i))
+        };
+        f(sym, ts[i], &bar, &category)?;
     }
     Ok(())
 }
@@ -550,8 +651,14 @@ impl Adapter for StandardAdapter {
 
     fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> Result<()> {
         let fields = sink.fields().to_vec();
-        self.read_rows(req, &fields, true, &mut |symbol, ts, bar| {
-            sink.push(symbol, ts, bar)
-        })
+        if self.desc.categorical_fields.iter().any(|name| fields.contains(name)) {
+            self.read_rows(req, &fields, true, &mut |symbol, ts, bar, category| {
+                sink.push_with_categories(symbol, ts, bar, |_| None, category)
+            })
+        } else {
+            self.read_rows(req, &fields, true, &mut |symbol, ts, bar, _| {
+                sink.push(symbol, ts, bar)
+            })
+        }
     }
 }

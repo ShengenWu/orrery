@@ -1202,6 +1202,7 @@ mod tests {
             close_to_next_close_ret: c2c,
             adv20: vec![100000.0; total],
             extra: Default::default(),
+            categorical: BTreeMap::new(),
         }
     }
 

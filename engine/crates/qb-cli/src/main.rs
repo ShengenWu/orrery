@@ -501,6 +501,7 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
         close_to_next_close_ret: vec![f64::NAN; total],
         adv20: vec![f64::NAN; total],
         extra: BTreeMap::new(),
+        categorical: BTreeMap::new(),
     };
 
     // SplitMix64 keeps the panel reproducible across builds without a dependency.

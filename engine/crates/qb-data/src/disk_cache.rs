@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 /// Default size cap; override with `QB_READ_CACHE_MAX_GB`.
 const DEFAULT_MAX_BYTES: u64 = 8 << 30;
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 
 pub struct ReadCache {
     dir: Option<PathBuf>,
@@ -26,7 +27,13 @@ pub struct ReadCache {
 /// What a cached read stores besides the bars.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Meta {
+    #[serde(default = "legacy_cache_version")]
+    version: u32,
     warnings: usize,
+}
+
+fn legacy_cache_version() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -94,6 +101,11 @@ impl ReadCache {
     pub fn get(&self, key: &str) -> Option<(Vec<RecordBatch>, usize)> {
         let (data, meta) = self.paths(key)?;
         let m: Meta = serde_json::from_slice(&fs::read(&meta).ok()?).ok()?;
+        if m.version != CACHE_FORMAT_VERSION {
+            let _ = fs::remove_file(&data);
+            let _ = fs::remove_file(&meta);
+            return None;
+        }
         let file = fs::File::open(&data).ok()?;
         let reader = FileReader::try_new(file, None).ok()?;
         let batches: std::result::Result<Vec<RecordBatch>, _> = reader.collect();
@@ -128,7 +140,7 @@ impl ReadCache {
             }
             w.finish()?;
         }
-        fs::write(&meta, serde_json::to_vec(&Meta { warnings })?)?;
+        fs::write(&meta, serde_json::to_vec(&Meta { version: CACHE_FORMAT_VERSION, warnings })?)?;
         fs::rename(&tmp, &data)?;
         self.prune();
         Ok(())
@@ -234,5 +246,60 @@ mod tests {
         assert!(c.get("a").is_none(), "oldest read is pruned");
         assert!(c.get("b").is_some() && c.get("c").is_some());
         let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn removes_legacy_cache_entries() {
+        let d = dir("legacy");
+        let cache = ReadCache::at(d.clone(), 1 << 20);
+        for (key, metadata) in [
+            ("unversioned", r#"{"warnings":3}"#),
+            ("v1", r#"{"version":1,"warnings":3}"#),
+        ] {
+            cache.put(key, &[batch(1.0)], 3).unwrap();
+            let data = d.join(format!("{key}.arrow"));
+            let meta = d.join(format!("{key}.json"));
+            assert!(data.is_file());
+            fs::write(&meta, metadata).unwrap();
+
+            assert!(cache.get(key).is_none(), "legacy entry {key} was read");
+            assert!(!data.exists(), "legacy data {key} was left behind");
+            assert!(!meta.exists(), "legacy metadata {key} was left behind");
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn v2_round_trip_preserves_categorical_values() {
+        use arrow_array::ArrayRef;
+
+        let d = dir("categories");
+        let cache = ReadCache::at(d.clone(), 1 << 20);
+        let bars = RecordBatch::try_from_iter([
+            (
+                "symbol",
+                Arc::new(StringArray::from(vec!["US:A", "US:B", "US:C"])) as ArrayRef,
+            ),
+            (
+                "close",
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])) as ArrayRef,
+            ),
+            (
+                "sector",
+                Arc::new(StringArray::from(vec![Some("Tech"), None, Some("")])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        cache
+            .put("categories", std::slice::from_ref(&bars), 4)
+            .unwrap();
+
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.join("categories.json")).unwrap()).unwrap();
+        assert_eq!(meta, serde_json::json!({"version": 2, "warnings": 4}));
+        let (cached, warnings) = cache.get("categories").unwrap();
+        assert_eq!(warnings, 4);
+        assert_eq!(cached, vec![bars]);
+        fs::remove_dir_all(d).unwrap();
     }
 }

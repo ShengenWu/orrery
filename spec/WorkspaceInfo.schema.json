@@ -109,6 +109,13 @@
           "description": "`raw` / `split` / `total_return`.",
           "type": "string"
         },
+        "categorical_fields": {
+          "description": "Categorical (string) bar fields the adapter provides (disjoint from `fields`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "coverage": {
           "anyOf": [
             {

@@ -75,6 +75,9 @@ pub struct SourceDescription {
     pub adjustment: String,
     /// Bar fields this source can provide (must include the five required fields).
     pub fields: Vec<String>,
+    /// Categorical (string) fields this source can provide (disjoint from `fields` and bar/reserved columns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categorical_fields: Vec<String>,
     pub natural_order: NaturalOrder,
     /// Names of point-in-time membership tables this adapter can serve (e.g. `sp500`).
     #[serde(default)]
@@ -115,7 +118,7 @@ pub struct ReadRequest {
     /// Inclusive `YYYY-MM-DD`; `None` = to the end.
     #[serde(default)]
     pub end: Option<String>,
-    /// Bar fields wanted, e.g. `["open","high","low","close","volume"]`. Empty = all available.
+    /// Bar fields wanted, e.g. `["close","volume","sector"]`. Empty = all available numeric fields.
     #[serde(default)]
     pub fields: Vec<String>,
 }
@@ -221,8 +224,18 @@ impl Bar {
     }
 }
 
-/// Arrow schema of the standard bar stream for the given fields.
+/// Whether a name is reserved for a bar column, a key, or a derived bar field.
+pub fn is_reserved_field(field: &str) -> bool {
+    matches!(field, "symbol" | "ts" | "ret" | "adv20") || Bar::is_standard(field)
+}
+
+/// Arrow schema of the standard numeric bar stream for the given fields.
 pub fn bar_schema(daily: bool, fields: &[String]) -> SchemaRef {
+    bar_schema_with_categories(daily, fields, &[])
+}
+
+/// Arrow schema for the requested fields in order, with categorical fields encoded as Utf8.
+pub fn bar_schema_with_categories(daily: bool, fields: &[String], categorical_fields: &[String]) -> SchemaRef {
     let ts_type = if daily {
         DataType::Date32
     } else {
@@ -233,7 +246,8 @@ pub fn bar_schema(daily: bool, fields: &[String]) -> SchemaRef {
         Field::new("ts", ts_type, false),
     ];
     for f in fields {
-        cols.push(Field::new(f, DataType::Float64, true));
+        let data_type = if categorical_fields.contains(f) { DataType::Utf8 } else { DataType::Float64 };
+        cols.push(Field::new(f, data_type, true));
     }
     Arc::new(Schema::new(cols))
 }
@@ -245,6 +259,11 @@ enum TsBuilder {
     Millis(TimestampMillisecondBuilder),
 }
 
+enum BarColumnBuilder {
+    Float64(Float64Builder),
+    Utf8(StringBuilder),
+}
+
 /// Collects bars as Arrow record batches for the engine.
 pub struct BarSink {
     daily: bool,
@@ -252,16 +271,19 @@ pub struct BarSink {
     schema: SchemaRef,
     symbols: StringBuilder,
     ts: TsBuilder,
-    cols: Vec<Float64Builder>,
+    cols: Vec<BarColumnBuilder>,
     rows: usize,
     total_rows: usize,
     batches: Vec<RecordBatch>,
 }
 
 impl BarSink {
-    fn new(daily: bool, fields: Vec<String>) -> Self {
-        let schema = bar_schema(daily, &fields);
-        let cols = fields.iter().map(|_| Float64Builder::new()).collect();
+    fn new(daily: bool, fields: Vec<String>, categorical_fields: &[String]) -> Self {
+        let schema = bar_schema_with_categories(daily, &fields, categorical_fields);
+        let cols = schema.fields().iter().skip(2).map(|f| match f.data_type() {
+            DataType::Utf8 => BarColumnBuilder::Utf8(StringBuilder::new()),
+            _ => BarColumnBuilder::Float64(Float64Builder::new()),
+        }).collect();
         BarSink {
             daily,
             schema,
@@ -292,6 +314,18 @@ impl BarSink {
     /// Append one bar plus source-specific fields (fundamentals, …): `extra(name)` gives the value of
     /// any requested field that is not a standard bar field; `None` is written as null.
     pub fn push_with(&mut self, symbol: &str, ts: Ts, bar: &Bar, extra: impl Fn(&str) -> Option<f64>) -> Result<()> {
+        self.push_with_categories(symbol, ts, bar, extra, |_| None)
+    }
+
+    /// Append one bar with source-specific numeric and categorical values. Missing values are null.
+    pub fn push_with_categories<'a>(
+        &mut self,
+        symbol: &str,
+        ts: Ts,
+        bar: &Bar,
+        extra: impl Fn(&str) -> Option<f64>,
+        category: impl Fn(&str) -> Option<&'a str>,
+    ) -> Result<()> {
         match (&mut self.ts, ts) {
             (TsBuilder::Date(b), Ts::Date(d)) => b.append_value(days_since_epoch(d)),
             (TsBuilder::Millis(b), Ts::Millis(ms)) => b.append_value(ms),
@@ -299,12 +333,17 @@ impl BarSink {
             (TsBuilder::Millis(_), Ts::Date(_)) => bail!("intraday source must push Ts::Millis, got Ts::Date"),
         }
         self.symbols.append_value(symbol);
-        for (i, f) in self.fields.iter().enumerate() {
-            let v = if Bar::is_standard(f) { bar.get(f) } else { extra(f).unwrap_or(f64::NAN) };
-            if v.is_nan() {
-                self.cols[i].append_null();
-            } else {
-                self.cols[i].append_value(v);
+        for (f, column) in self.fields.iter().zip(&mut self.cols) {
+            match column {
+                BarColumnBuilder::Float64(builder) => {
+                    let v = if Bar::is_standard(f) { bar.get(f) } else { extra(f).unwrap_or(f64::NAN) };
+                    if v.is_nan() {
+                        builder.append_null();
+                    } else {
+                        builder.append_value(v);
+                    }
+                }
+                BarColumnBuilder::Utf8(builder) => builder.append_option(category(f)),
             }
         }
         self.rows += 1;
@@ -325,7 +364,10 @@ impl BarSink {
             TsBuilder::Millis(b) => Arc::new(b.finish()),
         });
         for c in &mut self.cols {
-            arrays.push(Arc::new(c.finish()));
+            arrays.push(match c {
+                BarColumnBuilder::Float64(b) => Arc::new(b.finish()),
+                BarColumnBuilder::Utf8(b) => Arc::new(b.finish()),
+            });
         }
         let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
         self.batches.push(batch);
@@ -449,8 +491,13 @@ pub fn resolve_fields(desc: &SourceDescription, req: &ReadRequest) -> Result<Vec
         return Ok(desc.fields.clone());
     }
     for f in &req.fields {
-        if !desc.fields.contains(f) {
-            bail!("field '{}' is not provided by this source (available: {})", f, desc.fields.join(", "));
+        if !desc.fields.contains(f) && !desc.categorical_fields.contains(f) {
+            bail!(
+                "field '{}' is not provided by this source (numeric fields: {}; categorical fields: {})",
+                f,
+                desc.fields.join(", "),
+                desc.categorical_fields.join(", ")
+            );
         }
     }
     Ok(req.fields.clone())
@@ -459,7 +506,7 @@ pub fn resolve_fields(desc: &SourceDescription, req: &ReadRequest) -> Result<Vec
 /// Run a read in-process and collect the batches (used by `test`, and by the built-in adapter).
 pub fn read_collect<A: Adapter + ?Sized>(adapter: &A, desc: &SourceDescription, req: &ReadRequest) -> Result<Vec<RecordBatch>> {
     let fields = resolve_fields(desc, req)?;
-    let mut sink = BarSink::new(desc.is_daily(), fields);
+    let mut sink = BarSink::new(desc.is_daily(), fields, &desc.categorical_fields);
     adapter.read(req, &mut sink)?;
     Ok(sink.finish()?.1)
 }
@@ -505,11 +552,11 @@ pub fn serve<A: Adapter + ?Sized>(adapter: &A) -> Result<()> {
                 };
                 // Read fully into memory first so an adapter error can still be reported cleanly
                 // instead of leaving a half-written stream on the pipe.
-                let mut sink = BarSink::new(desc.is_daily(), fields.clone());
+                let mut sink = BarSink::new(desc.is_daily(), fields, &desc.categorical_fields);
+                let schema = sink.schema.clone();
                 match adapter.read(&r, &mut sink).and_then(|_| sink.finish()) {
                     Ok((_, batches)) => {
                         write_json(&mut out, &serde_json::json!({"ok": true, "stream": true}))?;
-                        let schema = bar_schema(desc.is_daily(), &fields);
                         let w: &mut dyn Write = &mut out;
                         let mut writer = StreamWriter::try_new(w, &schema)?;
                         for b in &batches {
