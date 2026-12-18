@@ -98,6 +98,10 @@
 
 `POST /api/v1/runs` 和 `POST /api/v1/runs/preview` 在回测前校验 `rebalance_config`。`n` 须至少为 1，`nth_bar` 须为非零整数，`drift_trigger` 须为有限正数，`min_trade_weight` 须为 `[0, 1)` 内的有限数。非法配置返回 HTTP 400，响应体为 `{"error":"..."}`。
 
+设置 `strategy.execution_overrides.fill_price` 为 `"vwap_next"` 后，权重回测和股数账本均在配置的成交 bar 使用正且有限的 VWAP，原生 VWAP 和重采样聚合的 VWAP 均可用。无 `vwap` 列或该格 VWAP 无效时，若 `high`、`low`、`close` 均为正且有限，则用 `(high + low + close) / 3`，否则用正且有限的 `close`。原生数据源有 `vwap` 列但个别 bar 缺失时，数据面板已用 `close` 回填，按 `close` 成交。没有可用价格的 bar 无法成交。组合和基准的收益区间使用相邻成交参考价及区间末端分红，任一端缺价时该标的区间收益按零处理，强平和漂移检查仍按收盘价估值。
+
+止损和限价单供股数账本内部使用，同一 bar 内按最不利顺序撮合。`intrabar: fine` 需要细粒度数据，v1 暂未实现。
+
 #### 账户 v2
 
 配置 `strategy.execution_overrides.account` 可启用股数账本，例如 `{"initial_capital":100000,"initial_margin_rate":0.5,"maintenance_margin_rate":0.25}`。保存的回测将此配置保留在 `execution.account`。省略账户配置时执行原有权重回测，响应省略账户专用字段。
@@ -105,6 +109,8 @@
 `initial_capital` 为账户币种金额，须为有限正数。US 的初始与维持保证金率预设为 `0.5/0.25`。CN、HK、CRYPTO 与其余市场为 `1.0/1.0`。两个保证金率可分别覆盖，解析结果须为有限数并满足 `0 < maintenance_margin_rate <= initial_margin_rate <= 1`。`POST /api/v1/runs` 与 `POST /api/v1/runs/preview` 在加载因子前校验账户配置，非法值返回 HTTP 400。
 
 账户保留小数股数，沿用策略方向、杠杆配置和成交时点。对于禁止卖空的标的，空头目标归零并生成提示。初始保证金不足时，账户执行减仓并按可用保证金比例缩减新开仓或加仓量。佣金、滑点和全额点差按实际成交名义金额统一计费，成交价取原始价格。每根 bar 的现金利息按成交后本次费用扣除前的现金和每 bar 利率计算，卖空所得现金也计入基数。
+
+三种成交模式的 `daily_return` 均为本根 bar 的实际结算权益除以上一根的实际结算权益，再减 1。首根使用 `initial_capital` 作分母，分母非正时收益记为零。报价恢复带来的补估值变动计入首次反映该价格的结算点。分母为正时，逐根连乘 `1 + daily_return` 可还原净值。
 
 强平仅用收盘价判断，盘中最低价不参与判断。收盘价缺失时沿用最近有效价格。权益低于维持保证金时，按统一的持仓保留比例减仓，目标是使收盘估值下的初始保证金等于当时权益。强平在下一根 bar 按配置的成交价执行，独立于 `signal_lag_bars`，并取代该 bar 到期的常规调仓。强平照常扣费，成交原因记为 `liquidation`。权益降至零或以下时全部平仓，常规交易及后续现金计息停止，净值保留实际亏损。下一根 bar 无法成交时，穿仓持仓按最近可交易价格平仓。
 

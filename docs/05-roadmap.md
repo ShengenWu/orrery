@@ -75,7 +75,7 @@
 - [ ] **M5.3b-intraday DSL**：盘中聚合 `intraday(...)`。
 - [x] **M5.4 调仓触发**：`every_n_bars`、`calendar`、`drift_trigger`、`min_trade_weight`。
 - [x] **M5.5 账户 v2**：股数记账、空头、保证金与强平。
-- [ ] **M5.6 订单**：止损单、限价单、`vwap_next`、同一 bar 内成交顺序。
+- [x] **M5.6 订单**：止损单、限价单、`vwap_next`、同一 bar 内成交顺序。
 - [ ] **M5.7 成本与融资**：最低佣金、冲击成本、成交额占比上限、资金费率、融券费、**分红与总回报口径**（[12](12-quantdinger-hands-on-comparison.md) §4）、期货换月。
 - [ ] **M5.8 市场约束**：涨跌停、A 股 T+1、整手、最小成交额、可卖空。
 - [x] **M5.9a App**：4h K 线解析与时间显示（`chart.html` RFC3339 对齐、`QB.parseBarTime`、按数据源时区显示与 `timeframe` 标签）。
@@ -93,7 +93,7 @@
 ## M7：策略子进程与 Python SDK
 详见 [13](13-strategy-spec-v2-blueprint.md) §6（原 M7 中的子进程协议提前至 v1）。
 - [ ] **M7.1** 逐决策 bar 回调协议与 Rust 宿主：握手、Arrow IPC、超时、代码哈希。
-- [ ] **M7.2** Python `Strategy` 基类、`qb strategy scaffold` 与三个模板（配对交易、滚动训练、均值方差优化）。
+- [ ] **M7.2** Python `Strategy` 基类、`qb strategy scaffold` 与三个模板（配对交易、滚动训练、均值方差优化），含原生字段（如 vwap）逐格缺失掩码。
 - [ ] **M7.3** Python 数据适配器 SDK（原 M5.1b）。
 
 ## M8：研究纪律与自主研究

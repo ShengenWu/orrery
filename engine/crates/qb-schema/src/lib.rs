@@ -362,6 +362,7 @@ fn default_max_weight() -> f64 {
 pub enum FillPrice {
     NextOpen,
     NextClose,
+    VwapNext,
 }
 
 /// Enable a share-based account with capital in account currency.
