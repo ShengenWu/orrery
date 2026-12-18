@@ -1,9 +1,11 @@
-use qb_data::MarketPanel;
+use qb_data::{CategoricalColumn, MISSING_CATEGORY, MarketPanel};
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use thiserror::Error;
+
+mod neutralize;
 
 #[derive(Debug, Error)]
 pub enum DslError {
@@ -21,6 +23,7 @@ pub enum DslError {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
+    Let,
     Ident(String),
     Number(f64),
     LParen,
@@ -34,6 +37,8 @@ enum Token {
     Ge,
     Lt,
     Le,
+    Assign,
+    Semicolon,
     EqEq,
     Ne,
     Eof,
@@ -53,6 +58,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
             '(' => { out.push(Token::LParen); i += 1; }
             ')' => { out.push(Token::RParen); i += 1; }
             ',' => { out.push(Token::Comma); i += 1; }
+            ';' => { out.push(Token::Semicolon); i += 1; }
             '+' => { out.push(Token::Plus); i += 1; }
             '-' => { out.push(Token::Minus); i += 1; }
             '*' => { out.push(Token::Star); i += 1; }
@@ -80,7 +86,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                     out.push(Token::EqEq);
                     i += 2;
                 } else {
-                    return Err(DslError::Lex { pos: i, msg: "expected '=='".into() });
+                    out.push(Token::Assign);
+                    i += 1;
                 }
             }
             '!' => {
@@ -124,7 +131,12 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                         break;
                     }
                 }
-                out.push(Token::Ident(input[start..i].to_lowercase()));
+                let name = input[start..i].to_lowercase();
+                out.push(if name == "let" {
+                    Token::Let
+                } else {
+                    Token::Ident(name)
+                });
             }
             _ => {
                 return Err(DslError::Lex {
@@ -205,12 +217,63 @@ pub enum BinOp {
     Ne,
 }
 
-struct Parser {
-    tokens: Vec<Token>,
-    pos: usize,
+#[derive(Clone, Copy)]
+enum CsOp {
+    Rank,
+    Demean,
+    Zscore,
 }
 
-impl Parser {
+enum Function {
+    UnaryPlus,
+    UnaryMath,
+    BinaryMath,
+    TernaryMath,
+    Lag,
+    Rolling,
+    TimeRank,
+    TimeCorr,
+    CrossSection(CsOp),
+    Group(CsOp),
+    Neutralize,
+}
+
+impl Function {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "+" => Self::UnaryPlus,
+            "abs" | "log" | "sign" => Self::UnaryMath,
+            "min" | "max" => Self::BinaryMath,
+            "clip" | "where" => Self::TernaryMath,
+            "ts_delay" | "ts_delta" | "ts_ret" => Self::Lag,
+            "ts_mean" | "ts_sum" | "ts_std" | "ts_min" | "ts_max" | "ts_ema" => Self::Rolling,
+            "ts_rank" => Self::TimeRank,
+            "ts_corr" => Self::TimeCorr,
+            "cs_rank" => Self::CrossSection(CsOp::Rank),
+            "cs_demean" => Self::CrossSection(CsOp::Demean),
+            "cs_zscore" => Self::CrossSection(CsOp::Zscore),
+            "group_rank" => Self::Group(CsOp::Rank),
+            "group_demean" => Self::Group(CsOp::Demean),
+            "group_zscore" => Self::Group(CsOp::Zscore),
+            "cs_neutralize" => Self::Neutralize,
+            _ => return None,
+        })
+    }
+}
+
+const MAX_LET_NODES: usize = 10_000;
+
+struct Parser<'a> {
+    tokens: Vec<Token>,
+    pos: usize,
+    bindings: HashMap<String, (Expr, usize)>,
+    unbound_fields: HashSet<String>,
+    panel: Option<&'a MarketPanel>,
+    // The budget includes every expanded binding RHS and the expanded body.
+    expanded_nodes: Option<usize>,
+}
+
+impl Parser<'_> {
     fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or(&Token::Eof)
     }
@@ -221,6 +284,51 @@ impl Parser {
             self.pos += 1;
         }
         tok
+    }
+
+    fn add_nodes(&mut self, count: usize) -> Result<(), DslError> {
+        if let Some(total) = &mut self.expanded_nodes {
+            *total = total
+                .checked_add(count)
+                .filter(|&n| n <= MAX_LET_NODES)
+                .ok_or_else(|| {
+                    DslError::Parse(format!("let expansion exceeds {MAX_LET_NODES} nodes"))
+                })?;
+        }
+        Ok(())
+    }
+
+    fn parse_binding(&mut self) -> Result<(), DslError> {
+        self.bump(); // let
+        let name = match self.bump() {
+            Token::Ident(name) => name,
+            Token::Let => return Err(DslError::Parse("'let' is a reserved binding name".into())),
+            _ => return Err(DslError::Parse("expected a binding name after 'let'".into())),
+        };
+        if Function::from_name(&name).is_some() || qb_data::field_requirements(&name).is_some() {
+            return Err(DslError::Parse(format!("reserved binding name '{name}'")));
+        }
+        if self.bindings.contains_key(&name) {
+            return Err(DslError::Parse(format!("duplicate let binding '{name}'")));
+        }
+        if !matches!(self.bump(), Token::Assign) {
+            return Err(DslError::Parse(format!("expected '=' after binding '{name}'")));
+        }
+
+        let before = self.expanded_nodes.unwrap_or_default();
+        let expr = self.parse_expr()?;
+        if !matches!(self.bump(), Token::Semicolon) {
+            return Err(DslError::Parse(format!("expected ';' after binding '{name}'")));
+        }
+        if self.unbound_fields.contains(&name) {
+            return Err(DslError::Parse(format!(
+                "let binding '{name}' is referenced before its definition"
+            )));
+        }
+        validate_no_lookahead(&expr)?;
+        let size = self.expanded_nodes.unwrap_or_default() - before;
+        self.bindings.insert(name, (expr, size));
+        Ok(())
     }
 
     fn parse_expr(&mut self) -> Result<Expr, DslError> {
@@ -240,6 +348,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            self.add_nodes(1)?;
             let rhs = self.parse_add()?;
             lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
         }
@@ -255,6 +364,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            self.add_nodes(1)?;
             let rhs = self.parse_mul()?;
             lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
         }
@@ -270,6 +380,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            self.add_nodes(1)?;
             let rhs = self.parse_unary()?;
             lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
         }
@@ -277,23 +388,46 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, DslError> {
-        if matches!(self.peek(), Token::Minus) {
-            self.bump();
-            let inner = self.parse_unary()?;
-            return Ok(Expr::UnaryNeg(Box::new(inner)));
+        let mut negations = 0;
+        let mut has_plus = false;
+        while matches!(self.peek(), Token::Minus | Token::Plus) {
+            if matches!(self.bump(), Token::Minus) {
+                self.add_nodes(1)?;
+                negations += 1;
+            } else {
+                has_plus = true;
+            }
         }
-        if matches!(self.peek(), Token::Plus) {
-            self.bump();
-            return self.parse_unary();
+
+        let mut expr = self.parse_primary()?;
+        // Keep unary plus normalized for numeric inputs. For a categorical field, retain
+        // the operation so evaluation can reject it even inside a categorical argument.
+        if has_plus
+            && negations == 0
+            && matches!(&expr, Expr::Field(name) if self.panel.is_some_and(|panel|
+                panel.field(name).is_none() && panel.categorical_field(name).is_some()))
+        {
+            self.add_nodes(1)?;
+            expr = Expr::Call {
+                name: "+".into(),
+                args: vec![expr],
+            };
         }
-        self.parse_primary()
+        for _ in 0..negations {
+            expr = Expr::UnaryNeg(Box::new(expr));
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, DslError> {
         match self.bump() {
-            Token::Number(v) => Ok(Expr::Number(v)),
+            Token::Number(v) => {
+                self.add_nodes(1)?;
+                Ok(Expr::Number(v))
+            }
             Token::Ident(name) => {
                 if matches!(self.peek(), Token::LParen) {
+                    self.add_nodes(1)?;
                     self.bump();
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Token::RParen) {
@@ -310,10 +444,18 @@ impl Parser {
                         return Err(DslError::Parse(format!("expected ')' after call to '{}'", name)));
                     }
                     Ok(Expr::Call { name, args })
+                } else if let Some(size) = self.bindings.get(&name).map(|(_, size)| *size) {
+                    self.add_nodes(size)?;
+                    Ok(self.bindings[&name].0.clone())
                 } else {
+                    self.add_nodes(1)?;
+                    if self.expanded_nodes.is_some() {
+                        self.unbound_fields.insert(name.clone());
+                    }
                     Ok(Expr::Field(name))
                 }
             }
+            Token::Let => Err(DslError::Parse("let bindings must precede the formula body".into())),
             Token::LParen => {
                 let expr = self.parse_expr()?;
                 if !matches!(self.bump(), Token::RParen) {
@@ -327,14 +469,33 @@ impl Parser {
 }
 
 pub fn parse(expression: &str) -> Result<Expr, DslError> {
+    parse_with_bindings(expression, None).map(|(expr, _)| expr)
+}
+
+fn parse_with_bindings(
+    expression: &str,
+    panel: Option<&MarketPanel>,
+) -> Result<(Expr, Vec<String>), DslError> {
     let tokens = tokenize(expression)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        expanded_nodes: matches!(tokens.first(), Some(Token::Let)).then_some(0),
+        tokens,
+        pos: 0,
+        bindings: HashMap::new(),
+        unbound_fields: HashSet::new(),
+        panel,
+    };
+    while matches!(parser.peek(), Token::Let) {
+        parser.parse_binding()?;
+    }
     let expr = parser.parse_expr()?;
     if !matches!(parser.peek(), Token::Eof) {
         return Err(DslError::Parse(format!("trailing token {:?}", parser.peek())));
     }
     validate_no_lookahead(&expr)?;
-    Ok(expr)
+    let mut names: Vec<_> = parser.bindings.into_keys().collect();
+    names.sort_unstable();
+    Ok((expr, names))
 }
 
 fn extract_positive_window(func: &str, arg: &Expr) -> Result<usize, DslError> {
@@ -371,9 +532,8 @@ fn validate_no_lookahead(expr: &Expr) -> Result<(), DslError> {
             for a in args {
                 validate_no_lookahead(a)?;
             }
-            match name.as_str() {
-                "ts_delay" | "ts_delta" | "ts_ret" | "ts_mean" | "ts_ema" | "ts_std"
-                | "ts_sum" | "ts_min" | "ts_max" | "ts_rank" => {
+            match Function::from_name(name) {
+                Some(Function::Lag | Function::Rolling | Function::TimeRank) => {
                     if args.len() != 2 {
                         return Err(DslError::InvalidArgs {
                             func: name.clone(),
@@ -382,7 +542,7 @@ fn validate_no_lookahead(expr: &Expr) -> Result<(), DslError> {
                     }
                     extract_positive_window(name, &args[1])?;
                 }
-                "ts_corr" => {
+                Some(Function::TimeCorr) => {
                     if args.len() != 3 {
                         return Err(DslError::InvalidArgs {
                             func: name.clone(),
@@ -405,7 +565,7 @@ pub struct Analysis {
     pub fields: Vec<String>,
     /// Raw source fields those need (`ret` needs `close`, `adv20` needs `close` and `volume`).
     pub requires: Vec<String>,
-    /// True when the expression uses a `cs_*` operator and therefore needs a universe.
+    /// True when the expression uses a `cs_*` or `group_*` operator and needs a universe.
     pub cross_sectional: bool,
 }
 
@@ -451,7 +611,7 @@ fn walk(e: &Expr, fields: &mut Vec<String>, cs: &mut bool) -> Result<(), DslErro
             walk(rhs, fields, cs)
         }
         Expr::Call { name, args } => {
-            if name.starts_with("cs_") {
+            if name.starts_with("cs_") || name.starts_with("group_") {
                 *cs = true;
             }
             for a in args {
@@ -464,25 +624,38 @@ fn walk(e: &Expr, fields: &mut Vec<String>, cs: &mut bool) -> Result<(), DslErro
 
 /// Evaluate a DSL expression against a MarketPanel, producing a [T x N] row-major Vec<f64>.
 pub fn eval(panel: &MarketPanel, expression: &str) -> Result<Vec<f64>, DslError> {
-    let ast = parse(expression)?;
+    let (ast, bindings) = parse_with_bindings(expression, Some(panel))?;
+    for name in bindings {
+        if panel.field(&name).is_some() || panel.categorical_field(&name).is_some() {
+            return Err(DslError::Parse(format!(
+                "let binding '{name}' conflicts with a panel field"
+            )));
+        }
+    }
     let mut evaluator = Evaluator {
         panel,
         nodes: HashMap::new(),
     };
     evaluator.visit(&ast);
     Ok(evaluator
-        .eval(&ast)?
+        .eval_numeric(&ast, "formula result")?
         .into_vec(panel.n_dates() * panel.n_symbols()))
 }
 
 #[derive(Clone)]
 enum Value<'a> {
+    Numeric(NumericValue<'a>),
+    Categorical(&'a CategoricalColumn),
+}
+
+#[derive(Clone)]
+enum NumericValue<'a> {
     Scalar(f64),
     Field(&'a [f64]),
     Computed(Arc<Vec<f64>>),
 }
 
-impl Value<'_> {
+impl NumericValue<'_> {
     fn as_slice(&self) -> Option<&[f64]> {
         match self {
             Self::Scalar(_) => None,
@@ -509,20 +682,36 @@ impl Value<'_> {
     }
 }
 
-impl From<Vec<f64>> for Value<'_> {
+impl From<Vec<f64>> for NumericValue<'_> {
     fn from(values: Vec<f64>) -> Self {
         Self::Computed(Arc::new(values))
     }
 }
 
-fn unary<'a>(x: &Value<'a>, f: impl Fn(f64) -> f64 + Sync) -> Value<'a> {
-    match x.as_slice() {
-        Some(values) => values.par_iter().map(|&v| f(v)).collect::<Vec<_>>().into(),
-        None => Value::Scalar(f(x.at(0))),
+impl<'a> From<NumericValue<'a>> for Value<'a> {
+    fn from(value: NumericValue<'a>) -> Self {
+        Self::Numeric(value)
     }
 }
 
-fn binary<'a>(a: &Value<'a>, b: &Value<'a>, f: impl Fn(f64, f64) -> f64 + Sync) -> Value<'a> {
+impl From<Vec<f64>> for Value<'_> {
+    fn from(values: Vec<f64>) -> Self {
+        Self::Numeric(values.into())
+    }
+}
+
+fn unary<'a>(x: &NumericValue<'a>, f: impl Fn(f64) -> f64 + Sync) -> NumericValue<'a> {
+    match x.as_slice() {
+        Some(values) => values.par_iter().map(|&v| f(v)).collect::<Vec<_>>().into(),
+        None => NumericValue::Scalar(f(x.at(0))),
+    }
+}
+
+fn binary<'a>(
+    a: &NumericValue<'a>,
+    b: &NumericValue<'a>,
+    f: impl Fn(f64, f64) -> f64 + Sync,
+) -> NumericValue<'a> {
     match (a.as_slice(), b.as_slice()) {
         (Some(a), Some(b)) => a
             .par_iter()
@@ -538,22 +727,22 @@ fn binary<'a>(a: &Value<'a>, b: &Value<'a>, f: impl Fn(f64, f64) -> f64 + Sync) 
             let x = a.at(0);
             b.par_iter().map(|&y| f(x, y)).collect::<Vec<_>>().into()
         }
-        (None, None) => Value::Scalar(f(a.at(0), b.at(0))),
+        (None, None) => NumericValue::Scalar(f(a.at(0), b.at(0))),
     }
 }
 
 fn ternary<'a>(
-    a: &Value<'a>,
-    b: &Value<'a>,
-    c: &Value<'a>,
+    a: &NumericValue<'a>,
+    b: &NumericValue<'a>,
+    c: &NumericValue<'a>,
     total: usize,
     f: impl Fn(f64, f64, f64) -> f64 + Sync,
-) -> Value<'a> {
+) -> NumericValue<'a> {
     if matches!(
         (a, b, c),
-        (Value::Scalar(_), Value::Scalar(_), Value::Scalar(_))
+        (NumericValue::Scalar(_), NumericValue::Scalar(_), NumericValue::Scalar(_))
     ) {
-        Value::Scalar(f(a.at(0), b.at(0), c.at(0)))
+        NumericValue::Scalar(f(a.at(0), b.at(0), c.at(0)))
     } else {
         (0..total)
             .into_par_iter()
@@ -616,17 +805,21 @@ impl<'a, 'e> Evaluator<'a, 'e> {
         }
 
         let value = match expr {
-            Expr::Number(v) => Value::Scalar(*v),
-            Expr::Field(name) => Value::Field(
-                self.panel
-                    .field(name)
-                    .ok_or_else(|| DslError::UnknownSymbol(name.clone()))?,
-            ),
-            Expr::UnaryNeg(inner) => unary(&self.eval(inner)?, |v| -v),
+            Expr::Number(v) => NumericValue::Scalar(*v).into(),
+            Expr::Field(name) => {
+                if let Some(values) = self.panel.field(name) {
+                    NumericValue::Field(values).into()
+                } else if let Some(column) = self.panel.categorical_field(name) {
+                    Value::Categorical(column)
+                } else {
+                    return Err(DslError::UnknownSymbol(name.clone()));
+                }
+            }
+            Expr::UnaryNeg(inner) => unary(&self.eval_numeric(inner, "unary '-'")?, |v| -v).into(),
             Expr::Binary { op, lhs, rhs } => {
-                let a = self.eval(lhs)?;
-                let b = self.eval(rhs)?;
-                match op {
+                let a = self.eval_numeric(lhs, "binary operator")?;
+                let b = self.eval_numeric(rhs, "binary operator")?;
+                let result = match op {
                     BinOp::Add => binary(&a, &b, |x, y| x + y),
                     BinOp::Sub => binary(&a, &b, |x, y| x - y),
                     BinOp::Mul => binary(&a, &b, |x, y| x * y),
@@ -637,7 +830,8 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                     BinOp::Le => compare(&a, &b, |x, y| x <= y),
                     BinOp::Eq => compare(&a, &b, |x, y| (x - y).abs() < 1e-12),
                     BinOp::Ne => compare(&a, &b, |x, y| (x - y).abs() >= 1e-12),
-                }
+                };
+                result.into()
             }
             Expr::Call { name, args } => self.call(name, args)?,
         };
@@ -647,17 +841,30 @@ impl<'a, 'e> Evaluator<'a, 'e> {
         Ok(value)
     }
 
+    fn eval_numeric(&mut self, expr: &'e Expr, func: &str) -> Result<NumericValue<'a>, DslError> {
+        match self.eval(expr)? {
+            Value::Numeric(value) => Ok(value),
+            Value::Categorical(_) => Err(DslError::InvalidArgs {
+                func: func.into(),
+                msg: "expected a numeric value; found a categorical field".into(),
+            }),
+        }
+    }
+
     fn call(&mut self, name: &str, args: &'e [Expr]) -> Result<Value<'a>, DslError> {
         let panel = self.panel;
         let t_len = panel.n_dates();
         let n_len = panel.n_symbols();
         let total = t_len * n_len;
 
-        match name {
-            "abs" | "log" | "sign" => {
+        let function =
+            Function::from_name(name).ok_or_else(|| DslError::UnknownSymbol(name.into()))?;
+        match function {
+            Function::UnaryPlus => Ok(self.eval_numeric(&args[0], "unary '+'")?.into()),
+            Function::UnaryMath => {
                 check_arity(name, args, 1)?;
-                let x = self.eval(&args[0])?;
-                Ok(match name {
+                let x = self.eval_numeric(&args[0], name)?;
+                let result = match name {
                     "abs" => unary(&x, f64::abs),
                     "log" => unary(&x, |x| if x > 0.0 { x.ln() } else { f64::NAN }),
                     _ => unary(&x, |x| {
@@ -671,24 +878,26 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                             0.0
                         }
                     }),
-                })
+                };
+                Ok(result.into())
             }
-            "min" | "max" => {
+            Function::BinaryMath => {
                 check_arity(name, args, 2)?;
-                let a = self.eval(&args[0])?;
-                let b = self.eval(&args[1])?;
-                Ok(if name == "min" {
+                let a = self.eval_numeric(&args[0], name)?;
+                let b = self.eval_numeric(&args[1], name)?;
+                let result = if name == "min" {
                     binary(&a, &b, f64::min)
                 } else {
                     binary(&a, &b, f64::max)
-                })
+                };
+                Ok(result.into())
             }
-            "clip" | "where" => {
+            Function::TernaryMath => {
                 check_arity(name, args, 3)?;
-                let a = self.eval(&args[0])?;
-                let b = self.eval(&args[1])?;
-                let c = self.eval(&args[2])?;
-                Ok(if name == "clip" {
+                let a = self.eval_numeric(&args[0], name)?;
+                let b = self.eval_numeric(&args[1], name)?;
+                let c = self.eval_numeric(&args[2], name)?;
+                let result = if name == "clip" {
                     ternary(&a, &b, &c, total, |v, lo, hi| {
                         if v.is_finite() {
                             v.max(lo).min(hi)
@@ -706,11 +915,12 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                             y
                         }
                     })
-                })
+                };
+                Ok(result.into())
             }
-            "ts_delay" | "ts_delta" | "ts_ret" => {
+            Function::Lag => {
                 let w = extract_positive_window(name, &args[1])?;
-                let x = self.eval(&args[0])?;
+                let x = self.eval_numeric(&args[0], name)?;
                 let mut out = vec![f64::NAN; total];
                 for i in (w.min(t_len) * n_len)..total {
                     let prev = x.at(i - w * n_len);
@@ -729,14 +939,14 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                 }
                 Ok(out.into())
             }
-            "ts_mean" | "ts_sum" | "ts_std" | "ts_min" | "ts_max" | "ts_ema" => {
+            Function::Rolling => {
                 let w = extract_positive_window(name, &args[1])?;
-                let x = self.eval(&args[0])?;
+                let x = self.eval_numeric(&args[0], name)?;
                 Ok(rolling(name, &x, t_len, n_len, w).into())
             }
-            "ts_rank" => {
+            Function::TimeRank => {
                 let w = extract_positive_window(name, &args[1])?;
-                let x = self.eval(&args[0])?;
+                let x = self.eval_numeric(&args[0], name)?;
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
                     .map(|s| {
@@ -775,10 +985,10 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                 }
                 Ok(out.into())
             }
-            "ts_corr" => {
+            Function::TimeCorr => {
                 let w = extract_positive_window(name, &args[2])?;
-                let x = self.eval(&args[0])?;
-                let y = self.eval(&args[1])?;
+                let x = self.eval_numeric(&args[0], name)?;
+                let y = self.eval_numeric(&args[1], name)?;
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
                     .map(|s| {
@@ -829,21 +1039,46 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                 }
                 Ok(out.into())
             }
-            "cs_rank" | "cs_zscore" | "cs_demean" => {
+            Function::CrossSection(op) => {
                 check_arity(name, args, 1)?;
-                let x = self.eval(&args[0])?;
-                Ok(cross_section(name, panel, &x).into())
+                let x = self.eval_numeric(&args[0], name)?;
+                Ok(cross_section(op, panel, &x).into())
             }
-            _ => Err(DslError::UnknownSymbol(name.to_string())),
+            Function::Group(op) => {
+                check_arity(name, args, 2)?;
+                let x = self.eval_numeric(&args[0], name)?;
+                let Value::Categorical(group) = self.eval(&args[1])? else {
+                    return Err(DslError::InvalidArgs {
+                        func: name.into(),
+                        msg: "second argument must be a categorical field".into(),
+                    });
+                };
+                Ok(group_section(op, panel, &x, group).into())
+            }
+            Function::Neutralize => {
+                if args.len() < 2 {
+                    return Err(DslError::InvalidArgs {
+                        func: name.into(),
+                        msg: "expected a numeric response and at least one regressor".into(),
+                    });
+                }
+                neutralize::check_cardinality(panel, &args[1..])?;
+                let y = self.eval_numeric(&args[0], name)?;
+                let regressors = args[1..]
+                    .iter()
+                    .map(|arg| self.eval(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(neutralize::residuals(panel, &y, &regressors).into())
+            }
         }
     }
 }
 
 fn compare<'a>(
-    a: &Value<'a>,
-    b: &Value<'a>,
+    a: &NumericValue<'a>,
+    b: &NumericValue<'a>,
     predicate: impl Fn(f64, f64) -> bool + Sync,
-) -> Value<'a> {
+) -> NumericValue<'a> {
     binary(a, b, |x, y| {
         if x.is_finite() && y.is_finite() {
             f64::from(predicate(x, y))
@@ -853,7 +1088,7 @@ fn compare<'a>(
     })
 }
 
-fn rolling(name: &str, x: &Value<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
+fn rolling(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; dates * symbols];
     if out.is_empty() {
         return out;
@@ -1144,7 +1379,7 @@ fn rolling_extreme(
     }
 }
 
-fn cross_section(name: &str, panel: &MarketPanel, x: &Value<'_>) -> Vec<f64> {
+fn cross_section(op: CsOp, panel: &MarketPanel, x: &NumericValue<'_>) -> Vec<f64> {
     let n = panel.n_symbols();
     let mut out = vec![f64::NAN; panel.n_dates() * n];
     if n == 0 {
@@ -1164,59 +1399,97 @@ fn cross_section(name: &str, panel: &MarketPanel, x: &Value<'_>) -> Vec<f64> {
                         (member && v.is_finite()).then_some((s, v))
                     }),
             );
-            if valid.len() < 2 {
-                return;
-            }
-            match name {
-                "cs_rank" => {
-                    valid.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                    let m = valid.len() as f64;
-                    for (rank, &(idx, _)) in valid.iter().enumerate() {
-                        row[idx] = (rank as f64 + 0.5) / m;
-                    }
-                }
-                "cs_demean" => {
-                    let mean = valid.iter().map(|(_, v)| *v).sum::<f64>() / valid.len() as f64;
-                    for &(idx, v) in valid.iter() {
-                        row[idx] = v - mean;
-                    }
-                }
-                _ => {
-                    if valid.len() >= 4 {
-                        let mut vals: Vec<f64> = valid.iter().map(|(_, v)| *v).collect();
-                        vals.sort_unstable_by(f64::total_cmp);
-                        let med = median_sorted(&vals);
-                        let mut devs: Vec<f64> = vals.iter().map(|v| (v - med).abs()).collect();
-                        devs.sort_unstable_by(f64::total_cmp);
-                        let sigma_mad = 1.4826 * median_sorted(&devs);
-                        if sigma_mad > 1e-12 {
-                            let lo = med - 3.0 * sigma_mad;
-                            let hi = med + 3.0 * sigma_mad;
-                            for (_, v) in valid.iter_mut() {
-                                *v = v.clamp(lo, hi);
-                            }
-                        }
-                    }
-                    let m = valid.len() as f64;
-                    let mean = valid.iter().map(|(_, v)| *v).sum::<f64>() / m;
-                    let var = valid
-                        .iter()
-                        .map(|(_, v)| {
-                            let d = v - mean;
-                            d * d
-                        })
-                        .sum::<f64>()
-                        / (m - 1.0);
-                    let std = var.sqrt();
-                    if std > 1e-12 {
-                        for &(idx, v) in valid.iter() {
-                            row[idx] = ((v - mean) / std).clamp(-3.0, 3.0);
-                        }
-                    }
-                }
-            }
+            apply_cs_op(op, valid, row);
         });
     out
+}
+
+fn group_section(
+    op: CsOp,
+    panel: &MarketPanel,
+    x: &NumericValue<'_>,
+    group: &CategoricalColumn,
+) -> Vec<f64> {
+    let n = panel.n_symbols();
+    let mut out = vec![f64::NAN; panel.n_dates() * n];
+    if n == 0 || group.dict.is_empty() {
+        return out;
+    }
+    out.par_chunks_mut(n).enumerate().for_each_init(
+        || vec![Vec::new(); group.dict.len()],
+        |buckets, (t, row)| {
+            for bucket in buckets.iter_mut() {
+                bucket.clear();
+            }
+            let start = t * n;
+            for s in 0..n {
+                let i = start + s;
+                let v = x.at(i);
+                let code = group.codes[i];
+                if panel.member[i] && v.is_finite() && code != MISSING_CATEGORY {
+                    buckets[code as usize].push((s, v));
+                }
+            }
+            for bucket in buckets {
+                apply_cs_op(op, bucket, row);
+            }
+        },
+    );
+    out
+}
+
+fn apply_cs_op(op: CsOp, valid: &mut [(usize, f64)], row: &mut [f64]) {
+    if valid.len() < 2 {
+        return;
+    }
+    match op {
+        CsOp::Rank => {
+            valid.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let m = valid.len() as f64;
+            for (rank, &(idx, _)) in valid.iter().enumerate() {
+                row[idx] = (rank as f64 + 0.5) / m;
+            }
+        }
+        CsOp::Demean => {
+            let mean = valid.iter().map(|(_, v)| *v).sum::<f64>() / valid.len() as f64;
+            for &(idx, v) in valid.iter() {
+                row[idx] = v - mean;
+            }
+        }
+        CsOp::Zscore => {
+            if valid.len() >= 4 {
+                let mut vals: Vec<f64> = valid.iter().map(|(_, v)| *v).collect();
+                vals.sort_unstable_by(f64::total_cmp);
+                let med = median_sorted(&vals);
+                let mut devs: Vec<f64> = vals.iter().map(|v| (v - med).abs()).collect();
+                devs.sort_unstable_by(f64::total_cmp);
+                let sigma_mad = 1.4826 * median_sorted(&devs);
+                if sigma_mad > 1e-12 {
+                    let lo = med - 3.0 * sigma_mad;
+                    let hi = med + 3.0 * sigma_mad;
+                    for (_, v) in valid.iter_mut() {
+                        *v = v.clamp(lo, hi);
+                    }
+                }
+            }
+            let m = valid.len() as f64;
+            let mean = valid.iter().map(|(_, v)| *v).sum::<f64>() / m;
+            let var = valid
+                .iter()
+                .map(|(_, v)| {
+                    let d = v - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (m - 1.0);
+            let std = var.sqrt();
+            if std > 1e-12 {
+                for &(idx, v) in valid.iter() {
+                    row[idx] = ((v - mean) / std).clamp(-3.0, 3.0);
+                }
+            }
+        }
+    }
 }
 
 fn median_sorted(sorted: &[f64]) -> f64 {
@@ -1508,7 +1781,7 @@ mod tests {
             nodes: HashMap::new(),
         };
         evaluator.visit(&ast);
-        let (Value::Computed(a), Value::Computed(b)) =
+        let (Value::Numeric(NumericValue::Computed(a)), Value::Numeric(NumericValue::Computed(b))) =
             (evaluator.eval(lhs).unwrap(), evaluator.eval(rhs).unwrap())
         else {
             unreachable!()
