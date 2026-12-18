@@ -273,35 +273,36 @@
 ### 6.1 声明
 ```json
 {
-  "spec_version": 2, "id": "...", "timeframe": "1d",
+  "spec_version": 2, "id": "pairs-study", "name": "配对研究", "timeframe": "1d",
   "subprocess": {
-    "command": ["python", "-m", "my_strategy"],
-    "lookback_bars": 260,
-    "fields": ["open", "high", "low", "close", "volume", "industry"],
-    "factors": ["mom", "value"],
-    "params": {"lambda": 0.5, "retrain_every": 63},
-    "seed": 7
+    "strategy_id": "pairs",
+    "params": {"entry_z": 2.5},
+    "timeout_ms": 30000
   },
-  "portfolio": {"budget": {"gross_max": 2.0}, "rebalance_config": {"schedule": {"type": "every_n_bars", "n": 5}}}
+  "portfolio": {"budget": {"gross_max": 1.0}}
 }
 ```
-- 子进程取代 `select` 与 `sizing`，也可以直接输出订单。`budget`、`exit`、`overlay`、执行与账务仍由引擎施加。
+
+- M7.1b 按 `strategy_id` 定位已授信工作区的 `strategies/<id>/`。启动入口、`lookback_bars`、`fields`、`factors` 和默认参数来自该目录的 `strategy.toml`。目录禁止符号链接。请求只提供 ID、参数覆盖和超时。
+- 子进程要求 v2。须省略非空 `signals` 及 `select`、`sizing`、`scale`、`exit`、`overlay` 和 `rebalance_config`。原生组合仍通过 `portfolio.rebalance_config` 定义调仓。子进程通过每次决策的 `next_wakeup_bars` 设置自身节奏。
+- 引擎执行目标权重或订单的账务与撮合。`budget` 应用于目标权重。订单要求股数记账。完整的启动限制、预览、失败落盘与重放规则见[引擎契约](02-contract-and-agent-protocol.md#工作区子进程策略m71b)。
 
 ### 6.2 交互
 ```text
 握手      引擎 → 进程：协议版本、timeframe、标的、字段、params、seed
-          进程 → 引擎：能力声明（target_weights | orders）、参数清单、代码哈希
+          进程 → 引擎：能力声明（target_weights | orders）、参数清单、可选代码版本、依赖
 
 每个决策 bar t
-          引擎 → 进程（Arrow IPC）：[t-L, t] 的面板切片、因子值、当前持仓与状态变量
+          引擎 → 进程：当前持仓、账户、成员变化与 bar 范围
+          引擎 → 进程（Arrow IPC）：首次 [t-L, t] 的面板与因子，后续仅推新增 bar
           进程 → 引擎：目标权重或订单（可含止损单与限价单）+ 每个标的的原因
                        可选 next_wakeup_bars：下次需要被调用的间隔
 
-结束      引擎 → 进程：结束消息；进程可回传诊断信息，保存进证据
+结束      引擎 → 进程：结束消息；进程可回传诊断信息
 ```
 - 引擎只推送 t 及以前的数据，所以协议层面不会出现未来数据。滚动训练在进程内完成，只能使用已经推送的数据。
 - **超时**：每步默认 30 秒，可配置；超时或进程崩溃时，运行失败并保留已经完成的部分。
-- **可复现**：代码哈希、`params`、`seed`、Python 依赖锁文件哈希一起记入冻结证据。
+- **可复现**：引擎记录代码、原始 TOML 和握手依赖清单的独立 SHA-256，并保存合并参数。Python 依赖清单包含解释器版本。握手的固定 `seed` 为 0。
 
 ### 6.3 Python SDK 与模板
 - `quant_bench.strategy.Strategy` 基类：`on_start(ctx)`、`on_bar(ctx) -> Targets | Orders`、`on_end(ctx)`。复用 PR #13 的 Arrow IPC 通道。
@@ -316,7 +317,7 @@
 
 ## 7. 研究纪律接入
 - 原生层：每条规则中的数值阈值、`sizing` 与 `budget` 参数都计入参数个数。
-- 子进程：握手时声明的 `params` 计入参数个数。代码哈希变化即视为一次新试验，不论它是否被声明。
+- 子进程：按实际传给握手的合并参数键数计入 DSR。成功保存的研究运行沿用工作区和课题的试验计数规则。失败与重放不新增试验。
 - 这些计数由 M8 的多重检验校正使用。
 
 ## 8. 覆盖矩阵
