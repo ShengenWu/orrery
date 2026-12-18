@@ -34,7 +34,7 @@
 
 工作区可在 `quant-bench.toml` 同级放置可选的 `registry.toml`。引擎按 ID 整条替换 `[sources]`、`[universes]` 和 `[markets]` 中的同名全局条目，其余条目从全局继承。两层可以互相引用数据源，引用在合并后校验。内置全市场池由生效的数据源生成。全局和本地路径指向同一文件时，该文件按全局层处理。
 
-`$QB_REGISTRY` 指定全局注册表路径，工作区覆盖照常生效。v1 的本地文件为只读层，只允许 `adapter = "standard"`。本地相对数据路径以工作区为基准解析为规范化绝对路径。磁盘 ReadCache 和 M8.2 冻结证据使用该绝对路径，M7.2c 的 Dataset 字段查重使用生效的数据源。
+`$QB_REGISTRY` 指定全局注册表路径，工作区覆盖照常生效。本地文件为只读层，自定义适配器需要工作区授信。本地相对数据和适配器路径以工作区为基准解析为规范化绝对路径。磁盘 ReadCache 和 M8.2 冻结证据使用解析后的数据路径，M7.2c 的 Dataset 字段查重使用生效的数据源。
 
 HTTP 和 CLI 注册或删除数据源、标的池，以及设置市场主数据源时，始终写全局文件。工作区内的 CLI 写操作读取本地层以识别遮蔽。全局变更被本地同名条目遮蔽时，HTTP 响应返回 `X-QB-Warning`，CLI 在 `stderr` 提示。修改本地条目需编辑文件后重载，v1 无 `--local` 写回方式。
 
@@ -43,6 +43,16 @@ HTTP 和 CLI 注册或删除数据源、标的池，以及设置市场主数据�
 `GET /api/v1/sources` 和 `GET /api/v1/workspace` 保留当前工作区的所有数据源。`SourceInfo.status` 可为 `active`、`conflict` 或 `unavailable`。可用源省略 `status`。停用源的 `status_detail` 给出原因及处理办法，`conflicting_fields` 在有冲突时给出按字母排列、去重的字段名。无说明或冲突字段时省略相应字段。
 
 配置了至少一个 Dataset 的工作区在启动与 `POST /api/v1/registry/reload` 时，在注册表锁外并行探测两层合并后的数据源。探测使用独立进程，超时默认 5 秒，可通过 `QB_ADAPTER_PROBE_TIMEOUT_MS` 设置。没有 Dataset 时保持适配器懒启动。全局和本地数据源与 Dataset 字段冲突时，仅在此工作区停用。探测失败时标记 `unavailable`，首次实际使用会在锁外重新探测一次，列表与登记校验不会消耗这次机会。重载会重新探测。使用停用源读取数据或标的池、评估因子、计算相关性、回测与重放时返回 HTTP `409`，`error` 原样使用 `status_detail`。
+
+#### 工作区信任模型
+
+信任记录保存在用户数据目录下的 `quant-bench/trusted-workspaces.json`，macOS 默认为 `~/Library/Application Support/quant-bench/trusted-workspaces.json`。可通过 `QB_TRUSTED_WORKSPACES` 指定其他工作区外的路径。记录按工作区的规范化绝对路径索引，并保存授信时间和本地 `registry.toml` 原始字节的 SHA-256。没有本地文件或该文件与全局注册表指向同一路径时，摘要为 `null`。仅当记录值与当前值严格相等时工作区受信任。增删文件或修改一个字节（含空格、注释和换行）都会使信任失效。
+
+本机可从 App 托管工作区的授信弹窗或 `qb workspace trust [--workspace <dir>]` 核对路径、摘要和脱敏后的适配器完整参数后授信。无人值守调用需要显式传入 `--yes`。使用 `--expect-sha256 <hex|none>` 可将确认绑定到已经核对的摘要，摘要不匹配时保留已有记录原样。用 `qb workspace status [--json]` 查询，用 `qb workspace untrust` 撤销。HTTP 和 MCP 通过工作区信息公开只读的 `trust` 字段，授信与撤销由本机 App 或 CLI 执行。仅当 `qb serve --init-if-missing` 本次创建了 `quant-bench.toml` 且目录中没有 `registry.toml` 时，才自动写入空摘要的授信记录。
+
+打开未信任工作区时，引擎在执行任何由本地自定义适配器指定的程序前完成信任判断，也不会运行其 Cargo `build.rs`。本地自定义源保持可见，状态为 `unavailable`，且不参与探测、运行、缓存读取或首次重试。同名本地源继续覆盖全局条目。其他全局源及本地 `standard` 源照常可用。重载重新校验摘要与信任库。撤销后旧适配器停止提供服务，旧面板与因子缓存失效。
+
+未信任时，重放的冻结主源和标的池源只允许 `standard`，或与当前全局注册表同 ID 条目逐字段相等的自定义适配器。MCP 的 `test_adapter` 查询引擎的信任状态，未信任时在执行适配器或 `cargo build --release` 前拒绝。HTTP 和 MCP 新增或替换非 `standard` 的全局源同样需要授信，包含强制登记；与现有全局同 ID 条目逐字段相等时可校验现有条目。已信任工作区可以通过 HTTP 和 MCP 登记并运行自定义适配器。本机终端显式运行 `qb source register` 仍可登记全局自定义源。
 
 #### 分类型 `Dataset`
 

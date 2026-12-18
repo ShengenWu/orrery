@@ -293,6 +293,19 @@ fn request(factor: &str, universe: &str, oos: bool) -> Value {
 
 #[tokio::test]
 async fn frozen_registry_execution_and_factor_definition_replay_and_symbol_drift() {
+    const CHILD: &str = "QB_FROZEN_REGISTRY_REPLAY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = std::env::temp_dir().join(format!("qb-replay-trust-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "frozen_registry_execution_and_factor_definition_replay_and_symbol_drift", "--nocapture"])
+            .env(CHILD, "1")
+            .env("QB_TRUSTED_WORKSPACES", root.join("trust.json"))
+            .status().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
     let f = Fixture::new();
     let old_key = uuid::Uuid::new_v4().to_string();
     let new_key = uuid::Uuid::new_v4().to_string();
@@ -380,6 +393,8 @@ async fn frozen_registry_execution_and_factor_definition_replay_and_symbol_drift
             1,
         )
         .replace("[universes.pool]", "[universes.renamed]");
+    // The frozen source no longer matches the global entry field for field. An untrusted workspace would reject replay.
+    qb_data::trust::trust_workspace(&f.root, &registry, None).unwrap();
     fs::write(&registry, changed).unwrap();
     fs::write(f.root.join("required-key"), &new_key).unwrap();
     f.post("/api/v1/registry/reload", Value::Null, StatusCode::OK)

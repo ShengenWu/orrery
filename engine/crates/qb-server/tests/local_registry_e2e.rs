@@ -62,6 +62,7 @@ fn local_registry_end_to_end() {
         .env("QB_BIN", &qb)
         .env("QB_REGISTRY", root.join("global.toml"))
         .env("QB_READ_CACHE_DIR", &cache)
+        .env("QB_TRUSTED_WORKSPACES", root.join("trust.json"))
         .env("QB_ADAPTER_PROBE_TIMEOUT_MS", "900")
         .env_remove("QB_NO_READ_CACHE")
         .status()
@@ -933,6 +934,35 @@ async fn assert_sweeps_reject_disabled_source(
     println!("Agent Sweep rejected disabled primary and universe sources with exact 409 detail, no sweep, runs, OOS debit or cache access");
 }
 
+#[tokio::test]
+async fn stability_rejects_disabled_primary_and_alternate_without_creating_a_sweep() {
+    let root = env::temp_dir().join(format!("qb-stability-disabled-{}", uuid::Uuid::new_v4()));
+    let workspace = workspace(&root, "workspace", 101.0);
+    let global = root.join("global.toml");
+    let registry = workspace.join("registry.toml");
+    let disabled = source_section("disabled", "./data/bars")
+        .replace("adapter = 'standard'", "adapter = './disabled-adapter'");
+    let local = fs::read_to_string(&registry).unwrap() + &disabled;
+    fs::write(registry, local).unwrap();
+    let state = EngineState::load_with_registry(&workspace, &global).unwrap();
+    let router = build_router(state.clone());
+    json_request(&router, Method::POST, "/api/v1/factors", json!({
+        "id":"score", "name":"Score", "source":{"type":"dsl","expression":"close"}
+    }), StatusCode::CREATED).await;
+    let mut base = run_payload("disabled", "pool");
+    for (source, alternatives) in [("disabled", json!([])), ("demo", json!(["disabled"]))] {
+        base["source_id"] = json!(source);
+        let (_, error) = json_request(&router, Method::POST, "/api/v1/sweeps", json!({
+            "base": base, "kind": {"type":"stability", "alternate_sources": alternatives}
+        }), StatusCode::CONFLICT).await;
+        assert!(error["error"].as_str().unwrap().contains("untrusted"), "{error}");
+        assert!(state.store.list_sweeps().unwrap().is_empty());
+    }
+    drop(router);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn assert_panel_price(data: &DataManager, source: &str, universe: &str) {
     let panel = data.panel(source, &UniverseSel::Registered(universe.into()), Some("2024-01-02"), Some("2024-01-12"), &[]).unwrap();
     assert_eq!(panel.close[0], 101.0);
@@ -1322,6 +1352,8 @@ async fn check_registration_overlap(root: &Path) {
     let fixture = ProbeFixture::new(&ws, "registration", "conflict_sample_failure");
     fs::copy(ws.join("data/bars/prices.csv"), fixture.dir.join("prices.csv")).unwrap();
     fixture_dataset(&ws, &global);
+    let sha = qb_schema::sha256_hex(&fs::read(ws.join("registry.toml")).unwrap());
+    qb_data::trust::trust_workspace(&ws, &global, Some(&sha)).unwrap();
     let state = EngineState::load_with_registry(&ws, &global).unwrap();
     let router = build_router(state.clone());
     let old = state.data.source_entry("demo").unwrap();
