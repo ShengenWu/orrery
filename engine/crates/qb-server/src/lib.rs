@@ -16,8 +16,9 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use qb_backtest::BacktestCancelled;
-use qb_data::{DataManager, MarketPanel, PanelBuilder, Registry, SourceEntry, Timeframe, UniverseEntry, UniverseSel, WorkspaceConfig, sources::FactorPanel};
+use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, Timeframe, UniverseEntry, UniverseSel, WorkspaceConfig};
 use qb_data::panel::{bar_window_bounds, bar_window_start_date};
+use qb_data::sources::{DividendWarning, FactorPanel, builder_for_source};
 use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
@@ -374,9 +375,13 @@ impl EngineState {
             None => (None, None),
         };
         let extra_symbols = self.factor_extra_symbols(&factor, &b.source_id)?;
-        let panel = self.data.factor_panel_at(&b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires, req.timeframe)?;
+        let mut dividend_warning = DividendWarning::default();
+        let panel = self.data.factor_panel_at_with_dividend_warning(
+            &b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols,
+            &factor.requires, req.timeframe, &mut dividend_warning,
+        )?;
         let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
-        let mat = self.compute_factor(&panel, &factor, &universe, request_window)?;
+        let mat = self.compute_factor(&panel, &factor, &universe, request_window, &mut dividend_warning)?;
         let window = match &req.window {
             Some(w) => w.clone(),
             None if panel.n_dates() > 0 => [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)],
@@ -400,11 +405,15 @@ impl EngineState {
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
-        let panel = self.data.factor_panel_at(&b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols, &fields, req.timeframe)?;
+        let mut dividend_warning = DividendWarning::default();
+        let panel = self.data.factor_panel_at_with_dividend_warning(
+            &b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols,
+            &fields, req.timeframe, &mut dividend_warning,
+        )?;
         let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
         let mut mats = Vec::new();
         for f in &factors {
-            mats.push((f.id.clone(), self.compute_factor(&panel, f, &universe, request_window)?));
+            mats.push((f.id.clone(), self.compute_factor(&panel, f, &universe, request_window, &mut dividend_warning)?));
         }
         let window = match &req.window {
             Some(w) => w.clone(),
@@ -432,6 +441,7 @@ impl EngineState {
         factor: &FactorSpec,
         universe: &UniverseSel,
         window: Option<[&str; 2]>,
+        dividend_warning: &mut DividendWarning,
     ) -> Result<Arc<Vec<f64>>> {
         let cache = self.data.factor_cache();
         let qb_schema::FactorSource::Dsl { expression } = &factor.source else {
@@ -454,7 +464,7 @@ impl EngineState {
             } else {
                 (None, None)
             };
-            let coarse_panel = self.data.factor_panel_at(
+            let coarse_panel = self.data.factor_panel_at_with_dividend_warning(
                 &panel.source_id,
                 universe,
                 start.as_deref(),
@@ -462,6 +472,7 @@ impl EngineState {
                 &coarse_ref.extra_symbols,
                 &coarse_ref.requires,
                 Some(timeframe),
+                dividend_warning,
             )?;
             coarse.push((timeframe, coarse_panel));
         }
@@ -472,7 +483,7 @@ impl EngineState {
             &coarse,
             factor,
             &self.workspace_root,
-            || self.compute_intraday(panel, &analysis.intraday_refs),
+            || self.compute_intraday(panel, &analysis.intraday_refs, dividend_warning),
         )
     }
 
@@ -494,6 +505,7 @@ impl EngineState {
         &self,
         panel: &MarketPanel,
         references: &[IntradayRef],
+        dividend_warning: &mut DividendWarning,
     ) -> Result<BTreeMap<IntradayKey, Vec<f64>>> {
         if references.is_empty() {
             return Ok(BTreeMap::new());
@@ -504,6 +516,8 @@ impl EngineState {
                 (r.key.clone(), vec![f64::NAN; panel.n_dates() * panel.n_symbols()])
             }).collect());
         }
+        let registry = self.data.registry();
+        let entry = registry.source(&panel.source_id)?;
         let description = self.data.describe(&panel.source_id)?;
         let instruments = self.data.instruments(&panel.source_id)?;
         let mut plans = Vec::with_capacity(references.len());
@@ -570,12 +584,15 @@ impl EngineState {
                         &panel.source_id, Some(plan.symbols.clone()),
                         Some(start.to_string()), Some(chunk.end_date.to_string()), plan.fields.clone(),
                     )?;
-                    let mut builder = PanelBuilder::for_timeframe(Timeframe::H4);
                     let start_ms = start.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
-                    DataManager::add_raw_chunk_to_panel(&mut builder, batches, &plan.symbols, start_ms, chunk.end_ms)?;
+                    let (builder, dividend_warnings) = builder_for_source(
+                        &panel.source_id, entry, Timeframe::H4, dividend_warning, |builder| {
+                            DataManager::add_raw_chunk_to_panel(builder, batches, &plan.symbols, start_ms, chunk.end_ms)
+                        },
+                    )?;
                     let fine = builder.finish(
                         &panel.source_id, &panel.source_name, &panel.universe_id,
-                        &panel.market, panel.price_adjusted, |_, _| false, warnings,
+                        &panel.market, panel.price_adjusted, |_, _| false, warnings + dividend_warnings,
                     )?;
                     let before = fine.bars.partition_point(|&ts| ts < chunk.start_ms);
                     if before < plan.reference.warmup_bars && (plan.coverage_start.is_some() || retries < 4) {
@@ -605,6 +622,7 @@ impl EngineState {
         window: Option<[&str; 2]>,
         ids: impl Iterator<Item = String>,
         is_cancelled: &(dyn Fn() -> bool + Sync),
+        dividend_warning: &mut DividendWarning,
     ) -> Result<HashMap<String, Arc<Vec<f64>>>> {
         let mut out = HashMap::new();
         for id in ids {
@@ -613,7 +631,7 @@ impl EngineState {
             }
             ensure!(!is_cancelled(), BacktestCancelled);
             let f = self.factor(&id)?;
-            out.insert(id, self.compute_factor(panel, &f, universe, window)?);
+            out.insert(id, self.compute_factor(panel, &f, universe, window, dividend_warning)?);
         }
         Ok(out)
     }
@@ -685,7 +703,8 @@ impl EngineState {
                 }
             }
         }
-        let panel = self.data.factor_panel_at(
+        let mut dividend_warning = DividendWarning::default();
+        let panel = self.data.factor_panel_at_with_dividend_warning(
             &b.source_id,
             &universe,
             Some(&start),
@@ -693,12 +712,16 @@ impl EngineState {
             &extra_symbols,
             &fields,
             req.timeframe,
+            &mut dividend_warning,
         )?;
         let window = Some([w.start(), w.end()]);
-        let factor_mats = self.factor_matrices(&panel, &universe, window, req.strategy.signals.iter().map(|s| s.factor_id.clone()), is_cancelled)?;
+        let factor_mats = self.factor_matrices(
+            &panel, &universe, window, req.strategy.signals.iter().map(|s| s.factor_id.clone()),
+            is_cancelled, &mut dividend_warning,
+        )?;
         let filter_mats = filter_specs.iter().map(|filter| {
             ensure!(!is_cancelled(), BacktestCancelled);
-            self.compute_factor(&panel, filter, &universe, window)
+            self.compute_factor(&panel, filter, &universe, window, &mut dividend_warning)
         }).collect::<Result<Vec<_>>>()?;
         let filter_mats: Vec<_> = filter_mats.iter().map(|mat| mat.as_slice()).collect();
         let ctx = qb_backtest::RunContext {
@@ -803,11 +826,15 @@ impl EngineState {
             bail!("盘中聚合因子暂不支持在图表副图中展示（待 M5.9b 按目标周期出图）");
         }
         let intraday = !matches!(frequency.as_str(), "1d" | "4h");
+        let mut dividend_warning = DividendWarning::default();
         // Finer intraday sources return the latest candles only.
         let (panel, candles) = if intraday {
             (None, self.data.intraday_candles(&source_id, &sym)?)
         } else {
-            let p = self.data.factor_panel(&source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &[])?;
+            let p = self.data.factor_panel_at_with_dividend_warning(
+                &source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &[],
+                None, &mut dividend_warning,
+            )?;
             let c = p.symbol_candles(&sym)?;
             (Some(p), c)
         };
@@ -845,7 +872,10 @@ impl EngineState {
                 if extra_symbols.is_empty() && f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
                     (panel.clone(), universe)
                 } else {
-                    (self.data.factor_panel(&source_id, &universe, None, None, &extra_symbols, &f.requires)?, universe)
+                    (self.data.factor_panel_at_with_dividend_warning(
+                        &source_id, &universe, None, None, &extra_symbols, &f.requires,
+                        None, &mut dividend_warning,
+                    )?, universe)
                 }
             } else {
                 let uid = universe_id
@@ -857,9 +887,12 @@ impl EngineState {
                 extra_symbols.sort_unstable();
                 extra_symbols.dedup();
                 let universe = UniverseSel::Registered(uid);
-                (self.data.factor_panel(&source_id, &universe, None, None, &extra_symbols, &f.requires)?, universe)
+                (self.data.factor_panel_at_with_dividend_warning(
+                    &source_id, &universe, None, None, &extra_symbols, &f.requires,
+                    None, &mut dividend_warning,
+                )?, universe)
             };
-            let mat = self.compute_factor(&fpanel, &f, &universe, None)?;
+            let mat = self.compute_factor(&fpanel, &f, &universe, None, &mut dividend_warning)?;
             if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {
                 let n = fpanel.n_symbols();
                 let points = (0..fpanel.n_dates())
@@ -2230,7 +2263,7 @@ done
                         wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
                     }
                     old.is_cancelled()
-                })
+                }, &mut DividendWarning::default())
             }).await
         });
         tokio::time::timeout(Duration::from_secs(5), reached).await.unwrap().unwrap();
@@ -2251,7 +2284,9 @@ done
         assert_eq!(fresh.as_slice(), panel.open);
         // Check that the new request consumes the complete matrix inserted above.
         let universe = UniverseSel::Symbols(panel.symbols.clone());
-        assert!(Arc::ptr_eq(&fresh, &state.compute_factor(&panel, &open, &universe, None).unwrap()));
+        assert!(Arc::ptr_eq(&fresh, &state.compute_factor(
+            &panel, &open, &universe, None, &mut DividendWarning::default(),
+        ).unwrap()));
     }
 
     #[cfg(unix)]

@@ -21,8 +21,14 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::Mutex;
+use tracing::{
+    Event, Id, Metadata, Subscriber,
+    field::{Field as TraceField, Visit},
+    span::{Attributes, Record},
+};
 
 const FIELDS: [&str; 5] = ["open", "high", "low", "close", "volume"];
 const START: &str = "2024-04-01";
@@ -67,9 +73,27 @@ fn slots(market: &str) -> &'static [i32] {
     }
 }
 
-fn daily_batch(market: &str, frequency: &str, day: NaiveDate, symbols: &[String]) -> RecordBatch {
+#[derive(Clone, Copy)]
+enum Dividends {
+    None,
+    All,
+    ReferenceOnly,
+}
+
+fn daily_batch(
+    market: &str,
+    frequency: &str,
+    day: NaiveDate,
+    symbols: &[String],
+    dividends: Dividends,
+) -> RecordBatch {
     let daily = frequency == "1d";
     let slots = if daily { &[0][..] } else { slots(market) };
+    let slots = if matches!(dividends, Dividends::None) || market != "US" {
+        slots
+    } else {
+        &slots[..slots.len() - 1] // Keep only regular-session bars in the dividend fixtures.
+    };
     let rows: Vec<_> = slots
         .iter()
         .flat_map(|&slot| {
@@ -117,12 +141,37 @@ fn daily_batch(market: &str, frequency: &str, day: NaiveDate, symbols: &[String]
         schema.push(Field::new(field, DataType::Float64, false));
         columns.push(Arc::new(Float64Array::from_iter_values(rows.iter().map(
             |&(slot, symbol)| {
-                let close = price(day, symbol, slot);
+                let close = match dividends {
+                    Dividends::None => price(day, symbol, slot),
+                    _ => {
+                        // Each day's entire price move occurs at the first fine bar.
+                        let base = price(date(START), symbol, 0);
+                        if day == date(START) {
+                            base
+                        } else {
+                            base + 10.0
+                                + (base - 100.0) / 40.0 * (day - date(START)).num_days() as f64
+                        }
+                    }
+                };
                 match field {
                     "high" => close + 1.0,
                     "low" => close - 1.0,
                     "volume" => 1000.0,
                     _ => close,
+                }
+            },
+        ))));
+    }
+    if !matches!(dividends, Dividends::None) {
+        schema.push(Field::new("dividend", DataType::Float64, false));
+        columns.push(Arc::new(Float64Array::from_iter_values(rows.iter().map(
+            |&(slot, symbol)| {
+                let pays = matches!(dividends, Dividends::All) || symbol.ends_with(":0REF");
+                if day != date(START) && slot == 0 && pays {
+                    5.0
+                } else {
+                    0.0
                 }
             },
         ))));
@@ -201,6 +250,17 @@ impl Fixture {
     }
 
     fn add_source(&self, id: &str, frequency: &str, days: &[NaiveDate]) {
+        self.add_source_with_dividends(id, frequency, days, "raw", Dividends::None);
+    }
+
+    fn add_source_with_dividends(
+        &self,
+        id: &str,
+        frequency: &str,
+        days: &[NaiveDate],
+        adjustment: &str,
+        dividends: Dividends,
+    ) {
         let dir = self.root.join(id);
         fs::create_dir(&dir).unwrap();
         let adapter = dir.join("adapter");
@@ -213,9 +273,13 @@ impl Fixture {
         };
         let mut all = self.members.clone();
         all.insert(0, format!("{}:0REF", self.market));
+        let mut fields = FIELDS.to_vec();
+        if !matches!(dividends, Dividends::None) {
+            fields.push("dividend");
+        }
         let description = json!({"ok":true, "result":{
             "market":self.market, "frequency":frequency, "timezone":timezone,
-            "currency":"USD", "adjustment":"raw", "fields":FIELDS, "natural_order":"by_time"
+            "currency":"USD", "adjustment":adjustment, "fields":fields, "natural_order":"by_time"
         }});
         let instruments: Vec<_> = all
             .iter()
@@ -242,7 +306,7 @@ impl Fixture {
                     &dir,
                     selection,
                     day,
-                    &daily_batch(self.market, frequency, day, symbols),
+                    &daily_batch(self.market, frequency, day, symbols, dividends),
                 );
             }
         }
@@ -257,7 +321,7 @@ impl Fixture {
                         frequency: frequency.into(),
                         timezone: timezone.into(),
                         currency: "USD".into(),
-                        adjustment: "raw".into(),
+                        adjustment: adjustment.into(),
                         path: dir.to_str().unwrap().into(),
                         adapter: adapter.to_str().unwrap().into(),
                         field_aggregations: Default::default(),
@@ -400,6 +464,160 @@ async fn send(
 ) -> axum::response::Response {
     poll_fn(|cx| app.poll_ready(cx)).await.unwrap();
     app.call(request).await.unwrap()
+}
+
+#[derive(Default)]
+struct DividendWarningCount {
+    count: AtomicUsize,
+    span_id: AtomicU64,
+}
+
+impl Subscriber for DividendWarningCount {
+    fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        *meta.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(self.span_id.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        const WARNING: &str = "total_return 价格已含分红，dividend 列已置零以避免重复计算";
+        struct MatchWarning(bool);
+        impl Visit for MatchWarning {
+            fn record_debug(&mut self, field: &TraceField, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}") == WARNING;
+                }
+            }
+        }
+        let mut message = MatchWarning(false);
+        event.record(&mut message);
+        if message.0 {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn intraday_and_main_returns_share_the_dividend_policy() {
+    let _guard = CACHE_TESTS.lock().await;
+    let warnings = Arc::new(DividendWarningCount::default());
+    // HTTP requests perform panel IO on blocking threads.
+    tracing::subscriber::set_global_default(warnings.clone()).unwrap();
+    let fixture = Fixture::new("US");
+    let days = trading_days();
+    for adjustment in ["total_return", "split", "raw"] {
+        fixture.add_source_with_dividends(adjustment, "5m", &days[..6], adjustment, Dividends::All);
+    }
+    fixture.add_source_with_dividends(
+        "pool_out",
+        "5m",
+        &[
+            date(START),
+            date("2024-05-20"),
+            date("2024-05-21"),
+            date("2024-05-22"),
+            date("2024-05-23"),
+            date("2024-05-24"),
+        ],
+        "total_return",
+        Dividends::ReferenceOnly,
+    );
+    let multiple = fixture
+        .register(
+            "dividend_ret",
+            "intraday('5m', ret, 'sum') + 0 * intraday('5m', ret, 'last')",
+        )
+        .await;
+    fixture.state.data.set_intraday_chunk_trading_days(1);
+    for (adjustment, dividend, expected_warnings) in
+        [("total_return", 0.0, 1), ("split", 5.0, 0), ("raw", 5.0, 0)]
+    {
+        warnings.count.store(0, Ordering::Relaxed);
+        fixture
+            .evaluate(&multiple.id, adjustment, "1d", StatusCode::OK)
+            .await;
+        let panel = fixture.panel(adjustment, Timeframe::D1);
+        let values = fixture.cached(&panel, &multiple);
+        let a = panel.resolve_symbol("US:A").unwrap();
+        let cell = panel.idx(panel.bar_index_for_label("2024-04-02").unwrap(), a);
+        let expected = (110.0 + dividend) / 100.0 - 1.0;
+        eprintln!(
+            "{adjustment}: main ret = {:.12}, intraday ret = {:.12}, warnings = {}",
+            panel.ret[cell],
+            values[cell],
+            warnings.count.load(Ordering::Relaxed)
+        );
+        assert_eq!(panel.dividend[cell], dividend);
+        assert_eq!(panel.ret[cell], expected, "{adjustment} main return");
+        assert_eq!(values[cell], expected, "{adjustment} intraday return");
+        assert_eq!(panel.quality_warnings, expected_warnings);
+        assert_eq!(warnings.count.load(Ordering::Relaxed), expected_warnings);
+        assert!(fixture.reads(adjustment).len() > 3);
+
+        let mut fields = FIELDS.map(str::to_string).to_vec();
+        fields.push("dividend".into());
+        let (batches, _) = fixture
+            .state
+            .data
+            .read_raw_chunk(
+                adjustment,
+                Some(vec!["US:A".into()]),
+                Some("2024-04-02".into()),
+                Some("2024-04-02".into()),
+                fields,
+            )
+            .unwrap();
+        let dividend = batches[0]
+            .column_by_name("dividend")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(dividend.value(0), 5.0, "{adjustment} raw adapter value");
+    }
+
+    // The pool has no dividends. Only the intraday references see them,
+    // including on the repeated reads across the long closure.
+    let expression = "intraday('5m', ret, 'sum') + intraday('5m', ref('0ref', dividend), 'sum') +                      + 0 * intraday('5m', ref('0ref', ret), 'last')";
+    for id in ["ref_dividend", "ref_dividend_again"] {
+        let factor = fixture
+            .register(
+                id,
+                &format!(
+                    "{expression}{}",
+                    if id.ends_with("again") { " + 0" } else { "" }
+                ),
+            )
+            .await;
+        warnings.count.store(0, Ordering::Relaxed);
+        fixture.reset_reads("pool_out");
+        fixture.evaluate(id, "pool_out", "1d", StatusCode::OK).await;
+        let panel = fixture.panel("pool_out", Timeframe::D1);
+        let values = fixture.cached(&panel, &factor);
+        let cell = panel.idx(
+            panel.bar_index_for_label("2024-05-20").unwrap(),
+            panel.resolve_symbol("US:A").unwrap(),
+        );
+        assert_eq!(panel.quality_warnings, 0);
+        assert_eq!(values[cell], panel.ret[cell]);
+        assert_eq!(warnings.count.load(Ordering::Relaxed), 1, "{id}");
+        let requests = fixture.reads("pool_out");
+        let retry_count = requests.iter().filter(|r| r["end"] == "2024-05-20").count();
+        assert!(
+            retry_count > 3,
+            "expected a warmup retry for at least one expression: {requests:?}"
+        );
+        eprintln!(
+            "{id}: cold intraday request emitted one warning; {retry_count} reads ending on 2024-05-20"
+        );
+    }
 }
 
 #[tokio::test]

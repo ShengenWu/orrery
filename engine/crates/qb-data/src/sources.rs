@@ -25,6 +25,34 @@ const FATAL_RULES: [&str; 7] = ["column", "column_type", "symbol_format", "symbo
 pub const DEFAULT_INTRADAY_CHUNK_TRADING_DAYS: usize = 20;
 pub const DEFAULT_INTRADAY_CHUNK_MAX_BYTES: usize = 512 * 1024 * 1024;
 
+/// Share across all panel builds in one request so that suppression logs once.
+#[derive(Default)]
+pub struct DividendWarning {
+    emitted: bool,
+}
+
+/// Load a builder with the source's dividend policy before resampling or deriving returns.
+pub fn builder_for_source(
+    source_id: &str,
+    entry: &SourceEntry,
+    timeframe: Timeframe,
+    warning: &mut DividendWarning,
+    load: impl FnOnce(&mut PanelBuilder) -> Result<()>,
+) -> Result<(PanelBuilder, usize)> {
+    let mut builder = PanelBuilder::for_timeframe(timeframe);
+    load(&mut builder)?;
+    let suppressed = if entry.adjustment == "total_return" {
+        builder.suppress_dividends()
+    } else {
+        0
+    };
+    if suppressed != 0 && !warning.emitted {
+        tracing::warn!(source_id, "total_return 价格已含分红，dividend 列已置零以避免重复计算");
+        warning.emitted = true;
+    }
+    Ok((builder, suppressed))
+}
+
 struct SourceHandle {
     entry: SourceEntry,
     process: Mutex<Option<AdapterProcess>>,
@@ -577,6 +605,7 @@ impl DataManager {
     }
 
     /// Read one inclusive date range directly through the adapter, bypassing the disk read cache.
+    /// Returns raw values without applying the source's dividend policy.
     pub fn read_raw_chunk(
         &self,
         source_id: &str,
@@ -895,6 +924,24 @@ impl DataManager {
         fields: &[String],
         timeframe: Option<Timeframe>,
     ) -> Result<FactorPanel> {
+        self.factor_panel_at_with_dividend_warning(
+            source_id, universe, start, end, extra_symbols, fields, timeframe,
+            &mut DividendWarning::default(),
+        )
+    }
+
+    /// Load a panel as part of a request that may build multiple panels.
+    pub fn factor_panel_at_with_dividend_warning(
+        &self,
+        source_id: &str,
+        universe: &UniverseSel,
+        start: Option<&str>,
+        end: Option<&str>,
+        extra_symbols: &[String],
+        fields: &[String],
+        timeframe: Option<Timeframe>,
+        warning: &mut DividendWarning,
+    ) -> Result<FactorPanel> {
         let mut source_fields: Vec<String> = fields.iter().filter(|f| !crate::panel::is_bar_field(f)).cloned().collect();
         source_fields.sort();
         source_fields.dedup();
@@ -1051,19 +1098,14 @@ impl DataManager {
         let (batches, warning_count) = self.read_cached(source_id, &entry, &req, &generation)?;
 
         // Fine intraday sources share the H4 Arrow layout, preserving the original UTC millis.
-        let mut builder = PanelBuilder::for_timeframe(native.timeframe().unwrap_or(Timeframe::H4));
-        for b in &batches {
-            builder.add_batch_in_range(b, input_start, end_exclusive)?;
-        }
-        let dividend_warnings = if entry.adjustment == "total_return" {
-            let warnings = builder.suppress_dividends();
-            if warnings != 0 {
-                tracing::warn!(source_id, "total_return 价格已含分红，dividend 列已置零以避免重复计算");
-            }
-            warnings
-        } else {
-            0
-        };
+        let (mut builder, dividend_warnings) = builder_for_source(
+            source_id, &entry, native.timeframe().unwrap_or(Timeframe::H4), warning, |builder| {
+                for b in &batches {
+                    builder.add_batch_in_range(b, input_start, end_exclusive)?;
+                }
+                Ok(())
+            },
+        )?;
         let resample_warnings = if needs_resample {
             resample(&mut builder, &entry.market, native, key.timeframe, start_ms, &entry.field_aggregations)?
         } else {
