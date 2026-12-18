@@ -88,7 +88,7 @@
     "exit": [ "...离场规则，见 4.5" ],
     "overlay": [ "...整体敞口调节，见 4.6" ],
     "budget": { "...": "见 4.6" },
-    "rebalance": { "...": "见 3.5" }
+    "rebalance_config": { "...": "见 3.5" }
   },
   "execution_overrides": { "...": "见第 5 节" }
 }
@@ -108,8 +108,8 @@
 ```json
 "select": {
   "type": "rank",
-  "long":  {"rule": "top_n_buffer", "entry_n": 10, "keep_n": 30},
-  "short": {"rule": "top_n", "n": 10},
+  "long":  {"type": "top_n_buffer", "entry_n": 10, "keep_n": 30},
+  "short": {"type": "top_n", "n": 10},
   "group_by": "industry", "per_group_n": 2
 }
 ```

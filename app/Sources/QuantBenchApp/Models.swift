@@ -183,11 +183,11 @@ struct RebalanceConfigSpec: Codable, Hashable {
 }
 
 struct PortfolioConfigSpec: Codable, Hashable {
-    let direction: String
-    let selection: SelectionRuleSpec
+    let direction: String?
+    let selection: SelectionRuleSpec?
     let filters: [String]?
-    let weighting: String
-    let rebalance: String
+    let weighting: String?
+    let rebalance: String?
     let rebalanceConfig: RebalanceConfigSpec?
     let maxPositionWeight: Double?
     let allowLeverage: Bool?
@@ -204,7 +204,7 @@ struct PortfolioConfigSpec: Codable, Hashable {
         case "equal": return "等权"
         case "inv_vol20d": return "20日低波加权"
         case "signal_proportional": return "信号强度加权"
-        default: return weighting
+        default: return weighting ?? "—"
         }
     }
 
@@ -213,20 +213,28 @@ struct PortfolioConfigSpec: Codable, Hashable {
         case "daily": return "每日调仓"
         case "weekly_mon": return "每周一调仓"
         case "monthly_first": return "每月首日调仓"
-        default: return rebalance
+        default: return rebalance ?? "—"
         }
     }
 
     var directionLabel: String {
-        direction == "long_short" ? "多空" : "纯多头"
+        guard let direction else { return "—" }
+        return direction == "long_short" ? "多空" : "纯多头"
     }
 }
 
 struct StrategySpecSummary: Codable, Hashable {
+    let specVersion: Int?
+    let timeframe: String?
     let id: String
     let name: String
     let signals: [SignalWeight]
     let portfolio: PortfolioConfigSpec
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, signals, portfolio, timeframe
+        case specVersion = "spec_version"
+    }
 }
 
 struct MarketInfo: Codable, Hashable {

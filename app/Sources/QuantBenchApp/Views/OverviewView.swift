@@ -53,7 +53,7 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             if let run = appState.selectedRun {
-                let unsupportedReason = run.spec.flatMap { Self.unsupportedSandboxReason(for: $0.portfolio) }
+                let unsupportedReason = run.spec.flatMap { Self.unsupportedSandboxReason(for: $0) }
                 let showPreview = sandboxOpen && unsupportedReason == nil
                 let activeSummary = (showPreview ? sandboxPreview?.summary : nil) ?? run
                 VStack(alignment: .leading, spacing: 20) {
@@ -309,7 +309,7 @@ struct OverviewView: View {
             tags.append(sigText)
         }
         let p = spec.portfolio
-        tags.append("\(p.directionLabel) · \(p.selection.label) · \(p.weightingLabel) · \(p.rebalanceLabel)")
+        tags.append("\(p.directionLabel) · \(p.selection?.label ?? "—") · \(p.weightingLabel) · \(p.rebalanceLabel)")
         if let exec = run.execution {
             tags.append(exec.summaryLabel)
         }
@@ -368,15 +368,23 @@ struct OverviewView: View {
 
     private func resetSandbox(from run: BacktestRunSummary) {
         clearSandboxPreview()
-        guard let spec = run.spec else { return }
+        guard let spec = run.spec,
+              let selection = spec.portfolio.selection,
+              let weighting = spec.portfolio.weighting,
+              let rebalance = spec.portfolio.rebalance else { return }
         sandboxSignals = spec.signals.map { SandboxSignal(factorId: $0.factorId, weight: $0.weight) }
-        sandboxTopN = max(1, spec.portfolio.selection.n ?? 5)
-        sandboxWeighting = spec.portfolio.weighting
-        sandboxRebalance = spec.portfolio.rebalance
+        sandboxTopN = max(1, selection.n ?? 5)
+        sandboxWeighting = weighting
+        sandboxRebalance = rebalance
         sandboxSlippage = run.execution?.slippageBps ?? 5.0
     }
 
-    private static func unsupportedSandboxReason(for portfolio: PortfolioConfigSpec) -> String? {
+    private static func unsupportedSandboxReason(for spec: StrategySpecSummary) -> String? {
+        let portfolio = spec.portfolio
+        guard spec.specVersion != 2, let selection = portfolio.selection,
+              portfolio.direction != nil, portfolio.weighting != nil, portfolio.rebalance != nil else {
+            return "暂不支持 v2 策略沙盒"
+        }
         if let schedule = portfolio.rebalanceConfig?.schedule {
             switch schedule.type {
             case "every_n_bars" where schedule.n != nil,
@@ -386,7 +394,6 @@ struct OverviewView: View {
                 return "暂不支持调仓规则：\(schedule.type)"
             }
         }
-        let selection = portfolio.selection
         switch selection.type {
         case "top_n", "top_pct", "threshold":
             return nil
@@ -487,7 +494,7 @@ struct OverviewView: View {
 
     private func sandboxControls(baseRun: BacktestRunSummary) -> some View {
         let selection = Group {
-            if baseRun.spec?.portfolio.selection.type == "top_n" {
+            if baseRun.spec?.portfolio.selection?.type == "top_n" {
                 Stepper("Top \(sandboxTopN)", value: $sandboxTopN, in: 1...50)
                     .font(.callout.monospacedDigit())
                     .fixedSize()
@@ -554,33 +561,35 @@ struct OverviewView: View {
 
     private func buildSandboxPayload(baseRun: BacktestRunSummary, forCommit: Bool) -> [String: Any]? {
         guard let spec = baseRun.spec, let w = baseRun.window,
-              Self.unsupportedSandboxReason(for: spec.portfolio) == nil else { return nil }
+              Self.unsupportedSandboxReason(for: spec) == nil,
+              let selection = spec.portfolio.selection, let direction = spec.portfolio.direction,
+              let rebalance = spec.portfolio.rebalance else { return nil }
         let activeSignals = sandboxSignals.filter { abs($0.weight) > 1e-6 }
         guard !activeSignals.isEmpty else { return nil }
 
         let selectionDict: [String: Any]
-        switch spec.portfolio.selection.type {
+        switch selection.type {
         case "top_n":
             selectionDict = ["type": "top_n", "n": sandboxTopN]
         case "top_n_buffer":
-            guard let entryN = spec.portfolio.selection.entryN, let keepN = spec.portfolio.selection.keepN else { return nil }
+            guard let entryN = selection.entryN, let keepN = selection.keepN else { return nil }
             selectionDict = ["type": "top_n_buffer", "entry_n": entryN, "keep_n": keepN]
         case "top_pct":
-            selectionDict = ["type": "top_pct", "pct": spec.portfolio.selection.pct ?? 0.2]
+            selectionDict = ["type": "top_pct", "pct": selection.pct ?? 0.2]
         case "threshold":
-            selectionDict = ["type": "threshold", "min_score": spec.portfolio.selection.minScore ?? 0.0]
+            selectionDict = ["type": "threshold", "min_score": selection.minScore ?? 0.0]
         default:
             return nil
         }
 
-        let label = spec.portfolio.selection.type == "top_n" ? "Top \(sandboxTopN)" : spec.portfolio.selection.label
+        let label = selection.type == "top_n" ? "Top \(sandboxTopN)" : selection.label
         let note = "沙盒调参 · \(label) · \(Int(sandboxSlippage))bp"
         let stratName = forCommit ? "\(baseRun.strategyName) (调参)" : baseRun.strategyName
         var portfolioDict: [String: Any] = [
-            "direction": spec.portfolio.direction,
+            "direction": direction,
             "selection": selectionDict,
             "weighting": sandboxWeighting,
-            "rebalance": spec.portfolio.rebalanceConfig == nil ? sandboxRebalance : spec.portfolio.rebalance,
+            "rebalance": spec.portfolio.rebalanceConfig == nil ? sandboxRebalance : rebalance,
             "max_position_weight": spec.portfolio.maxPositionWeight ?? 0.35,
             "allow_leverage": spec.portfolio.allowLeverage ?? false
         ]
@@ -619,8 +628,8 @@ struct OverviewView: View {
     }
 
     private func schedulePreview(baseRun: BacktestRunSummary) {
-        if let portfolio = baseRun.spec?.portfolio,
-           Self.unsupportedSandboxReason(for: portfolio) != nil {
+        if let spec = baseRun.spec,
+           Self.unsupportedSandboxReason(for: spec) != nil {
             clearSandboxPreview()
             return
         }

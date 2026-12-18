@@ -66,6 +66,8 @@
 ### 1.3 `StrategySpec`（策略组合规格）
 描述如何把一个或多个因子组合成可执行的组合策略。策略**不含数据源、标的池和时间窗**，这些在提交运行时给出（见 1.4）；执行规则默认取市场预设（见 06 文档 3.5），策略可覆盖。
 
+`spec_version` 省略、为 `null` 或为 `1` 时使用 v1 契约。v1 要求 `direction`、`selection`、`weighting` 和 `rebalance`，`allow_leverage` 缺省按 `false` 处理。以下旧策略仍可提交。
+
 ```json
 {
   "id": "etf_mom_quality_v1",
@@ -88,7 +90,32 @@
 }
 ```
 
-`portfolio.rebalance` 仍为必填字段。设置 `portfolio.rebalance_config` 后，引擎按其中的 `schedule` 调仓，并忽略 `rebalance` 的值。
+`spec_version: 2` 使用 `portfolio.select` 与 `portfolio.sizing`，并可指定 `portfolio.budget`。v1 与 v2 的选股、定仓和预算字段互斥。例如：
+
+```json
+{
+  "spec_version": 2,
+  "id": "etf_mom_v2",
+  "name": "ETF 动量组合 v2",
+  "timeframe": "1d",
+  "signals": [{ "factor_id": "mom_20_vol_adj", "weight": 1.0 }],
+  "portfolio": {
+    "select": { "type": "rank", "long": { "type": "top_n", "n": 5 } },
+    "sizing": { "type": "inv_vol", "window": "20" },
+    "budget": { "gross_max": 1.0, "max_position_weight": 0.30 },
+    "rebalance_config": { "schedule": { "type": "calendar", "period": "week", "nth_bar": 1 } }
+  }
+}
+```
+
+- `select.type` 当前支持 `rank`。至少指定 `long` 或 `short`，分别从最高分和最低分开始选股。空头 `threshold` 比较取负后的分数。M6.1 的 `top_n_buffer` 适用于纯多头。
+- `sizing.type` 支持 `equal`、`signal` 和 `inv_vol`。`inv_vol.window` 接受正整数字符串（bar 数）、`Nd` 和 `Nw`。`4h` 作为窗口无效，周线只接受 bar 数和 `Nw`。日和周的换算沿用 DSL 的交易日口径。
+- `budget.gross_max` 与 `budget.max_position_weight` 若提供，须为有限正数。v2 总敞口上限缺省为 `1.0`，同时配置多空时按两侧均分。
+- `strategy.timeframe` 和请求顶层的 `timeframe` 可以任设其一，两处均指定时须相同。均省略时沿用数据源的原生周期规则。
+- 两个提交端点对版本不合法、字段混用和周期冲突返回 HTTP 400。发现 `scale`、`exit`、`overlay` 或 `select.type: "rule"` 时返回 HTTP 400，文案包含「待 M6.4/M6.5 实现」。
+- 引擎在内存中解析 v1 策略。运行摘要的 `spec` 保存原有格式，历史运行可用原策略重放。Swift 应用可展示 v2 运行摘要，实时调参沙盒暂仅支持 v1。
+
+设置 `portfolio.rebalance_config` 后，引擎按其中的 `schedule` 调仓，v1 的 `portfolio.rebalance` 仍须提供。v2 缺省使用每日第一根 bar。
 
 - `{"type":"every_n_bars","n":3}` 从回测窗口首根 bar 起，每隔 `n` 根生成一次调仓决策。
 - `{"type":"calendar","period":"month","nth_bar":-1}` 按整个面板（含预热区间）的 UTC 日期分组。周期支持 `day`、ISO `week`、`month`、`quarter`。正数从组首计数，负数从组尾倒数。已结束的周期按组长夹取。面板末根所在的周期仅在已达到正数指定的序号时触发，负 `nth_bar` 等到周期结束明确后才可触发。回测窗口首根 bar 始终生成决策。
@@ -104,7 +131,9 @@
 
 #### 账户 v2
 
-配置 `strategy.execution_overrides.account` 可启用股数账本，例如 `{"initial_capital":100000,"initial_margin_rate":0.5,"maintenance_margin_rate":0.25}`。保存的回测将此配置保留在 `execution.account`。省略账户配置时执行原有权重回测，响应省略账户专用字段。
+v1 可配置 `strategy.execution_overrides.account` 启用股数账本，例如 `{"initial_capital":100000,"initial_margin_rate":0.5,"maintenance_margin_rate":0.25}`。v1 省略账户时沿用权重回测。
+
+v2 的 `execution_overrides.accounting` 取 `"shares"` 或 `"weights"`，缺省为 `"shares"`（`DEFAULT_V2_ACCOUNTING`）。启用股数账本时，省略 `account` 将使用账户币种的 `1_000_000` 初始资金（`DEFAULT_V2_INITIAL_CAPITAL`）以及市场保证金预设。运行摘要在 `execution` 中记录解析后的模式和账户。显式指定 `"weights"` 时须省略 `account`，同时设置将返回 HTTP 400。融资与交易成本的账户前置校验以解析后的账户为准。
 
 `initial_capital` 为账户币种金额，须为有限正数。US 的初始与维持保证金率预设为 `0.5/0.25`。CN、HK、CRYPTO 与其余市场为 `1.0/1.0`。两个保证金率可分别覆盖，解析结果须为有限数并满足 `0 < maintenance_margin_rate <= initial_margin_rate <= 1`。`POST /api/v1/runs` 与 `POST /api/v1/runs/preview` 在加载因子前校验账户配置，非法值返回 HTTP 400。
 
@@ -140,7 +169,7 @@
 
 #### 市场约束
 
-在 `strategy.execution_overrides.constraints` 中提供 `MarketConstraints` 对象即可启用市场约束，省略该对象时全部关闭。启用约束须配置 `execution.account`。运行与预览端点在加载因子前校验配置，非法参数返回 HTTP 400，缺少账户时错误包含「须启用 execution.account」。预览与保存的运行均在 `execution.constraints` 中返回解析后的生效配置。
+在 `strategy.execution_overrides.constraints` 中提供 `MarketConstraints` 对象即可启用市场约束，省略该对象时全部关闭。启用约束须有生效的股数账户。v1 须显式提供 `account`，v2 可使用默认股数账户。运行与预览端点在加载因子前校验配置，非法参数返回 HTTP 400，缺少账户时错误包含「须启用 execution.account」。预览与保存的运行均在 `execution.constraints` 中返回解析后的生效配置。
 
 `preset` 默认为 `true`，按下表填充省略字段。显式设置覆盖预设，例如 A 股配置 `{"t_plus_one":false}` 时仍使用 A 股的涨跌幅和整手预设。`preset: false` 时仅使用显式配置及数据源提供的涨跌停价。`limit_pct` 须为 `(0, 1)` 内的有限数，`min_notional` 须为有限非负数。
 
