@@ -53,18 +53,20 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             if let run = appState.selectedRun {
-                let activeSummary = (sandboxOpen ? sandboxPreview?.summary : nil) ?? run
+                let unsupportedReason = run.spec.flatMap { Self.unsupportedSandboxReason(for: $0.portfolio.selection) }
+                let showPreview = sandboxOpen && unsupportedReason == nil
+                let activeSummary = (showPreview ? sandboxPreview?.summary : nil) ?? run
                 VStack(alignment: .leading, spacing: 20) {
                     header(run)
 
                     if sandboxOpen, canSandbox(run) {
-                        sandboxPanel(baseRun: run)
+                        sandboxPanel(baseRun: run, unsupportedReason: unsupportedReason)
                     }
 
                     keyNumbers(activeSummary)
 
                     if !cachedBasePoints.isEmpty {
-                        let previewPts = sandboxOpen ? cachedPreviewPoints : nil
+                        let previewPts = showPreview ? cachedPreviewPoints : nil
                         EquityChartSection(
                             run: activeSummary,
                             basePoints: cachedBasePoints,
@@ -169,36 +171,39 @@ struct OverviewView: View {
                     }
                 }
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
-                    if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
-                    if let w = run.window {
-                        if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
-                            FactTag(text: "样本内 \(span(w.inSample))")
-                            FactTag(text: "样本外 \(span(w.outOfSample))")
-                        } else {
-                            FactTag(text: "区间 \(span(w.inSample))")
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
+                        if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
+                        if let w = run.window {
+                            if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
+                                FactTag(text: "样本内 \(span(w.inSample))")
+                                FactTag(text: "样本外 \(span(w.outOfSample))")
+                            } else {
+                                FactTag(text: "区间 \(span(w.inSample))")
+                            }
+                        } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
+                            FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow))")
                         }
-                    } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
-                        FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow))")
+                        if let origin = run.origin {
+                            FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
+                                .help(origin.report ?? origin.path)
+                        }
+                        if let parent = parentRun {
+                            lineageParentChip(run: run, parent: parent)
+                        }
+                        if !childRuns.isEmpty {
+                            lineageChildrenMenu(run: run, children: childRuns)
+                        }
                     }
-                    if let origin = run.origin {
-                        FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
-                            .help(origin.report ?? origin.path)
-                    }
-                    if let parent = parentRun {
-                        lineageParentChip(run: run, parent: parent)
-                    }
-                    if !childRuns.isEmpty {
-                        lineageChildrenMenu(run: run, children: childRuns)
-                    }
-                    Spacer()
-                    Text(run.runId)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.tertiary)
-                        .textSelection(.enabled)
                 }
+                Text(run.runId)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .textSelection(.enabled)
             }
             if let recipe = recipeTags(run), !recipe.isEmpty {
                 HStack(spacing: 8) {
@@ -367,13 +372,24 @@ struct OverviewView: View {
         sandboxSlippage = run.execution?.slippageBps ?? 5.0
     }
 
-    private func sandboxPanel(baseRun: BacktestRunSummary) -> some View {
-        let unusedFactors = appState.factors.filter { f in !sandboxSignals.contains(where: { $0.factorId == f.id }) }
-        let hasChanges = sandboxPreview != nil
+    private static func unsupportedSandboxReason(for selection: SelectionRuleSpec) -> String? {
+        switch selection.type {
+        case "top_n", "top_pct", "threshold":
+            return nil
+        case "top_n_buffer":
+            return selection.entryN != nil && selection.keepN != nil ? nil : "top_n_buffer 缺少参数"
+        default:
+            return "暂不支持选股规则：\(selection.type)"
+        }
+    }
 
-        return Panel(title: "调参沙盒", detail: sandboxPreview != nil ? "实时预览中（未落库）" : nil) {
+    private func sandboxPanel(baseRun: BacktestRunSummary, unsupportedReason: String?) -> some View {
+        let unusedFactors = appState.factors.filter { f in !sandboxSignals.contains(where: { $0.factorId == f.id }) }
+        let hasChanges = sandboxPreview != nil && unsupportedReason == nil
+
+        return Panel(title: "调参沙盒", detail: hasChanges ? "实时预览中（未落库）" : nil) {
             HStack(spacing: 8) {
-                if isPreviewing {
+                if unsupportedReason == nil && isPreviewing {
                     ProgressView().controlSize(.small)
                 }
                 if hasChanges {
@@ -391,61 +407,65 @@ struct OverviewView: View {
                 }
             }
         } content: {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach($sandboxSignals) { $sig in
-                        let fname = appState.factors.first(where: { $0.id == sig.factorId })?.name ?? sig.factorId
-                        HStack(spacing: 12) {
-                            Text(fname)
-                                .font(.callout.weight(.medium))
-                                .lineLimit(1)
-                                .frame(width: 200, alignment: .leading)
-                            Slider(value: $sig.weight, in: -1.0...1.0, step: 0.05)
-                                .onChange(of: sig.weight) { _, _ in schedulePreview(baseRun: baseRun) }
-                            Text(String(format: "%+.2f", sig.weight))
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 52, alignment: .trailing)
-                            if sandboxSignals.count > 1 {
-                                Button {
-                                    sandboxSignals.removeAll { $0.factorId == sig.factorId }
-                                    schedulePreview(baseRun: baseRun)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 18, height: 18)
+            if let unsupportedReason {
+                FactTag(text: unsupportedReason)
+            } else {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach($sandboxSignals) { $sig in
+                            let fname = appState.factors.first(where: { $0.id == sig.factorId })?.name ?? sig.factorId
+                            HStack(spacing: 12) {
+                                Text(fname)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+                                    .frame(width: 200, alignment: .leading)
+                                Slider(value: $sig.weight, in: -1.0...1.0, step: 0.05)
+                                    .onChange(of: sig.weight) { _, _ in schedulePreview(baseRun: baseRun) }
+                                Text(String(format: "%+.2f", sig.weight))
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 52, alignment: .trailing)
+                                if sandboxSignals.count > 1 {
+                                    Button {
+                                        sandboxSignals.removeAll { $0.factorId == sig.factorId }
+                                        schedulePreview(baseRun: baseRun)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 18, height: 18)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
+                        }
+
+                        if !unusedFactors.isEmpty {
+                            Menu {
+                                ForEach(unusedFactors) { f in
+                                    Button(f.name) {
+                                        sandboxSignals.append(SandboxSignal(factorId: f.id, weight: 0.5))
+                                        schedulePreview(baseRun: baseRun)
+                                    }
+                                }
+                            } label: {
+                                Label("叠加因子", systemImage: "plus")
+                                    .font(.caption)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
                         }
                     }
 
-                    if !unusedFactors.isEmpty {
-                        Menu {
-                            ForEach(unusedFactors) { f in
-                                Button(f.name) {
-                                    sandboxSignals.append(SandboxSignal(factorId: f.id, weight: 0.5))
-                                    schedulePreview(baseRun: baseRun)
-                                }
-                            }
-                        } label: {
-                            Label("叠加因子", systemImage: "plus")
-                                .font(.caption)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
+                    Divider()
+
+                    sandboxControls(baseRun: baseRun)
+
+                    if let sandboxError {
+                        Text(sandboxError)
+                            .font(.caption)
+                            .foregroundStyle(QB.statusError)
                     }
-                }
-
-                Divider()
-
-                sandboxControls(baseRun: baseRun)
-
-                if let sandboxError {
-                    Text(sandboxError)
-                        .font(.caption)
-                        .foregroundStyle(QB.statusError)
                 }
             }
         }
@@ -521,16 +541,34 @@ struct OverviewView: View {
 
         let selectionDict: [String: Any]
         switch spec.portfolio.selection.type {
+        case "top_n":
+            selectionDict = ["type": "top_n", "n": sandboxTopN]
+        case "top_n_buffer":
+            guard let entryN = spec.portfolio.selection.entryN, let keepN = spec.portfolio.selection.keepN else { return nil }
+            selectionDict = ["type": "top_n_buffer", "entry_n": entryN, "keep_n": keepN]
         case "top_pct":
             selectionDict = ["type": "top_pct", "pct": spec.portfolio.selection.pct ?? 0.2]
         case "threshold":
             selectionDict = ["type": "threshold", "min_score": spec.portfolio.selection.minScore ?? 0.0]
         default:
-            selectionDict = ["type": "top_n", "n": sandboxTopN]
+            return nil
         }
 
-        let note = "沙盒调参 · Top \(sandboxTopN) · \(Int(sandboxSlippage))bp"
+        let label = spec.portfolio.selection.type == "top_n" ? "Top \(sandboxTopN)" : spec.portfolio.selection.label
+        let note = "沙盒调参 · \(label) · \(Int(sandboxSlippage))bp"
         let stratName = forCommit ? "\(baseRun.strategyName) (调参)" : baseRun.strategyName
+        var portfolioDict: [String: Any] = [
+            "direction": spec.portfolio.direction,
+            "selection": selectionDict,
+            "weighting": sandboxWeighting,
+            "rebalance": sandboxRebalance,
+            "max_position_weight": spec.portfolio.maxPositionWeight ?? 0.35,
+            "allow_leverage": spec.portfolio.allowLeverage ?? false
+        ]
+        if let filters = spec.portfolio.filters, !filters.isEmpty {
+            portfolioDict["filters"] = filters
+        }
+
         var payload: [String: Any] = [
             "strategy": [
                 "id": spec.id,
@@ -538,14 +576,7 @@ struct OverviewView: View {
                 "parent_run_id": baseRun.runId,
                 "change_note": note,
                 "signals": activeSignals.map { ["factor_id": $0.factorId, "weight": $0.weight] },
-                "portfolio": [
-                    "direction": spec.portfolio.direction,
-                    "selection": selectionDict,
-                    "weighting": sandboxWeighting,
-                    "rebalance": sandboxRebalance,
-                    "max_position_weight": spec.portfolio.maxPositionWeight ?? 0.35,
-                    "allow_leverage": spec.portfolio.allowLeverage ?? false
-                ] as [String: Any],
+                "portfolio": portfolioDict,
                 "execution_overrides": [
                     "slippage_bps": sandboxSlippage
                 ],
@@ -564,6 +595,12 @@ struct OverviewView: View {
     }
 
     private func schedulePreview(baseRun: BacktestRunSummary) {
+        if let selection = baseRun.spec?.portfolio.selection,
+           Self.unsupportedSandboxReason(for: selection) != nil {
+            clearSandboxPreview()
+            return
+        }
+
         let gen = advancePreviewGeneration()
         let sessionId = previewSessionId
         guard let payload = buildSandboxPayload(baseRun: baseRun, forCommit: false) else {
@@ -601,7 +638,8 @@ struct OverviewView: View {
     }
 
     private func commitSandbox(baseRun: BacktestRunSummary) async {
-        guard let payload = buildSandboxPayload(baseRun: baseRun, forCommit: true) else { return }
+        guard appState.selectedRun?.runId == baseRun.runId,
+              let payload = buildSandboxPayload(baseRun: baseRun, forCommit: true) else { return }
         isSavingSandbox = true
         defer { isSavingSandbox = false }
         do {
