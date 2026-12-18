@@ -146,11 +146,11 @@ impl FillCap for LotSize {
         let Some(lot) = self.lot else {
             return order.requested_qty;
         };
-        if order.side == TradeSide::Sell
-            && order.is_close_all
-            && order.requested_qty >= order.current_qty
-        {
-            return order.current_qty;
+        let abs_pos = order.current_qty.abs();
+        let closing_side = (order.current_qty > 0.0 && order.side == TradeSide::Sell)
+            || (order.current_qty < 0.0 && order.side == TradeSide::Buy);
+        if closing_side && order.is_close_all && abs_pos > 0.0 && order.requested_qty >= abs_pos {
+            return abs_pos;
         }
         // Normalize the lot count within floating point tolerance at a whole lot.
         let lots = order.requested_qty / lot;
@@ -181,6 +181,48 @@ impl FillCap for MinNotional {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lot_size_allows_odd_lot_only_when_closing_the_position() {
+        let panel = MarketPanel::from_prices(
+            vec!["2024-01-15".into()],
+            vec!["HK:TEST".into()],
+            vec![100.0],
+            vec![100.0],
+            vec![1_000.0],
+            vec![true],
+        );
+        let lot = LotSize {
+            lot: Some(100.0),
+            tolerance: 1e-9,
+        };
+        let mut order = FillCapContext {
+            panel: &panel,
+            t: 0,
+            symbol_idx: 0,
+            side: TradeSide::Buy,
+            requested_qty: 35.0,
+            fill_price: 100.0,
+            multiplier: 1.0,
+            current_qty: -35.0,
+            is_close_all: true,
+            is_liquidation: false,
+            used_notional_on_symbol: 0.0,
+        };
+        assert_eq!(lot.allowed_qty(&order), 35.0);
+        order.requested_qty = 30.0;
+        assert_eq!(lot.allowed_qty(&order), 0.0);
+        order.is_close_all = false;
+        order.requested_qty = 35.0;
+        assert_eq!(lot.allowed_qty(&order), 0.0);
+        order.side = TradeSide::Sell;
+        order.requested_qty = 135.0;
+        assert_eq!(lot.allowed_qty(&order), 100.0);
+        order.current_qty = 35.0;
+        order.is_close_all = true;
+        order.requested_qty = 35.0;
+        assert_eq!(lot.allowed_qty(&order), 35.0);
+    }
 
     #[test]
     fn preset_uses_explicit_values_and_leaves_other_markets_unrestricted() {

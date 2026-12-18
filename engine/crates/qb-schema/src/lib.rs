@@ -294,6 +294,16 @@ pub enum SelectionRule {
     TopNBuffer { entry_n: usize, keep_n: usize },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ShortSelectionRule {
+    TopN { n: usize },
+    TopPct { pct: f64 },
+    Threshold { min_score: f64 },
+    TopNBuffer { entry_n: usize, keep_n: usize },
+    MatchLong,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WeightingScheme {
@@ -342,7 +352,11 @@ pub enum SelectSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         long: Option<SelectionRule>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        short: Option<SelectionRule>,
+        short: Option<ShortSelectionRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        per_group_n: Option<usize>,
     },
 }
 
@@ -354,12 +368,30 @@ pub enum SizingSpec {
     InvVol { window: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetVolSpec {
+    pub annual: f64,
+    pub window: String,
+    pub max_leverage: f64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BudgetSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gross_max: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_vol: Option<TargetVolSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_position_weight: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_group_weight: Option<BTreeMap<String, f64>>,
+    /// Two-sided turnover: the sum of absolute changes from drifted weights to target weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turnover: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

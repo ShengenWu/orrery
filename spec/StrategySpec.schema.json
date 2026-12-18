@@ -44,11 +44,53 @@
             "null"
           ]
         },
+        "max_group_weight": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "max_position_weight": {
           "format": "double",
           "type": [
             "number",
             "null"
+          ]
+        },
+        "max_turnover": {
+          "description": "Two-sided turnover: the sum of absolute changes from drifted weights to target weights.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "net_max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "net_min": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "target_vol": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TargetVolSpec"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -442,6 +484,12 @@
       "oneOf": [
         {
           "properties": {
+            "group_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "long": {
               "anyOf": [
                 {
@@ -452,10 +500,18 @@
                 }
               ]
             },
+            "per_group_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "short": {
               "anyOf": [
                 {
-                  "$ref": "#/definitions/SelectionRule"
+                  "$ref": "#/definitions/ShortSelectionRule"
                 },
                 {
                   "type": "null"
@@ -564,6 +620,108 @@
         }
       ]
     },
+    "ShortSelectionRule": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "pct": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "top_pct"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pct",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "min_score": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "threshold"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "min_score",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "keep_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n_buffer"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "entry_n",
+            "keep_n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "match_long"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SignalWeight": {
       "description": "Weighted factor input inside a strategy.",
       "properties": {
@@ -630,6 +788,27 @@
           "type": "object"
         }
       ]
+    },
+    "TargetVolSpec": {
+      "properties": {
+        "annual": {
+          "format": "double",
+          "type": "number"
+        },
+        "max_leverage": {
+          "format": "double",
+          "type": "number"
+        },
+        "window": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "annual",
+        "max_leverage",
+        "window"
+      ],
+      "type": "object"
     },
     "Timeframe": {
       "enum": [
