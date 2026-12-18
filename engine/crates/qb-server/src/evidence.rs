@@ -16,7 +16,7 @@ use qb_schema::{
     AccountingMode, Actor, ArtifactSnapshot, BacktestRequest, BacktestRunSummary, DatasetSnapshot,
     EquityPoint, ExecutionAssumptionsFull, ExecutionAssumptionsSummary, FactorSource, FactorSpec,
     PanelSnapshotHash, PerformanceMetrics, ReplayRequest, ReplayResult, RunEvidence,
-    RunPurpose, UniverseSnapshot, sha256_hex,
+    RunPurpose, SubprocessSnapshot, UniverseSnapshot, sha256_hex,
 };
 use qb_store::{InvalidRunEvidence, Store};
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,17 @@ impl std::fmt::Display for DatasetDrift {
 
 impl std::error::Error for DatasetDrift {}
 
+#[derive(Debug)]
+pub(super) struct StrategyDrift(pub Vec<String>);
+
+impl std::fmt::Display for StrategyDrift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "子进程策略已变更：{}", self.0.join(", "))
+    }
+}
+
+impl std::error::Error for StrategyDrift {}
+
 /// Private SQLite summary fields. The evidence digest binds these resolved
 /// inputs without changing the public strategy or request representation.
 #[derive(Serialize, Deserialize)]
@@ -74,6 +85,8 @@ pub(super) struct ReplayInputs {
     pub(super) warmup: Option<Warmup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sweep_cut: Option<SweepCut>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subprocess_overrides: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,6 +103,37 @@ pub(super) struct ReplayPlan {
     allow_artifact_drift: bool,
     datasets: Vec<DatasetSnapshot>,
     allow_dataset_drift: bool,
+    subprocess: Option<SubprocessSnapshot>,
+    allow_strategy_drift: bool,
+}
+
+fn strategy_drift(old: &SubprocessSnapshot, code: &str, config: &str, deps: Option<&str>) -> Vec<String> {
+    [
+        ("code", old.code_hash != code),
+        ("config", old.config_hash != config),
+        ("deps", deps.is_some_and(|hash| old.deps_hash != hash)),
+    ].into_iter().filter(|(_, changed)| *changed).map(|(name, _)| name.to_owned()).collect()
+}
+
+impl ReplayPlan {
+    pub(super) fn strategy_config_changed(&self, config: &str) -> bool {
+        self.subprocess.as_ref().is_some_and(|snapshot| snapshot.config_hash != config)
+    }
+
+    pub(super) fn check_strategy_files(&self, code: &str, config: &str) -> Result<()> {
+        self.check_strategy_drift(code, config, None)
+    }
+
+    pub(super) fn check_strategy_snapshot(&self, current: &SubprocessSnapshot) -> Result<()> {
+        self.check_strategy_drift(&current.code_hash, &current.config_hash, Some(&current.deps_hash))
+    }
+
+    fn check_strategy_drift(&self, code: &str, config: &str, deps: Option<&str>) -> Result<()> {
+        let frozen = self.subprocess.as_ref().ok_or(InvalidRunEvidence)?;
+        let drift = strategy_drift(frozen, code, config, deps);
+        ensure!(self.allow_strategy_drift || drift.is_empty(), StrategyDrift(drift));
+        Ok(())
+    }
 }
 
 /// Pin one archive version per dataset before any panel build. Capture evidence
@@ -211,6 +255,7 @@ pub(super) fn snapshot_artifacts(
     st: &EngineState,
     factors: &[FactorSpec],
     replay: Option<&ReplayPlan>,
+    strategy_config_changed: bool,
 ) -> Result<RunArtifacts> {
     let mut expected: BTreeMap<_, _> = replay
         .into_iter()
@@ -227,7 +272,7 @@ pub(super) fn snapshot_artifacts(
         }
         let frozen = expected.remove(factor.id.as_str());
         ensure!(
-            replay.is_none() || frozen.is_some_and(|artifact| &artifact.path == path),
+            replay.is_none() || frozen.map_or(strategy_config_changed, |artifact| &artifact.path == path),
             InvalidRunEvidence,
         );
         let file = match research::ArtifactFile::read(st, path) {
@@ -255,7 +300,7 @@ pub(super) fn snapshot_artifacts(
         });
         result.files.insert(factor.id.clone(), file);
     }
-    ensure!(expected.is_empty(), InvalidRunEvidence);
+    ensure!(strategy_config_changed || expected.is_empty(), InvalidRunEvidence);
     result
         .snapshots
         .sort_unstable_by(|a, b| a.factor_id.cmp(&b.factor_id));
@@ -354,6 +399,7 @@ impl RunCapture {
         shared: Option<&SharedPanels>,
         sweep_cut: Option<SweepCut>,
         warmup: Option<Warmup>,
+        subprocess: Option<SubprocessSnapshot>,
     ) -> Result<Self> {
         let auxiliary_panels = panels.universes;
         let (assumptions, full) = execution_assumptions(
@@ -416,6 +462,7 @@ impl RunCapture {
             shared_read: shared.map(|shared| shared.plan.clone()),
             sweep_cut,
             warmup,
+            subprocess_overrides: req.strategy.subprocess.as_ref().map(|spec| spec.params.clone()),
         };
         let evidence = RunEvidence {
             schema_version: 1,
@@ -433,7 +480,7 @@ impl RunCapture {
             artifacts,
             datasets: panels.used_datasets.into_values().collect(),
             execution_assumptions: full,
-            subprocess: None,
+            subprocess,
         };
         Ok(Self {
             evidence,
@@ -593,6 +640,16 @@ pub(super) fn replay(
             && original.universe_id == evidence.universe_snapshot.id,
         InvalidRunEvidence,
     );
+    let mut strategy_spec = original.spec.clone();
+    match (&mut strategy_spec.subprocess, &evidence.subprocess, &inputs.subprocess_overrides) {
+        (Some(spec), Some(snapshot), Some(overrides)) => {
+            ensure!(spec.strategy_id == snapshot.strategy_id && spec.params == snapshot.params, InvalidRunEvidence);
+            crate::subprocess::require_trust(&st.data)?;
+            spec.params = overrides.clone();
+        }
+        (None, None, None) => {}
+        _ => return Err(InvalidRunEvidence.into()),
+    }
 
     research::check_trial(
         &st.store,
@@ -630,7 +687,7 @@ pub(super) fn replay(
         InvalidRunEvidence,
     );
     let strategy = ResolvedStrategy::from_frozen_execution(
-        &original.spec,
+        &strategy_spec,
         full.execution.clone(),
         &universe.market,
         full.timeframe,
@@ -646,7 +703,7 @@ pub(super) fn replay(
     )?;
     st.check_backtest_sources(&evidence.source_id, &universe.id, Some(&inputs.universe))?;
     let backtest = BacktestRequest {
-        strategy: original.spec.clone(),
+        strategy: strategy_spec,
         universe_id: Some(universe.id.clone()),
         source_id: Some(evidence.source_id.clone()),
         timeframe: Some(full.timeframe),
@@ -673,6 +730,8 @@ pub(super) fn replay(
         allow_artifact_drift: request.allow_artifact_drift,
         datasets: evidence.datasets,
         allow_dataset_drift: request.allow_dataset_drift,
+        subprocess: evidence.subprocess,
+        allow_strategy_drift: request.allow_strategy_drift,
     };
     let shared = replay.inputs.shared_read.as_ref().map(|plan| {
         plan.validate_window(&backtest)?;
@@ -743,6 +802,11 @@ pub(super) fn replay(
         && same_metrics(&original, &output.summary);
     let artifact_drifts = capture.artifact_drifts.clone();
     let drifted_datasets = capture.dataset_drifts.clone();
+    let strategy_drift = match (&replay.subprocess, &capture.evidence.subprocess) {
+        (Some(old), Some(new)) => strategy_drift(old, &new.code_hash, &new.config_hash, Some(&new.deps_hash)),
+        (None, None) => Vec::new(),
+        _ => return Err(InvalidRunEvidence.into()),
+    };
     let warnings = artifact_drifts
         .iter()
         .map(|id| format!("因子文件已变更：{id}"))
@@ -751,6 +815,7 @@ pub(super) fn replay(
                 .iter()
                 .map(|id| format!("Dataset SHA-256 已变更：{id}")),
         )
+        .chain(strategy_drift.iter().map(|change| format!("子进程策略已变更：{change}")))
         .collect();
     output.summary.hypothesis_id = original.hypothesis_id;
     output.summary.actor = Some(actor);
@@ -765,7 +830,7 @@ pub(super) fn replay(
         mismatched_symbols: mismatched_symbols.into_iter().collect(),
         artifact_drifts,
         drifted_datasets,
-        strategy_drift: Vec::new(),
+        strategy_drift,
         restored_redacted_keys,
         warnings,
         summary: output.summary,

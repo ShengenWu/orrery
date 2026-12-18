@@ -25,3 +25,5 @@ qb-dsl.workspace = true
 qb-factor.workspace = true
 qb-backtest.workspace = true
 qb-store.workspace = true
+qb-strategy-host.workspace = true
+toml.workspace = true

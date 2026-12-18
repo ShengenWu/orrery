@@ -321,8 +321,7 @@ fn main() -> Result<()> {
         Commands::Backtest { workspace, spec, json } => {
             let ws_abs = fs::canonicalize(&workspace)?;
             let raw = fs::read_to_string(&spec)?;
-            let req: qb_schema::BacktestRequest = serde_json::from_str(&raw)
-                .with_context(|| format!("{} is not a BacktestRequest {{ strategy, universe_id?, source_id?, window }}", spec.display()))?;
+            let req = parse_backtest_request(&raw, &spec)?;
             let t0 = std::time::Instant::now();
             let summary = tokio::runtime::Runtime::new()?.block_on(async {
                 if let Some(daemon) = LocalDaemon::for_workspace(&ws_abs).await? {
@@ -375,6 +374,14 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn parse_backtest_request(raw: &str, path: &Path) -> Result<qb_schema::BacktestRequest> {
+    let invalid_json = || {
+        format!("{} is not a BacktestRequest {{ strategy, universe_id?, source_id?, window }}", path.display())
+    };
+    qb_server::validate_raw_strategy(&serde_json::from_str(raw).with_context(invalid_json)?)?;
+    serde_json::from_str(raw).with_context(invalid_json)
 }
 
 const BENCH_FORMULAS: [(&str, &str); 3] = [
@@ -1436,6 +1443,26 @@ mod tests {
     use axum::{Json, Router};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn backtest_rejects_launch_keys_before_typed_parsing() {
+        let valid = json!({
+            "strategy": {
+                "spec_version": 2, "id": "example", "name": "Example", "portfolio": {},
+                "subprocess": { "strategy_id": "local" }
+            },
+            "window": { "in_sample": ["2024-01-02", "2024-01-05"] }
+        });
+        let path = Path::new("request.json");
+        assert!(parse_backtest_request(&valid.to_string(), path).is_ok());
+        for pointer in ["/strategy", "/strategy/subprocess"] {
+            let mut request = valid.clone();
+            request.pointer_mut(pointer).unwrap()["command"] = json!(["./strategy.py"]);
+            let error = parse_backtest_request(&request.to_string(), path).unwrap_err();
+            assert_eq!(error.to_string(), qb_server::validate_raw_strategy(&request).unwrap_err().to_string());
+            assert!(error.to_string().contains("launch key 'command'"));
+        }
+    }
 
     #[test]
     fn total_return_dividend_is_reported_as_a_warning() {

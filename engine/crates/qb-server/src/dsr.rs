@@ -324,7 +324,8 @@ pub fn count_strategy_params(spec: &StrategySpec, factor_literals: &HashMap<Stri
     } else {
         0
     };
-    signals + filters + portfolio_params + weights + rule_literals
+    let subprocess = spec.subprocess.as_ref().map_or(0, |subprocess| count_subprocess_params(&subprocess.params));
+    signals + filters + portfolio_params + weights + rule_literals + subprocess
 }
 
 fn count_numeric_leaves(value: &Value) -> u32 {

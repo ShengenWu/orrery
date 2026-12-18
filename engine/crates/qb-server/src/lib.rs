@@ -4,6 +4,7 @@ mod evidence;
 mod import;
 mod panel;
 mod research;
+mod subprocess;
 mod sweep;
 
 use anyhow::{Result, anyhow, bail, ensure};
@@ -146,6 +147,7 @@ struct BacktestInputs {
     uses_lifecycle: bool,
     signal_factors: Vec<FactorSpec>,
     filter_specs: Vec<FactorSpec>,
+    subprocess: Option<subprocess::LocalStrategy>,
 }
 
 #[derive(Default)]
@@ -914,6 +916,10 @@ impl EngineState {
     fn prepare_backtest(&self, req: &BacktestRequest) -> Result<PreparedBacktest> {
         let generation = self.data.factor_cache().generation();
         qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())?;
+        if let Some(spec) = &req.strategy.subprocess {
+            subprocess::validate_spec(spec)?;
+            subprocess::require_trust(&self.data)?;
+        }
         let requested_timeframe = resolve_timeframe(req.strategy.timeframe, req.timeframe)?;
         let binding = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let registry = self.data.registry();
@@ -994,6 +1000,14 @@ impl EngineState {
             bail!("benchmark '{}' must be a global id in market {} (e.g. {})", benchmark, b.market, reg.benchmark(&b.market));
         }
         let mut fields: Vec<String> = Vec::new();
+        let subprocess = strategy.subprocess().map(|spec| {
+            subprocess::LocalStrategy::load(&self.workspace_root, spec, |code, config| {
+                replay.map_or(Ok(()), |plan| plan.check_strategy_files(code, config))
+            })
+        }).transpose()?;
+        if let Some(local) = &subprocess {
+            fields.extend_from_slice(local.fields());
+        }
         let mut auxiliary_fields = BTreeSet::new();
         let mut intraday_fields = BTreeSet::new();
         if execution.max_participation.is_some() {
@@ -1010,14 +1024,21 @@ impl EngineState {
         extra_symbols.extend(expressions.overlay_symbols.iter().cloned());
         let mut references: BTreeSet<_> = expressions.overlay_symbols.iter().cloned().collect();
         let mut signal_factors = Vec::new();
-        for (index, sig) in req.strategy.signals.iter().enumerate() {
+        let factor_ids = req.strategy.signals.iter().map(|sig| &sig.factor_id)
+            .chain(subprocess.iter().flat_map(|local| local.factors()));
+        for (index, id) in factor_ids.enumerate() {
             // Artifact bytes can contain OOS values. The definitions can be
             // resolved before the budget debit, while their files must wait.
             let factor = if let Some(plan) = replay {
-                plan.inputs.signal_factors.get(index).filter(|factor| factor.id == sig.factor_id)
-                    .cloned().ok_or(qb_store::InvalidRunEvidence)?
+                if subprocess.as_ref().is_some_and(|local| plan.strategy_config_changed(local.config_hash())) {
+                    plan.inputs.signal_factors.iter().find(|factor| factor.id == *id).cloned()
+                        .map_or_else(|| self.registered_factor(id), Ok)?
+                } else {
+                    plan.inputs.signal_factors.get(index).filter(|factor| factor.id == *id)
+                        .cloned().ok_or(qb_store::InvalidRunEvidence)?
+                }
             } else {
-                self.registered_factor(&sig.factor_id)?
+                self.registered_factor(id)?
             };
             if let qb_schema::FactorSource::Dsl { expression } = &factor.source {
                 let analysis = qb_dsl::analyze(expression)?;
@@ -1074,7 +1095,7 @@ impl EngineState {
         }
         Ok(BacktestInputs {
             benchmark, fields, extra_symbols, references, auxiliary_fields, intraday_fields,
-            signal_factors, filter_specs, uses_lifecycle,
+            signal_factors, filter_specs, uses_lifecycle, subprocess,
         })
     }
 
@@ -1152,7 +1173,9 @@ impl EngineState {
         let inputs = prepared.inputs.take().map_or_else(
             || self.backtest_inputs(req, &prepared, replay), Ok,
         )?;
-        let warmup = if let Some(replay) = replay {
+        let config_changed = replay.zip(inputs.subprocess.as_ref())
+            .is_some_and(|(plan, local)| plan.strategy_config_changed(local.config_hash()));
+        let warmup = if let Some(replay) = replay.filter(|_| !config_changed) {
             replay.inputs.warmup.clone().unwrap_or_default()
         } else if prepared.shared.is_some() {
             prepared.warmup.clone()
@@ -1199,9 +1222,9 @@ impl EngineState {
         if shared.is_none() {
             panels.verify(replay)?;
         }
-        let BacktestInputs { benchmark, fields, extra_symbols, signal_factors, filter_specs, .. } = inputs;
+        let BacktestInputs { benchmark, fields, extra_symbols, signal_factors, filter_specs, subprocess, .. } = inputs;
         let evidence::RunArtifacts { snapshots: artifacts, files: artifacts_read, drifts: artifact_drifts } = if persist_oos_count {
-            evidence::snapshot_artifacts(self, &signal_factors, replay)?
+            evidence::snapshot_artifacts(self, &signal_factors, replay, config_changed)?
         } else {
             Default::default()
         };
@@ -1308,10 +1331,18 @@ impl EngineState {
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         ensure!(!is_cancelled(), BacktestCancelled);
-        let mut output = qb_backtest::run_resolved_strategy_with_state(
-            &panel, &factor_mats, &filter_mats, &rule_mats, &state_expressions,
-            &strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
-        )?;
+        let (mut output, snapshot) = if let Some(local) = subprocess {
+            let (output, snapshot) = local.run(
+                self, &panel, &factor_mats, &filter_mats, &strategy, &ctx,
+                &instruments, run_id, oos_count, persist_oos_count, is_cancelled, replay,
+            )?;
+            (output, Some(snapshot))
+        } else {
+            (qb_backtest::run_resolved_strategy_with_state(
+                &panel, &factor_mats, &filter_mats, &rule_mats, &state_expressions,
+                &strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
+            )?, None)
+        };
         output.summary.snooping_guard.compliance_warnings.extend(instrument_warning);
         let capture = if persist_oos_count {
             let universe = reg.universe(&b.universe_id)?;
@@ -1322,7 +1353,7 @@ impl EngineState {
                 req, &output.summary, &panel, reg.source(&b.source_id)?,
                 universe.clone(), universe_source, signal_factors, &filter_specs, &expressions,
                 panels, artifacts, artifact_drifts, shared.as_deref(), cut,
-                if shared.is_none() { warmup.frozen() } else { None },
+                if shared.is_none() { warmup.frozen() } else { None }, snapshot,
             )?)
         } else {
             None
@@ -1533,7 +1564,13 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn operation_error(error: anyhow::Error) -> ApiError {
-    if let Some(disabled) = error.downcast_ref::<qb_data::SourceDisabledError>() {
+    if let Some(failed) = error.downcast_ref::<subprocess::RunFailure>() {
+        failed.response()
+    } else if let Some(drift) = error.downcast_ref::<evidence::StrategyDrift>() {
+        (StatusCode::CONFLICT, Json(serde_json::json!({"error": drift.to_string(), "strategy_drift": drift.0})))
+    } else if error.is::<subprocess::Untrusted>() {
+        err_resp(StatusCode::CONFLICT, error)
+    } else if let Some(disabled) = error.downcast_ref::<qb_data::SourceDisabledError>() {
         err_resp(StatusCode::CONFLICT, &disabled.detail)
     } else if error.is::<BacktestCancelled>() {
         preview_superseded()
@@ -1572,6 +1609,8 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/bars", post(bars::export_bars_handler))
         .route("/api/v1/runs", get(list_runs).post(run_backtest_handler))
         .route("/api/v1/runs/preview", post(preview_backtest_handler))
+        .route("/api/v1/backtests/preview", post(preview_backtest_handler))
+        .route("/api/v1/strategies/local", get(subprocess::list))
         .route("/api/v1/runs/import", post(import_run_handler))
         .route("/api/v1/runs/{run_id}", get(get_run_handler))
         .route("/api/v1/runs/{run_id}/equity", get(get_equity_handler))
@@ -1854,9 +1893,20 @@ fn validate_execution_costs(execution: &ExecutionConfig) -> Result<()> {
     Ok(())
 }
 
-fn validate_raw_strategy(raw: &Value) -> Result<()> {
+/// Validate the original backtest request before deserialization discards unknown fields.
+pub fn validate_raw_strategy(raw: &Value) -> Result<()> {
+    subprocess::reject_launch_keys(raw)?;
     let strategy = &raw["strategy"];
     let portfolio = &strategy["portfolio"];
+    if !strategy["subprocess"].is_null() {
+        ensure!(strategy["spec_version"].as_u64() == Some(2), "strategy.subprocess requires strategy.spec_version 2");
+        ensure!(strategy["signals"].as_array().is_none_or(Vec::is_empty),
+            "strategy.subprocess conflicts with signals");
+        for field in ["select", "sizing", "scale", "exit", "overlay", "rebalance_config"] {
+            ensure!(portfolio.get(field).is_none() && strategy.get(field).is_none(),
+                "strategy.subprocess conflicts with {field}");
+        }
+    }
     for field in ["scale", "exit", "overlay"] {
         if let Some(value) = portfolio.get(field) {
             ensure!(value.is_array(), "strategy.portfolio.{field} must be an array");

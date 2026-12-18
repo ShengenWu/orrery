@@ -65,6 +65,9 @@ async fn create(
     let Json(raw) = body.map_err(|error| err_resp(StatusCode::BAD_REQUEST, error.body_text()))?;
     let value: Value = serde_json::from_str(raw.get())
         .map_err(|error| err_resp(StatusCode::BAD_REQUEST, error))?;
+    if !value["base"]["strategy"]["subprocess"].is_null() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "子进程策略暂不支持 Sweep"));
+    }
     validate_raw_strategy(&value["base"])
         .map_err(|error| err_resp(StatusCode::BAD_REQUEST, error))?;
     let Json(request) = Json::<CreateSweepRequest>::from_bytes(raw.get().as_bytes())
@@ -477,6 +480,7 @@ fn fold_end(panel: &MarketPanel, index: usize, parent_end: i64) -> Result<String
 
 fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Result<Work> {
     let base = &request.base;
+    ensure!(base.strategy.subprocess.is_none(), "子进程策略暂不支持 Sweep");
     ensure!(
         !base.window.has_oos()
             && base
@@ -1548,6 +1552,7 @@ pub(super) fn backtest_warmup(
                 .map(|bars| max.max(bars))
         })
         .map_err(anyhow::Error::msg)?;
+    let bars = bars.max(inputs.subprocess.as_ref().map_or(0, |local| local.lookback()));
     let mut days = BTreeMap::from([(
         timeframe,
         lag.saturating_add(clock.days(bars as u64, timeframe)),

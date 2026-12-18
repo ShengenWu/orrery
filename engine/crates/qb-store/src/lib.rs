@@ -28,6 +28,54 @@ use std::time::Duration;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_CONNECTIONS: usize = 4;
 
+/// Write equity.parquet and trades.parquet to the caller's directory.
+/// This leaves SQLite, the runs table and the run publication protocol untouched.
+pub fn write_run_columns(dir: &Path, equity: &[EquityPoint], trades: &[TradeRecord]) -> Result<()> {
+    columnar::write(dir, "standalone", equity, trades)
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_run_columns_round_trip_through_existing_readers() {
+    let dir = std::env::temp_dir().join(format!("qb-standalone-columns-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let date = "2024-01-02".to_owned();
+    let equity = [EquityPoint {
+        date: date.clone(),
+        equity: 1.25,
+        drawdown: 0.0,
+        benchmark_equity: 1.0,
+        benchmark_drawdown: 0.0,
+        daily_return: 0.25,
+        gross_exposure: 0.8,
+        cash: Some(0.2),
+        margin_used: Some(0.75),
+        net_exposure: Some(0.8),
+    }];
+    let trades = [TradeRecord {
+        id: "trade-1".into(),
+        run_id: "failed-1".into(),
+        date,
+        symbol: "US:A".into(),
+        side: qb_schema::TradeSide::Buy,
+        price: 100.0,
+        weight_before: 0.0,
+        weight_after: 0.8,
+        weight_delta: 0.8,
+        realized_pnl_pct: None,
+        holding_days: None,
+        reason: "subprocess".into(),
+        quantity: Some(2.0),
+        partial: Some(true),
+    }];
+    write_run_columns(&dir, &equity, &trades).unwrap();
+    let (read_equity, _) = columnar::read_equity(File::open(dir.join(columnar::EQUITY)).unwrap()).unwrap();
+    let (read_trades, _) = columnar::read_trades(File::open(dir.join(columnar::TRADES)).unwrap(), "failed-1").unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(serde_json::to_value(read_equity).unwrap(), serde_json::to_value(equity).unwrap());
+    assert_eq!(serde_json::to_value(read_trades).unwrap(), serde_json::to_value(trades).unwrap());
+}
+
 pub struct Store {
     writer: Mutex<Connection>,
     readers: ReadPool,
