@@ -487,6 +487,108 @@
         }
       ]
     },
+    "RuleClause": {
+      "properties": {
+        "order": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleOrderSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "when": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "when"
+      ],
+      "type": "object"
+    },
+    "RuleOrderSpec": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "market"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "price": {
+              "type": "string"
+            },
+            "tif": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleTimeInForce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "stop"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "price",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "price": {
+              "type": "string"
+            },
+            "tif": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleTimeInForce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "limit"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "price",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RuleTimeInForce": {
+      "enum": [
+        "next_bar",
+        "gtc"
+      ],
+      "type": "string"
+    },
     "RunWindow": {
       "description": "In-sample and optional out-of-sample date ranges, inclusive.",
       "properties": {
@@ -558,6 +660,60 @@
             "type": {
               "enum": [
                 "rank"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry_long": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleClause"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "entry_short": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleClause"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "exit_long": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleClause"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "exit_short": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleClause"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "rule"
               ],
               "type": "string"
             }

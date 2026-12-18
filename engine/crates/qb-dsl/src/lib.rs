@@ -156,6 +156,18 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                     }
                 }
                 let name = input[start..i].to_lowercase();
+                if matches!(name.as_str(), "pos" | "portfolio") {
+                    let suffix = input[i..].trim_start();
+                    if suffix.strip_prefix('.').is_some_and(|field| {
+                        field.trim_start().as_bytes().first()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                    }) {
+                        return Err(DslError::Lex {
+                            pos: start,
+                            msg: "状态变量将在 M6.5 支持".into(),
+                        });
+                    }
+                }
                 out.push(if name == "let" {
                     Token::Let
                 } else {
@@ -2555,6 +2567,16 @@ mod tests {
             parse("ts_mean(close, 0)"),
             Err(DslError::LookaheadForbidden(_))
         ));
+    }
+
+    #[test]
+    fn state_variables_are_rejected_only_in_code() {
+        for expr in ["pos.return > 0", "portfolio.nav > 0", "let x = POS . qty; x"] {
+            assert!(analyze(expr).unwrap_err().to_string().contains("状态变量将在 M6.5 支持"));
+        }
+        let analysis = analyze(r#"ref("pos.x", close) + ref('portfolio.nav', close) + 1.5"#).unwrap();
+        assert_eq!(analysis.extra_symbols, ["portfolio.nav", "pos.x"]);
+        assert!(analyze("let pos = 1.5; pos > .5").is_ok());
     }
 
     #[test]
