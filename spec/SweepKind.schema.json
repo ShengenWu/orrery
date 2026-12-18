@@ -76,6 +76,27 @@
         "type"
       ],
       "type": "object"
+    },
+    {
+      "properties": {
+        "alternate_sources": {
+          "description": "Optional alternate source IDs, tested one at a time.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "type": {
+          "enum": [
+            "stability"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
     }
   ],
   "title": "SweepKind"

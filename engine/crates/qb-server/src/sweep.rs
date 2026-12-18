@@ -19,11 +19,14 @@ use qb_data::{
 };
 use qb_dsl::{DurationUnit, Expr, IntradayKey, IntradayRef};
 use qb_schema::{
-    Actor, BacktestRequest, CreateSweepRequest, DEFAULT_SWEEP_MAX_COMBOS, FactorSource, FactorSpec,
-    MAX_HUMAN_SWEEP_COMBOS, MetricDistribution, SelectSpec, SelectionRule, ShortSelectionRule,
-    SizingSpec, SweepAggregateStats, SweepAxis, SweepComboRow, SweepDetail, SweepHeatmap,
-    SweepKind, SweepRowStatus, SweepStatus, SweepSummary, Timeframe, bars_per_year,
+    Actor, BacktestRequest, CreateSweepRequest, DEFAULT_SWEEP_MAX_COMBOS, ExecutionConfig,
+    FactorSource, FactorSpec, FillPrice, ImpactModel, MAX_HUMAN_SWEEP_COMBOS, MetricDistribution,
+    RunPurpose, SelectSpec, SelectionRule, ShortSelectionRule, SizingSpec, StabilityMetricRange,
+    StabilityPerturbationRow, StabilityReport, SweepAggregateStats, SweepAxis, SweepComboRow,
+    SweepDetail, SweepHeatmap, SweepKind, SweepRowStatus, SweepStatus, SweepSummary, Timeframe,
+    TradeRecord, bars_per_year,
 };
+use qb_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::{
@@ -37,6 +40,7 @@ use std::{
 use tokio::{sync::Semaphore, task::JoinSet};
 
 const MEMORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+const DEFAULT_STABILITY_COMBOS: usize = 6;
 
 pub(super) fn router() -> Router<Arc<EngineState>> {
     Router::new()
@@ -104,9 +108,13 @@ async fn detail(
         let Some((summary, rows, kind)) = st.store.get_sweep(&id)? else {
             return Ok::<_, anyhow::Error>(None);
         };
+        let stability = matches!(kind, SweepKind::Stability { .. })
+            .then(|| stability_report(&st.store, &rows))
+            .transpose()?;
         Ok(Some(SweepDetail {
             stats: aggregate(&rows),
             heatmap: heatmap(&kind, &rows),
+            stability,
             summary,
             rows,
         }))
@@ -160,11 +168,13 @@ struct Work {
     summary: SweepSummary,
     rows: Vec<SweepComboRow>,
     combos: Vec<Combo>,
+    purpose: RunPurpose,
 }
 
 struct Combo {
     request: BacktestRequest,
     prepared: PreparedBacktest,
+    unsupported: Option<&'static str>,
 }
 
 fn validate_axes(axes: &[SweepAxis], strategy: &Value, limit: u32) -> Result<u32> {
@@ -254,6 +264,128 @@ fn grid(
         req.strategy = serde_json::from_value(raw["strategy"].clone())
             .with_context(|| format!("invalid strategy for grid combination {index}"))?;
         expanded.push((req, pending(index, label.join(", "), params)));
+    }
+    Ok(expanded)
+}
+
+fn stability_combos(
+    base: &BacktestRequest,
+    effective: &ExecutionConfig,
+) -> Result<Vec<(BacktestRequest, SweepComboRow)>> {
+    let mut expanded = Vec::with_capacity(DEFAULT_STABILITY_COMBOS);
+    let mut push = |req, key: &str, label: &str, mut params: BTreeMap<String, Value>| {
+        params.insert("perturbation".into(), json!(key));
+        let index = expanded.len() as u32;
+        expanded.push((req, pending(index, label.into(), params)));
+    };
+    push(base.clone(), "baseline", "Baseline", BTreeMap::new());
+    let lag = effective
+        .signal_lag_bars
+        .checked_add(1)
+        .context("signal lag + 1 overflows")?;
+    let mut req = base.clone();
+    req.strategy.execution_overrides.signal_lag_bars = Some(lag);
+    push(
+        req,
+        "signal_lag_plus_1",
+        "Signal lag +1 bar",
+        BTreeMap::from([("signal_lag_bars".into(), json!(lag))]),
+    );
+    for (fill, key, label) in [
+        (
+            FillPrice::NextOpen,
+            "fill_price_next_open",
+            "Fill at next open",
+        ),
+        (
+            FillPrice::NextClose,
+            "fill_price_next_close",
+            "Fill at next close",
+        ),
+        (
+            FillPrice::VwapNext,
+            "fill_price_vwap_next",
+            "Fill at next VWAP",
+        ),
+    ] {
+        if fill != effective.fill_price {
+            let mut req = base.clone();
+            let params = BTreeMap::from([("fill_price".into(), json!(fill))]);
+            req.strategy.execution_overrides.fill_price = Some(fill);
+            push(req, key, label, params);
+        }
+    }
+    for (scale, key, label) in [
+        (0.5, "cost_0.5x", "Trading costs ×0.5"),
+        (1.5, "cost_1.5x", "Trading costs ×1.5"),
+    ] {
+        let mut req = base.clone();
+        let overrides = &mut req.strategy.execution_overrides;
+        overrides.commission_bps = Some(effective.commission_bps * scale);
+        overrides.slippage_bps = Some(effective.slippage_bps * scale);
+        overrides.spread_bps = Some(effective.spread_bps * scale);
+        overrides.min_commission = effective.min_commission.map(|fee| fee * scale);
+        overrides.impact = effective
+            .impact
+            .as_ref()
+            .map(|ImpactModel::Sqrt { k }| ImpactModel::Sqrt { k: k * scale });
+        let mut params = BTreeMap::from([
+            ("commission_bps".into(), json!(overrides.commission_bps)),
+            ("slippage_bps".into(), json!(overrides.slippage_bps)),
+            ("spread_bps".into(), json!(overrides.spread_bps)),
+        ]);
+        if let Some(fee) = overrides.min_commission {
+            params.insert("min_commission".into(), json!(fee));
+        }
+        if let Some(impact) = &overrides.impact {
+            params.insert("impact".into(), json!(impact));
+        }
+        push(req, key, label, params);
+    }
+    Ok(expanded)
+}
+
+fn expand_stability(
+    st: &EngineState,
+    base: &BacktestRequest,
+    alternate_sources: &[String],
+    limit: u32,
+) -> Result<Vec<(BacktestRequest, SweepComboRow)>> {
+    let count = DEFAULT_STABILITY_COMBOS + alternate_sources.len();
+    ensure!(
+        count <= limit as usize,
+        "stability produces {count} combinations, exceeding limit {limit}"
+    );
+    let prepared = st
+        .prepare_backtest(base)
+        .context("invalid stability baseline")?;
+    let registry = st.data.registry();
+    let mut seen = BTreeSet::new();
+    let mut expanded = stability_combos(base, prepared.strategy.execution())?;
+    for source in alternate_sources {
+        ensure!(
+            !source.trim().is_empty(),
+            "alternate source ID must not be empty"
+        );
+        ensure!(
+            source != &prepared.binding.source_id,
+            "alternate source '{source}' is the baseline source"
+        );
+        ensure!(seen.insert(source), "duplicate alternate source '{source}'");
+        registry.source(source)?;
+        let mut req = base.clone();
+        req.source_id = Some(source.clone());
+        // Compare the baseline timeframe even if the alternate has a different native frequency.
+        req.timeframe = Some(prepared.timeframe);
+        let row = pending(
+            expanded.len() as u32,
+            format!("Alternate source: {source}"),
+            BTreeMap::from([
+                ("perturbation".into(), json!(format!("source_{source}"))),
+                ("source_id".into(), json!(source)),
+            ]),
+        );
+        expanded.push((req, row));
     }
     Ok(expanded)
 }
@@ -366,8 +498,14 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
         "max_combinations must be between 1 and {ceiling}"
     );
 
+    let generation = st.data.factor_cache().generation();
     let (kind_type, walk, expanded) = match &request.kind {
         SweepKind::Grid { axes } => ("grid", None, grid(base, axes, limit)?),
+        SweepKind::Stability { alternate_sources } => (
+            "stability",
+            None,
+            expand_stability(st, base, alternate_sources, limit)?,
+        ),
         SweepKind::WalkForward {
             train_bars,
             test_bars,
@@ -392,6 +530,7 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
             )
         }
     };
+    let stability = matches!(&request.kind, SweepKind::Stability { .. });
     let (mut combos, mut rows): (Vec<_>, Vec<_>) = expanded
         .into_iter()
         .map(|(mut req, row)| {
@@ -421,10 +560,17 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
             let inputs = st.backtest_inputs(&req, &prepared, None)?;
             prepared.warmup = backtest_warmup(&st.data, &req, &prepared, &inputs)?;
             prepared.inputs = Some(inputs);
+            // Rule orders remain eligible from the next bar by design.
+            let unsupported = (stability
+                && row.combo_index == 1
+                && req.strategy.execution_overrides.signal_lag_bars
+                    != Some(prepared.strategy.execution().signal_lag_bars))
+            .then_some("this strategy cannot apply the increased signal lag");
             Ok((
                 Combo {
                     request: req,
                     prepared,
+                    unsupported,
                 },
                 row,
             ))
@@ -436,52 +582,19 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
     let first = &combos[0].prepared;
     let binding = first.binding.clone();
     let timeframe = first.timeframe;
-    let generation = first.generation.clone();
+    ensure!(
+        combos
+            .iter()
+            .all(|combo| Arc::ptr_eq(&generation, &combo.prepared.generation)),
+        "data registry or cache changed while preparing this sweep"
+    );
     let universe = UniverseSel::Registered(binding.universe_id.clone());
-    let plan = plan_reads(base, &combos, &binding, timeframe)?;
-    let mut panels = RunPanels::pin(
-        &st.data,
-        &binding.source_id,
-        plan.panel_fields(),
-        None,
-        true,
-    )?;
-    research::check_oos_source(
-        &st.data,
-        &binding.source_id,
-        timeframe,
-        plan.panel_fields(),
-        &plan
-            .intraday
-            .values()
-            .flat_map(|read| read.fields.iter().cloned())
-            .collect(),
-        &panels.datasets,
-    )?;
-    for combo in &combos {
-        let prepared = &combo.prepared;
-        let inputs = prepared.inputs.as_ref().unwrap();
-        let start =
-            prepared
-                .warmup
-                .start(base.window.start(), &binding.market, timeframe, timeframe)?;
-        st.check_backtest_references(
-            &st.data,
-            &binding,
-            &inputs.references,
-            &start,
-            base.window.end(),
-        )?;
-        st.validate_strategy_projections(
-            &st.data,
-            &binding,
-            timeframe,
-            &prepared.expressions,
-            inputs,
-            &panels.datasets,
-        )?;
-    }
-    panels.verify(None)?;
+    let main_len = if stability {
+        DEFAULT_STABILITY_COMBOS
+    } else {
+        combos.len()
+    };
+    let (plan, panels) = prepare_shared_read(st, base, &combos[..main_len])?;
     let resampled = st
         .data
         .source_frequency(&binding.source_id)?
@@ -535,6 +648,7 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
             combos.push(Combo {
                 request: req,
                 prepared,
+                unsupported: None,
             });
             rows.push(row);
         }
@@ -548,23 +662,38 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
         panels,
         &mut warning,
     )?);
+    let mut panel_bytes = shared.approx_bytes();
+    if stability {
+        let (defaults, alternates) = combos.split_at_mut(main_len);
+        use_shared_panels(defaults, &shared, false)?;
+        let coverage = trading_coverage(&shared.panel, base)?;
+        for combo in alternates {
+            let source = &combo.prepared.binding.source_id;
+            let alternate = (|| {
+                let (plan, panels) = prepare_shared_read(st, base, std::slice::from_ref(combo))?;
+                let alternate = SharedPanels::load(&st.data, source, &universe, plan, panels)?;
+                ensure!(
+                    trading_coverage(&alternate.panel, base)? == coverage,
+                    "sample coverage differs from the stability baseline"
+                );
+                Ok::<_, anyhow::Error>(Arc::new(alternate))
+            })()
+            .with_context(|| format!("invalid alternate source '{source}'"))?;
+            panel_bytes = panel_bytes.saturating_add(alternate.approx_bytes());
+            use_shared_panels(std::slice::from_mut(combo), &alternate, false)?;
+        }
+    } else {
+        use_shared_panels(&mut combos, &shared, walk.is_some() && resampled)?;
+    }
     ensure!(
         Arc::ptr_eq(&generation, &st.data.factor_cache().generation()),
         "data registry or cache changed while preparing this sweep"
     );
-    for combo in &mut combos {
-        combo.prepared.cut = Some(shared.plan_cut(
-            &combo.request,
-            &combo.prepared.warmup,
-            walk.is_some() && resampled,
-        )?);
-        combo.prepared.shared = Some(shared.clone());
-    }
 
     let concurrency = choose_concurrency(
         request.concurrency,
         std::thread::available_parallelism().map_or(1, usize::from),
-        shared.approx_bytes(),
+        panel_bytes,
         MEMORY_BUDGET_BYTES,
     );
     let summary = SweepSummary {
@@ -594,7 +723,86 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
         summary,
         rows,
         combos,
+        purpose: if stability {
+            RunPurpose::Robustness
+        } else {
+            RunPurpose::Research
+        },
     })
+}
+
+fn prepare_shared_read(
+    st: &EngineState,
+    base: &BacktestRequest,
+    combos: &[Combo],
+) -> Result<(SharedReadPlan, RunPanels)> {
+    let first = &combos[0].prepared;
+    let binding = &first.binding;
+    let timeframe = first.timeframe;
+    let plan = plan_reads(base, combos, binding, timeframe)?;
+    let mut panels = RunPanels::pin(
+        &st.data,
+        &binding.source_id,
+        plan.panel_fields(),
+        None,
+        true,
+    )?;
+    research::check_oos_source(
+        &st.data,
+        &binding.source_id,
+        timeframe,
+        plan.panel_fields(),
+        &plan
+            .intraday
+            .values()
+            .flat_map(|read| read.fields.iter().cloned())
+            .collect(),
+        &panels.datasets,
+    )?;
+    for combo in combos {
+        let prepared = &combo.prepared;
+        let inputs = prepared.inputs.as_ref().unwrap();
+        let start =
+            prepared
+                .warmup
+                .start(base.window.start(), &binding.market, timeframe, timeframe)?;
+        st.check_backtest_references(
+            &st.data,
+            binding,
+            &inputs.references,
+            &start,
+            base.window.end(),
+        )?;
+        st.validate_strategy_projections(
+            &st.data,
+            binding,
+            timeframe,
+            &prepared.expressions,
+            inputs,
+            &panels.datasets,
+        )?;
+    }
+    panels.verify(None)?;
+    Ok((plan, panels))
+}
+
+fn use_shared_panels(
+    combos: &mut [Combo],
+    shared: &Arc<SharedPanels>,
+    resampled_fold: bool,
+) -> Result<()> {
+    for combo in combos {
+        combo.prepared.cut =
+            Some(shared.plan_cut(&combo.request, &combo.prepared.warmup, resampled_fold)?);
+        combo.prepared.shared = Some(shared.clone());
+    }
+    Ok(())
+}
+
+fn trading_coverage(panel: &MarketPanel, request: &BacktestRequest) -> Result<Option<(i64, i64)>> {
+    let rows = panel_range(panel, request.window.start(), request.window.end())?;
+    let bars = &panel.bars[rows];
+    Ok(bars.first().copied().zip(bars.last().copied()))
 }
 
 async fn run(st: Arc<EngineState>, work: Work, cancel: Arc<AtomicBool>) {
@@ -618,12 +826,20 @@ async fn run(st: Arc<EngineState>, work: Work, cancel: Arc<AtomicBool>) {
             let worker_state = st.clone();
             let worker_id = id.clone();
             let cancelled = cancel.clone();
+            let purpose = work.purpose;
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                ensure!(
+                    !cancelled.load(Ordering::Acquire),
+                    qb_backtest::BacktestCancelled
+                );
+                if let Some(error) = combo.unsupported {
+                    return Err(anyhow!(error));
+                }
                 worker_state.execute_research_backtest(
                     combo.request,
                     combo.prepared,
-                    Some((&worker_id, index)),
+                    Some((&worker_id, index, purpose)),
                     &|| cancelled.load(Ordering::Acquire),
                 )
             })
@@ -1383,10 +1599,6 @@ fn plan_reads(
                 && prepared.binding.universe_id == binding.universe_id,
             "all grid combinations must share a source, universe and timeframe",
         );
-        ensure!(
-            Arc::ptr_eq(&prepared.generation, &combos[0].prepared.generation),
-            "data registry or cache changed while preparing this sweep"
-        );
         let BacktestInputs {
             fields,
             extra_symbols,
@@ -1456,6 +1668,196 @@ fn plan_reads(
     })
 }
 
+fn complete_trades(store: &Store, run_id: &str) -> Result<Vec<TradeRecord>> {
+    // Store caps each query at 5,000 and orders same-bar IDs lexicographically.
+    let page = |offset| store.query_trades_page(run_id, None, None, None, offset, 5000);
+    let (mut trades, total) = page(0)?;
+    while trades.len() < total {
+        let (next, count) = page(trades.len())?;
+        ensure!(
+            count == total && !next.is_empty(),
+            "trade sequence changed for run {run_id}"
+        );
+        trades.extend(next);
+    }
+    trades.sort_unstable_by(|a, b| {
+        let sequence = |trade: &TradeRecord| {
+            trade
+                .id
+                .strip_prefix("tr_")
+                .and_then(|id| id.parse::<u64>().ok())
+        };
+        a.date
+            .cmp(&b.date)
+            .then_with(|| sequence(a).cmp(&sequence(b)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(trades)
+}
+
+/// The inputs are in chronological order, with same-bar fills in execution order.
+pub(crate) fn compute_holding_overlap(
+    base_trades: &[TradeRecord],
+    other_trades: &[TradeRecord],
+) -> (f64, u32) {
+    const ZERO_WEIGHT: f64 = 1e-12;
+    let mut base = base_trades.iter().peekable();
+    let mut other = other_trades.iter().peekable();
+    let mut base_weights = BTreeMap::new();
+    let mut other_weights = BTreeMap::new();
+    fn update<'a>(
+        trades: &mut std::iter::Peekable<std::slice::Iter<'a, TradeRecord>>,
+        weights: &mut BTreeMap<&'a str, f64>,
+        date: &str,
+    ) {
+        while let Some(trade) = trades.next_if(|trade| trade.date == date) {
+            if trade.weight_after.abs() <= ZERO_WEIGHT {
+                weights.remove(trade.symbol.as_str());
+            } else {
+                weights.insert(trade.symbol.as_str(), trade.weight_after);
+            }
+        }
+    }
+    let gross = |weights: &BTreeMap<&str, f64>| weights.values().map(|w| w.abs()).sum::<f64>();
+    let mut bars = 0;
+    let mut sum = 0.0;
+    loop {
+        let date = match (base.peek().copied(), other.peek().copied()) {
+            (Some(a), Some(b)) => a.date.as_str().min(&b.date),
+            (Some(trade), None) | (None, Some(trade)) => trade.date.as_str(),
+            (None, None) => break,
+        };
+        update(&mut base, &mut base_weights, date);
+        update(&mut other, &mut other_weights, date);
+        let den = gross(&base_weights).max(gross(&other_weights));
+        sum += if den <= ZERO_WEIGHT {
+            1.0
+        } else {
+            let num: f64 = base_weights
+                .iter()
+                .map(|(symbol, &a)| {
+                    let b = other_weights.get(symbol).copied().unwrap_or(0.0);
+                    a.max(0.0).min(b.max(0.0)) + (-a).max(0.0).min((-b).max(0.0))
+                })
+                .sum();
+            (num / den).clamp(0.0, 1.0)
+        };
+        bars += 1;
+    }
+    if bars == 0 {
+        (1.0, 0)
+    } else {
+        (sum / f64::from(bars), bars)
+    }
+}
+
+fn completed_metric(row: &SweepComboRow, pick: fn(&SweepComboRow) -> Option<f64>) -> Option<f64> {
+    (row.status == SweepRowStatus::Completed)
+        .then(|| pick(row))
+        .flatten()
+        .filter(|value| value.is_finite())
+}
+
+fn metric_delta(value: Option<f64>, baseline: Option<f64>) -> Option<f64> {
+    value
+        .zip(baseline)
+        .map(|(value, baseline)| value - baseline)
+        .filter(|delta| delta.is_finite())
+}
+
+fn stability_range(
+    rows: &[SweepComboRow],
+    pick: fn(&SweepComboRow) -> Option<f64>,
+) -> StabilityMetricRange {
+    let baseline = rows
+        .iter()
+        .find(|row| row.combo_index == 0)
+        .and_then(|row| completed_metric(row, pick));
+    let values = || rows.iter().filter_map(|row| completed_metric(row, pick));
+    let min = values().reduce(f64::min);
+    let max = values().reduce(f64::max);
+    let max_abs_delta = baseline
+        .zip(min.zip(max))
+        .map(|(baseline, (min, max))| (baseline - min).abs().max((max - baseline).abs()))
+        .filter(|delta| delta.is_finite());
+    StabilityMetricRange {
+        baseline,
+        min,
+        max,
+        max_abs_delta,
+    }
+}
+
+fn stability_report(store: &Store, rows: &[SweepComboRow]) -> Result<StabilityReport> {
+    let baseline_run_id = rows
+        .iter()
+        .find(|row| row.combo_index == 0 && row.status == SweepRowStatus::Completed)
+        .and_then(|row| row.run_id.clone());
+    let baseline = baseline_run_id
+        .as_deref()
+        .map(|id| complete_trades(store, id))
+        .transpose()?;
+    let sharpe_range = stability_range(rows, |row| row.sharpe);
+    let cagr_range = stability_range(rows, |row| row.cagr);
+    let max_drawdown_range = stability_range(rows, |row| row.max_drawdown);
+    let perturbations = rows
+        .iter()
+        .map(|row| {
+            let overlap = if let Some(base) = &baseline
+                && row.status == SweepRowStatus::Completed
+                && let Some(run_id) = &row.run_id
+            {
+                Some(if row.combo_index == 0 {
+                    compute_holding_overlap(base, base)
+                } else {
+                    compute_holding_overlap(base, &complete_trades(store, run_id)?)
+                })
+            } else {
+                None
+            };
+            let sharpe = completed_metric(row, |row| row.sharpe);
+            let cagr = completed_metric(row, |row| row.cagr);
+            let max_drawdown = completed_metric(row, |row| row.max_drawdown);
+            Ok(StabilityPerturbationRow {
+                combo_index: row.combo_index,
+                key: row
+                    .params
+                    .get("perturbation")
+                    .and_then(Value::as_str)
+                    .context("missing stability perturbation key")?
+                    .into(),
+                label: row.label.clone(),
+                status: row.status,
+                run_id: row.run_id.clone(),
+                holding_overlap: overlap.map(|(overlap, _)| overlap),
+                overlap_bars: overlap.map_or(0, |(_, bars)| bars),
+                sharpe,
+                sharpe_delta: metric_delta(sharpe, sharpe_range.baseline),
+                cagr,
+                cagr_delta: metric_delta(cagr, cagr_range.baseline),
+                max_drawdown,
+                max_drawdown_delta: metric_delta(max_drawdown, max_drawdown_range.baseline),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let overlaps = || {
+        perturbations
+            .iter()
+            .filter(|row| row.combo_index != 0)
+            .filter_map(|row| row.holding_overlap)
+    };
+    let count = overlaps().count();
+    Ok(StabilityReport {
+        min_holding_overlap: overlaps().reduce(f64::min),
+        mean_holding_overlap: (count > 0).then(|| overlaps().sum::<f64>() / count as f64),
+        baseline_run_id,
+        perturbations,
+        sharpe_range,
+        cagr_range,
+        max_drawdown_range,
+    })
+}
+
 fn aggregate(rows: &[SweepComboRow]) -> SweepAggregateStats {
     let metric = |pick: fn(&SweepComboRow) -> Option<f64>| {
         let mut values: Vec<_> = rows
@@ -1521,6 +1923,210 @@ fn heatmap(kind: &SweepKind, rows: &[SweepComboRow]) -> Option<SweepHeatmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn trade(date: &str, symbol: &str, weight_after: f64) -> TradeRecord {
+        TradeRecord {
+            id: String::new(),
+            run_id: String::new(),
+            date: date.into(),
+            symbol: symbol.into(),
+            side: qb_schema::TradeSide::Buy,
+            price: 1.0,
+            weight_before: 0.0,
+            weight_after,
+            weight_delta: weight_after,
+            realized_pnl_pct: None,
+            holding_days: None,
+            reason: String::new(),
+            quantity: None,
+            partial: None,
+        }
+    }
+
+    #[test]
+    fn overlap_separates_longs_and_shorts() {
+        let long_short = [trade("01", "A", 0.5), trade("01", "B", -0.5)];
+        let smaller_short = [trade("01", "A", 0.5), trade("01", "B", -0.25)];
+        assert_eq!(compute_holding_overlap(&long_short, &long_short), (1.0, 1));
+        assert_eq!(
+            compute_holding_overlap(&long_short, &smaller_short),
+            (0.75, 1)
+        );
+        assert_eq!(
+            compute_holding_overlap(&long_short[..1], &[trade("01", "A", -0.5)]),
+            (0.0, 1)
+        );
+        assert_eq!(
+            compute_holding_overlap(&[trade("01", "A", 1e-12)], &[trade("01", "B", 0.0)]),
+            (1.0, 1)
+        );
+        assert_eq!(compute_holding_overlap(&[], &[]), (1.0, 0));
+    }
+
+    #[test]
+    fn overlap_carries_weights_across_trade_bars_and_uses_each_symbols_last_fill() {
+        let base = [
+            trade("01", "A", -0.5),
+            trade("01", "A", 0.5),
+            trade("03", "A", 0.0),
+        ];
+        let other = [trade("02", "A", 0.5), trade("04", "A", 0.0)];
+        // Union scores: 0, 1 (carried), 0 (one exited), 1 (both exited).
+        assert_eq!(compute_holding_overlap(&base, &other), (0.5, 4));
+    }
+
+    #[test]
+    fn trade_loading_crosses_store_page_and_numeric_id_boundaries() {
+        let root =
+            std::env::temp_dir().join(format!("qb-stability-trades-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&root).unwrap();
+        let run_id = "run_stability_paging";
+        let days = vec!["2024-01-01".into(), "2024-01-02".into()];
+        let spec = serde_json::from_value(json!({
+            "id": "paging", "name": "Paging", "spec_version": 2,
+            "portfolio": {"sizing": {"type": "fixed", "weights": {"US:A": 1.0}}}
+        }))
+        .unwrap();
+        let output = qb_backtest::run_from_equity(
+            &days,
+            &[1.0, 1.1],
+            &[0.0, 0.0],
+            &spec,
+            &qb_backtest::RunContext {
+                window: qb_schema::RunWindow {
+                    in_sample: [days[0].clone(), days[1].clone()],
+                    out_of_sample: Default::default(),
+                },
+                benchmark: "US:A".into(),
+                execution: ExecutionConfig::preset("US"),
+                cost_sensitivity_bps: vec![],
+            },
+            "test",
+            "test",
+            run_id,
+            vec![],
+            qb_schema::RunOrigin {
+                kind: qb_schema::RunOriginKind::Equity,
+                path: "/fixture".into(),
+                report: None,
+            },
+        )
+        .unwrap();
+        let trades: Vec<_> = (95_000..=100_001)
+            .map(|seq| {
+                let day = if seq < 99_999 { &days[0] } else { &days[1] };
+                let mut trade = trade(day, "US:A", if seq == 100_001 { -0.5 } else { 0.5 });
+                trade.id = format!("tr_{seq:05}");
+                trade.run_id = run_id.into();
+                trade
+            })
+            .collect();
+        store
+            .save_run(&output.summary, &output.equity_curve, &trades)
+            .unwrap();
+        let restored = complete_trades(&store, run_id).unwrap();
+        assert_eq!(restored.len(), 5002);
+        assert_eq!(restored[4999].id, "tr_99999");
+        assert_eq!(restored[5000].id, "tr_100000");
+        assert_eq!(restored[5001].id, "tr_100001");
+        let comparison = [trade(&days[0], "US:A", 0.5), trade(&days[1], "US:A", -0.5)];
+        assert_eq!(compute_holding_overlap(&restored, &comparison), (1.0, 2));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stability_expands_each_fill_and_scales_effective_costs() {
+        let mut base: BacktestRequest = serde_json::from_value(json!({
+            "strategy": {
+                "id": "stability-unit", "name": "Stability unit",
+                "portfolio": {"selection": {"type": "top_n", "n": 1}, "weighting": "equal"}
+            },
+            "window": {"in_sample": ["2024-01-01", "2024-01-06"]}
+        }))
+        .unwrap();
+        let preset = ExecutionConfig::preset("HK");
+        let defaults = stability_combos(&base, &preset).unwrap();
+        assert_eq!(
+            defaults[1].0.strategy.execution_overrides.signal_lag_bars,
+            Some(2)
+        );
+        for (index, factor) in [(4, 0.5), (5, 1.5)] {
+            let overrides = &defaults[index].0.strategy.execution_overrides;
+            assert_eq!(overrides.commission_bps, Some(8.0 * factor));
+            assert_eq!(overrides.slippage_bps, Some(5.0 * factor));
+            assert_eq!(overrides.spread_bps, Some(5.0 * factor));
+            assert!(overrides.min_commission.is_none() && overrides.impact.is_none());
+        }
+
+        base.strategy.execution_overrides.min_commission = Some(4.0);
+        base.strategy.execution_overrides.impact = Some(ImpactModel::Sqrt { k: 0.125 });
+        let fills = [
+            FillPrice::NextOpen,
+            FillPrice::NextClose,
+            FillPrice::VwapNext,
+        ];
+        for fill in &fills {
+            base.strategy.execution_overrides.fill_price = Some(fill.clone());
+            let effective = preset
+                .clone()
+                .with_overrides(&base.strategy.execution_overrides);
+            let combos = stability_combos(&base, &effective).unwrap();
+            assert_eq!(combos.len(), 6);
+            assert_eq!(json!(combos[0].0), json!(base));
+            let actual_fills: Vec<_> = combos[2..4]
+                .iter()
+                .map(|(req, _)| {
+                    req.strategy
+                        .execution_overrides
+                        .fill_price
+                        .as_ref()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                actual_fills,
+                fills
+                    .iter()
+                    .filter(|candidate| *candidate != fill)
+                    .collect::<Vec<_>>()
+            );
+            for (index, factor) in [(4, 0.5), (5, 1.5)] {
+                let overrides = &combos[index].0.strategy.execution_overrides;
+                assert_eq!(overrides.fill_price.as_ref(), Some(fill));
+                assert_eq!(overrides.min_commission, Some(4.0 * factor));
+                assert_eq!(
+                    overrides.impact,
+                    Some(ImpactModel::Sqrt { k: 0.125 * factor })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stability_ranges_filter_nonfinite_and_incomplete_metrics() {
+        let row = |index, status, sharpe| SweepComboRow {
+            status,
+            sharpe,
+            ..pending(index, String::new(), BTreeMap::new())
+        };
+        let mut rows = [
+            row(0, SweepRowStatus::Completed, Some(f64::NAN)),
+            row(1, SweepRowStatus::Completed, Some(2.0)),
+            row(2, SweepRowStatus::Cancelled, Some(5.0)),
+        ];
+        let range = stability_range(&rows, |row| row.sharpe);
+        assert_eq!(
+            (range.baseline, range.min, range.max, range.max_abs_delta),
+            (None, Some(2.0), Some(2.0), None)
+        );
+        rows[0].sharpe = Some(-1.0);
+        let range = stability_range(&rows, |row| row.sharpe);
+        assert_eq!(
+            (range.baseline, range.min, range.max, range.max_abs_delta),
+            (Some(-1.0), Some(-1.0), Some(2.0), Some(3.0))
+        );
+    }
 
     #[test]
     fn fold_at_utc_midnight_excludes_the_next_bucket() {

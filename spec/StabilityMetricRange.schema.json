@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "baseline": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "max": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "max_abs_delta": {
+      "description": "Largest absolute difference from the finite baseline, including the baseline itself.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "min": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    }
+  },
+  "title": "StabilityMetricRange",
+  "type": "object"
+}
