@@ -36,6 +36,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_volume(true)
+    }
+
+    fn with_volume(has_volume: bool) -> Self {
         let dir = TestDir(std::env::temp_dir().join(format!("qb-costs-{}", uuid::Uuid::new_v4())));
         let root = &dir.0;
         fs::create_dir(root).unwrap();
@@ -54,7 +58,7 @@ impl Fixture {
         fs::write(&adapter, r#"#!/bin/sh
 while IFS= read -r request; do
     case "$request" in
-        *'"op":"describe"'*) printf '%s\n' '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"America/New_York","currency":"USD","adjustment":"raw","fields":["open","high","low","close","volume","amount"],"natural_order":"by_time","memberships":[]}}' ;;
+        *'"op":"describe"'*) cat "$3/description.json" ;;
         *'"op":"instruments"'*) printf '%s\n' '{"ok":true,"result":[{"symbol":"US:TEST","start":"2024-01-01","end":"2024-01-27"}]}' ;;
         *'"op":"read"'*)
             printf '%s\n' "$request" >> "$3/reads.jsonl"
@@ -65,12 +69,25 @@ done
 "#).unwrap();
         fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
 
+        let mut bar_fields = vec!["open", "high", "low", "close"];
+        if has_volume {
+            bar_fields.push("volume");
+        }
+        bar_fields.push("amount");
+        fs::write(
+            root.join("description.json"),
+            format!("{}\n", json!({"ok":true,"result":{
+                "market":"US","frequency":"1d","timezone":"America/New_York","currency":"USD",
+                "adjustment":"raw","fields":bar_fields,"natural_order":"by_time","memberships":[]
+            }})),
+        ).unwrap();
         let mut fields = vec![
             Field::new("symbol", DataType::Utf8, false),
             Field::new("ts", DataType::Date32, false),
         ];
         fields.extend(
-            ["open", "high", "low", "close", "volume", "amount"]
+            bar_fields
+                .into_iter()
                 .map(|name| Field::new(name, DataType::Float64, false)),
         );
         let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
@@ -86,16 +103,18 @@ done
                 5000.0
             }
         }));
-        let columns: Vec<ArrayRef> = vec![
+        let mut columns: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from(vec![SYMBOL; 27])),
             Arc::new(Date32Array::from_iter_values(dates)),
             Arc::new(Float64Array::from(vec![100.0; 27])),
             Arc::new(close.clone()),
             Arc::new(Float64Array::from(vec![100.0; 27])),
             Arc::new(close),
-            Arc::new(Float64Array::from(vec![1000.0; 27])),
-            Arc::new(amounts),
         ];
+        if has_volume {
+            columns.push(Arc::new(Float64Array::from(vec![1000.0; 27])));
+        }
+        columns.push(Arc::new(amounts));
         let schema = Arc::new(Schema::new(fields));
         let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
         let mut writer =
@@ -234,6 +253,38 @@ async fn bad_execution_costs_return_400_before_factor_loading_and_do_not_persist
             }
         }
     }
+    let runs: Vec<BacktestRunSummary> = fixture.json(RUNS, None, StatusCode::OK).await;
+    assert!(runs.is_empty());
+    assert!(!fixture.dir.0.join("reads.jsonl").exists());
+}
+
+#[tokio::test]
+async fn missing_volume_is_rejected_for_persisted_runs() {
+    assert_missing_volume_rejected(RUNS).await;
+}
+
+#[tokio::test]
+async fn missing_volume_is_rejected_for_previews() {
+    assert_missing_volume_rejected(PREVIEW).await;
+}
+
+async fn assert_missing_volume_rejected(uri: &str) {
+    let mut fixture = Fixture::with_volume(false);
+    // Leave the requested factor unregistered to verify validation precedes factor loading.
+    let request = backtest(json!({
+        "account": {"initial_capital": 1000.0},
+        "max_participation": 0.5,
+    }));
+    let error: Value = fixture
+        .json(uri, Some(&request), StatusCode::BAD_REQUEST)
+        .await;
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("max_participation 需要数据源提供 volume"),
+        "{error}"
+    );
     let runs: Vec<BacktestRunSummary> = fixture.json(RUNS, None, StatusCode::OK).await;
     assert!(runs.is_empty());
     assert!(!fixture.dir.0.join("reads.jsonl").exists());

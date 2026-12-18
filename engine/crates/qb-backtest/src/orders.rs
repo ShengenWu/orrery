@@ -120,7 +120,7 @@ impl OrderBook {
         fill_price: &FillPrice,
     ) -> Result<Vec<OrderFill>> {
         let mut fills = Vec::new();
-        self.process_bar_with(panel, t, fill_price, false, |fill| {
+        self.process_bar_with(panel, t, fill_price, |fill| {
             fills.push(fill.clone());
             OrderSettlement {
                 quantity: fill.quantity,
@@ -137,7 +137,6 @@ impl OrderBook {
         panel: &MarketPanel,
         t: usize,
         fill_price: &FillPrice,
-        check_liquidity_at_settlement: bool,
         mut settle: impl FnMut(&OrderFill) -> OrderSettlement,
     ) -> Result<()> {
         ensure!(t < panel.n_dates(), "order bar index {t} is out of range");
@@ -164,14 +163,7 @@ impl OrderBook {
             let price = if is_remainder {
                 fill_at(panel, panel.idx(t, order.symbol_idx), fill_price)
             } else {
-                price_for(
-                    &order,
-                    panel,
-                    t,
-                    fill_price,
-                    None,
-                    check_liquidity_at_settlement,
-                )
+                price_for(&order, panel, t, fill_price, None)
             };
             let Some(price) = price else {
                 keep_unmatched(order, is_remainder, &mut self.pending, &mut remainders);
@@ -179,7 +171,7 @@ impl OrderBook {
             };
             let result = settle(&make_fill(&order, price));
             if result.quantity == 0.0 {
-                if is_remainder {
+                if is_remainder || (order.kind == OrderKind::Market && result.remaining > 0.0) {
                     enqueue_remainder(&mut remainders, order, &result);
                 } else if order.tif == TimeInForce::Gtc {
                     self.pending.push(order);
@@ -197,16 +189,9 @@ impl OrderBook {
                     order.attached_stop = Some(future_stop);
                 }
                 stop.quantity = protected;
-                let stop_result = price_for(
-                    &stop,
-                    panel,
-                    t,
-                    fill_price,
-                    Some(price),
-                    check_liquidity_at_settlement,
-                )
-                .map(|price| settle(&make_fill(&stop, price)))
-                .unwrap_or_default();
+                let stop_result = price_for(&stop, panel, t, fill_price, Some(price))
+                    .map(|price| settle(&make_fill(&stop, price)))
+                    .unwrap_or_default();
                 if stop_result.quantity > 0.0 {
                     cancelled_groups.extend(stop.oco_group.take());
                     enqueue_remainder(&mut remainders, *stop, &stop_result);
@@ -218,6 +203,7 @@ impl OrderBook {
         }
         self.pending
             .retain(|order| !cancelled(order, &cancelled_groups));
+        remainders.retain(|order| !cancelled(order, &cancelled_groups));
         self.remainder_count = remainders.len();
         self.pending.splice(..0, remainders);
         Ok(())
@@ -305,7 +291,6 @@ fn price_for(
     t: usize,
     fill_price: &FillPrice,
     entry_fill: Option<f64>,
-    check_liquidity_at_settlement: bool,
 ) -> Option<f64> {
     let i = panel.idx(t, order.symbol_idx);
     if order.kind == OrderKind::Market {
@@ -318,10 +303,9 @@ fn price_for(
         panel.close[i],
         panel.volume[i],
     );
-    if [open, high, low, close]
+    if [open, high, low, close, volume]
         .iter()
         .any(|&value| !value.is_finite() || value <= 0.0)
-        || (!check_liquidity_at_settlement && (!volume.is_finite() || volume <= 0.0))
     {
         return None;
     }
@@ -673,7 +657,7 @@ mod tests {
             gtc.tif = TimeInForce::Gtc;
             book.submit(stop).unwrap();
             book.submit(gtc).unwrap();
-            book.process_bar_with(&panel, 0, OPEN, true, |fill| {
+            book.process_bar_with(&panel, 0, OPEN, |fill| {
                 assert_eq!((fill.quantity, fill.price), (5.0, 95.0));
                 OrderSettlement {
                     quantity: 2.0,
@@ -686,7 +670,7 @@ mod tests {
 
         let mut book = setup();
         assert_eq!(book.pending()[0].quantity, 3.0);
-        book.process_bar_with(&panel, 1, OPEN, true, |fill| {
+        book.process_bar_with(&panel, 1, OPEN, |fill| {
             assert_eq!((fill.quantity, fill.price), (3.0, 100.0));
             OrderSettlement {
                 quantity: 0.0,
@@ -717,7 +701,7 @@ mod tests {
         let mut gtc = order("gtc", TradeSide::Sell, STOP_SELL);
         gtc.tif = TimeInForce::Gtc;
         book.submit(gtc).unwrap();
-        book.process_bar_with(&panel, 0, OPEN, true, |fill| OrderSettlement {
+        book.process_bar_with(&panel, 0, OPEN, |fill| OrderSettlement {
             quantity: 0.0,
             remaining: fill.quantity,
         })
@@ -727,9 +711,13 @@ mod tests {
         assert_eq!(book.process_bar(&panel, 1, OPEN).unwrap()[0].id, "gtc");
     }
 
-    fn run_capped_orders(panel: &MarketPanel, entry: OrderSpec) -> crate::BacktestOutput {
+    fn run_account_orders(
+        panel: &MarketPanel,
+        entry: OrderSpec,
+        max_participation: Option<f64>,
+    ) -> crate::BacktestOutput {
         let mut ctx = account_context(panel);
-        ctx.execution.max_participation = Some(0.5);
+        ctx.execution.max_participation = max_participation;
         let empty = vec![0.0; panel.n_dates()];
         let no_rebalance = vec![false; panel.n_dates()];
         run_from_weights_with_orders(
@@ -747,6 +735,77 @@ mod tests {
     }
 
     #[test]
+    fn stop_with_nan_volume_does_not_reach_settlement() {
+        let mut illiquid = BOTH_TOUCHED;
+        illiquid[4] = f64::NAN;
+        let mut panel = panel(&[illiquid, BOTH_TOUCHED]);
+        panel.extra.insert("amount".into(), vec![2000.0; 2]);
+        let mut stop = order("stop", TradeSide::Buy, STOP_BUY);
+        stop.tif = TimeInForce::Gtc;
+        let mut book = OrderBook::new(IntrabarMode::WorstCase).unwrap();
+        book.submit(stop).unwrap();
+        book.process_bar_with(&panel, 0, OPEN, |_| {
+            panic!("invalid volume reached settlement")
+        })
+        .unwrap();
+        let fills = book.process_bar(&panel, 1, OPEN).unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].price, 105.0);
+    }
+
+    #[test]
+    fn participation_keeps_gtc_limit_and_expires_next_bar_limit_on_a_halt() {
+        let mut halted = BOTH_TOUCHED;
+        halted[4] = 0.0;
+        let mut panel = panel(&[QUIET, halted, BOTH_TOUCHED]);
+        panel.extra.insert("amount".into(), vec![2000.0; 3]);
+        let limit = order("limit", TradeSide::Buy, LIMIT_BUY);
+        let next_bar = run_account_orders(&panel, limit.clone(), Some(0.5));
+        assert!(next_bar.trades.is_empty());
+        let gtc = run_account_orders(
+            &panel,
+            OrderSpec {
+                tif: TimeInForce::Gtc,
+                ..limit
+            },
+            Some(0.5),
+        );
+        let [fill] = gtc.trades.as_slice() else {
+            panic!("{:?}", gtc.trades)
+        };
+        assert_eq!(
+            (fill.date.as_str(), fill.price),
+            (panel.bar_label(2).as_str(), 95.0)
+        );
+        assert_eq!(gtc.equity_curve[1].cash, Some(1000.0));
+    }
+
+    #[test]
+    fn market_order_rolls_on_a_halt_with_participation_and_keeps_legacy_fill_without_it() {
+        let mut halted = QUIET;
+        halted[4] = 0.0;
+        let panel = panel(&[QUIET, halted, QUIET]);
+        let market = order("market", TradeSide::Buy, OrderKind::Market);
+        let legacy = run_account_orders(&panel, market.clone(), None);
+        let [legacy_fill] = legacy.trades.as_slice() else {
+            panic!("{:?}", legacy.trades)
+        };
+        assert_eq!(
+            (legacy_fill.date.as_str(), legacy_fill.price),
+            (panel.bar_label(1).as_str(), 100.0)
+        );
+        let capped = run_account_orders(&panel, market, Some(0.5));
+        let [fill] = capped.trades.as_slice() else {
+            panic!("{:?}", capped.trades)
+        };
+        assert_eq!(
+            (fill.date.as_str(), fill.price, fill.partial),
+            (panel.bar_label(2).as_str(), 100.0, None)
+        );
+        assert_eq!(capped.equity_curve[1].cash, Some(1000.0));
+    }
+
+    #[test]
     fn attached_stop_shares_entry_bar_cap_and_retries_the_unfilled_exit() {
         let mut panel = panel(&[QUIET, BOTH_TOUCHED, QUIET]);
         panel
@@ -757,7 +816,7 @@ mod tests {
         let mut stop = order("attached", TradeSide::Sell, STOP_SELL);
         stop.quantity = 3.0;
         entry.attached_stop = Some(Box::new(stop));
-        let out = run_capped_orders(&panel, entry);
+        let out = run_account_orders(&panel, entry, Some(0.5));
         let [entry, partial, rest] = out.trades.as_slice() else {
             panic!("{:?}", out.trades)
         };
@@ -790,7 +849,7 @@ mod tests {
         stop.quantity = 30.0;
         stop.tif = TimeInForce::Gtc;
         entry.attached_stop = Some(Box::new(stop));
-        let out = run_capped_orders(&panel, entry);
+        let out = run_account_orders(&panel, entry, Some(0.5));
         let [first, rest, stop1, stop2] = out.trades.as_slice() else {
             panic!("{:?}", out.trades)
         };

@@ -748,7 +748,7 @@ pub(super) fn simulate(
         }
 
         if let Some(order_book) = &mut order_book {
-            order_book.process_bar_with(panel, t, fill_price, participation.is_some(), |fill| {
+            order_book.process_bar_with(panel, t, fill_price, |fill| {
                 if bankrupt || liquidating {
                     return OrderSettlement::default();
                 }
@@ -1180,6 +1180,9 @@ mod tests {
     fn participation_splits_a_rebalance_and_charges_each_fill_only() {
         let mut panel = panel(&[[100.0]; 4]);
         panel.volume = vec![6.0, 0.0, 6.0, 10.0];
+        panel
+            .extra
+            .insert("amount".into(), vec![f64::NAN, 2000.0, f64::NAN, f64::NAN]);
         let out = run_costs(
             &panel,
             &[0.8; 4],

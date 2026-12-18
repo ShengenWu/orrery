@@ -143,21 +143,22 @@ impl FillCap for ParticipationCap {
     fn allowed_qty(&self, context: &FillCapContext<'_>) -> f64 {
         let i = context.panel.idx(context.t, context.symbol_idx);
         let positive = |v: &f64| v.is_finite() && *v > 0.0;
+        let volume = context.panel.volume[i];
+        if !positive(&volume) {
+            return 0.0;
+        }
+        let unit_notional = context.fill_price * context.multiplier;
         let amount = context
             .panel
             .extra
             .get("amount")
             .and_then(|values| values.get(i).copied().filter(positive))
-            .or_else(|| {
-                Some(context.panel.volume[i])
-                    .filter(positive)
-                    .map(|v| v * context.fill_price)
-            });
-        let Some(amount) = amount.filter(positive) else {
+            .unwrap_or_else(|| volume * unit_notional);
+        if !positive(&amount) {
             return 0.0;
-        };
+        }
         let available = (self.0 * amount - context.used_notional_on_symbol).max(0.0);
-        available / (context.fill_price * context.multiplier)
+        available / unit_notional
     }
 }
 
@@ -224,16 +225,38 @@ mod tests {
         let participation = ParticipationCap(0.5);
         let cap = ExecutionCap(&[&participation]);
         panel.volume[0] = 10.0;
-        assert_eq!(cap.allowed_qty(context(&panel)), 2.0);
+        assert_eq!(cap.allowed_qty(context(&panel)), 4.5);
+        assert_eq!(
+            cap.allowed_qty(FillCapContext {
+                multiplier: 1.0,
+                ..context(&panel)
+            }),
+            4.0,
+        );
         panel.extra.insert("amount".into(), vec![2000.0]);
         assert_eq!(cap.allowed_qty(context(&panel)), 4.5);
-        panel.volume[0] = 0.0;
-        assert_eq!(cap.allowed_qty(context(&panel)), 4.5);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            panel.volume[0] = invalid;
+            assert_eq!(cap.allowed_qty(context(&panel)), 0.0, "volume {invalid}");
+        }
+        panel.volume[0] = 10.0;
         *panel.extra.get_mut("amount").unwrap().first_mut().unwrap() = f64::NAN;
-        assert_eq!(cap.allowed_qty(context(&panel)), 0.0);
+        assert_eq!(cap.allowed_qty(context(&panel)), 4.5);
         panel.extra.clear();
         panel.volume[0] = f64::NAN;
         assert_eq!(cap.allowed_qty(context(&panel)), 0.0);
+    }
+
+    #[test]
+    fn participation_prefers_reported_amount_when_it_differs_from_contract_volume() {
+        let mut panel = panel();
+        panel.volume[0] = 10.0;
+        panel.extra.insert("amount".into(), vec![2400.0]);
+        // Reported amount is 2,400 and the volume fallback is 10 * 100 * 2 = 2,000.
+        let cap = ExecutionCap(&[&ParticipationCap(0.5)]);
+        assert_eq!(cap.allowed_qty(context(&panel)), 5.5);
+        panel.extra.clear();
+        assert_eq!(cap.allowed_qty(context(&panel)), 4.5);
     }
 
     #[test]

@@ -668,10 +668,15 @@ impl EngineState {
         }
         let start = shift_date(w.start(), WARMUP_DAYS)?;
         let mut fields: Vec<String> = Vec::new();
-        if execution.max_participation.is_some()
-            && self.data.describe(&b.source_id)?.fields.iter().any(|field| field == "amount")
-        {
-            fields.push("amount".into());
+        if execution.max_participation.is_some() {
+            let desc = self.data.describe(&b.source_id)?;
+            ensure!(
+                desc.fields.iter().any(|field| field == "volume"),
+                "max_participation 需要数据源提供 volume"
+            );
+            if desc.fields.iter().any(|field| field == "amount") {
+                fields.push("amount".into());
+            }
         }
         let mut extra_symbols = vec![benchmark.clone()];
         for sig in &req.strategy.signals {
