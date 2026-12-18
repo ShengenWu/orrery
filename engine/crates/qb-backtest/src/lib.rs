@@ -1,22 +1,30 @@
 mod account;
+mod budget;
 pub mod constraints;
 pub mod costs;
 pub mod financing;
 pub mod orders;
+mod resolve;
+mod select;
+mod sizing;
 
 pub use account::validate_account_config;
+pub use resolve::{ResolvedStrategy, resolve_strategy, resolve_timeframe, validate_rebalance_config};
 
 use anyhow::{Result, anyhow, ensure};
+use budget::weight_budget;
 use chrono::Datelike;
 use orders::{IntrabarMode, OrderSchedule, OrderSpec};
 use qb_data::MarketPanel;
 use qb_data::panel::bar_window_bounds;
 use qb_schema::{
-    BacktestRunSummary, CalendarPeriod, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice, InstrumentInfo,
-    PerformanceMetrics, PortfolioConfig, RebalanceConfig, RebalanceSchedule, RebalanceTrigger, RunMetricsBundle,
+    AccountingMode, BacktestRunSummary, CalendarPeriod, CostSensitivityPoint, EquityPoint, ExecutionConfig, FillPrice, InstrumentInfo,
+    PerformanceMetrics, RebalanceTrigger, RunMetricsBundle,
     RunOrigin, RunWindow, SelectionRule, SnoopingGuard, StrategySpec, Timeframe, TradeRecord, TradeSide, Verdict,
-    WeightingScheme, YearlyReturnRow, bars_per_year,
+    YearlyReturnRow, bars_per_year,
 };
+use select::{BufferOrder, BufferPlan, rank_candidates, select_long, select_matched_short, select_short};
+use sizing::{assign_weights, volatility};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
@@ -52,36 +60,9 @@ impl fmt::Display for BacktestCancelled {
 
 impl std::error::Error for BacktestCancelled {}
 
-/// Validate the structured rebalance settings before loading inputs or running a simulation.
-pub fn validate_rebalance_config(config: Option<&RebalanceConfig>) -> Result<()> {
-    let Some(config) = config else { return Ok(()); };
-    match config.schedule {
-        RebalanceTrigger::EveryNBars { n } => ensure!(n >= 1, "rebalance_config.schedule.n must be at least 1"),
-        RebalanceTrigger::Calendar { nth_bar, .. } => ensure!(nth_bar != 0, "rebalance_config.schedule.nth_bar must be nonzero"),
-    }
-    if let Some(value) = config.drift_trigger {
-        ensure!(value.is_finite() && value > 0.0, "rebalance_config.drift_trigger must be finite and greater than 0");
-    }
-    if let Some(value) = config.min_trade_weight {
-        ensure!(value.is_finite() && (0.0..1.0).contains(&value), "rebalance_config.min_trade_weight must be finite and in [0, 1)");
-    }
-    Ok(())
-}
-
-fn rebalance_schedule(panel: &MarketPanel, portfolio: &PortfolioConfig, t_start: usize) -> Vec<bool> {
-    let schedule = match &portfolio.rebalance_config {
-        Some(config) => config.schedule.clone(),
-        None => RebalanceTrigger::Calendar {
-            period: match portfolio.rebalance {
-                RebalanceSchedule::Daily => CalendarPeriod::Day,
-                RebalanceSchedule::WeeklyMon => CalendarPeriod::Week,
-                RebalanceSchedule::MonthlyFirst => CalendarPeriod::Month,
-            },
-            nth_bar: 1,
-        },
-    };
+fn rebalance_schedule(panel: &MarketPanel, schedule: &RebalanceTrigger, t_start: usize) -> Vec<bool> {
     let mut scheduled = vec![false; panel.n_dates()];
-    match schedule {
+    match *schedule {
         RebalanceTrigger::EveryNBars { n } => {
             for t in (t_start..scheduled.len()).step_by(n as usize) {
                 scheduled[t] = true;
@@ -176,11 +157,26 @@ pub fn run_backtest_with_filters_and_meta(
     oos_access_count: u64,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
-    validate_rebalance_config(spec.portfolio.rebalance_config.as_ref())?;
-    if let SelectionRule::TopNBuffer { entry_n, keep_n } = spec.portfolio.selection {
-        ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
-        ensure!(matches!(spec.portfolio.direction, Direction::LongOnly), "top_n_buffer requires long_only direction");
-    }
+    let strategy = resolve_strategy(spec, ctx.execution.clone(), &panel.market, panel.timeframe)?;
+    run_resolved_strategy(
+        panel, factor_matrices, filter_matrices, &strategy, ctx, instruments, run_id, oos_access_count, is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_resolved_strategy(
+    panel: &MarketPanel,
+    factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
+    filter_matrices: &[&[f64]],
+    strategy: &ResolvedStrategy,
+    ctx: &RunContext,
+    instruments: &HashMap<String, InstrumentInfo>,
+    run_id: &str,
+    oos_access_count: u64,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<BacktestOutput> {
+    ensure!(strategy.timeframe == panel.timeframe, "resolved strategy timeframe conflicts with panel timeframe");
+    let spec = &strategy.spec;
     if spec.signals.is_empty() {
         return Err(anyhow!("strategy '{}' must specify at least one signal", spec.id));
     }
@@ -189,9 +185,9 @@ pub fn run_backtest_with_filters_and_meta(
     let n_len = panel.n_symbols();
     let total = t_len * n_len;
     ensure!(
-        filter_matrices.len() == spec.portfolio.filters.len(),
+        filter_matrices.len() == strategy.filters().len(),
         "expected {} filter matrices, got {}",
-        spec.portfolio.filters.len(), filter_matrices.len()
+        strategy.filters().len(), filter_matrices.len()
     );
     for (i, values) in filter_matrices.iter().enumerate() {
         ensure!(values.len() == total, "filter matrix {i} has length {}; expected {total}", values.len());
@@ -229,64 +225,29 @@ pub fn run_backtest_with_filters_and_meta(
 
     ensure!(!is_cancelled(), BacktestCancelled);
 
-    // 2. Rolling 20-day volatility for InvVol20d weighting
-    let vol20 = if matches!(spec.portfolio.weighting, WeightingScheme::InvVol20d) {
-        let mut vol20 = vec![f64::NAN; total];
-        for s in 0..n_len {
-            for t in 19..t_len {
-                let mut sum = 0.0;
-                let mut cnt = 0usize;
-                for k in (t - 19)..=t {
-                    let r = panel.ret[k * n_len + s];
-                    if r.is_finite() {
-                        sum += r;
-                        cnt += 1;
-                    }
-                }
-                if cnt >= 10 {
-                    let m = sum / cnt as f64;
-                    let mut var = 0.0;
-                    for k in (t - 19)..=t {
-                        let r = panel.ret[k * n_len + s];
-                        if r.is_finite() {
-                            let d = r - m;
-                            var += d * d;
-                        }
-                    }
-                    let sd = (var / (cnt as f64 - 1.0)).sqrt();
-                    if sd > 1e-8 {
-                        vol20[t * n_len + s] = sd;
-                    }
-                }
-            }
-        }
-        vol20
-    } else {
-        Vec::new()
-    };
+    // 2. Rolling volatility for inverse-volatility sizing.
+    let volatility = volatility(panel, strategy.sizing);
 
     ensure!(!is_cancelled(), BacktestCancelled);
 
     // 3. Decision bars and precomputed targets or ranked candidates for buffered selection.
-    let signal_rebalance = rebalance_schedule(panel, &spec.portfolio, t_start);
-    let drift_trigger = spec.portfolio.rebalance_config.as_ref().and_then(|config| config.drift_trigger);
+    let signal_rebalance = rebalance_schedule(panel, &strategy.rebalance_config.schedule, t_start);
+    let drift_trigger = strategy.rebalance_config.drift_trigger;
     // Per rebalance day t: (candidate_count, rank_1based_per_symbol (0 = not ranked))
     let mut day_ranks: HashMap<usize, (usize, Vec<u32>)> = HashMap::new();
 
-    let leg_budget = match (&spec.portfolio.direction, spec.portfolio.allow_leverage) {
-        (Direction::LongShort, false) => 0.5,
-        _ => 1.0,
-    };
-    let effective_cap = spec.portfolio.max_position_weight.clamp(1e-4, 1.0).min(leg_budget);
-    let mut buffer = match spec.portfolio.selection {
-        SelectionRule::TopNBuffer { entry_n, keep_n } => Some(BufferPlan {
+    let select = &strategy.select;
+    let has_both_sides = select.long.is_some() && (select.short.is_some() || select.v1_match_long);
+    let (leg_budget, effective_cap) = weight_budget(&strategy.budget, has_both_sides, strategy.is_from_v1);
+    let mut buffer = match select.long {
+        Some(SelectionRule::TopNBuffer { entry_n, keep_n }) => Some(BufferPlan {
             entry_n,
             keep_n,
             candidates: vec![Vec::new(); t_len],
-            weighting: &spec.portfolio.weighting,
+            sizing: strategy.sizing,
             leg_budget,
             effective_cap,
-            vol20: &vol20,
+            volatility: &volatility,
         }),
         _ => None,
     };
@@ -299,21 +260,7 @@ pub fn run_backtest_with_filters_and_meta(
         if !signal_rebalance[t] && drift_trigger.is_none() {
             continue;
         }
-        let mut candidates: Vec<(usize, f64)> = Vec::new();
-        for s in 0..n_len {
-            if !panel.is_member(t, s) {
-                continue;
-            }
-            let i = t * n_len + s;
-            let v = composite[i];
-            if v.is_finite() && panel.close[i].is_finite() && filter_matrices.iter().all(|fm| {
-                let fv = fm[i];
-                fv.is_finite() && fv > 0.0
-            }) {
-                candidates.push((s, v));
-            }
-        }
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let candidates = rank_candidates(panel, &composite, filter_matrices, t);
 
         if let Some(buffer) = &mut buffer {
             buffer.candidates[t] = candidates;
@@ -323,64 +270,20 @@ pub fn run_backtest_with_filters_and_meta(
         let mut target = vec![0.0_f64; n_len];
         let m = candidates.len();
         if m > 0 {
-            let selected_long: Vec<(usize, f64, usize)> = match &spec.portfolio.selection {
-                SelectionRule::TopN { n } => candidates
-                    .iter()
-                    .take((*n).min(m))
-                    .enumerate()
-                    .map(|(r, &(s, v))| (s, v, r + 1))
-                    .collect(),
-                SelectionRule::TopPct { pct } => {
-                    let k = ((m as f64 * pct.clamp(0.01, 1.0)).ceil() as usize).max(1).min(m);
-                    candidates
-                        .iter()
-                        .take(k)
-                        .enumerate()
-                        .map(|(r, &(s, v))| (s, v, r + 1))
-                        .collect()
-                }
-                SelectionRule::Threshold { min_score } => candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, v))| *v >= *min_score)
-                    .map(|(r, &(s, v))| (s, v, r + 1))
-                    .collect(),
-                SelectionRule::TopNBuffer { .. } => unreachable!("buffered candidates are resolved in simulation"),
-            };
-
+            let selected_long = select.long.as_ref()
+                .map_or_else(Vec::new, |rule| select_long(&candidates, rule));
             assign_weights(
-                &selected_long,
-                1.0,
-                leg_budget,
-                &spec.portfolio.weighting,
-                effective_cap,
-                &vol20,
-                t,
-                n_len,
-                &mut target,
+                &selected_long, 1.0, leg_budget, strategy.sizing, effective_cap, &volatility, t, n_len, &mut target,
             );
 
-            if matches!(spec.portfolio.direction, Direction::LongShort) && m >= 2 {
-                let k = selected_long.len().min(m / 2).max(1);
-                let selected_short: Vec<(usize, f64, usize)> = candidates
-                    .iter()
-                    .rev()
-                    .take(k)
-                    .enumerate()
-                    .map(|(r, &(s, v))| (s, v, m - r))
-                    .collect();
-                assign_weights(
-                    &selected_short,
-                    -1.0,
-                    leg_budget,
-                    &spec.portfolio.weighting,
-                    effective_cap,
-                    &vol20,
-                    t,
-                    n_len,
-                    &mut target,
-                );
-            }
+            let selected_short = if select.v1_match_long && m >= 2 {
+                select_matched_short(&candidates, selected_long.len())
+            } else {
+                select.short.as_ref().map_or_else(Vec::new, |rule| select_short(&candidates, rule))
+            };
+            assign_weights(
+                &selected_short, -1.0, leg_budget, strategy.sizing, effective_cap, &volatility, t, n_len, &mut target,
+            );
 
             let mut ranks = vec![0u32; n_len];
             for (rank_idx, &(s, _)) in candidates.iter().enumerate() {
@@ -414,7 +317,7 @@ pub fn run_backtest_with_filters_and_meta(
         parts.join(", ")
     };
 
-    let mut out = run_from_weights_inner(
+    let mut out = simulate_targets(
         panel,
         match &buffer {
             Some(buffer) => SignalTargets::Buffered(buffer),
@@ -422,7 +325,7 @@ pub fn run_backtest_with_filters_and_meta(
         },
         Some(&signal_rebalance),
         &reason_fn,
-        spec,
+        strategy,
         ctx,
         run_id,
         oos_access_count,
@@ -519,7 +422,6 @@ pub fn run_from_weights_with_orders(
     instruments: &HashMap<String, InstrumentInfo>,
     run_id: &str,
 ) -> Result<BacktestOutput> {
-    ensure!(ctx.execution.account.is_some(), "orders require an account configuration");
     run_from_weights_inner(
         panel,
         SignalTargets::Precomputed(signal_weights),
@@ -547,22 +449,46 @@ fn run_from_weights_inner(
     ctx: &RunContext,
     run_id: &str,
     oos_access_count: u64,
+    warnings: Vec<String>,
+    origin: Option<RunOrigin>,
+    instruments: &HashMap<String, InstrumentInfo>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    orders: Option<OrderSchedule<'_>>,
+) -> Result<BacktestOutput> {
+    let strategy = resolve_strategy(spec, ctx.execution.clone(), &panel.market, panel.timeframe)?;
+    ensure!(orders.is_none() || strategy.accounting == AccountingMode::Shares, "orders require an account configuration");
+    simulate_targets(
+        panel, signal_targets, signal_rebalance, reason_at, &strategy, ctx, run_id, oos_access_count,
+        warnings, origin, instruments, is_cancelled, orders,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_targets(
+    panel: &MarketPanel,
+    signal_targets: SignalTargets<'_>,
+    signal_rebalance: Option<&[bool]>,
+    reason_at: &dyn Fn(usize, usize) -> String,
+    strategy: &ResolvedStrategy,
+    ctx: &RunContext,
+    run_id: &str,
+    oos_access_count: u64,
     mut warnings: Vec<String>,
     origin: Option<RunOrigin>,
     instruments: &HashMap<String, InstrumentInfo>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     orders: Option<OrderSchedule<'_>>,
 ) -> Result<BacktestOutput> {
-    let config = spec.portfolio.rebalance_config.as_ref();
-    validate_rebalance_config(config)?;
-    let exec = &ctx.execution;
-    let drift_trigger = config.and_then(|config| config.drift_trigger);
+    let spec = &strategy.spec;
+    let config = &strategy.rebalance_config;
+    let exec = strategy.execution();
+    let drift_trigger = config.drift_trigger;
     let rebalance = RebalancePlan {
         scheduled: signal_rebalance,
         // Close-time drift decisions require at least one bar of execution lag.
         lag: exec.signal_lag_bars.max(usize::from(drift_trigger.is_some())),
         drift_trigger,
-        min_trade_weight: config.and_then(|config| config.min_trade_weight),
+        min_trade_weight: config.min_trade_weight,
     };
     let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
     let annual_days = panel.effective_bars_per_year();
@@ -748,77 +674,6 @@ fn run_from_weights_inner(
     })
 }
 
-/// Assign target weights across `selected` assets totaling up to `leg_budget` (with `sign` +1 or -1),
-/// iteratively redistributing excess weight from capped positions (`max_w`) onto remaining uncapped assets.
-#[allow(clippy::too_many_arguments)]
-fn assign_weights(
-    selected: &[(usize, f64, usize)],
-    sign: f64,
-    leg_budget: f64,
-    scheme: &WeightingScheme,
-    max_w: f64,
-    vol20: &[f64],
-    t: usize,
-    n_len: usize,
-    target: &mut [f64],
-) {
-    if selected.is_empty() || leg_budget <= 0.0 || max_w <= 0.0 {
-        return;
-    }
-    let raw: Vec<f64> = selected
-        .iter()
-        .map(|&(s, score, _)| match scheme {
-            WeightingScheme::Equal => 1.0,
-            WeightingScheme::InvVol20d => {
-                let v = vol20[t * n_len + s];
-                if v.is_finite() && v > 1e-8 { 1.0 / v } else { 1.0 }
-            }
-            WeightingScheme::SignalProportional => score.abs().max(1e-4),
-        })
-        .collect();
-
-    let k = selected.len();
-    let mut alloc = vec![0.0_f64; k];
-    let mut capped = vec![false; k];
-    let mut remaining = leg_budget;
-
-    for _ in 0..k {
-        let uncapped_sum: f64 = raw
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !capped[*i])
-            .map(|(_, r)| *r)
-            .sum();
-        if uncapped_sum <= 1e-12 || remaining <= 1e-12 {
-            break;
-        }
-        let mut any_exceeded = false;
-        for i in 0..k {
-            if !capped[i] {
-                let proposed = remaining * (raw[i] / uncapped_sum);
-                if proposed > max_w + 1e-12 {
-                    alloc[i] = max_w;
-                    capped[i] = true;
-                    remaining = (remaining - max_w).max(0.0);
-                    any_exceeded = true;
-                }
-            }
-        }
-        if !any_exceeded {
-            for i in 0..k {
-                if !capped[i] {
-                    alloc[i] = remaining * (raw[i] / uncapped_sum);
-                }
-            }
-            break;
-        }
-    }
-
-    for (i, &(s, _, _)) in selected.iter().enumerate() {
-        target[s] = sign * alloc[i];
-    }
-}
-
 /// First and last panel index inside the run window.
 pub fn window_range(panel: &MarketPanel, window: &RunWindow) -> Result<(usize, usize)> {
     let range = window_bar_indices(panel, window.start(), window.end())?;
@@ -861,6 +716,7 @@ pub fn run_from_equity(
     origin: RunOrigin,
 ) -> Result<BacktestOutput> {
     let market = ctx.benchmark.split_once(':').map(|(m, _)| m).unwrap_or("US");
+    let strategy = resolve_strategy(spec, ctx.execution.clone(), market, spec.timeframe.unwrap_or(Timeframe::D1))?;
     let annual_days = bars_per_year(market, Timeframe::D1);
     if dates.len() != equity.len() || dates.len() != bench_returns.len() || dates.len() < 2 {
         return Err(anyhow!("equity series needs at least 2 aligned points"));
@@ -890,7 +746,7 @@ pub fn run_from_equity(
     }
     let w = &ctx.window;
     let has_oos = w.has_oos();
-    let rf_annual = ctx.execution.cash_rate_annual;
+    let rf_annual = strategy.execution().cash_rate_annual;
     let is_m = compute_metrics(&curve, Some(&w.in_sample[0]), Some(&w.in_sample[1]), &[], false, annual_days, rf_annual);
     let oos_m = if has_oos {
         compute_metrics(&curve, Some(&w.out_of_sample[0]), Some(&w.out_of_sample[1]), &[], false, annual_days, rf_annual)
@@ -919,7 +775,7 @@ pub fn run_from_equity(
         timeframe: None,
         window: w.clone(),
         benchmark: ctx.benchmark.clone(),
-        execution: ctx.execution.clone(),
+        execution: strategy.execution().clone(),
         parent_run_id: spec.parent_run_id.clone(),
         change_note: spec.change_note.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -1013,48 +869,6 @@ fn trade_reason(order: &PendingRebalance, reason_at: &dyn Fn(usize, usize) -> St
         }.to_owned()
     } else {
         reason_at(order.decision_bar, s)
-    }
-}
-
-struct BufferPlan<'a> {
-    entry_n: usize,
-    keep_n: usize,
-    candidates: Vec<Vec<(usize, f64)>>,
-    weighting: &'a WeightingScheme,
-    leg_budget: f64,
-    effective_cap: f64,
-    vol20: &'a [f64],
-}
-
-struct BufferOrder {
-    weights: Vec<f64>,
-    retained: Vec<bool>,
-}
-
-impl BufferPlan<'_> {
-    fn order(&self, src_t: usize, drifted: &[f64]) -> BufferOrder {
-        let candidates = &self.candidates[src_t];
-        let mut selected = Vec::new();
-        let mut retained = vec![false; drifted.len()];
-        for (rank, &(s, score)) in candidates.iter().take(self.keep_n).enumerate() {
-            if drifted[s] > 0.0 {
-                retained[s] = true;
-                selected.push((s, score, rank + 1));
-                if selected.len() == self.entry_n {
-                    break;
-                }
-            }
-        }
-        let vacancies = self.entry_n - selected.len();
-        selected.extend(candidates.iter().enumerate()
-            .filter(|(_, (s, _))| !retained[*s])
-            .take(vacancies)
-            .map(|(rank, &(s, score))| (s, score, rank + 1)));
-
-        let mut weights = vec![0.0; drifted.len()];
-        assign_weights(&selected, 1.0, self.leg_budget, self.weighting, self.effective_cap,
-            self.vol20, src_t, drifted.len(), &mut weights);
-        BufferOrder { weights, retained }
     }
 }
 
@@ -1546,7 +1360,11 @@ fn compute_yearly_returns(curve: &[EquityPoint]) -> Vec<YearlyReturnRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qb_schema::{ExecutionConfig, ExecutionOverrides, PortfolioConfig, RunOriginKind, RunWindow, SignalWeight};
+    use crate::sizing::Sizing;
+    use qb_schema::{
+        Direction, ExecutionConfig, ExecutionOverrides, PortfolioConfig, RebalanceConfig,
+        RebalanceSchedule, RunOriginKind, RunWindow, SignalWeight, WeightingScheme,
+    };
     use std::collections::HashMap;
 
     fn synthetic_panel(spike_after: bool) -> MarketPanel {
@@ -1619,6 +1437,341 @@ mod tests {
         }
     }
 
+    // Frozen against 3551c6cf before changing the simulation or StrategySpec.
+    // Use round-trippable float formatting for all records and raw bits for the matrices.
+    // The spec is compared separately and created_at is assigned by the clock.
+    fn v1_matrix_fingerprint(output: &BacktestOutput) -> u128 {
+        let s = &output.summary;
+        let header = format!("{:?}", (
+            &s.run_id, &s.strategy_id, &s.strategy_name, &s.universe_id, &s.source_id,
+            &s.timeframe, &s.window, &s.benchmark, &s.parent_run_id, &s.change_note, &s.created_by,
+        ));
+        let execution = format!("{:?}", s.execution)
+            .replace(", accounting: None", "")
+            .replace(", constraints: None", "");
+        let result = format!("{:?}", (
+            &s.verdict, &s.verdict_reason, &s.snooping_guard, &s.metrics, &s.cost_sensitivity,
+            &s.yearly_returns, &s.origin, &output.equity_curve, &output.trades,
+        ));
+        header.bytes().chain(execution.bytes()).chain(result.bytes())
+            .chain(output.composite_signal.iter().chain(&output.realized_weights)
+                .flat_map(|value| value.to_bits().to_le_bytes()))
+            .fold(0x6c62272e07bb014262b821756295c58d_u128, |hash, byte| {
+                (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b)
+            })
+    }
+
+    #[test]
+    fn v1_strategy_upgrade_matrix() {
+        const BASELINE: &str = "
+            d03009a91a2466ad0ba41195f0de7958 4846a90f5ee06412b2e2ba518952f41f 44d807971fb0b8a89caf74eca8d9fa09
+            c623f8898d9a97d03b6d73b6e840b45b 1765b418e3d45687786b44f097978e98 a19d9d26e2972b510bd3f4b786ffb09e
+            32c43de3d78312a209e52677576f0116 7c6f6e397425c95aec59c218c5c897b6 d03009a91a2466ad0ba41195f0de7958
+            4846a90f5ee06412b2e2ba518952f41f 44d807971fb0b8a89caf74eca8d9fa09 c623f8898d9a97d03b6d73b6e840b45b
+            1765b418e3d45687786b44f097978e98 a19d9d26e2972b510bd3f4b786ffb09e 32c43de3d78312a209e52677576f0116
+            7c6f6e397425c95aec59c218c5c897b6 d03009a91a2466ad0ba41195f0de7958 4846a90f5ee06412b2e2ba518952f41f
+            44d807971fb0b8a89caf74eca8d9fa09 c623f8898d9a97d03b6d73b6e840b45b 3cf4f23fdf68488072d7fc3a8c60b33f
+            e21521c1ff69d0acd7bab4d5d4dc4435 d2a3d9fef62e4cc98f954a81b01592d3 b74c4f8345a2739dfbf7657c65256292
+            d03009a91a2466ad0ba41195f0de7958 4846a90f5ee06412b2e2ba518952f41f 44d807971fb0b8a89caf74eca8d9fa09
+            c623f8898d9a97d03b6d73b6e840b45b 3cf4f23fdf68488072d7fc3a8c60b33f e21521c1ff69d0acd7bab4d5d4dc4435
+            d2a3d9fef62e4cc98f954a81b01592d3 b74c4f8345a2739dfbf7657c65256292 d03009a91a2466ad0ba41195f0de7958
+            4846a90f5ee06412b2e2ba518952f41f 44d807971fb0b8a89caf74eca8d9fa09 c623f8898d9a97d03b6d73b6e840b45b
+            ad185b7a9e840889a6ebe86f814663f8 3e81ac7bae310f2efc3525170001b2e2 13c5ff6b6798ffcfad16f9277d725914
+            f2a97542f8866e020dee140c2f67d078 d03009a91a2466ad0ba41195f0de7958 4846a90f5ee06412b2e2ba518952f41f
+            44d807971fb0b8a89caf74eca8d9fa09 c623f8898d9a97d03b6d73b6e840b45b ad185b7a9e840889a6ebe86f814663f8
+            3e81ac7bae310f2efc3525170001b2e2 13c5ff6b6798ffcfad16f9277d725914 f2a97542f8866e020dee140c2f67d078
+            0db2fa4ba3dc8c56fe4dacf4828ace9f fffe275c1ee47e0aeb0e9c4fc9c8b9d6 06a2aedb3321382fc279e48f33da7658
+            3f7805810ebfa3800c4578032acfef8e 0db2fa4ba3dc8c56fe4dacf4828ace9f fffe275c1ee47e0aeb0e9c4fc9c8b9d6
+            06a2aedb3321382fc279e48f33da7658 3f7805810ebfa3800c4578032acfef8e 0db2fa4ba3dc8c56fe4dacf4828ace9f
+            fffe275c1ee47e0aeb0e9c4fc9c8b9d6 06a2aedb3321382fc279e48f33da7658 3f7805810ebfa3800c4578032acfef8e
+            0db2fa4ba3dc8c56fe4dacf4828ace9f fffe275c1ee47e0aeb0e9c4fc9c8b9d6 06a2aedb3321382fc279e48f33da7658
+            3f7805810ebfa3800c4578032acfef8e 5187c9e8efaa8e80d5eb0145c895e372 3674920a5d4baae099cc23fed02ec808
+            74a9e252049b39eb9feb769ca6d170fb ff726b53f0442ca045bbb0739526e389 3996d2f7038f905f648c409e25b30cee
+            fff8e236aedd54043f410fda868232e2 2ac1a6d033197f058567d438eee547c0 afe7cd9a68a7a7b9c788835bbcdc6184
+            5187c9e8efaa8e80d5eb0145c895e372 3674920a5d4baae099cc23fed02ec808 74a9e252049b39eb9feb769ca6d170fb
+            ff726b53f0442ca045bbb0739526e389 3996d2f7038f905f648c409e25b30cee fff8e236aedd54043f410fda868232e2
+            2ac1a6d033197f058567d438eee547c0 afe7cd9a68a7a7b9c788835bbcdc6184 ad3c9ef668d4eb0bb1e3b04d262e9f87
+            4b35865aed36e77bad0f9d8670ae2794 74a9e252049b39eb9feb769ca6d170fb b0f8fbd278e589a3b4dcea7c69018521
+            83a3b7f70f17ed9c467f605ff3115284 67f69bd8c114e19fd8af4fdb670734db 1226f061d4c6c70df39fd811137400ae
+            c575304ef9eaece0284ae52ef6b08d5a ad3c9ef668d4eb0bb1e3b04d262e9f87 4b35865aed36e77bad0f9d8670ae2794
+            74a9e252049b39eb9feb769ca6d170fb b0f8fbd278e589a3b4dcea7c69018521 83a3b7f70f17ed9c467f605ff3115284
+            67f69bd8c114e19fd8af4fdb670734db 1226f061d4c6c70df39fd811137400ae c575304ef9eaece0284ae52ef6b08d5a
+            d03009a91a2466ad0ba41195f0de7958 4846a90f5ee06412b2e2ba518952f41f 44d807971fb0b8a89caf74eca8d9fa09
+            c623f8898d9a97d03b6d73b6e840b45b 1765b418e3d45687786b44f097978e98 a19d9d26e2972b510bd3f4b786ffb09e
+            32c43de3d78312a209e52677576f0116 7c6f6e397425c95aec59c218c5c897b6 d03009a91a2466ad0ba41195f0de7958
+            4846a90f5ee06412b2e2ba518952f41f 44d807971fb0b8a89caf74eca8d9fa09 c623f8898d9a97d03b6d73b6e840b45b
+            1765b418e3d45687786b44f097978e98 a19d9d26e2972b510bd3f4b786ffb09e 32c43de3d78312a209e52677576f0116
+            7c6f6e397425c95aec59c218c5c897b6 d03009a91a2466ad0ba41195f0de7958 4846a90f5ee06412b2e2ba518952f41f
+            44d807971fb0b8a89caf74eca8d9fa09 c623f8898d9a97d03b6d73b6e840b45b 3cf4f23fdf68488072d7fc3a8c60b33f
+            e21521c1ff69d0acd7bab4d5d4dc4435 d2a3d9fef62e4cc98f954a81b01592d3 b74c4f8345a2739dfbf7657c65256292
+            d03009a91a2466ad0ba41195f0de7958 4846a90f5ee06412b2e2ba518952f41f 44d807971fb0b8a89caf74eca8d9fa09
+            c623f8898d9a97d03b6d73b6e840b45b 3cf4f23fdf68488072d7fc3a8c60b33f e21521c1ff69d0acd7bab4d5d4dc4435
+            d2a3d9fef62e4cc98f954a81b01592d3 b74c4f8345a2739dfbf7657c65256292 d03009a91a2466ad0ba41195f0de7958
+            4846a90f5ee06412b2e2ba518952f41f 44d807971fb0b8a89caf74eca8d9fa09 c623f8898d9a97d03b6d73b6e840b45b
+            ad185b7a9e840889a6ebe86f814663f8 3e81ac7bae310f2efc3525170001b2e2 13c5ff6b6798ffcfad16f9277d725914
+            f2a97542f8866e020dee140c2f67d078 d03009a91a2466ad0ba41195f0de7958 4846a90f5ee06412b2e2ba518952f41f
+            44d807971fb0b8a89caf74eca8d9fa09 c623f8898d9a97d03b6d73b6e840b45b ad185b7a9e840889a6ebe86f814663f8
+            3e81ac7bae310f2efc3525170001b2e2 13c5ff6b6798ffcfad16f9277d725914 f2a97542f8866e020dee140c2f67d078
+            2166c6ae4a66dae7c456e918b6b9c27c 03491b9cac7ad81764286d3ce4bd4c0b e08d820a76cab57bc26fd8a1af11c98a
+            c3c78f9bcf05f764e95597afceb77eac eceed62cb9f2e18a62165489337388dc f7e766302374fbeff76068980b9e269b
+            7fa85da192ed4aafdf241eda46c47f0e c3fb0420ebcb0660ddb8d4d75e657f52 2166c6ae4a66dae7c456e918b6b9c27c
+            03491b9cac7ad81764286d3ce4bd4c0b e08d820a76cab57bc26fd8a1af11c98a c3c78f9bcf05f764e95597afceb77eac
+            eceed62cb9f2e18a62165489337388dc f7e766302374fbeff76068980b9e269b 7fa85da192ed4aafdf241eda46c47f0e
+            c3fb0420ebcb0660ddb8d4d75e657f52 2166c6ae4a66dae7c456e918b6b9c27c 03491b9cac7ad81764286d3ce4bd4c0b
+            e08d820a76cab57bc26fd8a1af11c98a c3c78f9bcf05f764e95597afceb77eac cedffad3eaa1219333749764f3fce81f
+            49489bb46b3454d3b5d985285bfb7bdf b999e4b4d442de74dfc9e61e7dbc17e7 4a9ac0700945d70d9b35e84036f84d97
+            2166c6ae4a66dae7c456e918b6b9c27c 03491b9cac7ad81764286d3ce4bd4c0b e08d820a76cab57bc26fd8a1af11c98a
+            c3c78f9bcf05f764e95597afceb77eac cedffad3eaa1219333749764f3fce81f 49489bb46b3454d3b5d985285bfb7bdf
+            b999e4b4d442de74dfc9e61e7dbc17e7 4a9ac0700945d70d9b35e84036f84d97 2166c6ae4a66dae7c456e918b6b9c27c
+            03491b9cac7ad81764286d3ce4bd4c0b e08d820a76cab57bc26fd8a1af11c98a c3c78f9bcf05f764e95597afceb77eac
+            ebf48ae3b846fe44753a1d5a8247ccb0 5e412382d0a2c01b5af7cb8d1624f85a 9fae16650959e9aabcf77033b95ef0e0
+            a4b20104529bc1a8029ee1de8ac03d51 2166c6ae4a66dae7c456e918b6b9c27c 03491b9cac7ad81764286d3ce4bd4c0b
+            e08d820a76cab57bc26fd8a1af11c98a c3c78f9bcf05f764e95597afceb77eac ebf48ae3b846fe44753a1d5a8247ccb0
+            5e412382d0a2c01b5af7cb8d1624f85a 9fae16650959e9aabcf77033b95ef0e0 a4b20104529bc1a8029ee1de8ac03d51
+            7ce250bed9a876461fb7e0a7ffea415b 15e86068c7fef2f0c988c8afede3f071 4c95b9510a69b8950f6cb3658c5bc5ad
+            8b62aada049def55bc985998c8c906ce 8acdc94c25537beda5e3d341ad3d1b9e 990bb60605bdd443143b820c1e92be7a
+            b807b7c86421c0fc3ade13a12cdd905f 6c8a7f2baaedd108e32c4a2ef042de46 34f22cd93fb43371df6aeb788023f354
+            6390c1089dee98d6a94d8a689f45a37e a5778361e59d20ccf8c35092cd0e27f5 299a2337cb5d6379131a44cb5a4de1d7
+            6c7d972bd6cae52048af6ac7b1d13c06 63d84fce79a84c0ca8fcf69c14f188b7 20d321630f6d3bae7b5e29d817099b76
+            15ff076a3434eac6e736d6e23652022d 2f1a1ee086cc589fa3f598b7f52d2b1d 66dab57907a10aed57ab9ee5f9d2d992
+            cdf72f11bd14ba69163c2e879cd59766 5f9ff0aa246b0f26c543ab3d42eedd2c 1b8ff17aff2a70863da5f41a188bd8ff
+            8e3d99581a6e127ee0b4af565999e228 9e6a3113239d55288a44285e670bfbab be35ef40e9dd331bd64064901ed86089
+            34f22cd93fb43371df6aeb788023f354 6390c1089dee98d6a94d8a689f45a37e a5778361e59d20ccf8c35092cd0e27f5
+            299a2337cb5d6379131a44cb5a4de1d7 4aee946dbb4fcab300f371066aa006e1 7befdec8187301cedcc0c0c971aa8f86
+            547d34651a3887158b51f4e1682af1dc ee9c0ff9b0058f80cbc020fa4cc1928f 322d1c6a83fa0c63f626bc97daef646b
+            9c995facd8ee29d4a01230ec06c3c87a 4c548321eb89fc46c6607ceb63b862e0 d9c5bc17a8591b11d754355328855fb0
+            9fbd862e829afae3371e581926d55bd7 d731a9563dfbf529128afc80caae1b5f 207f685a68d5272a07ea565ca7c0510a
+            6fad6276f45c5d09ef7e003c37b29c4f 34f22cd93fb43371df6aeb788023f354 6390c1089dee98d6a94d8a689f45a37e
+            a5778361e59d20ccf8c35092cd0e27f5 299a2337cb5d6379131a44cb5a4de1d7 658229b5d1d29167a101548a35a3eaa9
+            a196544090a2a577287871e586fe27a4 144e03e449a8d6d5a485ec634356ca61 c76fe4de9fb00d7f29a3cc7d3054d8a8
+            ae66cd8c5db7799c85a69285e1182446 7b298bb53c54e65781dc193dc132d4d2 b3b5f3506ba94ee1b6e0c386cf350129
+            8e0345429c0a032c7970b4d05502bc17 10c43606d6f172b67378adb8e3656886 a437b03c99c2c839ef01565ac0b160c5
+            5385a0cabe3ad450b88514ea408b6cba cecc026c9024a104583f04607e014d5f 34f22cd93fb43371df6aeb788023f354
+            6390c1089dee98d6a94d8a689f45a37e a5778361e59d20ccf8c35092cd0e27f5 299a2337cb5d6379131a44cb5a4de1d7
+            909f423b22b97dc1d7b24f1e3f82a69a 28f86f763dbbebd986da26b12e9b468f 825acdd27557a98e561388a62add462c
+            57ca4c538beaf8c26d05b671fccb40bb 7318a6056a0126aa8136dc9c49c676d0 0136abc6eea197aa8e21c1004927b7f4
+            b2adeb9060019d4c30405a2eac482af1 4b88a6e9979df18c27dc26269903c13b bfba255b675c4426196ad6aa757e37ff
+            44bfe4a8941e1f18f1c538a3db297644 fbf2f524a1be29b7213ff4f4dc075b69 37dcbd31c18cebc09660bb1d442d9596
+            89dfba7a8841db27362c79b88669d84d 7deee3fbbb92f0810cbb3add09cbe5b4 864a32e0635a436e22e2979d2079fbca
+            f7585751aa92400ce3f818ad70873ec3 9ca523a83988914ad542afd0fc11ab19 b691b31fbfea1d202f3d0c7280b11674
+            88771a9e23c81e094c0fa853f6ba49e2 70028c1c82587d878b0ceaef2c6f2677 779f88e37e58878d4dbd8ed4a2ba97b1
+            97f41782fd5d000b4e9353b25c40c935 d654954698d4b0255451026ad85cb4bc 34fda01c118209d8efdc184559a552e3
+            147f0f6e7dc582bef997795194d52b9e 60c04705b9790bdf7608d62cebcaad3e 35c58f2c7dddded84f1e9c1dbae56c5b
+            9ea0a330e2204803aa2c17d6b4819dc3 e37f0b20d92aafda031b4c24d1de1c92 2e663ac2356c8091b55139c90fd9fc54
+            864a32e0635a436e22e2979d2079fbca d6e05bf0ebe250be1dc804dc2fc33090 19595343369b232a93ecfefa921d3b5b
+            70dceac21eb7c1fbf4830b6af0446f7f 99d97f9a21e680457d5e6be4cc1fb6cf 8e73316af0700263a47d6c4eb4d69ddf
+            7ce250bed9a876461fb7e0a7ffea415b 15e86068c7fef2f0c988c8afede3f071 4c95b9510a69b8950f6cb3658c5bc5ad
+            8b62aada049def55bc985998c8c906ce 8acdc94c25537beda5e3d341ad3d1b9e 990bb60605bdd443143b820c1e92be7a
+            b807b7c86421c0fc3ade13a12cdd905f 6c8a7f2baaedd108e32c4a2ef042de46 34f22cd93fb43371df6aeb788023f354
+            6390c1089dee98d6a94d8a689f45a37e a5778361e59d20ccf8c35092cd0e27f5 299a2337cb5d6379131a44cb5a4de1d7
+            6c7d972bd6cae52048af6ac7b1d13c06 63d84fce79a84c0ca8fcf69c14f188b7 20d321630f6d3bae7b5e29d817099b76
+            15ff076a3434eac6e736d6e23652022d 2f1a1ee086cc589fa3f598b7f52d2b1d 66dab57907a10aed57ab9ee5f9d2d992
+            cdf72f11bd14ba69163c2e879cd59766 5f9ff0aa246b0f26c543ab3d42eedd2c 1b8ff17aff2a70863da5f41a188bd8ff
+            8e3d99581a6e127ee0b4af565999e228 9e6a3113239d55288a44285e670bfbab be35ef40e9dd331bd64064901ed86089
+            34f22cd93fb43371df6aeb788023f354 6390c1089dee98d6a94d8a689f45a37e a5778361e59d20ccf8c35092cd0e27f5
+            299a2337cb5d6379131a44cb5a4de1d7 4aee946dbb4fcab300f371066aa006e1 7befdec8187301cedcc0c0c971aa8f86
+            547d34651a3887158b51f4e1682af1dc ee9c0ff9b0058f80cbc020fa4cc1928f 322d1c6a83fa0c63f626bc97daef646b
+            9c995facd8ee29d4a01230ec06c3c87a 4c548321eb89fc46c6607ceb63b862e0 d9c5bc17a8591b11d754355328855fb0
+            9fbd862e829afae3371e581926d55bd7 d731a9563dfbf529128afc80caae1b5f 207f685a68d5272a07ea565ca7c0510a
+            6fad6276f45c5d09ef7e003c37b29c4f 34f22cd93fb43371df6aeb788023f354 6390c1089dee98d6a94d8a689f45a37e
+            a5778361e59d20ccf8c35092cd0e27f5 299a2337cb5d6379131a44cb5a4de1d7 658229b5d1d29167a101548a35a3eaa9
+            a196544090a2a577287871e586fe27a4 144e03e449a8d6d5a485ec634356ca61 c76fe4de9fb00d7f29a3cc7d3054d8a8
+        ";
+        let mut expected = BASELINE.split_ascii_whitespace();
+        let dates: Vec<_> = (0..42)
+            .map(|day| (chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap()
+                + chrono::Days::new(day)).to_string())
+            .collect();
+        let symbols = (0..5).map(|s| format!("US:{s}")).collect();
+        let prices: Vec<_> = (0..dates.len()).flat_map(|t| (0..5).map(move |s| {
+            (100 + 13 * s + (t * (s + 3)) % 17 + t * s) as f64
+        })).collect();
+        let total = prices.len();
+        let panel = MarketPanel::from_prices(
+            dates, symbols, prices.clone(), prices, vec![0.0; total], vec![true; total],
+        );
+        // TopN selects four out of five names and the two lowest names are shorted.
+        // Other decision bars reverse the ranks and move the buffer incumbents.
+        let signals = (0..total).map(|i| ((i % 5 + i / 15) % 5) as f64 - 2.25).collect::<Vec<_>>();
+        let factors = HashMap::from([("f".into(), signals)]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.window.in_sample = [panel.bar_label(21), panel.bar_label(30)];
+        ctx.window.out_of_sample = [panel.bar_label(31), panel.bar_label(41)];
+        ctx.benchmark = "US:0".into();
+        ctx.cost_sensitivity_bps = vec![0.0, 5.0, 20.0];
+        let mut spec = spec_top1("v1-matrix");
+        let mut cases = 0;
+        let mut rejected = 0;
+        let mut overlap_checked = false;
+        for direction in [Direction::LongOnly, Direction::LongShort] {
+            for selection in [
+                SelectionRule::TopN { n: 4 },
+                SelectionRule::TopPct { pct: 0.9 },
+                SelectionRule::Threshold { min_score: -1.25 },
+                SelectionRule::TopNBuffer { entry_n: 2, keep_n: 4 },
+            ] {
+                for weighting in [WeightingScheme::Equal, WeightingScheme::InvVol20d, WeightingScheme::SignalProportional] {
+                    for leverage in [false, true] {
+                        for cap in [0.2, 1.0] {
+                            for schedule in 0..4 {
+                                let p = &mut spec.portfolio;
+                                p.direction = Some(direction.clone());
+                                p.selection = Some(selection.clone());
+                                p.weighting = Some(weighting.clone());
+                                p.allow_leverage = Some(leverage);
+                                p.max_position_weight = cap;
+                                p.rebalance = Some(match schedule {
+                                    1 => RebalanceSchedule::WeeklyMon,
+                                    2 => RebalanceSchedule::MonthlyFirst,
+                                    _ => RebalanceSchedule::Daily,
+                                });
+                                p.rebalance_config = (schedule == 3)
+                                    .then(|| structured_schedule(RebalanceTrigger::EveryNBars { n: 3 }));
+                                cases += 1;
+                                let output = run_backtest(&panel, &factors, &spec, &ctx, "v1-matrix", 1);
+                                if matches!(direction, Direction::LongShort)
+                                    && matches!(selection, SelectionRule::TopNBuffer { .. })
+                                {
+                                    assert_eq!(output.err().unwrap().to_string(), "top_n_buffer requires long_only direction");
+                                    rejected += 1;
+                                    continue;
+                                }
+                                let output = output.unwrap();
+                                if matches!(direction, Direction::LongShort)
+                                    && matches!(selection, SelectionRule::TopN { .. })
+                                {
+                                    let overlap = (0..5).find(|&s| factors["f"][21 * 5 + s] == -1.25).unwrap();
+                                    assert!(output.realized_weights[22 * 5 + overlap] < 0.0);
+                                    overlap_checked = true;
+                                }
+                                assert_eq!(format!("{:?}", output.summary.spec), format!("{spec:?}"));
+                                assert!(output.summary.execution.accounting.is_none());
+                                assert_eq!(
+                                    v1_matrix_fingerprint(&output),
+                                    u128::from_str_radix(expected.next().unwrap(), 16).unwrap(),
+                                    "v1 matrix case {cases}: {spec:?}",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((cases, rejected, overlap_checked), (384, 48, true));
+        assert!(expected.next().is_none());
+    }
+
+    #[test]
+    fn v2_inv_vol_twenty_bars_matches_v1_bit_for_bit() {
+        use qb_schema::{SelectSpec, SizingSpec};
+
+        let panel = synthetic_panel(false);
+        let mut ctx = full_panel_context(&panel);
+        ctx.window.in_sample[0] = panel.bar_label(19);
+        ctx.cost_sensitivity_bps = vec![0.0, 7.0, 20.0];
+        let factors = flip_factor(&panel);
+        let mut v1 = spec_top1("inv-vol");
+        v1.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
+        v1.portfolio.weighting = Some(WeightingScheme::InvVol20d);
+        let mut v2 = v1.clone();
+        v2.spec_version = Some(2);
+        v2.portfolio.select = Some(SelectSpec::Rank { long: v2.portfolio.selection.take(), short: None });
+        v2.portfolio.sizing = Some(SizingSpec::InvVol { window: "20".into() });
+        v2.portfolio.direction = None;
+        v2.portfolio.weighting = None;
+        v2.portfolio.rebalance = None;
+        v2.portfolio.allow_leverage = None;
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+
+        let legacy = run_backtest(&panel, &factors, &v1, &ctx, "inv-vol", 0).unwrap();
+        let current = run_backtest(&panel, &factors, &v2, &ctx, "inv-vol", 0).unwrap();
+        assert_eq!(v1_matrix_fingerprint(&legacy), v1_matrix_fingerprint(&current));
+        let non_equal = &current.realized_weights[20 * 2..21 * 2];
+        assert!(non_equal.iter().all(|weight| *weight > 0.0) && non_equal[0] != non_equal[1]);
+    }
+
+    #[test]
+    fn v2_rank_applies_explicit_short_rules_and_budget_caps() {
+        use qb_schema::{BudgetSpec, SelectSpec, SizingSpec};
+
+        let panel = panel_from_prices(&[[100.0; 5]; 3]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        let factors = HashMap::from([("f".into(), [3.0, 2.0, 1.0, -1.0, -2.0].repeat(3))]);
+        let mut spec = spec_top1("v2-rank");
+        spec.spec_version = Some(2);
+        spec.portfolio.direction = None;
+        spec.portfolio.selection = None;
+        spec.portfolio.weighting = None;
+        spec.portfolio.rebalance = None;
+        spec.portfolio.allow_leverage = None;
+        spec.portfolio.sizing = Some(SizingSpec::Equal);
+        spec.portfolio.budget = Some(BudgetSpec { gross_max: Some(1.5), max_position_weight: Some(0.5) });
+
+        for (long, short, expected) in [
+            (
+                Some(SelectionRule::TopN { n: 1 }),
+                SelectionRule::TopPct { pct: 0.4 },
+                [0.5, 0.0, 0.0, -0.375, -0.375],
+            ),
+            (
+                None,
+                SelectionRule::Threshold { min_score: 1.5 },
+                [0.0, 0.0, 0.0, 0.0, -0.5],
+            ),
+        ] {
+            spec.portfolio.select = Some(SelectSpec::Rank { long, short: Some(short) });
+            let output = run_backtest(&panel, &factors, &spec, &ctx, "v2-rank", 0).unwrap();
+            assert_eq!(output.realized_weights[5..10], expected);
+        }
+    }
+
+    #[test]
+    fn resolved_strategy_validates_v2_budget_and_maps_v1_execution() {
+        use qb_schema::{BudgetSpec, SelectSpec, SizingSpec};
+
+        let mut spec = spec_top1("resolve");
+        spec.spec_version = Some(1);
+        spec.portfolio.direction = Some(Direction::LongShort);
+        spec.portfolio.allow_leverage = Some(true);
+        spec.portfolio.max_position_weight = 0.2;
+        spec.portfolio.weighting = Some(WeightingScheme::InvVol20d);
+        let resolve = |spec: &StrategySpec, exec| resolve_strategy(spec, exec, "US", Timeframe::D1);
+        let legacy = resolve(&spec, ExecutionConfig::preset("US")).unwrap();
+        assert!(legacy.is_from_v1 && legacy.select.v1_match_long);
+        assert_eq!(legacy.sizing, Sizing::InvVol { window: 20 });
+        assert_eq!(legacy.budget, BudgetSpec { gross_max: Some(2.0), max_position_weight: Some(0.2) });
+        assert_eq!(legacy.accounting, AccountingMode::Weights);
+        assert!(legacy.execution().accounting.is_none());
+        let with_account = ExecutionConfig { account: Some(share_account()), ..ExecutionConfig::preset("US") };
+        let explicit = resolve(&spec, with_account).unwrap();
+        assert_eq!(explicit.accounting, AccountingMode::Shares);
+        assert_eq!(explicit.execution().account, Some(share_account()));
+        assert!(explicit.execution().accounting.is_none());
+
+        spec.spec_version = Some(2);
+        spec.portfolio.select = Some(SelectSpec::Rank { long: None, short: spec.portfolio.selection.take() });
+        spec.portfolio.sizing = Some(SizingSpec::Signal);
+        spec.portfolio.direction = None;
+        spec.portfolio.weighting = None;
+        spec.portfolio.rebalance = None;
+        spec.portfolio.allow_leverage = None;
+        let modern = resolve(&spec, ExecutionConfig::preset("US")).unwrap();
+        assert!(!modern.is_from_v1 && !modern.select.v1_match_long);
+        assert_eq!(modern.accounting, qb_schema::DEFAULT_V2_ACCOUNTING);
+        assert_eq!(modern.execution().account.as_ref().unwrap().initial_capital, qb_schema::DEFAULT_V2_INITIAL_CAPITAL);
+
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.1] {
+            for (budget, field) in [
+                (BudgetSpec { gross_max: Some(invalid), max_position_weight: None }, "gross_max"),
+                (BudgetSpec { gross_max: None, max_position_weight: Some(invalid) }, "max_position_weight"),
+            ] {
+                spec.portfolio.budget = Some(budget);
+                assert!(resolve(&spec, ExecutionConfig::preset("US")).unwrap_err().to_string().contains(field));
+            }
+        }
+    }
+
     #[test]
     fn no_lookahead_audit() {
         let p1 = synthetic_panel(false);
@@ -1631,20 +1784,25 @@ mod tests {
         fm2.insert("f".into(), f2);
 
         let spec = StrategySpec {
+            spec_version: None,
+            timeframe: None,
             id: "audit".into(),
             name: "audit".into(),
             parent_run_id: None,
             change_note: String::new(),
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
-                direction: Direction::LongOnly,
-                selection: SelectionRule::TopN { n: 1 },
+                direction: Some(Direction::LongOnly),
+                selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],
-                weighting: WeightingScheme::Equal,
-                rebalance: RebalanceSchedule::Daily,
+                weighting: Some(WeightingScheme::Equal),
+                rebalance: Some(RebalanceSchedule::Daily),
                 rebalance_config: None,
                 max_position_weight: 1.0,
-                allow_leverage: false,
+                allow_leverage: Some(false),
+                select: None,
+                sizing: None,
+                budget: None,
             },
             execution_overrides: ExecutionOverrides::default(),
             created_by: "test".into(),
@@ -1675,20 +1833,25 @@ mod tests {
 
     pub(super) fn spec_top1(id: &str) -> StrategySpec {
         StrategySpec {
+            spec_version: None,
+            timeframe: None,
             id: id.into(),
             name: id.into(),
             parent_run_id: None,
             change_note: String::new(),
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
-                direction: Direction::LongOnly,
-                selection: SelectionRule::TopN { n: 1 },
+                direction: Some(Direction::LongOnly),
+                selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],
-                weighting: WeightingScheme::Equal,
-                rebalance: RebalanceSchedule::Daily,
+                weighting: Some(WeightingScheme::Equal),
+                rebalance: Some(RebalanceSchedule::Daily),
                 rebalance_config: None,
                 max_position_weight: 1.0,
-                allow_leverage: false,
+                allow_leverage: Some(false),
+                select: None,
+                sizing: None,
+                budget: None,
             },
             execution_overrides: ExecutionOverrides::default(),
             created_by: "test".into(),
@@ -2000,8 +2163,8 @@ mod tests {
             ] {
                 for drift in [None, Some(0.009)] {
                     let mut spec = spec_top1("matrix");
-                    spec.portfolio.direction = direction.clone();
-                    spec.portfolio.selection = selection.clone();
+                    spec.portfolio.direction = Some(direction.clone());
+                    spec.portfolio.selection = Some(selection.clone());
                     spec.portfolio.max_position_weight = 0.42;
                     spec.portfolio.rebalance_config = Some(RebalanceConfig {
                         schedule: RebalanceTrigger::EveryNBars { n: 6 },
@@ -2194,7 +2357,7 @@ mod tests {
     #[test]
     fn account_shortability_uses_market_presets_and_adapter_overrides() {
         let mut spec = spec_top1("shortability");
-        spec.portfolio.direction = Direction::LongShort;
+        spec.portfolio.direction = Some(Direction::LongShort);
         let prices = [[100.0, 100.0], [105.0, 95.0], [115.0, 85.0], [120.0, 80.0]];
         let factors = HashMap::from([("f".into(), vec![2.0, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0, 1.0])]);
         for (market, shortable) in [("US", true), ("HK", true), ("CN", false), ("CRYPTO", false), ("OTHER", false)] {
@@ -2382,7 +2545,7 @@ mod tests {
         ctx.execution.signal_lag_bars = 0;
         let mut spec = spec_top1("contracts");
         spec.portfolio.max_position_weight = 0.6;
-        spec.portfolio.rebalance = RebalanceSchedule::WeeklyMon;
+        spec.portfolio.rebalance = Some(RebalanceSchedule::WeeklyMon);
         let factors = HashMap::from([("f".into(), vec![1.0; 3])]);
         let mut info = instrument_info("US:A");
         info.multiplier = Some(10.0);
@@ -2409,7 +2572,8 @@ mod tests {
     }
 
     fn decision_bars(panel: &MarketPanel, spec: &StrategySpec, t_start: usize) -> Vec<usize> {
-        rebalance_schedule(panel, &spec.portfolio, t_start).into_iter().enumerate()
+        let strategy = resolve_strategy(spec, ExecutionConfig::preset(&panel.market), &panel.market, panel.timeframe).unwrap();
+        rebalance_schedule(panel, &strategy.rebalance_config.schedule, t_start).into_iter().enumerate()
             .skip(t_start).filter_map(|(t, scheduled)| scheduled.then_some(t)).collect()
     }
 
@@ -2528,7 +2692,7 @@ mod tests {
         let config = structured_schedule(RebalanceTrigger::EveryNBars { n: 30 });
 
         for selection in [SelectionRule::TopN { n: 2 }, SelectionRule::TopNBuffer { entry_n: 2, keep_n: 3 }] {
-            spec.portfolio.selection = selection;
+            spec.portfolio.selection = Some(selection);
             spec.portfolio.rebalance_config = Some(config.clone());
             let scheduled_only = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
             assert!(scheduled_only.trades.iter().all(|trade| trade.date == panel.bar_label(2)));
@@ -2556,7 +2720,7 @@ mod tests {
     #[test]
     fn drift_uses_the_current_close_for_each_fill_price() {
         let mut spec = spec_top1("point-in-time-drift");
-        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
         spec.portfolio.rebalance_config = Some(RebalanceConfig {
             schedule: RebalanceTrigger::EveryNBars { n: 30 },
             drift_trigger: Some(0.1),
@@ -2600,7 +2764,7 @@ mod tests {
         ctx.execution.fill_price = FillPrice::NextClose;
         ctx.execution.signal_lag_bars = 2;
         let mut spec = spec_top1("scheduled-queue");
-        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
         spec.portfolio.rebalance_config = Some(RebalanceConfig {
             schedule: RebalanceTrigger::EveryNBars { n: 3 },
             drift_trigger: Some(0.1),
@@ -2622,8 +2786,8 @@ mod tests {
         ctx.execution.spread_bps = 0.0;
         ctx.execution.cash_rate_annual = 0.0;
         let mut spec = spec_top1("min-trade-cash");
-        spec.portfolio.selection = SelectionRule::TopN { n: 3 };
-        spec.portfolio.weighting = WeightingScheme::SignalProportional;
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 3 });
+        spec.portfolio.weighting = Some(WeightingScheme::SignalProportional);
         spec.portfolio.rebalance_config = Some(RebalanceConfig {
             schedule: RebalanceTrigger::EveryNBars { n: 1 },
             drift_trigger: None,
@@ -2645,7 +2809,7 @@ mod tests {
         let panel = panel_from_prices(&[[100.0, 100.0], [100.0, 100.0], [0.001, 100.0]]);
         let ctx = full_panel_context(&panel);
         let mut spec = spec_top1("min-trade-exit");
-        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
         spec.portfolio.rebalance_config = Some(RebalanceConfig {
             schedule: RebalanceTrigger::EveryNBars { n: 1 },
             drift_trigger: None,
@@ -2673,8 +2837,8 @@ mod tests {
             (5, 4, Direction::LongOnly, "1 <= entry_n <= keep_n"),
             (2, 4, Direction::LongShort, "long_only"),
         ] {
-            spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n, keep_n };
-            spec.portfolio.direction = direction;
+            spec.portfolio.selection = Some(SelectionRule::TopNBuffer { entry_n, keep_n });
+            spec.portfolio.direction = Some(direction);
             let error = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).err().unwrap();
             assert!(error.to_string().contains(expected), "{error}");
         }
@@ -2693,7 +2857,7 @@ mod tests {
         ];
         let factors = HashMap::from([("f".into(), scores.as_flattened())]);
         let mut spec = spec_top1("buffer");
-        spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n: 2, keep_n: 4 };
+        spec.portfolio.selection = Some(SelectionRule::TopNBuffer { entry_n: 2, keep_n: 4 });
         let mut ctx = ctx_with_costs(vec![0.0, 125.0]);
         let result = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
         assert_eq!(&result.realized_weights[5..15], [0.5, 0.5, 0.0, 0.0, 0.0].repeat(2));
@@ -2726,10 +2890,10 @@ mod tests {
             entry_n: 2,
             keep_n: 4,
             candidates: vec![vec![(3, 4.0), (2, 3.0), (1, 2.0), (0, 1.0)]],
-            weighting: &WeightingScheme::Equal,
+            sizing: Sizing::Equal,
             leg_budget: 1.0,
             effective_cap: 1.0,
-            vol20: &[],
+            volatility: &[],
         };
         let order = plan.order(0, &[0.3, 0.3, 0.3, 0.0]);
         assert_eq!(order.weights, [0.0, 0.5, 0.5, 0.0]);
@@ -2742,7 +2906,7 @@ mod tests {
         let scores = [[3.0, 2.0, 1.0], [2.0, 3.0, 1.0], [2.0, 1.0, 3.0], [0.0; 3], [0.0; 3]];
         let factors = HashMap::from([("f".into(), scores.as_flattened())]);
         let mut spec = spec_top1("lagged-buffer");
-        spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 });
         spec.portfolio.max_position_weight = 0.5;
         let mut ctx = ctx_with_costs(vec![]);
         ctx.execution.signal_lag_bars = 2;
@@ -2775,7 +2939,7 @@ mod tests {
         let first = [[1.0, 1.0, 0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0, 1.0, 1.0, 1.0, 1.0], [0.0; 12]];
         let second = [[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0], [0.0; 12]];
         let mut spec = spec_top1("filters");
-        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
         spec.portfolio.filters = vec!["first".into(), "second".into()];
         let ctx = ctx_with_costs(vec![]);
         let run = |filters: &[&[f64]]| run_backtest_with_filters(&panel, &factors, filters, &spec, &ctx, "test", 0, &|| false);
@@ -2793,7 +2957,7 @@ mod tests {
         let panel = synthetic_panel(false);
         let factors = flip_factor(&panel);
         let mut spec = spec_top1("cancel");
-        spec.portfolio.weighting = WeightingScheme::InvVol20d;
+        spec.portfolio.weighting = Some(WeightingScheme::InvVol20d);
         let ctx = ctx_with_costs(vec![0.0, 5.0]);
 
         // This window fits within one rebalance and one simulation check interval.
@@ -2942,20 +3106,25 @@ mod tests {
         let panel = MarketPanel::from_prices(dates, symbols, open.clone(), open, vec![0.0; 8], vec![true; 8]);
         let fm = HashMap::from([("f".to_string(), vec![1.0; 8])]);
         let spec = StrategySpec {
+            spec_version: None,
+            timeframe: None,
             id: "drift".into(),
             name: "drift".into(),
             parent_run_id: None,
             change_note: String::new(),
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
-                direction: Direction::LongOnly,
-                selection: SelectionRule::TopN { n: 2 },
+                direction: Some(Direction::LongOnly),
+                selection: Some(SelectionRule::TopN { n: 2 }),
                 filters: vec![],
-                weighting: WeightingScheme::Equal,
-                rebalance: RebalanceSchedule::MonthlyFirst,
+                weighting: Some(WeightingScheme::Equal),
+                rebalance: Some(RebalanceSchedule::MonthlyFirst),
                 rebalance_config: None,
                 max_position_weight: 1.0,
-                allow_leverage: false,
+                allow_leverage: Some(false),
+                select: None,
+                sizing: None,
+                budget: None,
             },
             execution_overrides: ExecutionOverrides::default(),
             created_by: "test".into(),
@@ -2984,7 +3153,7 @@ mod tests {
     fn cap_renormalizes_spillover_and_respects_no_leverage() {
         let mut target = [0.0_f64; 3];
         let selected = vec![(0, 10.0, 1), (1, 1.0, 2), (2, 1.0, 3)];
-        assign_weights(&selected, 1.0, 1.0, &WeightingScheme::SignalProportional, 0.50, &[], 0, 3, &mut target);
+        assign_weights(&selected, 1.0, 1.0, Sizing::Signal, 0.50, &[], 0, 3, &mut target);
         // Stock 0 is capped at 0.50; remaining 0.50 redistributes equally to stocks 1 and 2 (0.25 each).
         assert!((target[0] - 0.50).abs() < 1e-12);
         assert!((target[1] - 0.25).abs() < 1e-12);

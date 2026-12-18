@@ -28,6 +28,13 @@
       ],
       "type": "object"
     },
+    "AccountingMode": {
+      "enum": [
+        "weights",
+        "shares"
+      ],
+      "type": "string"
+    },
     "BacktestRunSummary": {
       "description": "Immutable record of one backtest execution.",
       "properties": {
@@ -167,6 +174,25 @@
       ],
       "type": "object"
     },
+    "BudgetSpec": {
+      "properties": {
+        "gross_max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_position_weight": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "CalendarPeriod": {
       "enum": [
         "day",
@@ -294,6 +320,16 @@
             }
           ]
         },
+        "accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountingMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "borrow_rate_annual": {
           "description": "Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.",
           "format": "double",
@@ -383,6 +419,16 @@
           "anyOf": [
             {
               "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountingMode"
             },
             {
               "type": "null"
@@ -611,11 +657,30 @@
     "PortfolioConfig": {
       "properties": {
         "allow_leverage": {
-          "default": false,
-          "type": "boolean"
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BudgetSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "direction": {
-          "$ref": "#/definitions/Direction"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Direction"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "filters": {
           "description": "DSL filter expressions evaluated on decision bar `t`; a symbol passes iff every filter evaluates to `> 0.0` (`NaN` fails).",
@@ -630,7 +695,14 @@
           "type": "number"
         },
         "rebalance": {
-          "$ref": "#/definitions/RebalanceSchedule"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RebalanceSchedule"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "rebalance_config": {
           "anyOf": [
@@ -643,19 +715,47 @@
           ],
           "description": "Structured rebalance trigger configuration. When set, overrides and ignores the legacy `rebalance` field."
         },
+        "select": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SelectSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "selection": {
-          "$ref": "#/definitions/SelectionRule"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SelectionRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sizing": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SizingSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "weighting": {
-          "$ref": "#/definitions/WeightingScheme"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WeightingScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
-      "required": [
-        "direction",
-        "rebalance",
-        "selection",
-        "weighting"
-      ],
       "type": "object"
     },
     "RebalanceConfig": {
@@ -838,6 +938,44 @@
       ],
       "type": "object"
     },
+    "SelectSpec": {
+      "oneOf": [
+        {
+          "properties": {
+            "long": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SelectionRule"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "short": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SelectionRule"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "rank"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SelectionRule": {
       "oneOf": [
         {
@@ -943,6 +1081,56 @@
       ],
       "type": "object"
     },
+    "SizingSpec": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "equal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "signal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "inv_vol"
+              ],
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "window"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SnoopingGuard": {
       "description": "Tracks out-of-sample data snooping exposure.",
       "properties": {
@@ -1018,6 +1206,25 @@
             "$ref": "#/definitions/SignalWeight"
           },
           "type": "array"
+        },
+        "spec_version": {
+          "description": "Omitted for v1 strategies.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timeframe": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Timeframe"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

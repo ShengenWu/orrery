@@ -84,7 +84,7 @@
 
 ## M6：StrategySpec v2
 详见 [13](13-strategy-spec-v2-blueprint.md) §4。
-- [ ] **M6.1** v2 schema 与旧 Spec 自动升级；现有运行重放结果一致。
+- [x] **M6.1** v2 schema 与旧 Spec 自动升级；现有运行重放结果一致。
 - [ ] **M6.2** `select.rank` 多空双边与分组选股；`budget`（总敞口、净敞口、目标波动率、单票与分组上限、换手上限）。
 - [ ] **M6.3** `sizing`：等权、得分比例、波动率倒数、风险平价、固定配比、单票目标波动率、ATR 定仓。
 - [ ] **M6.4** `select.rule` 逐标的状态机（入场、持有、离场、反手）。

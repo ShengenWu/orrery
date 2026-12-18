@@ -15,7 +15,7 @@ use axum::{
     routing::{get, patch, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use qb_backtest::BacktestCancelled;
+use qb_backtest::{BacktestCancelled, ResolvedStrategy, resolve_strategy, resolve_timeframe};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, Timeframe, UniverseEntry, UniverseSel, WorkspaceConfig};
 use qb_data::panel::{bar_window_bounds, bar_window_start_date};
 use qb_data::sources::{DividendWarning, FactorPanel, builder_for_source};
@@ -23,11 +23,12 @@ use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
-    ExecutionOverrides, ImpactModel,
+    ImpactModel,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
 };
 use qb_store::Store;
 use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -111,6 +112,12 @@ pub struct Binding {
     pub universe_id: String,
     pub source_id: String,
     pub market: String,
+}
+
+struct PreparedBacktest {
+    binding: Binding,
+    timeframe: Timeframe,
+    strategy: ResolvedStrategy,
 }
 
 fn shift_date(date: &str, days: i64) -> Result<String> {
@@ -637,29 +644,37 @@ impl EngineState {
         Ok(out)
     }
 
+    fn prepare_backtest(&self, req: &BacktestRequest) -> Result<PreparedBacktest> {
+        qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())?;
+        let requested_timeframe = resolve_timeframe(req.strategy.timeframe, req.timeframe)?;
+        let binding = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
+        let registry = self.data.registry();
+        let source = registry.source(&binding.source_id)?;
+        let timeframe = requested_timeframe.or_else(|| source.frequency.parse().ok())
+            .ok_or_else(|| anyhow!(
+                "source '{}' is {} data: explicitly specify timeframe as 4h, 1d, or 1w",
+                binding.source_id, source.frequency,
+            ))?;
+        let execution = ExecutionConfig::preset(&binding.market).with_overrides(&req.strategy.execution_overrides);
+        let strategy = resolve_strategy(&req.strategy, execution, &binding.market, timeframe)?;
+        let execution = strategy.execution();
+        validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
+        validate_execution_costs(execution)?;
+        qb_backtest::validate_account_config(execution.account.as_ref(), &binding.market)?;
+        Ok(PreparedBacktest { binding, timeframe, strategy })
+    }
+
     fn simulate_request(
         &self,
         req: &BacktestRequest,
+        prepared: PreparedBacktest,
         run_id: &str,
         persist_oos_count: bool,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<qb_backtest::BacktestOutput> {
         ensure!(!is_cancelled(), BacktestCancelled);
-        qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())?;
-        let overrides = &req.strategy.execution_overrides;
-        validate_execution_costs(overrides)?;
-        ensure!(overrides.constraints.is_none() || overrides.account.is_some(), "constraints 须启用 execution.account");
-        if let qb_schema::SelectionRule::TopNBuffer { entry_n, keep_n } = req.strategy.portfolio.selection {
-            ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
-            ensure!(matches!(req.strategy.portfolio.direction, qb_schema::Direction::LongOnly), "top_n_buffer requires long_only direction");
-        }
-        let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
-        let mut execution = ExecutionConfig::preset(&b.market).with_overrides(overrides);
-        execution.constraints = qb_backtest::constraints::resolve(
-            execution.constraints.as_ref(), &b.market, execution.account.is_some(),
-        )?;
-        validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
-        qb_backtest::validate_account_config(execution.account.as_ref(), &b.market)?;
+        let PreparedBacktest { binding: b, timeframe, strategy } = prepared;
+        let execution = strategy.execution();
         let reg = self.data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
         if !benchmark.starts_with(&format!("{}:", b.market)) {
@@ -690,7 +705,7 @@ impl EngineState {
             fields.extend(factor.requires);
         }
         let mut filter_specs = Vec::new();
-        for expression in &req.strategy.portfolio.filters {
+        for expression in strategy.filters() {
             let analysis = qb_dsl::analyze(expression)?;
             self.validate_intraday_source(&b.source_id, &analysis.intraday_refs)?;
             extra_symbols.extend(analysis.extra_symbols);
@@ -730,7 +745,7 @@ impl EngineState {
             Some(w.end()),
             &extra_symbols,
             &fields,
-            req.timeframe,
+            Some(timeframe),
             &mut dividend_warning,
         )?;
         let mut instrument_warning = None;
@@ -773,7 +788,7 @@ impl EngineState {
         let ctx = qb_backtest::RunContext {
             window: req.window.clone(),
             benchmark,
-            execution,
+            execution: execution.clone(),
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
         };
         let oos_count = if persist_oos_count && w.has_oos() {
@@ -783,20 +798,25 @@ impl EngineState {
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         ensure!(!is_cancelled(), BacktestCancelled);
-        let mut output = qb_backtest::run_backtest_with_filters_and_meta(
-            &panel, &factor_mats, &filter_mats, &req.strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
+        let mut output = qb_backtest::run_resolved_strategy(
+            &panel, &factor_mats, &filter_mats, &strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
         )?;
         output.summary.snooping_guard.compliance_warnings.extend(instrument_warning);
         Ok(output)
     }
 
     pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
+        let prepared = self.prepare_backtest(&req)?;
+        self.execute_prepared_backtest(req, prepared)
+    }
+
+    fn execute_prepared_backtest(&self, req: BacktestRequest, prepared: PreparedBacktest) -> Result<BacktestRunSummary> {
         let run_id = format!(
             "run_{}_{}",
             chrono::Utc::now().format("%Y%m%d_%H%M%S"),
             &uuid::Uuid::new_v4().simple().to_string()[..6]
         );
-        let output = self.simulate_request(&req, &run_id, true, &|| false)?;
+        let output = self.simulate_request(&req, prepared, &run_id, true, &|| false)?;
         self.store.save_run(&output.summary, &output.equity_curve, &output.trades)?;
         let _ = self.events_tx.send(EngineEvent::RunCompleted { run: output.summary.clone() });
         Ok(output.summary)
@@ -804,15 +824,17 @@ impl EngineState {
 
     /// Run a backtest in memory without saving to SQLite or incrementing counters (for UI Live Sandbox).
     pub fn preview_backtest(&self, req: BacktestRequest) -> Result<BacktestPreview> {
-        self.preview_backtest_cancellable(req, &|| false)
+        let prepared = self.prepare_backtest(&req)?;
+        self.preview_backtest_cancellable(req, prepared, &|| false)
     }
 
     fn preview_backtest_cancellable(
         &self,
         req: BacktestRequest,
+        prepared: PreparedBacktest,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<BacktestPreview> {
-        let output = self.simulate_request(&req, "preview", false, is_cancelled)?;
+        let output = self.simulate_request(&req, prepared, "preview", false, is_cancelled)?;
         Ok(BacktestPreview {
             summary: output.summary,
             equity_curve: output.equity_curve,
@@ -1236,7 +1258,7 @@ fn validate_borrow_rate(rate: Option<f64>, has_account: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_execution_costs(execution: &ExecutionOverrides) -> Result<()> {
+fn validate_execution_costs(execution: &ExecutionConfig) -> Result<()> {
     if execution.min_commission.is_some() || execution.impact.is_some() || execution.max_participation.is_some() {
         ensure!(execution.account.is_some(), "交易成本配置须启用 execution.account");
     }
@@ -1252,44 +1274,56 @@ fn validate_execution_costs(execution: &ExecutionOverrides) -> Result<()> {
     Ok(())
 }
 
-fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestRequest>, JsonRejection>) -> Result<BacktestRequest, Response> {
-    let Json(req) = body.map_err(|rejection| {
-        // Axum's JSON data errors include the Serde path of the first invalid field.
+fn validate_raw_strategy(raw: &Value) -> Result<()> {
+    let strategy = &raw["strategy"];
+    let portfolio = &strategy["portfolio"];
+    for field in ["scale", "exit", "overlay"] {
+        ensure!(portfolio.get(field).is_none(), "strategy.portfolio.{field} 待 M6.4/M6.5 实现");
+    }
+    ensure!(
+        portfolio["select"]["type"] != "rule",
+        "strategy.portfolio.select.type=rule 待 M6.4/M6.5 实现",
+    );
+    let version = &strategy["spec_version"];
+    ensure!(
+        version.is_null() || matches!(version.as_u64(), Some(1 | 2)),
+        "strategy.spec_version must be 1 or 2",
+    );
+    Ok(())
+}
+
+fn validated_backtest_request(
+    st: &EngineState,
+    body: Result<Json<Box<RawValue>>, JsonRejection>,
+) -> Result<(BacktestRequest, PreparedBacktest), Response> {
+    // Preserve the submitted number tokens and Serde field paths for the typed pass.
+    let Json(raw) = body.map_err(IntoResponse::into_response)?;
+    let bytes = raw.get().as_bytes();
+    let Json(value) = Json::<Value>::from_bytes(bytes).map_err(IntoResponse::into_response)?;
+    let bad_request = |error: anyhow::Error| err_resp(StatusCode::BAD_REQUEST, error).into_response();
+    validate_raw_strategy(&value).map_err(bad_request)?;
+    let Json(req) = Json::<BacktestRequest>::from_bytes(bytes).map_err(|rejection| {
+        // Keep the field path for invalid strategy data, including nested execution settings.
         if let JsonRejection::JsonDataError(error) = &rejection {
             let message = error.body_text();
             if let Some((_, field)) = message.split_once(": ")
-                && (field.starts_with("strategy.portfolio.rebalance_config.")
-                    || field.starts_with("strategy.portfolio.rebalance_config:")
-                    || field.strip_prefix("strategy.execution_overrides.").is_some_and(|path| {
-                        ["account", "borrow_rate_annual", "min_commission", "impact", "max_participation", "constraints"]
-                            .iter().any(|name| path.strip_prefix(name)
-                                .is_some_and(|suffix| suffix.starts_with(['.', ':'])))
-                    }))
+                && field.starts_with("strategy.")
             {
                 return err_resp(StatusCode::BAD_REQUEST, field).into_response();
             }
         }
         rejection.into_response()
     })?;
-    qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())
-        .map_err(|error| err_resp(StatusCode::BAD_REQUEST, error).into_response())?;
-    let bad_request = |error| err_resp(StatusCode::BAD_REQUEST, error).into_response();
-    let overrides = &req.strategy.execution_overrides;
-    validate_borrow_rate(overrides.borrow_rate_annual, overrides.account.is_some()).map_err(bad_request)?;
-    validate_execution_costs(overrides).map_err(bad_request)?;
-    if let Some(account) = &overrides.account {
-        let binding = st.bind(req.universe_id.as_deref(), req.source_id.as_deref()).map_err(bad_request)?;
-        qb_backtest::validate_account_config(Some(account), &binding.market).map_err(bad_request)?;
-    }
-    Ok(req)
+    let prepared = st.prepare_backtest(&req).map_err(bad_request)?;
+    Ok((req, prepared))
 }
 
 async fn run_backtest_handler(
     State(st): State<Arc<EngineState>>,
-    body: Result<Json<BacktestRequest>, JsonRejection>,
+    body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<impl IntoResponse, Response> {
-    let req = validated_backtest_request(&st, body)?;
-    let summary = blocking(&st, move |st| st.execute_backtest(req)).await.map_err(IntoResponse::into_response)?;
+    let (req, prepared) = validated_backtest_request(&st, body)?;
+    let summary = blocking(&st, move |st| st.execute_prepared_backtest(req, prepared)).await.map_err(IntoResponse::into_response)?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -1318,13 +1352,13 @@ fn begin_preview(st: &EngineState, headers: &HeaderMap) -> Result<Option<Preview
 async fn preview_backtest_handler(
     State(st): State<Arc<EngineState>>,
     headers: HeaderMap,
-    body: Result<Json<BacktestRequest>, JsonRejection>,
+    body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Response, Response> {
-    let req = validated_backtest_request(&st, body)?;
+    let (req, prepared) = validated_backtest_request(&st, body)?;
     let ticket = begin_preview(&st, &headers).map_err(IntoResponse::into_response)?;
     let running = ticket.clone();
     let preview = blocking(&st, move |st| {
-        st.preview_backtest_cancellable(req, &|| running.as_ref().is_some_and(PreviewTicket::is_cancelled))
+        st.preview_backtest_cancellable(req, prepared, &|| running.as_ref().is_some_and(PreviewTicket::is_cancelled))
     }).await;
     finish_preview(ticket.as_ref(), preview).map_err(IntoResponse::into_response)
 }
@@ -1785,7 +1819,7 @@ done
                     }
                 }
             })).unwrap();
-            let plain = state.simulate_request(&req, "signal-ref", false, &|| false).unwrap();
+            let plain = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "signal-ref", false, &|| false).unwrap();
             let first_buys = |trades: &[TradeRecord]| -> Vec<String> {
                 trades.iter()
                     .filter(|t| t.date == "2024-01-02" && t.side == TradeSide::Buy)
@@ -1798,7 +1832,7 @@ done
 
             req.strategy.portfolio.filters = vec![r#"close < ref("US:QQQ", close)"#.into()];
             let start = shift_date(START, WARMUP_DAYS).unwrap();
-            let filtered = state.simulate_request(&req, "filter-ref", false, &|| false).unwrap();
+            let filtered = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "filter-ref", false, &|| false).unwrap();
             assert_eq!(first_buys(&filtered.trades), MEMBERS[..2]);
             assert!(filtered.trades.iter().all(|trade| MEMBERS.contains(&trade.symbol.as_str())));
             let panel = state.data.factor_panel(
@@ -1937,6 +1971,51 @@ done
             let body = body_json(response).await;
             assert_eq!(actual, status, "{path}: {body}");
             body
+        }
+
+        #[tokio::test]
+        async fn strategy_v2_coordinates_request_and_spec_timeframes() {
+            let (_workspace, state) = fixture(None);
+            let mut router = build_router(state.clone());
+            let base = json!({
+                "source_id": "vwap-fixture", "universe_id": "one", "benchmark": SYMBOL,
+                "window": {"in_sample": [DATES[0], "2024-01-19"]},
+                "strategy": {
+                    "spec_version": 2, "id": "timeframe", "name": "Timeframe",
+                    "signals": [{"factor_id": "score", "weight": 1.0}],
+                    "portfolio": {
+                        "select": {"type": "rank", "long": {"type": "top_n", "n": 1}},
+                        "sizing": {"type": "inv_vol", "window": "2w"}
+                    },
+                    "execution_overrides": {"accounting": "weights"}
+                }
+            });
+            for (path, success) in [
+                ("/api/v1/runs/preview", StatusCode::OK),
+                ("/api/v1/runs", StatusCode::CREATED),
+            ] {
+                for (strategy, top_level) in [(Some("1w"), None), (None, Some("1w")), (Some("1w"), Some("1w"))] {
+                    let mut body = base.clone();
+                    if let Some(timeframe) = strategy {
+                        body["strategy"]["timeframe"] = json!(timeframe);
+                    }
+                    if let Some(timeframe) = top_level {
+                        body["timeframe"] = json!(timeframe);
+                    }
+                    let response = request(router.as_service(), path, Some(body), success).await;
+                    let summary = response.get("summary").unwrap_or(&response);
+                    assert_eq!(summary["timeframe"], "1w");
+                    assert_eq!(summary["spec"]["timeframe"], json!(strategy));
+                }
+                let before = state.store.list_runs().unwrap().len();
+                let mut body = base.clone();
+                body["timeframe"] = json!("1d");
+                body["strategy"]["timeframe"] = json!("1w");
+                let error = request(router.as_service(), path, Some(body), StatusCode::BAD_REQUEST).await;
+                assert!(error["error"].as_str().unwrap().contains("timeframe"));
+                assert_eq!(state.store.list_runs().unwrap().len(), before);
+            }
+            assert_eq!(state.store.list_runs().unwrap().len(), 3);
         }
 
         async fn assert_saved_fill(vwap: Option<[Option<f64>; 6]>, timeframe: &str, date: &str, price: f64) {
@@ -2137,7 +2216,7 @@ done
                 (RebalanceSchedule::MonthlyFirst, CalendarPeriod::Month),
             ] {
                 let mut spec = preview_fixture(&self::panel()).summary.spec;
-                spec.portfolio.rebalance = legacy;
+                spec.portfolio.rebalance = Some(legacy);
                 let old = qb_backtest::run_backtest(&panel, &factors, &spec, &ctx, "equivalence", 0).unwrap();
                 assert!(!old.trades.is_empty());
                 spec.portfolio.rebalance_config = Some(RebalanceConfig {
@@ -2511,6 +2590,326 @@ done
             service.call(request).await.unwrap()
         }
 
+        fn strategy_v2_request(v1: &BacktestRequest) -> Value {
+            let mut request = serde_json::to_value(v1).unwrap();
+            request["strategy"]["spec_version"] = json!(2);
+            request["strategy"]["portfolio"] = json!({
+                "filters": FILTERS,
+                "select": {"type": "rank", "long": {"type": "top_n", "n": 1}},
+                "sizing": {"type": "equal"}
+            });
+            request
+        }
+
+        #[tokio::test]
+        async fn strategy_v2_validates_both_http_routes_before_saving_runs() {
+            let (_workspace, state, req) = fixture();
+            let v1 = serde_json::to_value(&req).unwrap();
+            let v2 = strategy_v2_request(&req);
+            let mut invalid = Vec::new();
+
+            for version in [json!(3), json!(0), json!(-1), json!("2"), json!(2.0)] {
+                let mut body = v1.clone();
+                body["strategy"]["spec_version"] = version;
+                invalid.push((body, "spec_version"));
+            }
+            for field in ["scale", "exit", "overlay"] {
+                for source in [&v1, &v2] {
+                    let mut body = source.clone();
+                    body["strategy"]["portfolio"][field] = Value::Null;
+                    invalid.push((body, "待 M6.4/M6.5 实现"));
+                }
+            }
+            for source in [&v1, &v2] {
+                let mut body = source.clone();
+                body["strategy"]["portfolio"]["select"] = json!({"type": "rule"});
+                invalid.push((body, "待 M6.4/M6.5 实现"));
+            }
+            for (field, value) in [
+                ("select", v2["strategy"]["portfolio"]["select"].clone()),
+                ("sizing", json!({"type": "equal"})),
+                ("budget", json!({})),
+            ] {
+                let mut body = v1.clone();
+                body["strategy"]["portfolio"][field] = value;
+                invalid.push((body, field));
+            }
+            let mut missing_selection = v1.clone();
+            missing_selection["strategy"]["portfolio"].as_object_mut().unwrap().remove("selection");
+            invalid.push((missing_selection, "selection"));
+            for (field, value) in [
+                ("direction", json!("long_only")),
+                ("selection", json!({"type": "top_n", "n": 1})),
+                ("weighting", json!("equal")),
+                ("rebalance", json!("daily")),
+                ("allow_leverage", json!(false)),
+            ] {
+                let mut body = v2.clone();
+                body["strategy"]["portfolio"][field] = value;
+                invalid.push((body, field));
+            }
+            for field in ["select", "sizing"] {
+                let mut body = v2.clone();
+                body["strategy"]["portfolio"].as_object_mut().unwrap().remove(field);
+                invalid.push((body, field));
+            }
+            let mut no_sides = v2.clone();
+            no_sides["strategy"]["portfolio"]["select"] = json!({"type": "rank"});
+            invalid.push((no_sides, "requires a long or short rule"));
+            for field in ["gross_max", "max_position_weight"] {
+                for value in [json!(0), json!(-0.1)] {
+                    let mut body = v2.clone();
+                    body["strategy"]["portfolio"]["budget"] = json!({field: value});
+                    invalid.push((body, field));
+                }
+            }
+            let mut contradiction = v2.clone();
+            contradiction["strategy"]["execution_overrides"] = json!({
+                "accounting": "weights", "account": {"initial_capital": 500.0}
+            });
+            invalid.push((contradiction, "accounting=weights"));
+            for window in ["0", "-1", "1.5", "4h", "5d"] {
+                let mut body = v2.clone();
+                body["strategy"]["portfolio"]["sizing"] = json!({"type": "inv_vol", "window": window});
+                if window == "5d" {
+                    body["timeframe"] = json!("1w");
+                }
+                invalid.push((body, "sizing.window"));
+            }
+
+            let mut router = build_router(state.clone());
+            for path in ["/api/v1/runs", "/api/v1/runs/preview"] {
+                for (body, message) in &invalid {
+                    let response = account_route(router.as_service(), path, Some(body.to_string())).await;
+                    let status = response.status();
+                    let error = body_json(response).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {error} for {body}");
+                    assert!(error["error"].as_str().unwrap().contains(message), "{path}: {error} for {body}");
+                }
+                assert!(state.store.list_runs().unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn strategy_v2_constraints_use_the_default_share_account_in_preview_and_storage() {
+            let (_workspace, state, req) = fixture();
+            let mut router = build_router(state.clone());
+            for (requested, effective) in [
+                (None, None),
+                (Some(json!({})), Some(json!({"preset": true, "t_plus_one": false, "lot_size": false}))),
+                (
+                    Some(json!({"preset": false, "min_notional": 2_000_000.0})),
+                    Some(json!({"preset": false, "min_notional": 2_000_000.0})),
+                ),
+            ] {
+                let mut body = strategy_v2_request(&req);
+                if let Some(requested) = &requested {
+                    body["strategy"]["execution_overrides"]["constraints"] = requested.clone();
+                }
+                let payload = body.to_string();
+                let before = state.store.list_runs().unwrap().len();
+                let preview = account_route(router.as_service(), "/api/v1/runs/preview", Some(payload.clone())).await;
+                assert_eq!(preview.status(), StatusCode::OK);
+                let preview = body_json(preview).await;
+                let execution = &preview["summary"]["execution"];
+                assert_eq!(execution["accounting"], "shares");
+                assert_eq!(execution["account"]["initial_capital"], qb_schema::DEFAULT_V2_INITIAL_CAPITAL);
+                assert_eq!(execution.get("constraints"), effective.as_ref());
+                assert_eq!(state.store.list_runs().unwrap().len(), before);
+
+                let saved = account_route(router.as_service(), "/api/v1/runs", Some(payload)).await;
+                assert_eq!(saved.status(), StatusCode::CREATED);
+                let saved = body_json(saved).await;
+                assert_eq!(&saved["execution"], execution);
+                let id = saved["run_id"].as_str().unwrap();
+                let stored = state.store.get_run(id).unwrap().unwrap();
+                assert_eq!(&serde_json::to_value(stored.execution).unwrap(), execution);
+                assert_eq!(state.store.list_runs().unwrap().len(), before + 1);
+
+                let (_, trade_count) = state.store.query_trades_page(id, None, None, None, 0, 100).unwrap();
+                let blocked = requested.as_ref().is_some_and(|rules| rules.get("min_notional").is_some());
+                assert_eq!(trade_count == 0, blocked);
+            }
+        }
+
+        #[tokio::test]
+        async fn strategy_v2_and_v1_constraints_are_validated_before_factor_loading() {
+            let (_workspace, state, mut req) = fixture();
+            req.strategy.signals[0].factor_id = "deliberately-unregistered".into();
+            let mut v1 = serde_json::to_value(&req).unwrap();
+            v1["strategy"]["execution_overrides"]["constraints"] = json!({});
+            let mut weights = strategy_v2_request(&req);
+            weights["strategy"]["execution_overrides"] = json!({"accounting": "weights", "constraints": {}});
+            let mut invalid_limit = strategy_v2_request(&req);
+            invalid_limit["strategy"]["execution_overrides"]["constraints"] = json!({"limit_pct": 1.0});
+
+            let mut router = build_router(state.clone());
+            for path in ["/api/v1/runs", "/api/v1/runs/preview"] {
+                for (body, message) in [
+                    (&v1, "须启用 execution.account"),
+                    (&weights, "须启用 execution.account"),
+                    (&invalid_limit, "constraints.limit_pct"),
+                ] {
+                    let response = account_route(router.as_service(), path, Some(body.to_string())).await;
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    let error = body_json(response).await;
+                    assert!(error["error"].as_str().unwrap().contains(message), "{path}: {error}");
+                }
+                assert!(state.store.list_runs().unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn strategy_v2_execution_defaults_are_used_by_preview_and_persisted_runs() {
+            use qb_schema::{DEFAULT_V2_ACCOUNTING, DEFAULT_V2_INITIAL_CAPITAL};
+
+            let (_workspace, state, req) = fixture();
+            let mut router = build_router(state.clone());
+            for (path, status) in [
+                ("/api/v1/runs/preview", StatusCode::OK),
+                ("/api/v1/runs", StatusCode::CREATED),
+            ] {
+                for explicit_weights in [false, true] {
+                    let mut body = strategy_v2_request(&req);
+                    body["strategy"]["execution_overrides"] = if explicit_weights {
+                        json!({"accounting": "weights"})
+                    } else {
+                        // Both settings require an account and must use the resolved default.
+                        json!({"min_commission": 0.1, "borrow_rate_annual": 0.01})
+                    };
+                    let response = account_route(router.as_service(), path, Some(body.to_string())).await;
+                    assert_eq!(response.status(), status);
+                    let response = body_json(response).await;
+                    let summary = response.get("summary").unwrap_or(&response);
+                    let execution = &summary["execution"];
+                    if explicit_weights {
+                        assert_eq!(execution["accounting"], "weights");
+                        assert!(execution.get("account").is_none());
+                    } else {
+                        assert_eq!(execution["accounting"], json!(DEFAULT_V2_ACCOUNTING));
+                        assert_eq!(execution["account"]["initial_capital"], DEFAULT_V2_INITIAL_CAPITAL);
+                        assert_eq!(execution["min_commission"], 0.1);
+                        assert_eq!(execution["borrow_rate_annual"], 0.01);
+                    }
+                    assert_eq!(summary["spec"]["spec_version"], 2);
+                    assert!(summary["spec"]["portfolio"].get("selection").is_none());
+                    if status == StatusCode::CREATED {
+                        let id = summary["run_id"].as_str().unwrap();
+                        let saved = state.store.get_run(id).unwrap().unwrap();
+                        assert_eq!(serde_json::to_value(saved.execution).unwrap(), *execution);
+                        let trades = state.store.query_trades_page(id, None, None, None, 0, 100).unwrap().0;
+                        assert!(!trades.is_empty());
+                        assert!(trades.iter().all(|trade| trade.quantity.is_none() == explicit_weights));
+                    } else {
+                        assert!(state.store.list_runs().unwrap().is_empty());
+                    }
+                }
+            }
+        }
+
+        // Captured from the normal engine path at 3551c6cf, before v2 resolution.
+        const LEGACY_SUMMARY: &str = concat!(
+            r#"{"run_id":"legacy_replay","strategy_id":"filtered","strategy_name":"Filtered","universe_id":"two","source_id":"synth"#,
+            r#"etic","timeframe":"1d","window":{"in_sample":["2024-01-01","2024-01-04"],"out_of_sample":["",""]},"benchmark":"US:SP"#,
+            r#"Y","execution":{"signal_lag_bars":1,"fill_price":"next_open","commission_bps":0.0,"slippage_bps":5.0,"spread_bps":2."#,
+            r#"0,"cash_rate_annual":0.0},"parent_run_id":null,"change_note":"","created_at":"2024-01-05T00:00:00Z","created_by":"us"#,
+            r#"er","verdict":"unreviewed","verdict_reason":"","snooping_guard":{"oos_window":["2024-01-01","2024-01-04"],"oos_acces"#,
+            r#"s_count":0,"is_truly_unseen":false,"compliance_warnings":[]},"metrics":{"full":{"total_return":0.1794063646969697,"c"#,
+            r#"agr":1046479.7378872607,"annual_vol":0.8099432406056326,"sharpe":17.85305798163244,"sortino":1126.9366991487634,"max"#,
+            r#"_dd":-0.0013999999999999568,"calmar":747485527.0623522,"turnover_annual":252.0,"win_rate":1.0,"trade_count":3},"in_s"#,
+            r#"ample":{"total_return":0.1794063646969697,"cagr":1046479.7378872607,"annual_vol":0.8099432406056326,"sharpe":17.8530"#,
+            r#"5798163244,"sortino":1126.9366991487634,"max_dd":-0.0013999999999999568,"calmar":747485527.0623522,"turnover_annual""#,
+            r#":252.0,"win_rate":1.0,"trade_count":3},"out_of_sample":{"total_return":0.1794063646969697,"cagr":1046479.7378872607,"#,
+            r#""annual_vol":0.8099432406056326,"sharpe":17.85305798163244,"sortino":1126.9366991487634,"max_dd":-0.0013999999999999"#,
+            r#"568,"calmar":747485527.0623522,"turnover_annual":252.0,"win_rate":1.0,"trade_count":3},"benchmark_full":{"total_retu"#,
+            r#"rn":0.18181818181818166,"cagr":1242383.5457450277,"annual_vol":0.8007400158620485,"sharpe":18.278546527497607,"sorti"#,
+            r#"no":0.0,"max_dd":0.0,"calmar":0.0,"turnover_annual":-0.0,"win_rate":0.0,"trade_count":0},"benchmark_oos":{"total_ret"#,
+            r#"urn":0.18181818181818166,"cagr":1242383.5457450277,"annual_vol":0.8007400158620485,"sharpe":18.278546527497607,"sort"#,
+            r#"ino":0.0,"max_dd":0.0,"calmar":0.0,"turnover_annual":-0.0,"win_rate":0.0,"trade_count":0}},"cost_sensitivity":[{"tot"#,
+            r#"al_bps":0.0,"full_cagr":1242383.5457450277,"full_sharpe":18.278546527497607,"oos_cagr":1242383.5457450277,"oos_sharp"#,
+            r#"e":18.278546527497607},{"total_bps":5.0,"full_cagr":1099088.0497371347,"full_sharpe":17.97374537184112,"oos_cagr":10"#,
+            r#"99088.0497371347,"oos_sharpe":17.97374537184112},{"total_bps":10.0,"full_cagr":972221.118314233,"full_sharpe":17.673"#,
+            r#"33471390638,"oos_cagr":972221.118314233,"oos_sharpe":17.67333471390638},{"total_bps":20.0,"full_cagr":760496.4022808"#,
+            r#"615,"full_sharpe":17.085418686166424,"oos_cagr":760496.4022808615,"oos_sharpe":17.085418686166424}],"yearly_returns""#,
+            r#":[{"year":2024,"strategy_return":0.1794063646969697,"benchmark_return":0.18181818181818166,"excess_return":-0.002411"#,
+            r#"8171212119677,"max_dd":-0.0013999999999999568}],"spec":{"id":"filtered","name":"Filtered","parent_run_id":null,"chan"#,
+            r#"ge_note":"","signals":[{"factor_id":"score","weight":1.0}],"portfolio":{"direction":"long_only","selection":{"type":"#,
+            r#""top_n_buffer","entry_n":1,"keep_n":2},"filters":["only_filter > 0","close > 0"],"weighting":"equal","rebalance":"da"#,
+            r#"ily","max_position_weight":1.0,"allow_leverage":false},"execution_overrides":{},"created_by":"user"}}"#,
+        );
+        const LEGACY_SPEC: &str = concat!(
+            r#"{"id":"filtered","name":"Filtered","parent_run_id":null,"change_note":"","signals":[{"factor_id":"score","weight":1."#,
+            r#"0}],"portfolio":{"direction":"long_only","selection":{"type":"top_n_buffer","entry_n":1,"keep_n":2},"filters":["only"#,
+            r#"_filter > 0","close > 0"],"weighting":"equal","rebalance":"daily","max_position_weight":1.0,"allow_leverage":false},"#,
+            r#""execution_overrides":{},"created_by":"user"}"#,
+        );
+        const LEGACY_EQUITY: &str = concat!(
+            r#"[{"date":"2024-01-01","equity":1.0,"drawdown":0.0,"benchmark_equity":1.1,"benchmark_drawdown":0.0,"daily_return":0.0"#,
+            r#","gross_exposure":0.0},{"date":"2024-01-02","equity":1.090209090909091,"drawdown":0.0,"benchmark_equity":1.2,"benchm"#,
+            r#"ark_drawdown":0.0,"daily_return":0.09020909090909082,"gross_exposure":1.0},{"date":"2024-01-03","equity":1.181059848"#,
+            r#"4848485,"drawdown":0.0,"benchmark_equity":1.2999999999999998,"benchmark_drawdown":0.0,"daily_return":0.0833333333333"#,
+            r#"3326,"gross_exposure":1.0},{"date":"2024-01-04","equity":1.1794063646969697,"drawdown":-0.0013999999999999568,"bench"#,
+            r#"mark_equity":1.2999999999999998,"benchmark_drawdown":0.0,"daily_return":-0.0014,"gross_exposure":1.0}]"#,
+        );
+        const LEGACY_TRADES: &str = concat!(
+            r#"[{"id":"tr_00001","run_id":"legacy_replay","date":"2024-01-02","symbol":"US:SPY","side":"buy","price":11.0,"weight_b"#,
+            r#"efore":0.0,"weight_after":1.0,"weight_delta":1.0,"realized_pnl_pct":null,"holding_days":null,"reason":"entry"},{"id""#,
+            r#":"tr_00002","run_id":"legacy_replay","date":"2024-01-04","symbol":"US:AAA","side":"buy","price":103.0,"weight_before"#,
+            r#"":0.0,"weight_after":1.0,"weight_delta":1.0,"realized_pnl_pct":null,"holding_days":null,"reason":"entry"},{"id":"tr_"#,
+            r#"00003","run_id":"legacy_replay","date":"2024-01-04","symbol":"US:SPY","side":"sell","price":13.0,"weight_before":1.0"#,
+            r#","weight_after":0.0,"weight_delta":-1.0,"realized_pnl_pct":0.18181818181818188,"holding_days":2,"reason":"rebalance_"#,
+            r#"exit"}]"#,
+        );
+
+        #[test]
+        fn legacy_strategy_spec_round_trips_byte_for_byte() {
+            let spec: qb_schema::StrategySpec = serde_json::from_str(LEGACY_SPEC).unwrap();
+            assert_eq!(serde_json::to_string(&spec).unwrap(), LEGACY_SPEC);
+            assert_eq!(spec.portfolio.allow_leverage, Some(false));
+            for field in ["spec_version", "select", "sizing", "budget"] {
+                assert!(!LEGACY_SPEC.contains(&format!("\"{field}\":")));
+            }
+        }
+
+        #[test]
+        fn saved_legacy_run_replays_byte_for_byte() {
+            let (_workspace, state, mut req) = fixture();
+            let old: BacktestRunSummary = serde_json::from_str(LEGACY_SUMMARY).unwrap();
+            let equity: Vec<qb_schema::EquityPoint> = serde_json::from_str(LEGACY_EQUITY).unwrap();
+            let trades: Vec<qb_schema::TradeRecord> = serde_json::from_str(LEGACY_TRADES).unwrap();
+            state.store.save_run(&old, &equity, &trades).unwrap();
+            let stored = state.store.get_run(&old.run_id).unwrap().unwrap();
+            assert_eq!(serde_json::to_string(&stored.spec).unwrap(), LEGACY_SPEC);
+            req.strategy = stored.spec;
+            req.timeframe = stored.timeframe;
+            req.window = stored.window;
+
+            let assert_summary = |mut summary: BacktestRunSummary| {
+                summary.run_id.clone_from(&old.run_id);
+                summary.created_at.clone_from(&old.created_at);
+                assert_eq!(serde_json::to_string(&summary).unwrap(), LEGACY_SUMMARY);
+            };
+            let preview = state.preview_backtest(req.clone()).unwrap();
+            assert_summary(preview.summary);
+            assert_eq!(serde_json::to_string(&preview.equity_curve).unwrap(), LEGACY_EQUITY);
+            assert_eq!(state.store.list_runs().unwrap().len(), 1);
+
+            let replay = state.execute_backtest(req).unwrap();
+            let run_id = replay.run_id.clone();
+            assert_summary(replay);
+            let saved = state.store.get_run(&run_id).unwrap().unwrap();
+            assert_eq!(serde_json::to_string(&saved.spec).unwrap(), LEGACY_SPEC);
+            assert!(saved.execution.accounting.is_none());
+            let equity = state.store.get_equity_curve(&run_id).unwrap();
+            assert_eq!(serde_json::to_string(&equity).unwrap(), LEGACY_EQUITY);
+            let (mut trades, count) = state.store.query_trades_page(&run_id, None, None, None, 0, 100).unwrap();
+            assert_eq!(count, 3);
+            for trade in &mut trades {
+                trade.run_id.clone_from(&old.run_id);
+            }
+            assert_eq!(serde_json::to_string(&trades).unwrap(), LEGACY_TRADES);
+        }
+
         #[tokio::test]
         async fn account_config_validation_returns_400_before_loading_factors() {
             let (_workspace, state, mut req) = fixture();
@@ -2518,9 +2917,8 @@ done
             req.strategy.execution_overrides.account = Some(qb_schema::AccountConfig {
                 initial_capital: f64::NAN, initial_margin_rate: None, maintenance_margin_rate: None,
             });
-            let native = validated_backtest_request(&state, Ok(Json(req.clone()))).unwrap_err();
-            assert_eq!(native.status(), StatusCode::BAD_REQUEST);
-            assert!(body_json(native).await["error"].as_str().unwrap().contains("initial_capital"));
+            let native = state.prepare_backtest(&req).err().unwrap();
+            assert!(native.to_string().contains("initial_capital"));
             // JSON serializes native NaN as null. Test literal NaN as malformed JSON as well.
             let payload = serde_json::to_value(req).unwrap();
             let mut router = build_router(state);
@@ -2612,7 +3010,7 @@ done
             req.strategy.execution_overrides.account = Some(qb_schema::AccountConfig {
                 initial_capital: 1000.0, initial_margin_rate: None, maintenance_margin_rate: None,
             });
-            let output = state.simulate_request(&req, "account-defaults", false, &|| false).unwrap();
+            let output = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "account-defaults", false, &|| false).unwrap();
             let first = output.trades.first().unwrap();
             assert_eq!(first.symbol, BENCHMARK);
             assert!((first.quantity.unwrap() - 1000.0 / 11.0).abs() < 1e-9);
@@ -2622,7 +3020,7 @@ done
         #[test]
         fn filter_projects_its_own_field_and_excludes_the_top_scoring_symbol() {
             let (_workspace, state, req) = fixture();
-            let out = state.simulate_request(&req, "filtered", false, &|| false).unwrap();
+            let out = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "filtered", false, &|| false).unwrap();
             // Both scores exist on the first decision bar. AAA outranks SPY but fails the filter.
             assert_eq!(&out.composite_signal[..2], &[100.0, 10.0]);
             let trades: Vec<_> = out.trades.iter().map(|trade| {
@@ -2639,7 +3037,7 @@ done
         fn filtered_buffer_preview_and_saved_run_have_identical_equity_and_trades() {
             let (_workspace, state, req) = fixture();
             let preview = state.preview_backtest(req.clone()).unwrap();
-            let preview_run = state.simulate_request(&req, "preview", false, &|| false).unwrap();
+            let preview_run = state.simulate_request(&req, state.prepare_backtest(&req).unwrap(), "preview", false, &|| false).unwrap();
             assert!(state.store.list_runs().unwrap().is_empty());
             assert_eq!(preview.summary.run_id, preview_run.summary.run_id);
             assert_eq!(
@@ -2675,7 +3073,7 @@ done
             let saved = state.store.get_run(&executed.run_id).unwrap().unwrap();
             assert_eq!(saved.spec.portfolio.filters, FILTERS);
             assert!(matches!(saved.spec.portfolio.selection,
-                qb_schema::SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 }));
+                Some(qb_schema::SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 })));
         }
 
         #[tokio::test]
@@ -2683,7 +3081,8 @@ done
             let (_workspace, state, req) = fixture();
             let checks = AtomicUsize::new(0);
             // The checkpoints are request entry, signal evaluation, then each filter in order.
-            let error = state.preview_backtest_cancellable(req, &|| checks.fetch_add(1, Ordering::Relaxed) == 3)
+            let prepared = state.prepare_backtest(&req).unwrap();
+            let error = state.preview_backtest_cancellable(req, prepared, &|| checks.fetch_add(1, Ordering::Relaxed) == 3)
                 .unwrap_err();
             assert!(error.is::<BacktestCancelled>());
             assert_eq!(checks.load(Ordering::Relaxed), 4);
@@ -2720,7 +3119,8 @@ done
             let mut headers = HeaderMap::new();
             headers.insert(PREVIEW_SESSION_HEADER, HeaderValue::from_static("filtered"));
             headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("1"));
-            let mut in_flight = tokio::spawn(preview_backtest_handler(State(state.clone()), headers.clone(), Ok(Json(req))));
+            let raw = serde_json::value::to_raw_value(&req).unwrap();
+            let mut in_flight = tokio::spawn(preview_backtest_handler(State(state.clone()), headers.clone(), Ok(Json(raw))));
             let mut mark = [0];
             tokio::select! {
                 signal = tokio::time::timeout(Duration::from_secs(5), ready.read_exact(&mut mark)) => {

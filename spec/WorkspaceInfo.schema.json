@@ -28,6 +28,13 @@
       ],
       "type": "object"
     },
+    "AccountingMode": {
+      "enum": [
+        "weights",
+        "shares"
+      ],
+      "type": "string"
+    },
     "Coverage": {
       "description": "What a data source covers.",
       "properties": {
@@ -58,6 +65,16 @@
           "anyOf": [
             {
               "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountingMode"
             },
             {
               "type": "null"

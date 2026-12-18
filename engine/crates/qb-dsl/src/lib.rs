@@ -1,4 +1,4 @@
-use qb_data::{CategoricalColumn, MISSING_CATEGORY, MarketPanel, Timeframe, bars_per_day};
+use qb_data::{CategoricalColumn, MISSING_CATEGORY, MarketPanel, Timeframe};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -749,26 +749,12 @@ impl Window {
             Self::Bars(n) => return Ok(n),
             Self::Duration { n, unit } => (n, unit),
         };
-        let market = &panel.market;
-        let timeframe = panel.timeframe;
-        if unit == DurationUnit::Week && timeframe == Timeframe::W1 {
-            return Ok(n);
-        }
-        let per_day = bars_per_day(market, timeframe).ok_or_else(|| DslError::InvalidArgs {
-            func: func.into(),
-            msg: "day duration is finer than the 1w panel timeframe".into(),
-        })?;
-        let days = match unit {
-            DurationUnit::Day => 1,
-            DurationUnit::Week if market == "CRYPTO" => 7,
-            DurationUnit::Week => 5,
+        let suffix = match unit {
+            DurationUnit::Day => 'd',
+            DurationUnit::Week => 'w',
         };
-        n.checked_mul(days)
-            .and_then(|days| days.checked_mul(per_day))
-            .ok_or_else(|| DslError::InvalidArgs {
-                func: func.into(),
-                msg: "duration window overflows the bar count".into(),
-            })
+        panel.timeframe.parse_window_bars(&format!("{n}{suffix}"), &panel.market)
+            .map_err(|msg| DslError::InvalidArgs { func: func.into(), msg })
     }
 }
 

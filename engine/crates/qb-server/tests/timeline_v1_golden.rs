@@ -77,6 +77,7 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
             cash_rate_annual: 0.0,
             borrow_rate_annual: None,
             account: None,
+            accounting: None,
             min_commission: None,
             impact: None,
             max_participation: None,
@@ -127,6 +128,8 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
                 vec![]
             };
             let spec = StrategySpec {
+                spec_version: None,
+                timeframe: None,
                 id: case.into(),
                 name: case.into(),
                 parent_run_id: None,
@@ -136,14 +139,17 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
                     weight: 1.0,
                 }],
                 portfolio: PortfolioConfig {
-                    direction: Direction::LongOnly,
-                    selection,
+                    direction: Some(Direction::LongOnly),
+                    selection: Some(selection),
                     filters,
-                    weighting: WeightingScheme::Equal,
-                    rebalance,
+                    weighting: Some(WeightingScheme::Equal),
+                    rebalance: Some(rebalance),
                     rebalance_config: None,
                     max_position_weight: 0.45,
-                    allow_leverage: false,
+                    allow_leverage: Some(false),
+                    select: None,
+                    sizing: None,
+                    budget: None,
                 },
                 execution_overrides: Default::default(),
                 created_by: "timeline-golden".into(),
@@ -181,7 +187,7 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
                     continue; // The first bar in the window always triggers a rebalance.
                 }
                 let (cur, prev) = (dates[decision], dates[decision - 1]);
-                match spec.portfolio.rebalance {
+                match spec.portfolio.rebalance.as_ref().expect("v1 golden fixture sets rebalance") {
                     RebalanceSchedule::Daily => {}
                     RebalanceSchedule::WeeklyMon => assert_ne!(cur.iso_week(), prev.iso_week()),
                     RebalanceSchedule::MonthlyFirst => assert_ne!(cur.month(), prev.month()),
