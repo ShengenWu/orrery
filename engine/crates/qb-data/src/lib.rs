@@ -2,6 +2,7 @@
 //! See `docs/06-data-model.md`.
 
 pub mod disk_cache;
+pub mod hash;
 pub mod indicators;
 pub mod panel;
 pub mod registry;

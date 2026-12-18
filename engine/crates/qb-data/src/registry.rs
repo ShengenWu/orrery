@@ -21,9 +21,10 @@
 //! primary_source = "alpaca_us_etf_daily"
 //! ```
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use qb_schema::{ExecutionConfig, MarketInfo, UniverseInfo, default_benchmark};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,87 @@ pub struct SourceEntry {
     /// Everything else is passed to the adapter as `--key value`.
     #[serde(flatten)]
     pub adapter_args: BTreeMap<String, toml::Value>,
+}
+
+const REDACTED: &str = "<redacted>";
+
+fn secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["token", "secret", "password", "key"].iter().any(|part| key.contains(part))
+}
+
+fn pointer_key(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+fn redact_arg(key: &str, value: &mut Value, pointer: &str, root: bool, keys: &mut Vec<String>) {
+    if secret_key(key) {
+        *value = Value::String(REDACTED.into());
+        keys.push(if root && !key.starts_with('/') { key.into() } else { pointer.into() });
+    } else {
+        redact_children(value, pointer, keys);
+    }
+}
+
+fn redact_children(value: &mut Value, pointer: &str, keys: &mut Vec<String>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let child = format!("{pointer}/{}", pointer_key(key));
+                redact_arg(key, value, &child, false, keys);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                redact_children(item, &format!("{pointer}/{index}"), keys);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Redact adapter arguments only. Top-level names are literal and nested names use JSON Pointers.
+pub fn redact_source_entry(entry: &SourceEntry) -> (Value, Vec<String>) {
+    let mut snapshot = serde_json::to_value(entry).expect("SourceEntry serializes to JSON");
+    let mut keys = Vec::new();
+    for key in entry.adapter_args.keys() {
+        if let Some(value) = snapshot.get_mut(key) {
+            redact_arg(key, value, &format!("/{}", pointer_key(key)), true, &mut keys);
+        }
+    }
+    keys.sort_unstable();
+    (snapshot, keys)
+}
+
+/// Restore the listed secret values while preserving every other argument from the snapshot.
+/// The caller supplies only the current entry for the frozen source ID.
+pub fn restore_redacted_entry(
+    snapshot: &Value, current: Option<&SourceEntry>, redacted_keys: &[String],
+) -> Result<(SourceEntry, Vec<String>)> {
+    let mut entry: SourceEntry = serde_json::from_value(snapshot.clone())
+        .map_err(|_| anyhow!("invalid frozen source configuration"))?;
+    if redacted_keys.is_empty() {
+        return Ok((entry, Vec::new()));
+    }
+    let current = current.context("the frozen source needs credentials from the current registry")?;
+    let mut args = serde_json::to_value(&entry.adapter_args)?;
+    let current_args = serde_json::to_value(&current.adapter_args)?;
+    let (_, keys) = redact_source_entry(&entry);
+    let mut requested = redacted_keys.to_vec();
+    requested.sort_unstable();
+    requested.dedup();
+    ensure!(keys == requested, "invalid redacted adapter argument list");
+    for key in &keys {
+        let pointer = if key.starts_with('/') { key.clone() } else { format!("/{}", pointer_key(key)) };
+        let slot = args.pointer_mut(&pointer).context("invalid redacted adapter argument")?;
+        ensure!(slot.as_str() == Some(REDACTED), "invalid redacted adapter argument marker");
+        let value = current_args.pointer(&pointer)
+            .filter(|value| value.as_str() != Some(REDACTED))
+            .with_context(|| format!("missing current credential for adapter argument '{key}'"))?;
+        *slot = value.clone();
+    }
+    entry.adapter_args = serde_json::from_value(args).map_err(|_| anyhow!("invalid restored adapter arguments"))?;
+    Ok((entry, keys))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +227,13 @@ impl Registry {
             return Ok(Registry::default());
         }
         let raw = fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-        let mut reg: Registry = toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
+        let mut reg: Registry = toml::from_str(&raw).map_err(|error: toml::de::Error| {
+            let line = error.span().map(|span| raw.as_bytes()[..span.start].iter().copied().filter(|&byte| byte == b'\n').count() + 1);
+            match line {
+                Some(line) => anyhow!("failed to parse {} at line {line}", path.display()),
+                None => anyhow!("failed to parse {}", path.display()),
+            }
+        })?;
         reg.add_builtin_universes();
         reg.validate()?;
         Ok(reg)
@@ -417,6 +505,54 @@ market = "US"
 type = "static"
 symbols = ["US:AAA", "US:BBB"]
 "#;
+
+    #[test]
+    fn freeze_and_restore_only_the_listed_adapter_credentials() {
+        let secret = "original-test-value";
+        let replacement = "replacement-test-value";
+        let mut source = serde_json::from_value::<SourceEntry>(serde_json::json!({
+            "name": "key-price", "market": "US", "frequency": "1d", "timezone": "UTC",
+            "currency": "USD", "adjustment": "raw", "path": "/data", "adapter": "standard",
+            "field_aggregations": {"new_key_price":"last"},
+            "api_key": secret, "API_TOKEN": secret, "db_password": secret, "clientSecret": secret,
+            "ordinary": {"client/Key": secret, "retries": 3, "endpoints": [{"oauthToken": secret}]},
+            "layout": "long",
+        })).unwrap();
+        let (snapshot, keys) = redact_source_entry(&source);
+        assert_eq!(keys, [
+            "/ordinary/client~1Key", "/ordinary/endpoints/0/oauthToken",
+            "API_TOKEN", "api_key", "clientSecret", "db_password",
+        ]);
+        assert!(!snapshot.to_string().contains(secret));
+        assert_eq!(snapshot["field_aggregations"]["new_key_price"], "last");
+        assert_eq!(snapshot["name"], "key-price");
+        assert!(restore_redacted_entry(&snapshot, None, &keys).is_err());
+
+        let mut current = serde_json::to_value(&source).unwrap();
+        for key in ["API_TOKEN", "api_key", "db_password", "clientSecret"] {
+            current[key] = serde_json::json!(replacement);
+        }
+        current["ordinary"]["client/Key"] = serde_json::json!(replacement);
+        current["ordinary"]["endpoints"][0]["oauthToken"] = serde_json::json!(replacement);
+        current["ordinary"]["retries"] = serde_json::json!(99);
+        current["path"] = serde_json::json!("/different");
+        current["layout"] = serde_json::json!("different");
+        current["additional_key"] = serde_json::json!("outside frozen args");
+        let current: SourceEntry = serde_json::from_value(current).unwrap();
+        let (restored, report) = restore_redacted_entry(&snapshot, Some(&current), &keys).unwrap();
+        assert_eq!(report, keys);
+        assert_eq!(restored.path, "/data");
+        assert_eq!(restored.adapter_args["layout"].as_str(), Some("long"));
+        assert!(!restored.adapter_args.contains_key("additional_key"));
+        assert_eq!(restored.adapter_args["ordinary"]["retries"].as_integer(), Some(3));
+        assert_eq!(restored.adapter_args["ordinary"]["client/Key"].as_str(), Some(replacement));
+        assert_eq!(restored.adapter_args["ordinary"]["endpoints"][0]["oauthToken"].as_str(), Some(replacement));
+        for key in ["API_TOKEN", "api_key", "db_password", "clientSecret"] {
+            assert_eq!(restored.adapter_args[key].as_str(), Some(replacement));
+        }
+        source.adapter_args.remove("api_key");
+        assert!(restore_redacted_entry(&snapshot, Some(&source), &keys).is_err());
+    }
 
     #[test]
     fn builtin_all_universe_is_added_and_never_saved() {

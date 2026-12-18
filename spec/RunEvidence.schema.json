@@ -1,0 +1,441 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AccountConfig": {
+      "description": "Enable a share-based account with capital in account currency.",
+      "properties": {
+        "initial_capital": {
+          "format": "double",
+          "type": "number"
+        },
+        "initial_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "maintenance_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "initial_capital"
+      ],
+      "type": "object"
+    },
+    "AccountingMode": {
+      "enum": [
+        "weights",
+        "shares"
+      ],
+      "type": "string"
+    },
+    "ArtifactSnapshot": {
+      "properties": {
+        "factor_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "factor_id",
+        "path",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "ExecutionAssumptionsFull": {
+      "properties": {
+        "accounting": {
+          "$ref": "#/definitions/AccountingMode"
+        },
+        "execution": {
+          "$ref": "#/definitions/ExecutionConfig"
+        },
+        "known_limitations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeframe": {
+          "$ref": "#/definitions/Timeframe"
+        }
+      },
+      "required": [
+        "accounting",
+        "execution",
+        "known_limitations",
+        "timeframe"
+      ],
+      "type": "object"
+    },
+    "ExecutionConfig": {
+      "description": "Resolved execution rules: the market preset with the strategy's overrides applied.",
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountingMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "borrow_rate_annual": {
+          "description": "Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cash_rate_annual": {
+          "default": 0.0,
+          "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",
+          "format": "double",
+          "type": "number"
+        },
+        "commission_bps": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "constraints": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MarketConstraints"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fill_price": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            }
+          ],
+          "default": "next_open"
+        },
+        "impact": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ImpactModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_participation": {
+          "description": "Maximum share of a symbol’s traded amount per fill bar.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_commission": {
+          "description": "Minimum commission per fill, in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "signal_lag_bars": {
+          "default": 1,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "slippage_bps": {
+          "default": 5.0,
+          "format": "double",
+          "type": "number"
+        },
+        "spread_bps": {
+          "default": 2.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "FillPrice": {
+      "enum": [
+        "next_open",
+        "next_close",
+        "vwap_next"
+      ],
+      "type": "string"
+    },
+    "ImpactModel": {
+      "oneOf": [
+        {
+          "properties": {
+            "k": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "sqrt"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "k",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MarketConstraints": {
+      "description": "Optional market rules for the share-based account.",
+      "properties": {
+        "limit_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lot_size": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "min_notional": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "preset": {
+          "default": true,
+          "description": "When true (default), unset fields inherit the market preset.",
+          "type": "boolean"
+        },
+        "t_plus_one": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MembershipRange": {
+      "properties": {
+        "end": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "symbol"
+      ],
+      "type": "object"
+    },
+    "MembershipSource": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "source_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "source_id"
+      ],
+      "type": "object"
+    },
+    "PanelSnapshotHash": {
+      "properties": {
+        "symbol_sha256": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "total_sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol_sha256",
+        "total_sha256"
+      ],
+      "type": "object"
+    },
+    "Timeframe": {
+      "enum": [
+        "4h",
+        "1d",
+        "1w"
+      ],
+      "type": "string"
+    },
+    "UniverseSnapshot": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "market": {
+          "type": "string"
+        },
+        "membership_ranges": {
+          "items": {
+            "$ref": "#/definitions/MembershipRange"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "membership_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "membership_source": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MembershipSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbols": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "market",
+        "symbols"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "artifacts": {
+      "items": {
+        "$ref": "#/definitions/ArtifactSnapshot"
+      },
+      "type": "array"
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "data_hash": {
+      "$ref": "#/definitions/PanelSnapshotHash"
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "execution_assumptions": {
+      "$ref": "#/definitions/ExecutionAssumptionsFull"
+    },
+    "params_sha256": {
+      "type": "string"
+    },
+    "redacted_keys": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "source_id": {
+      "type": "string"
+    },
+    "source_snapshot": true,
+    "strategy_sha256": {
+      "type": "string"
+    },
+    "subprocess": true,
+    "universe_snapshot": {
+      "$ref": "#/definitions/UniverseSnapshot"
+    }
+  },
+  "required": [
+    "artifacts",
+    "created_at",
+    "data_hash",
+    "engine_version",
+    "execution_assumptions",
+    "params_sha256",
+    "redacted_keys",
+    "run_id",
+    "schema_version",
+    "source_id",
+    "source_snapshot",
+    "strategy_sha256",
+    "universe_snapshot"
+  ],
+  "title": "RunEvidence",
+  "type": "object"
+}

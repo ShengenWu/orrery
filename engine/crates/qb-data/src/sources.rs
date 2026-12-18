@@ -1,21 +1,25 @@
 //! Adapter processes, source metadata caches, and the panel cache.
 
 use crate::disk_cache::{CacheStats, ReadCache};
+use crate::hash::panel_snapshot_hash;
 use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
-use crate::registry::{Registry, SourceEntry, UniverseKind};
+use crate::registry::{Registry, SourceEntry, UniverseEntry, UniverseKind, redact_source_entry};
 use crate::resample::{NativeFrequency, input_window_start, resample};
 use crate::sessions::Exchange;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::RecordBatch;
 use qb_adapter_sdk::client::AdapterProcess;
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
-use qb_schema::{Coverage, FactorSource, InstrumentInfo, SourceInfo, Timeframe};
-use std::collections::{BTreeSet, HashMap};
+use qb_schema::{
+    Coverage, FactorSource, InstrumentInfo, MembershipRange, MembershipSource, PanelSnapshotHash,
+    SourceInfo, Timeframe, UniverseSnapshot, sha256_hex,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -61,6 +65,7 @@ pub fn builder_for_source(
 
 struct SourceHandle {
     entry: SourceEntry,
+    has_credentials: bool,
     process: Mutex<Option<AdapterProcess>>,
     desc: Mutex<Option<SourceDescription>>,
     instruments: Mutex<Option<Arc<Vec<InstrumentEntry>>>>,
@@ -70,8 +75,10 @@ struct SourceHandle {
 
 impl SourceHandle {
     fn new(entry: SourceEntry) -> Self {
+        let has_credentials = !redact_source_entry(&entry).1.is_empty();
         Self {
             entry,
+            has_credentials,
             process: Mutex::new(None),
             desc: Mutex::new(None),
             instruments: Mutex::new(None),
@@ -90,7 +97,22 @@ impl SourceHandle {
             if !alive {
                 let (exe, lead) = self.entry.adapter_command().with_context(|| format!("source '{}'", id))?;
                 tracing::info!("starting adapter for source '{}': {}", id, exe.display());
-                *guard = Some(AdapterProcess::spawn(&exe, &lead, &self.entry.path, &self.entry.process_args())?);
+                let args = self.entry.process_args();
+                let process = if self.has_credentials {
+                    // The adapter client forwards child stderr verbatim. For credential-bearing
+                    // sources, redirect it before exec. Arguments remain separate from shell code.
+                    #[cfg(unix)]
+                    {
+                        let mut argv = vec!["-c".into(), "exec \"$0\" \"$@\" 2>/dev/null".into(), exe.to_string_lossy().into_owned()];
+                        argv.extend(lead);
+                        AdapterProcess::spawn(Path::new("/bin/sh"), &argv, &self.entry.path, &args)?
+                    }
+                    #[cfg(not(unix))]
+                    bail!("source '{id}': credential-bearing adapters require a Unix process launcher");
+                } else {
+                    AdapterProcess::spawn(&exe, &lead, &self.entry.path, &args)?
+                };
+                *guard = Some(process);
             }
             let res = f(guard.as_mut().unwrap());
             match res {
@@ -103,6 +125,11 @@ impl SourceHandle {
                     let msg = format!("{:#}", e);
                     // A protocol error leaves the pipe in an unknown state: drop the process either way.
                     let protocol_broken = dead || msg.contains("not a protocol message") || msg.contains("exited unexpectedly") || msg.contains("Broken pipe");
+                    let msg = if self.has_credentials {
+                        "credential-bearing adapter request failed".into()
+                    } else {
+                        msg
+                    };
                     if protocol_broken {
                         *guard = None;
                     }
@@ -134,7 +161,7 @@ struct PanelCache {
     capacity_bytes: usize,
     used_bytes: usize,
     tick: u64,
-    entries: HashMap<PanelKey, (Arc<MarketPanel>, u64)>,
+    entries: HashMap<PanelKey, (Arc<CachedPanel>, u64)>,
 }
 
 impl PanelCache {
@@ -143,7 +170,7 @@ impl PanelCache {
         self.used_bytes = 0;
     }
 
-    fn get(&mut self, k: &PanelKey) -> Option<Arc<MarketPanel>> {
+    fn get(&mut self, k: &PanelKey) -> Option<Arc<CachedPanel>> {
         self.tick += 1;
         let t = self.tick;
         self.entries.get_mut(k).map(|(p, used)| {
@@ -152,12 +179,12 @@ impl PanelCache {
         })
     }
 
-    fn put(&mut self, k: PanelKey, p: Arc<MarketPanel>) {
-        let size = p.approx_bytes();
+    fn put(&mut self, k: PanelKey, p: Arc<CachedPanel>) {
+        let size = p.panel.approx_bytes();
         while self.used_bytes + size > self.capacity_bytes && !self.entries.is_empty() {
             let oldest = self.entries.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()).unwrap();
             if let Some((old, _)) = self.entries.remove(&oldest) {
-                self.used_bytes -= old.approx_bytes();
+                self.used_bytes -= old.panel.approx_bytes();
             }
         }
         self.tick += 1;
@@ -169,16 +196,22 @@ impl PanelCache {
         let keys: Vec<PanelKey> = self.entries.keys().filter(|k| k.source_id == source_id).cloned().collect();
         for k in keys {
             if let Some((p, _)) = self.entries.remove(&k) {
-                self.used_bytes -= p.approx_bytes();
+                self.used_bytes -= p.panel.approx_bytes();
             }
         }
     }
 }
 
+struct CachedPanel {
+    panel: Arc<MarketPanel>,
+    hash: OnceLock<PanelSnapshotHash>,
+    universe: Option<UniverseSnapshot>,
+}
+
 /// An immutable panel and the cache generation in which it was acquired.
 #[derive(Clone)]
 pub struct FactorPanel {
-    panel: Arc<MarketPanel>,
+    cached: Arc<CachedPanel>,
     generation: Arc<()>,
 }
 
@@ -186,7 +219,17 @@ impl Deref for FactorPanel {
     type Target = MarketPanel;
 
     fn deref(&self) -> &MarketPanel {
-        &self.panel
+        &self.cached.panel
+    }
+}
+
+impl FactorPanel {
+    pub fn snapshot_hash(&self) -> &PanelSnapshotHash {
+        self.cached.hash.get_or_init(|| panel_snapshot_hash(self))
+    }
+
+    pub fn universe_snapshot(&self) -> Option<&UniverseSnapshot> {
+        self.cached.universe.as_ref()
     }
 }
 
@@ -252,7 +295,7 @@ impl FactorKey {
         let mut symbols = DefaultHasher::new();
         panel.symbols.hash(&mut symbols);
         let mut coarse_builds: Vec<_> = coarse.iter().map(|(timeframe, panel)| {
-            (*timeframe, PanelBuild(Arc::downgrade(&panel.panel)))
+            (*timeframe, PanelBuild(Arc::downgrade(&panel.cached.panel)))
         }).collect();
         coarse_builds.sort_by_key(|(timeframe, _)| *timeframe);
         Ok(Self {
@@ -263,7 +306,7 @@ impl FactorKey {
             end: panel.n_dates().checked_sub(1).map(|t| panel.bar_label(t)),
             dimensions: (panel.n_dates(), panel.n_symbols()),
             symbols: symbols.finish(),
-            build: PanelBuild(Arc::downgrade(&panel.panel)),
+            build: PanelBuild(Arc::downgrade(&panel.cached.panel)),
             coarse_builds,
             source: serde_json::to_vec(source)?,
             artifact,
@@ -322,10 +365,13 @@ impl FactorCache {
 
     /// Bind an in-memory panel to this cache, for callers that build their own panels.
     pub fn snapshot(&self, panel: Arc<MarketPanel>) -> FactorPanel {
-        FactorPanel { panel, generation: self.generation() }
+        FactorPanel {
+            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None }),
+            generation: self.generation(),
+        }
     }
 
-    fn generation(&self) -> Arc<()> {
+    pub fn generation(&self) -> Arc<()> {
         self.state.lock().unwrap().generation.clone()
     }
 
@@ -422,6 +468,11 @@ pub enum UniverseSel {
     Registered(String),
     /// An ad-hoc list of global ids (e.g. one symbol for a chart).
     Symbols(Vec<String>),
+    /// Frozen member intervals or symbols from evidence, with the original universe routing.
+    Frozen {
+        snapshot: Arc<UniverseSnapshot>,
+        auxiliary_symbols: Arc<BTreeMap<Timeframe, Vec<String>>>,
+    },
 }
 
 /// Entry point for all data access in the engine.
@@ -435,6 +486,7 @@ pub struct DataManager {
     cache: Mutex<PanelCache>,
     factors: FactorCache,
     reads: ReadCache,
+    fresh_reads: bool,
     intraday_chunk_trading_days: AtomicUsize,
     intraday_chunk_max_bytes: AtomicUsize,
     #[cfg(test)]
@@ -450,10 +502,28 @@ enum ReadIo {
 
 impl DataManager {
     pub fn open(registry_path: &Path) -> Result<Self> {
-        let registry = Registry::load(registry_path)?;
+        Ok(Self::with_registry(Registry::load(registry_path)?, registry_path.to_path_buf(), false))
+    }
+
+    /// A request-local adapter and panel cache, initialized entirely from frozen definitions.
+    pub fn from_snapshot(
+        &self, source_id: &str, source: SourceEntry, universe_id: &str, universe: UniverseEntry,
+    ) -> Self {
+        let registry = Registry {
+            sources: [(source_id.to_owned(), source)].into(),
+            universes: [(universe_id.to_owned(), universe)].into(),
+            ..Registry::default()
+        };
+        let data = Self::with_registry(registry, PathBuf::new(), true);
+        data.set_intraday_chunk_trading_days(self.intraday_chunk_trading_days());
+        data.set_intraday_chunk_max_bytes(self.intraday_chunk_max_bytes());
+        data
+    }
+
+    fn with_registry(registry: Registry, registry_path: PathBuf, fresh_reads: bool) -> Self {
         let cap_mb: usize = std::env::var("QB_PANEL_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
-        Ok(Self {
-            registry_path: registry_path.to_path_buf(),
+        Self {
+            registry_path,
             registry: RwLock::new(registry),
             handles: Mutex::new(HashMap::new()),
             read_publish: RwLock::new(()),
@@ -461,11 +531,12 @@ impl DataManager {
             cache: Mutex::new(PanelCache { capacity_bytes: cap_mb << 20, used_bytes: 0, tick: 0, entries: HashMap::new() }),
             factors: FactorCache::from_env(),
             reads: ReadCache::open(),
+            fresh_reads,
             intraday_chunk_trading_days: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_TRADING_DAYS),
             intraday_chunk_max_bytes: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_MAX_BYTES),
             #[cfg(test)]
             read_io_hook: None,
-        })
+        }
     }
 
     pub fn registry_path(&self) -> &Path {
@@ -474,6 +545,10 @@ impl DataManager {
 
     pub fn registry(&self) -> Registry {
         self.registry.read().unwrap().clone()
+    }
+
+    pub fn source_entry(&self, id: &str) -> Result<SourceEntry> {
+        Ok(self.registry.read().unwrap().source(id)?.clone())
     }
 
     pub fn factor_cache(&self) -> &FactorCache {
@@ -661,6 +736,10 @@ impl DataManager {
     /// `read`, through the on-disk cache. The key covers the source entry, the adapter binary, the
     /// instrument list (new data changes it), the request and the categorical field declarations.
     fn read_cached(&self, id: &str, entry: &SourceEntry, req: &ReadRequest, generation: &Arc<()>) -> Result<(Vec<RecordBatch>, usize)> {
+        if self.fresh_reads {
+            let (batches, warnings) = self.read(id, req)?;
+            return Ok((batches, warnings.len()));
+        }
         let key = (|| -> Result<String> {
             let entry_bytes = toml::to_string(entry)?.into_bytes();
             let (exe, lead) = entry.adapter_command()?;
@@ -903,7 +982,7 @@ impl DataManager {
         extra_symbols: &[String],
         fields: &[String],
     ) -> Result<Arc<MarketPanel>> {
-        Ok(self.factor_panel(source_id, universe, start, end, extra_symbols, fields)?.panel)
+        Ok(self.factor_panel(source_id, universe, start, end, extra_symbols, fields)?.cached.panel.clone())
     }
 
     /// Load a panel while retaining its generation for factor-cache lookups.
@@ -936,6 +1015,25 @@ impl DataManager {
         )
     }
 
+    /// Build a panel from the explicit definitions supplied to `from_snapshot`.
+    /// The request-local adapter uses fresh data for every panel build.
+    pub fn factor_panel_from_snapshot(
+        &self,
+        source_id: &str,
+        universe: &UniverseSel,
+        start: &str,
+        end: &str,
+        extra_symbols: &[String],
+        fields: &[String],
+        timeframe: Timeframe,
+        warning: &mut DividendWarning,
+    ) -> Result<FactorPanel> {
+        ensure!(matches!(universe, UniverseSel::Frozen { .. }), "snapshot panels require frozen membership");
+        self.factor_panel_at_with_dividend_warning(
+            source_id, universe, Some(start), Some(end), extra_symbols, fields, Some(timeframe), warning,
+        )
+    }
+
     /// Load a panel as part of a request that may build multiple panels.
     pub fn factor_panel_at_with_dividend_warning(
         &self,
@@ -948,6 +1046,10 @@ impl DataManager {
         timeframe: Option<Timeframe>,
         warning: &mut DividendWarning,
     ) -> Result<FactorPanel> {
+        ensure!(
+            self.fresh_reads == matches!(universe, UniverseSel::Frozen { .. }),
+            "frozen universe selection requires a snapshot data manager",
+        );
         let mut source_fields: Vec<String> = fields.iter().filter(|f| !crate::panel::is_bar_field(f)).cloned().collect();
         source_fields.sort();
         source_fields.dedup();
@@ -975,6 +1077,7 @@ impl DataManager {
                 timeframe,
                 universe: match universe {
                     UniverseSel::Registered(id) => id.clone(),
+                    UniverseSel::Frozen { snapshot, .. } => snapshot.id.clone(),
                     UniverseSel::Symbols(list) => format!("[{}]", list.join(",")),
                 },
                 start: start.map(str::to_string),
@@ -984,8 +1087,8 @@ impl DataManager {
             };
             let mut cache = self.cache.lock().unwrap();
             let generation = self.factors.generation();
-            if let Some(panel) = cache.get(&key) {
-                return Ok(FactorPanel { panel, generation });
+            if let Some(cached) = cache.get(&key) {
+                return Ok(FactorPanel { cached, generation });
             }
             (reg.clone(), entry.clone(), generation, key, native, needs_resample)
         };
@@ -1013,66 +1116,72 @@ impl DataManager {
         let t0 = std::time::Instant::now();
 
         // Which symbols to read, and who is a member when.
-        let mut membership: Option<HashMap<String, Vec<(String, Option<String>)>>> = None;
-        let mut members: Option<BTreeSet<String>> = None;
-        let mut all_members = false;
-        let (universe_id, read_symbols): (String, Option<Vec<String>>) = match universe {
+        let universe_id = &key.universe;
+        let mut membership = None;
+        let mut membership_source = None;
+        let mut universe_kind = UniverseKind::Static;
+        let mut universe_name = None;
+        let overlaps = |start: &str, end: Option<&str>| {
+            end_date.as_deref().is_none_or(|bound| start <= bound)
+                && start_date.as_deref().is_none_or(|bound| end.is_none_or(|end| end >= bound))
+        };
+        let read_symbols = match universe {
             UniverseSel::Symbols(list) => {
-                for s in list {
-                    check_market(s, &entry.market)?;
+                for symbol in list {
+                    check_market(symbol, &entry.market)?;
                 }
-                members = Some(list.iter().cloned().collect());
-                (key.universe.clone(), Some(list.clone()))
+                Some(list.clone())
             }
-            UniverseSel::Registered(uid) => {
-                let u = reg.universe(uid)?.clone();
-                if u.market != entry.market {
-                    bail!("universe '{}' is in market {} but source '{}' is {}", uid, u.market, source_id, entry.market);
-                }
-                match u.kind {
-                    UniverseKind::Static => {
-                        members = Some(u.symbols.iter().cloned().collect());
-                        (uid.clone(), Some(u.symbols.clone()))
-                    }
-                    UniverseKind::Membership => {
-                        let msrc = u.source.clone().unwrap_or_else(|| source_id.to_string());
-                        let name = u.membership.clone().unwrap_or_else(|| uid.clone());
-                        let rows = self.membership(&msrc, &name)?;
-                        let mut map: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
-                        for r in rows.iter() {
-                            let overlaps = end_date.as_deref().is_none_or(|end| r.start.as_str() <= end)
-                                && start_date.as_deref().is_none_or(|start| r.end.as_deref().is_none_or(|end| end >= start));
-                            if overlaps {
-                                map.entry(r.symbol.clone()).or_default().push((r.start.clone(), r.end.clone()));
-                            }
-                        }
-                        if map.is_empty() {
-                            bail!("universe '{}' has no members in the requested window", uid);
-                        }
-                        let syms: Vec<String> = map.keys().cloned().collect();
-                        membership = Some(map);
-                        (uid.clone(), Some(syms))
-                    }
-                    UniverseKind::All => {
-                        let src = u.source.clone().unwrap_or_else(|| source_id.to_string());
-                        if src != source_id {
-                            let list = self.instruments(&src)?;
-                            let syms: Vec<String> = list
-                                .iter()
-                                .filter(|e| end_date.as_deref().is_none_or(|end| e.start.as_str() <= end)
-                                    && start_date.as_deref().is_none_or(|start| e.end.as_str() >= start))
-                                .map(|e| e.symbol.clone())
-                                .collect();
-                            members = Some(syms.iter().cloned().collect());
-                            (uid.clone(), Some(syms))
+            UniverseSel::Registered(_) | UniverseSel::Frozen { .. } => {
+                let u = reg.universe(universe_id)?;
+                ensure!(
+                    u.market == entry.market,
+                    "universe '{}' is in market {} but source '{}' is {}",
+                    universe_id, u.market, source_id, entry.market,
+                );
+                universe_kind = u.kind;
+                universe_name = u.name.clone();
+                let member_source = u.source.as_deref().unwrap_or(source_id);
+                match (u.kind, universe) {
+                    (UniverseKind::Membership, _) => {
+                        let name = u.membership.as_deref().unwrap_or(universe_id);
+                        let mut ranges = if let UniverseSel::Frozen { snapshot, .. } = universe {
+                            membership_source = snapshot.membership_source.clone();
+                            snapshot.membership_ranges.as_deref().context("missing frozen membership ranges")?
+                                .iter().filter(|row| overlaps(&row.start, row.end.as_deref())).cloned().collect()
                         } else {
-                            all_members = true;
-                            (uid.clone(), None)
-                        }
+                            membership_source = Some(MembershipSource { source_id: member_source.into(), name: name.into() });
+                            self.membership(member_source, name)?.iter()
+                                .filter(|row| overlaps(&row.start, row.end.as_deref()))
+                                .map(|row| MembershipRange { symbol: row.symbol.clone(), start: row.start.clone(), end: row.end.clone() })
+                                .collect::<Vec<_>>()
+                        };
+                        ensure!(!ranges.is_empty(), "universe '{}' has no members in the requested window", universe_id);
+                        ranges.sort_unstable();
+                        ranges.dedup();
+                        let symbols = ranges.iter().map(|row| row.symbol.clone()).collect();
+                        membership = Some(ranges);
+                        Some(symbols)
                     }
+                    (UniverseKind::All, _) if member_source == source_id => None,
+                    (_, UniverseSel::Frozen { snapshot, auxiliary_symbols }) => {
+                        Some(auxiliary_symbols.get(&key.timeframe).unwrap_or(&snapshot.symbols).clone())
+                    }
+                    (UniverseKind::Static, _) => Some(u.symbols.clone()),
+                    (UniverseKind::All, _) => Some(self.instruments(member_source)?.iter()
+                        .filter(|row| overlaps(&row.start, Some(&row.end)))
+                        .map(|row| row.symbol.clone()).collect()),
                 }
             }
         };
+        let members: Option<BTreeSet<_>> = read_symbols.as_ref().map(|symbols| symbols.iter().cloned().collect());
+        let membership_by_symbol = membership.as_ref().map(|ranges| {
+            let mut by_symbol: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::new();
+            for row in ranges {
+                by_symbol.entry(&row.symbol).or_default().push((&row.start, row.end.as_deref()));
+            }
+            by_symbol
+        });
         let read_symbols = read_symbols.map(|mut v| {
             v.extend(extras.iter().cloned());
             v.sort();
@@ -1117,24 +1226,19 @@ impl DataManager {
         } else {
             0
         };
-        let extra_set: BTreeSet<String> = extras.iter().cloned().collect();
         let mut panel = builder.finish(
             source_id,
             &entry.name,
-            &universe_id,
+            universe_id,
             &entry.market,
             entry.adjustment != "raw",
             |sym, date| {
-                if all_members {
-                    return true;
+                if let Some(map) = &membership_by_symbol {
+                    return map.get(sym).is_some_and(|ranges| {
+                        ranges.iter().any(|(start, end)| *start <= date && end.is_none_or(|end| date <= end))
+                    });
                 }
-                if let Some(m) = &membership {
-                    return m.get(sym).map(|ranges| crate::panel::in_membership(ranges, date)).unwrap_or(false);
-                }
-                if let Some(m) = &members {
-                    return m.contains(sym);
-                }
-                !extra_set.contains(sym)
+                members.as_ref().is_none_or(|members| members.contains(sym))
             },
             warning_count + dividend_warnings + resample_warnings,
         )?;
@@ -1151,17 +1255,37 @@ impl DataManager {
             panel.n_symbols(),
             t0.elapsed().as_secs_f64() * 1e3
         );
-        let mut panel = Arc::new(panel);
+        let symbols = members.map_or_else(|| panel.symbols.clone(), |members| members.into_iter().collect());
+        let universe = UniverseSnapshot {
+            id: universe_id.clone(),
+            kind: universe_kind.as_str().into(),
+            market: entry.market,
+            name: universe_name,
+            membership_sha256: Some(membership_sha256(&symbols, membership.as_deref())?),
+            symbols,
+            membership_ranges: membership,
+            membership_source,
+        };
+        let mut cached = Arc::new(CachedPanel { panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe) });
         let mut cache = self.cache.lock().unwrap();
         if Arc::ptr_eq(&generation, &self.factors.generation()) {
             if let Some(existing) = cache.get(&key) {
-                panel = existing;
+                cached = existing;
             } else {
-                cache.put(key, panel.clone());
+                cache.put(key, cached.clone());
             }
         }
-        Ok(FactorPanel { panel, generation })
+        Ok(FactorPanel { cached, generation })
     }
+}
+
+pub fn membership_sha256(symbols: &[String], ranges: Option<&[MembershipRange]>) -> Result<String> {
+    let mut value = match ranges {
+        Some(ranges) => serde_json::to_value(ranges)?,
+        None => serde_json::to_value(symbols)?,
+    };
+    value.sort_all_objects();
+    Ok(sha256_hex(&serde_json::to_vec(&value)?))
 }
 
 fn check_market(symbol: &str, market: &str) -> Result<()> {
@@ -1620,7 +1744,7 @@ mod factor_cache_tests {
                 extra_symbols: vec![],
                 fields: vec![],
             },
-            result.clone(),
+            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None }),
         );
         result
     }
@@ -1736,6 +1860,21 @@ done
     }
 
     #[test]
+    fn snapshot_hash_is_shared_by_same_panel_key() {
+        let (dir, dm) = read_cache_fixture("snapshot");
+        let _panel = cache_fixture_panel(&dm);
+        let acquire = || dm.factor_panel("test", &UniverseSel::Symbols(vec!["US:A".into()]), None, None, &[], &[]).unwrap();
+        let first = acquire();
+        let second = acquire();
+        assert!(first.cached.hash.get().is_none());
+        assert!(Arc::ptr_eq(&first.cached, &second.cached));
+        let hash = first.snapshot_hash();
+        assert!(std::ptr::eq(hash, second.snapshot_hash()));
+        assert!(std::ptr::eq(hash, first.snapshot_hash()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn daily_panel_cache_hit_is_isolated_by_timeframe() {
         let (dir, dm) = read_cache_fixture("timeframe");
         let daily = cache_fixture_panel(&dm);
@@ -1745,7 +1884,7 @@ done
             let mut cache = dm.cache.lock().unwrap();
             let mut key = cache.entries.keys().next().unwrap().clone();
             key.timeframe = Timeframe::H4;
-            cache.put(key, Arc::new(intraday));
+            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None }));
             assert_eq!(cache.entries.len(), 2);
         }
         assert!(Arc::ptr_eq(&daily, &hit_fixture_panel(&dm)));

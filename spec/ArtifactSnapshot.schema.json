@@ -1,0 +1,21 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "factor_id": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string"
+    },
+    "sha256": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "factor_id",
+    "path",
+    "sha256"
+  ],
+  "title": "ArtifactSnapshot",
+  "type": "object"
+}
