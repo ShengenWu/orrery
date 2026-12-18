@@ -409,6 +409,27 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "get_run_evidence",
+            "description": "Fetch verified frozen evidence for a saved backtest, including source, universe, per-symbol panel and artifact hashes, and full execution assumptions.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": { "run_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "replay_run",
+            "description": "Rebuild a backtest from verified evidence and save a new replay run under the original hypothesis. Agent replays with an out-of-sample window consume its OOS budget. Artifact drift blocks replay by default.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "allow_artifact_drift": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
             "name": "get_run",
             "description": "Fetch full details of a single backtest run by run_id (strategy spec, execution config, IS/OOS/benchmark metrics, yearly returns, cost sensitivity, compliance warnings, verdict, and optional daily equity curve).",
             "inputSchema": {
@@ -823,6 +844,15 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
         Ok(target.into())
     };
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let run_resource = |resource: &str| -> Result<String> {
+        let id = s("run_id");
+        if id.is_empty() || id.len() > 128
+            || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            bail!("invalid run_id");
+        }
+        Ok(format!("/api/v1/runs/{id}/{resource}"))
+    };
     let resp = match name {
         "get_workspace" => get("/api/v1/workspace").send().await?,
         "list_sources" => get("/api/v1/sources").send().await?,
@@ -940,6 +970,10 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             post("/api/v1/runs/import").json(&body).send().await?
         }
         "list_runs" => get("/api/v1/runs").send().await?,
+        "get_run_evidence" => get(&run_resource("evidence")?).send().await?,
+        "replay_run" => post(&run_resource("replay")?)
+            .json(&json!({"allow_artifact_drift": args.get("allow_artifact_drift").and_then(Value::as_bool).unwrap_or(false)}))
+            .send().await?,
         "get_run" => {
             let run_id = s("run_id");
             let resp = get(&format!("/api/v1/runs/{}", run_id)).send().await?;
@@ -1325,7 +1359,7 @@ mod tests {
             "run_backtest", "register_factor", "import_run", "get_run", "compare_runs",
             "get_chart_bundle", "get_run_symbols", "query_trades", "list_hypotheses",
             "create_hypothesis", "get_hypothesis", "archive_hypothesis", "create_finding",
-            "list_factor_evals", "get_trial_counts",
+            "list_factor_evals", "get_trial_counts", "get_run_evidence", "replay_run",
             "get_run_dsr",
         ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
@@ -1373,6 +1407,8 @@ mod tests {
             ("get_trial_counts", "GET /api/v1/trials", json!({}), None),
             ("get_run_dsr", "GET /api/v1/runs/saved/dsr", json!({"run_id":"saved"}), None),
             ("get_run_dsr", "GET /api/v1/runs/study%2F2024/dsr?segment=out_of_sample", json!({"run_id":"study/2024","segment":"out_of_sample"}), None),
+            ("get_run_evidence", "GET /api/v1/runs/saved/evidence", json!({"run_id":"saved"}), None),
+            ("replay_run", "POST /api/v1/runs/saved/replay", json!({"run_id":"saved","allow_artifact_drift":true}), Some(json!({"allow_artifact_drift":true}))),
             ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
             ("create_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
             ("set_verdict", "PATCH /api/v1/runs/saved/verdict", json!({"run_id":"saved","verdict":"unreviewed"}), Some(json!({"run_id":"saved","verdict":"unreviewed"}))),

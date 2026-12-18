@@ -329,6 +329,8 @@ v2 的 `execution_overrides.accounting` 取 `"shares"` 或 `"weights"`，缺省�
 | **策略与回测** | `run_backtest` | 提交策略 + 标的池 + 数据源 + 窗口执行回测（`inputSchema` 直接内联 `qb-schema` 强类型定义） |
 | | `import_run` | 导入外部研究结果（逐日目标仓位表交由引擎回放，或导入净值/日收益序列重算指标） |
 | | `list_runs` / `get_run` | 查询回测运行列表、完整指标、成本敏感性与谱系 |
+| | `get_run_evidence` | 查询已校验的冻结证据与完整执行假设 |
+| | `replay_run` | 按冻结证据重跑并保存为新运行，样本外重放使用原课题的额度 |
 | | `compare_runs` | 横向对比多个 `run_id`（同起点样本外净值、超额、回撤、换手、分年表现） |
 | | `get_run_symbols` | 按累计已实现盈亏或成交数排序，返回 `{"total": total, "symbols": [...]}`。默认最多返回 50 只标的 |
 | | `query_trades` | 按标的、年份和盈亏筛选逐笔成交，始终返回 `{"total": total, "offset": offset, "trades": [...]}`。默认偏移为 0 |
@@ -468,6 +470,8 @@ Agent 提交正式回测、回测预览或因子评估时须提供 `hypothesis_i
 
 每次成功的因子评估都保存 FactorEval，包含绑定的数据源、标的池、周期、窗口、结果和因子哈希。DSL 表达式折叠空白后取 SHA-256，Artifact 以本次计算读取的原始文件字节取 SHA-256。新保存的 DSL 因子评估将展开 `let` 前的数值和时长字面量个数写入 `param_count`，没有字面量时写入 0。Artifact 因子评估的 `param_count` 在库中为 `NULL`，JSON 省略该键。工作区和同一 `family` 的试验次数均实时统计研究用途的回测与因子评估，旧回测按 `research` 计入。课题关联的因子从回测信号及因子评估反推。用 `register_factor` 或 `POST /api/v1/factors` 写入 `parent_factor_id` 时，父因子必须已注册，派生链须无环。
 
+Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 Finding 的课题。缺失、未关联课题和跨课题引用均返回 HTTP 400。
+
 ### 2.6 多重检验校正（M8.4）
 
 通过 `GET /api/v1/runs/{id}/dsr` 或 MCP `get_run_dsr` 读取 `DsrReport`。可选 `segment` 接受 `full`（默认）、`in_sample` 和 `out_of_sample`。无效分段返回 HTTP 400，运行不存在返回 HTTP 404。读取报告不消耗样本外访问额度。
@@ -475,4 +479,15 @@ Agent 提交正式回测、回测预览或因子评估时须提供 `hypothesis_i
 - 分段先按闭区间选取净值，再用段内相邻净值计算逐 bar 收益，前一点净值不大于零时该期收益为零。`bars` 是实际收益数 \(T\)，因此有 \(k\) 个净值点的分段有 \(k-1\) 个收益（\(k\ge 1\)）。`bar_sharpe` 使用样本标准差，并按运行周期从 `cash_rate_annual` 复利折算逐 bar 无风险利率。年化频率使用运行的市场与周期，原生回测也读取数据源当前登记的频率覆盖值。`kurtosis` 是原始峰度 γ₄，正态分布的值为 3。
 - 家族与全局校正分别使用对应范围的研究回测与因子评估试验数。`replay` 和 `robustness` 既不增加试验数，也不参与估计方差。家族方差使用同一 `family` 至少两个有效逐 bar 夏普值的正样本方差，每个运行使用自己的分段边界、周期和利率。否则回退到 \(1/(T-1)\)。未关联课题的运行以一次试验计算家族 PSR，全局 DSR 仍使用工作区试验数。
 - `effective_dsr` 取家族与全局 DSR 的较小值。样本不足 30、波动率为零或统计量无效时，相关字段在逻辑上为 `null`，JSON 省略对应的可选键，并提供 `reason`。任一 DSR 未定义时也省略 `effective_dsr`。空段或仅一个收益时，未能估计回退方差的 `sharpe_variance` 记为 0。
-- 策略报告汇总当前注册的信号因子与过滤器中的 DSL 字面量。Artifact 因子计 0，组合参数计入 `select`、`sizing`、`budget`、`rebalance_config` 中的数值和非空窗口字符串，v1 也计入 `selection` 与 `max_position_weight`。两个及以上信号时，每个信号权重各计 1。子进程策略的预留计数规则使用握手参数的键数。[策略蓝图 §7](13-strategy-spec-v2-blueprint.md#7-研究纪律接入)
+- 策略报告汇总信号因子与过滤器中的 DSL 字面量。带证据的运行使用冻结的信号因子定义，历史运行使用当前注册的信号因子。Artifact 因子计 0，组合参数计入 `select`、`sizing`、`budget`、`rebalance_config` 中的数值和非空窗口字符串，v1 也计入 `selection` 与 `max_position_weight`。两个及以上信号时，每个信号权重各计 1。子进程策略的预留计数规则使用握手参数的键数。[策略蓝图 §7](13-strategy-spec-v2-blueprint.md#7-研究纪律接入)
+
+### 2.7 冻结证据与重放（M8.2）
+
+正式回测和重放在运行目录保存 `evidence.json`，与净值、成交文件同代发布。运行摘要的 `evidence_sha256` 对应该文件的原始字节。证据包含引擎版本、策略及参数哈希、绑定的数据源、按实际读取跨度冻结的标的池、主要面板的逐标 SHA-256，以及实际计算使用的 Artifact 文件哈希。PIT 标的池保存与读取期（含预热）相交的原始成员区间和成员表来源。回测预览仅返回内存结果。
+
+- `GET /api/v1/runs/{id}/evidence` 返回 [RunEvidence](../spec/RunEvidence.schema.json)。运行或历史证据不存在时返回 HTTP 404。已保存摘要哈希的证据丢失或校验失败时返回 HTTP 409。
+- `POST /api/v1/runs/{id}/replay` 接收 [ReplayRequest](../spec/ReplayRequest.schema.json)，按原策略、因子定义、窗口、基准和实际执行配置重建数据，并保存父级为原运行的新运行。重放使用新读取的数据，返回 [ReplayResult](../spec/ReplayResult.schema.json)，逐标列出主面板差异，比较净值、日收益和摘要指标。证据校验失败或 Artifact 文件发生漂移时返回 HTTP 409。传入 `{"allow_artifact_drift":true}` 可使用仍可读取的新版 Artifact，结果列出发生漂移的因子和警告。
+- 数据源快照仅在适配器参数中脱敏。参数键名（含嵌套对象）中包含 `token`、`secret`、`password` 或 `key` 时，不区分大小写，将值替换为 `"<redacted>"`。顶层参数以键名记录，嵌套参数以 JSON Pointer 记录。重放只从当前同名数据源补回列出的参数，缺失时返回错误。其他配置取自原运行。
+- 重放继承原运行的课题，以本次请求的身份保存，并标记 `purpose = replay`。Agent 必须具备原课题，有样本外窗口时在读取行情或 Artifact 字节前原子扣减该课题额度，并记录访问。重放计入样本外访问记录，工作区和课题族试验次数保持不变。
+
+摘要的 [execution_assumptions](../spec/ExecutionAssumptionsSummary.schema.json) 提供实际周期、核算模式、成交价、信号延迟、基础费率和执行配置标记。证据保存 [完整执行假设](../spec/ExecutionAssumptionsFull.schema.json)，含账户、融资、冲击、参与率与解析后的市场约束。两处均披露按本次配置及数据触发的已知局限。
