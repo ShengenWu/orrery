@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
-use arrow_array::{ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray};
+use arrow_array::{
+    ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray,
+};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use axum::{
@@ -10,7 +12,9 @@ use axum::{
 };
 use chrono::NaiveDate;
 use qb_data::SourceEntry;
-use qb_schema::{BacktestPreview, BacktestRunSummary, TradeRecord};
+use qb_schema::{
+    BacktestPreview, BacktestRunSummary, ReplayResult, RunEvidence, Timeframe, TradeRecord,
+};
 use qb_server::{EngineState, build_router};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -37,6 +41,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(lot_size: Option<f64>) -> Self {
+        Self::with_timeframe(lot_size, Timeframe::D1)
+    }
+
+    fn with_timeframe(lot_size: Option<f64>, timeframe: Timeframe) -> Self {
         let dir =
             TestDir(std::env::temp_dir().join(format!("qb-constraints-{}", uuid::Uuid::new_v4())));
         let root = &dir.0;
@@ -91,7 +99,7 @@ done
             (
                 "description.json",
                 json!({
-                    "market":"CN","frequency":"1d","timezone":"Asia/Shanghai","currency":"CNY",
+                    "market":"CN","frequency":timeframe,"timezone":"Asia/Shanghai","currency":"CNY",
                     "adjustment":"raw","fields":fields,"natural_order":"by_time","memberships":[]
                 }),
             ),
@@ -103,23 +111,60 @@ done
             .unwrap();
         }
 
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        let dates = DATES
-            .map(|day| (NaiveDate::from_ymd_opt(2024, 1, day).unwrap() - epoch).num_days() as i32);
-        let price = [10.0, 10.5, 10.0, 7.0, 8.0, 9.0];
+        let date = |day| NaiveDate::from_ymd_opt(2024, 1, day).unwrap();
+        let (timestamps, price, limit_up, limit_down): (ArrayRef, &[f64], &[f64], &[f64]) =
+            if timeframe == Timeframe::H4 {
+                let timestamps = [15, 16, 17, 18].into_iter().flat_map(|day| {
+                    // Native CN sessions start at 09:30 and 13:00 local time.
+                    [(1, 30), (5, 0)].map(|(hour, minute)| {
+                        date(day)
+                            .and_hms_opt(hour, minute, 0)
+                            .unwrap()
+                            .and_utc()
+                            .timestamp_millis()
+                    })
+                });
+                (
+                    Arc::new(
+                        TimestampMillisecondArray::from_iter_values(timestamps)
+                            .with_timezone("Asia/Shanghai"),
+                    ),
+                    &[9.0, 10.0, 10.5, 10.5, 10.2, 9.5, 9.0, 9.0],
+                    &[
+                        f64::NAN,
+                        f64::NAN,
+                        10.5,
+                        10.5,
+                        f64::NAN,
+                        f64::NAN,
+                        f64::NAN,
+                        f64::NAN,
+                    ],
+                    &[f64::NAN; 8],
+                )
+            } else {
+                let dates = DATES.map(|day| date(day).to_epoch_days());
+                (
+                    Arc::new(Date32Array::from_iter_values(dates)),
+                    &[10.0, 10.5, 10.0, 7.0, 8.0, 9.0],
+                    &[f64::NAN, 10.5, f64::NAN, f64::NAN, f64::NAN, f64::NAN],
+                    &[f64::NAN, f64::NAN, f64::NAN, f64::NAN, 8.0, f64::NAN],
+                )
+            };
+        let volume = vec![10_000.0; price.len()];
         let arrays = [
             price,
             price,
             price,
             price,
-            [10_000.0; 6],
-            [f64::NAN, 10.5, f64::NAN, f64::NAN, f64::NAN, f64::NAN],
-            [f64::NAN, f64::NAN, f64::NAN, f64::NAN, 8.0, f64::NAN],
+            volume.as_slice(),
+            limit_up,
+            limit_down,
         ];
         for (file, numeric_count) in [("ohlcv.arrow", 5), ("with_limits.arrow", 7)] {
             let mut schema = vec![
                 Field::new("symbol", DataType::Utf8, false),
-                Field::new("ts", DataType::Date32, false),
+                Field::new("ts", timestamps.data_type().clone(), false),
             ];
             schema.extend(
                 fields[..numeric_count]
@@ -127,11 +172,13 @@ done
                     .map(|name| Field::new(*name, DataType::Float64, false)),
             );
             let mut columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(vec![SYMBOL; DATES.len()])),
-                Arc::new(Date32Array::from_iter_values(dates)),
+                Arc::new(StringArray::from(vec![SYMBOL; price.len()])),
+                timestamps.clone(),
             ];
             for values in &arrays[..numeric_count] {
-                columns.push(Arc::new(Float64Array::from_iter_values(*values)));
+                columns.push(Arc::new(Float64Array::from_iter_values(
+                    values.iter().copied(),
+                )));
             }
             let schema = Arc::new(Schema::new(schema));
             let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
@@ -150,7 +197,7 @@ done
                     SourceEntry {
                         name: "CN test".into(),
                         market: "CN".into(),
-                        frequency: "1d".into(),
+                        frequency: timeframe.to_string(),
                         timezone: "Asia/Shanghai".into(),
                         currency: "CNY".into(),
                         adjustment: "raw".into(),
@@ -392,4 +439,126 @@ async fn limit_fields_are_loaded_on_demand_and_block_one_word_buys_and_sells() {
             .any(|fields| fields.iter().any(|f| f == "limit_up")
                 && fields.iter().any(|f| f == "limit_down"))
     );
+}
+
+#[tokio::test]
+async fn v2_cn_defaults_and_explicit_opt_out_control_limit_lot_and_t_plus_one_fills() {
+    let mut fixture = Fixture::with_timeframe(None, Timeframe::H4);
+    let mut request = json!({
+        "source_id": "cn", "benchmark": SYMBOL,
+        "window": {"in_sample": ["2024-01-15", "2024-01-18"]},
+        "strategy": {
+            "spec_version": 2, "id": "v2-constraints", "name": "V2 market constraints",
+            "portfolio": {
+                "sizing": {"type": "fixed", "weights": {"CN:TEST": 0.531}},
+                "select": {
+                    "type": "rule",
+                    "entry_long": {"when": "close >= 10"},
+                    "exit_long": {"when": "close < 10.5"}
+                }
+            },
+            "execution_overrides": {
+                "account": {"initial_capital": 3000.0},
+                "commission_bps": 0.0, "slippage_bps": 0.0, "spread_bps": 0.0
+            }
+        }
+    });
+    let mut params_hashes = Vec::new();
+    for (overrides, effective, dates, whole_lot) in [
+        (
+            Some(json!({"preset":false})),
+            Value::Null,
+            ["2024-01-16", "2024-01-17"],
+            false,
+        ),
+        (
+            None,
+            json!({"preset":true, "limit_pct":0.1, "t_plus_one":true, "lot_size":true}),
+            ["2024-01-17", "2024-01-18"],
+            true,
+        ),
+        (
+            Some(json!({"preset":false, "t_plus_one":true})),
+            json!({"preset":false, "t_plus_one":true}),
+            ["2024-01-17", "2024-01-18"],
+            false,
+        ),
+    ] {
+        let execution = request["strategy"]["execution_overrides"]
+            .as_object_mut()
+            .unwrap();
+        match overrides {
+            Some(rules) => {
+                execution.insert("constraints".into(), rules);
+            }
+            None => {
+                execution.remove("constraints");
+            }
+        }
+        let preview: BacktestPreview = fixture.json(PREVIEW, Some(&request), StatusCode::OK).await;
+        let run: BacktestRunSummary = fixture
+            .json(RUNS, Some(&request), StatusCode::CREATED)
+            .await;
+        assert_eq!(preview.summary.execution, run.execution);
+        assert_eq!(
+            run.spec.execution_overrides.constraints,
+            serde_json::from_value(
+                request["strategy"]["execution_overrides"]["constraints"].clone(),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            run.execution_assumptions.as_ref().unwrap().has_constraints,
+            !effective.is_null()
+        );
+        let run_path = format!("{RUNS}/{}", run.run_id);
+        let evidence: RunEvidence = fixture
+            .json(&format!("{run_path}/evidence"), None, StatusCode::OK)
+            .await;
+        assert_eq!(evidence.execution_assumptions.execution, run.execution);
+        assert_eq!(
+            serde_json::to_value(&run.execution.constraints).unwrap(),
+            effective
+        );
+        params_hashes.push(evidence.params_sha256);
+
+        let mut trades: Vec<TradeRecord> = fixture
+            .json(&format!("{run_path}/trades"), None, StatusCode::OK)
+            .await;
+        trades.sort_by(|a, b| a.date.cmp(&b.date));
+        assert_eq!(trades.len(), 2, "{trades:?}");
+        for (trade, date) in trades.iter().zip(dates) {
+            assert!(trade.date.starts_with(date), "{trades:?}");
+        }
+        let bought = trades[0].quantity.unwrap();
+        if whole_lot {
+            assert_eq!(bought, 100.0);
+        } else {
+            assert!(
+                (100.0..200.0).contains(&bought) && bought % 1.0 != 0.0,
+                "{trades:?}"
+            );
+        }
+        assert_eq!(trades[1].quantity, Some(-bought));
+        if effective.is_null() {
+            assert_eq!(trades[0].price, 10.5);
+            assert!(fixture.requested_fields().iter().all(|fields| {
+                fields
+                    .iter()
+                    .all(|name| name != "limit_up" && name != "limit_down")
+            }));
+        } else {
+            assert_eq!(trades[0].price, 10.2);
+        }
+        let replay: ReplayResult = fixture
+            .json(
+                &format!("{run_path}/replay"),
+                Some(&json!({})),
+                StatusCode::CREATED,
+            )
+            .await;
+        assert!(replay.evidence_verified && replay.reproduced);
+        assert_eq!(replay.summary.execution, run.execution);
+    }
+    assert_ne!(params_hashes[0], params_hashes[1]);
 }

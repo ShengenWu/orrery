@@ -573,6 +573,7 @@ pub enum AccountingMode {
 }
 
 pub const DEFAULT_V2_ACCOUNTING: AccountingMode = AccountingMode::Shares;
+pub const DEFAULT_V2_SHARES_CONSTRAINTS_PRESET: bool = true;
 pub const DEFAULT_V2_INITIAL_CAPITAL: f64 = 1_000_000.0;
 
 /// Enable a share-based account with capital in account currency.

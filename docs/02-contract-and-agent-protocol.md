@@ -274,9 +274,9 @@ v2 的 `execution_overrides.accounting` 取 `"shares"` 或 `"weights"`，缺省�
 
 #### 市场约束
 
-在 `strategy.execution_overrides.constraints` 中提供 `MarketConstraints` 对象即可启用市场约束，省略该对象时全部关闭。启用约束须有生效的股数账户。v1 须显式提供 `account`，v2 可使用默认股数账户。运行与预览端点在加载因子前校验配置，非法参数返回 HTTP 400，缺少账户时错误包含「须启用 execution.account」。预览与保存的运行均在 `execution.constraints` 中返回解析后的生效配置。
+新建 v2 股数记账策略省略 `strategy.execution_overrides.constraints` 时，按下表启用市场预设。要完全关闭市场约束，传入 `{"preset":false}` 且不配置任何其他字段。v1 省略约束时保持关闭，启用时须显式提供 `account`。权重记账沿用原有配置规则。运行与预览端点在加载因子前校验配置，非法参数返回 HTTP 400，缺少账户时错误包含「须启用 execution.account」。预览与保存的运行在 `execution.constraints` 中返回生效配置，重放沿用冻结的执行配置。
 
-`preset` 默认为 `true`，按下表填充省略字段。显式设置覆盖预设，例如 A 股配置 `{"t_plus_one":false}` 时仍使用 A 股的涨跌幅和整手预设。`preset: false` 时仅使用显式配置及数据源提供的涨跌停价。`limit_pct` 须为 `(0, 1)` 内的有限数，`min_notional` 须为有限非负数。
+`preset` 默认为 `true`，按下表填充省略字段。显式设置覆盖预设，例如 A 股配置 `{"t_plus_one":false}` 时仍使用 A 股的涨跌幅和整手预设。配置 `preset: false` 并指定其他约束字段时，使用显式配置及数据源提供的涨跌停价。v1 中若显式提供约束对象，`preset: false` 仍使用数据源提供的涨跌停价。`limit_pct` 须为 `(0, 1)` 内的有限数，`min_notional` 须为有限非负数。
 
 | 市场 | `limit_pct` | `t_plus_one` | `lot_size` | `min_notional` |
 |---|---|---|---|---|

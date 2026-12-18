@@ -1,7 +1,8 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use qb_schema::{
     AccountConfig, AccountingMode, BudgetSpec, CalendarPeriod, CooldownSpec, DEFAULT_V2_ACCOUNTING,
-    DEFAULT_V2_INITIAL_CAPITAL, Direction, ExecutionConfig, ExitAction, ExitRule, PortfolioConfig, RebalanceConfig,
+    DEFAULT_V2_INITIAL_CAPITAL, DEFAULT_V2_SHARES_CONSTRAINTS_PRESET, Direction, ExecutionConfig,
+    ExitAction, ExitRule, MarketConstraints, PortfolioConfig, RebalanceConfig,
     RebalanceSchedule, RebalanceTrigger, RuleOrderSpec, ScaleAction, SelectSpec, SelectionRule, ShortSelectionRule, SizingSpec,
     StrategySpec, Timeframe, WeightingScheme,
 };
@@ -63,6 +64,16 @@ pub(super) struct ResolvedTargetVol {
 }
 
 impl ResolvedStrategy {
+    /// Resolve a replay against frozen execution settings, including the absence of market rules.
+    pub fn from_frozen_execution(
+        spec: &StrategySpec,
+        execution: ExecutionConfig,
+        market: &str,
+        timeframe: Timeframe,
+    ) -> Result<Self> {
+        resolve(spec, execution, market, timeframe, false)
+    }
+
     pub fn execution(&self) -> &ExecutionConfig {
         &self.execution
     }
@@ -230,9 +241,19 @@ fn validate_lifecycle(portfolio: &PortfolioConfig) -> Result<()> {
 /// Resolve either contract against the execution preset/overrides and the effective panel frequency.
 pub fn resolve_strategy(
     spec: &StrategySpec,
+    execution: ExecutionConfig,
+    market: &str,
+    timeframe: Timeframe,
+) -> Result<ResolvedStrategy> {
+    resolve(spec, execution, market, timeframe, true)
+}
+
+fn resolve(
+    spec: &StrategySpec,
     mut execution: ExecutionConfig,
     market: &str,
     timeframe: Timeframe,
+    apply_new_constraint_defaults: bool,
 ) -> Result<ResolvedStrategy> {
     resolve_timeframe(spec.timeframe, Some(timeframe))?;
     let portfolio = &spec.portfolio;
@@ -370,6 +391,26 @@ pub fn resolve_strategy(
         execution.signal_lag_bars = 1;
     }
 
+    if apply_new_constraint_defaults && !is_from_v1 && accounting == AccountingMode::Shares {
+        execution.constraints = match execution.constraints {
+            None => Some(MarketConstraints {
+                preset: DEFAULT_V2_SHARES_CONSTRAINTS_PRESET,
+                limit_pct: None,
+                t_plus_one: None,
+                lot_size: None,
+                min_notional: None,
+            }),
+            // A complete opt-out also excludes limit prices supplied by the data source.
+            Some(MarketConstraints {
+                preset: false,
+                limit_pct: None,
+                t_plus_one: None,
+                lot_size: None,
+                min_notional: None,
+            }) => None,
+            explicit => explicit,
+        };
+    }
     execution.constraints = crate::constraints::resolve(
         execution.constraints.as_ref(),
         market,
