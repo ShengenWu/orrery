@@ -160,6 +160,16 @@ impl TradingDay {
     }
 }
 
+pub(crate) struct IncompleteBar {
+    pub(crate) index: usize,
+    pub(crate) observed_end: i64,
+    pub(crate) nominal_end: i64,
+}
+
+pub(crate) fn discard_incomplete_bar(observed_end: i64, nominal_end: i64, has_later_bar: bool) -> bool {
+    observed_end < nominal_end && !has_later_bar
+}
+
 pub(crate) fn resample(
     builder: &mut PanelBuilder,
     market: &str,
@@ -167,6 +177,7 @@ pub(crate) fn resample(
     target: Timeframe,
     start: Option<i64>,
     field_aggregations: &BTreeMap<String, FieldAgg>,
+    incomplete: &mut Vec<IncompleteBar>,
 ) -> Result<usize> {
     let exchange = Exchange::from_market(market)?;
     let mut timeline = BTreeMap::<i64, Bucket>::new();
@@ -284,7 +295,7 @@ pub(crate) fn resample(
     // For four-hour buckets followed by another bucket on the same day, keep the clock boundary.
     let mut next_date = if timeline
         .last_key_value()
-        .is_some_and(|(_, bucket)| bucket.observed_end < bucket.nominal_end)
+        .is_some_and(|(_, bucket)| discard_incomplete_bar(bucket.observed_end, bucket.nominal_end, false))
     {
         timeline
             .pop_last()
@@ -300,6 +311,15 @@ pub(crate) fn resample(
         next_date = Some(date);
     }
     timeline.retain(|_, bucket| start.is_none_or(|start| bucket.coverage.start >= start));
+    // The timeline aggregates bounds across symbols. Keep only entries whose
+    // terminal status would differ if a caller removed all later buckets.
+    incomplete.extend(timeline.values().enumerate().filter_map(|(index, bucket)| {
+        discard_incomplete_bar(bucket.observed_end, bucket.nominal_end, false).then_some(IncompleteBar {
+            index,
+            observed_end: bucket.observed_end,
+            nominal_end: bucket.nominal_end,
+        })
+    }));
     builder.timeframe = target;
     builder.resampled = Some(
         timeline
@@ -420,7 +440,7 @@ mod tests {
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
         let mut builder = PanelBuilder::for_timeframe(native.timeframe().unwrap_or(Timeframe::H4));
         builder.add_batch(&batch)?;
-        let warnings = resample(&mut builder, market, native, target, None, aggs)?;
+        let warnings = resample(&mut builder, market, native, target, None, aggs, &mut Vec::new())?;
         builder.finish(
             "fixture",
             "Fixture",

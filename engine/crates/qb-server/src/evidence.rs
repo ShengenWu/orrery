@@ -2,7 +2,7 @@
 
 use crate::{
     Binding, EngineState, PreparedBacktest, RuleExpressions, new_run_id, research,
-    sweep::{SharedPanels, SharedReadPlan},
+    sweep::{SharedPanels, SharedReadPlan, SweepCut, Warmup},
 };
 use anyhow::{Result, ensure};
 use qb_backtest::{BacktestOutput, resolve_strategy};
@@ -68,6 +68,10 @@ pub(super) struct ReplayInputs {
     auxiliary_symbols: BTreeMap<Timeframe, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_read: Option<SharedReadPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) warmup: Option<Warmup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sweep_cut: Option<SweepCut>,
 }
 
 pub(super) struct ReplayPlan {
@@ -82,8 +86,9 @@ pub(super) struct ReplayPlan {
 
 /// Pin one archive version per dataset before any panel build. Capture evidence
 /// from the panels that were actually built or reused.
+#[derive(Clone)]
 pub(super) struct RunPanels {
-    pub(super) datasets: PinnedDatasets,
+    pub(super) datasets: Arc<PinnedDatasets>,
     capture: bool,
     universes: BTreeMap<Timeframe, UniverseSnapshot>,
     used_datasets: BTreeMap<String, DatasetSnapshot>,
@@ -122,7 +127,7 @@ impl RunPanels {
             return Err(DatasetDrift(format!("冻结输入缺少字段 {field}")).into());
         }
         Ok(Self {
-            datasets,
+            datasets: Arc::new(datasets),
             capture,
             universes: BTreeMap::new(),
             used_datasets: BTreeMap::new(),
@@ -337,7 +342,9 @@ impl RunCapture {
         panels: RunPanels,
         artifacts: Vec<ArtifactSnapshot>,
         artifact_drifts: Vec<String>,
-        shared_read: Option<SharedReadPlan>,
+        shared: Option<&SharedPanels>,
+        sweep_cut: Option<SweepCut>,
+        warmup: Option<Warmup>,
     ) -> Result<Self> {
         let auxiliary_panels = panels.universes;
         let (assumptions, full) = execution_assumptions(
@@ -350,6 +357,7 @@ impl RunCapture {
                 .chain(expressions.panel_inputs().map(|inline| &inline.factor)),
         )?;
         let (source_snapshot, redacted_keys) = redact_source_entry(source);
+        let panel = shared.map_or(panel, |shared| &shared.panel);
         let mut universe_snapshot = panel.universe_snapshot().ok_or(InvalidRunEvidence)?.clone();
         if let Some(ranges) = &mut universe_snapshot.membership_ranges
             && !auxiliary_panels.is_empty()
@@ -392,7 +400,9 @@ impl RunCapture {
             signal_factors,
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
             auxiliary_symbols,
-            shared_read,
+            shared_read: shared.map(|shared| shared.plan.clone()),
+            sweep_cut,
+            warmup,
         };
         let evidence = RunEvidence {
             schema_version: 1,
@@ -639,20 +649,6 @@ pub(super) fn replay(
         snapshot: Arc::new(universe),
         auxiliary_symbols: Arc::new(inputs.auxiliary_symbols.clone()),
     };
-    let shared = inputs.shared_read.as_ref().map(|plan| {
-        plan.validate_window(&backtest)?;
-        SharedPanels::load(&data, &binding.source_id, &frozen_universe, plan.clone()).map(Arc::new)
-    }).transpose()?;
-    let prepared = PreparedBacktest {
-        binding,
-        timeframe: full.timeframe,
-        strategy: Arc::new(strategy),
-        actor: Some(actor),
-        generation: data.factor_cache().generation(),
-        expressions: Arc::new(expressions),
-        inputs: None,
-        shared,
-    };
     let replay = ReplayPlan {
         data,
         universe: frozen_universe,
@@ -661,6 +657,33 @@ pub(super) fn replay(
         allow_artifact_drift: request.allow_artifact_drift,
         datasets: evidence.datasets,
         allow_dataset_drift: request.allow_dataset_drift,
+    };
+    let shared = replay.inputs.shared_read.as_ref().map(|plan| {
+        plan.validate_window(&backtest)?;
+        let data = &replay.data;
+        let mut panels = RunPanels::pin(data, &binding.source_id, plan.panel_fields(), Some(&replay), true)?;
+        panels.verify(Some(&replay))?;
+        SharedPanels::load(data, &binding.source_id, &replay.universe, plan.clone(), panels)
+            .map(Arc::new)
+            .map_err(|error| {
+                if error.is::<qb_data::dataset::DatasetReadError>() {
+                    DatasetDrift(format!("{error:#}")).into()
+                } else {
+                    error
+                }
+            })
+    }).transpose()?;
+    let prepared = PreparedBacktest {
+        binding,
+        timeframe: full.timeframe,
+        strategy: Arc::new(strategy),
+        actor: Some(actor),
+        generation: replay.data.factor_cache().generation(),
+        expressions: Arc::new(expressions),
+        inputs: None,
+        warmup: Warmup::default(),
+        cut: replay.inputs.sweep_cut.clone(),
+        shared,
     };
     let replay_run_id = new_run_id();
     let (mut output, access, capture) = st

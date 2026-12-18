@@ -1,5 +1,6 @@
 use super::{
     ApiError, BacktestInputs, Binding, EngineState, PreparedBacktest, WARMUP_DAYS, err_resp,
+    evidence::RunPanels,
     research::{self, RequestActor},
     validate_raw_strategy,
 };
@@ -11,7 +12,8 @@ use axum::{
     routing::{get, post},
 };
 use qb_data::{
-    DataManager, UniverseSel,
+    CategoricalColumn, DataManager, MarketPanel, UniverseSel,
+    dataset::PinnedDatasets,
     panel::{bar_window_bound, bar_window_bounds, bar_window_start_date},
     sources::{DividendWarning, FactorPanel},
 };
@@ -20,13 +22,13 @@ use qb_schema::{
     Actor, BacktestRequest, CreateSweepRequest, DEFAULT_SWEEP_MAX_COMBOS, FactorSource, FactorSpec,
     MAX_HUMAN_SWEEP_COMBOS, MetricDistribution, SelectSpec, SelectionRule, ShortSelectionRule,
     SizingSpec, SweepAggregateStats, SweepAxis, SweepComboRow, SweepDetail, SweepHeatmap,
-    SweepKind, SweepRowStatus, SweepStatus, SweepSummary, Timeframe,
-    bars_per_year,
+    SweepKind, SweepRowStatus, SweepStatus, SweepSummary, Timeframe, bars_per_year,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -270,7 +272,8 @@ impl WalkForward {
         panel: &FactorPanel,
         request: &BacktestRequest,
         limit: u32,
-    ) -> Result<impl Iterator<Item = (qb_schema::RunWindow, SweepComboRow)>> {
+        resampled: bool,
+    ) -> Result<impl Iterator<Item = Result<(qb_schema::RunWindow, SweepComboRow)>>> {
         let bounds = bar_window_bounds(request.window.start(), request.window.end())?;
         let first = panel.bars.partition_point(|&ts| ts < bounds.start);
         let last = panel.bars.partition_point(|&ts| ts < bounds.end);
@@ -297,7 +300,7 @@ impl WalkForward {
             let test_end = train_end + self.test as usize;
             let train_window = [panel.bar_label(train_start), panel.bar_label(train_end - 1)];
             let test_window = [panel.bar_label(train_end), panel.bar_label(test_end - 1)];
-            let params = BTreeMap::from([
+            let mut params = BTreeMap::from([
                 ("train_start".into(), json!(train_window[0])),
                 ("train_end".into(), json!(train_window[1])),
                 ("test_start".into(), json!(test_window[0])),
@@ -306,19 +309,37 @@ impl WalkForward {
                 ("test_window".into(), json!(test_window)),
                 ("anchored".into(), json!(self.anchored)),
             ]);
-            let row = pending(
-                index as u32,
-                format!("{} – {}", test_window[0], test_window[1]),
-                params,
-            );
-            (
+            let label = format!("{} – {}", test_window[0], test_window[1]);
+            let mut actual = test_window;
+            if resampled {
+                actual[1] = fold_end(panel, test_end - 1, bounds.end)?;
+                params.insert(
+                    "train_actual_window".into(),
+                    json!([train_window[0], fold_end(panel, train_end - 1, bounds.end)?,]),
+                );
+                params.insert("test_actual_window".into(), json!(actual));
+            }
+            Ok((
                 qb_schema::RunWindow {
-                    in_sample: test_window,
+                    in_sample: actual,
                     out_of_sample: Default::default(),
                 },
-                row,
-            )
+                pending(index as u32, label, params),
+            ))
         }))
+    }
+}
+
+fn fold_end(panel: &MarketPanel, index: usize, parent_end: i64) -> Result<String> {
+    let next = panel.bars.get(index + 1).copied().unwrap_or(i64::MAX);
+    let ceiling = parent_end.min(next);
+    let end = panel.bar_ends[index].min(ceiling) - 1;
+    let instant = chrono::DateTime::from_timestamp_millis(end).context("invalid fold end")?;
+    let day = instant.date_naive().to_string();
+    if panel.timeframe != Timeframe::H4 && bar_window_bound(&day, true)? <= ceiling {
+        Ok(day)
+    } else {
+        Ok(instant.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
     }
 }
 
@@ -397,7 +418,9 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
                 .prepare_backtest(&req)
                 .with_context(|| format!("invalid strategy for combination {}", row.combo_index))?;
             prepared.actor = Some(actor);
-            prepared.inputs = Some(st.backtest_inputs(&req, &prepared, None)?);
+            let inputs = st.backtest_inputs(&req, &prepared, None)?;
+            prepared.warmup = backtest_warmup(&st.data, &req, &prepared, &inputs)?;
+            prepared.inputs = Some(inputs);
             Ok((
                 Combo {
                     request: req,
@@ -416,20 +439,64 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
     let generation = first.generation.clone();
     let universe = UniverseSel::Registered(binding.universe_id.clone());
     let plan = plan_reads(base, &combos, &binding, timeframe)?;
+    let mut panels = RunPanels::pin(
+        &st.data,
+        &binding.source_id,
+        plan.panel_fields(),
+        None,
+        true,
+    )?;
     research::check_oos_source(
         &st.data,
         &binding.source_id,
         timeframe,
-        plan.main
-            .fields
-            .iter()
-            .chain(plan.coarse.values().flat_map(|read| &read.fields)),
-        &plan.intraday.values().flat_map(|read| read.fields.iter().cloned()).collect(),
-        &qb_data::dataset::PinnedDatasets::default(),
+        plan.panel_fields(),
+        &plan
+            .intraday
+            .values()
+            .flat_map(|read| read.fields.iter().cloned())
+            .collect(),
+        &panels.datasets,
     )?;
+    for combo in &combos {
+        let prepared = &combo.prepared;
+        let inputs = prepared.inputs.as_ref().unwrap();
+        let start =
+            prepared
+                .warmup
+                .start(base.window.start(), &binding.market, timeframe, timeframe)?;
+        st.check_backtest_references(
+            &st.data,
+            &binding,
+            &inputs.references,
+            &start,
+            base.window.end(),
+        )?;
+        st.validate_strategy_projections(
+            &st.data,
+            &binding,
+            timeframe,
+            &prepared.expressions,
+            inputs,
+            &panels.datasets,
+        )?;
+    }
+    panels.verify(None)?;
+    let resampled = st
+        .data
+        .source_frequency(&binding.source_id)?
+        .parse::<Timeframe>()
+        .ok()
+        != Some(timeframe);
     let mut warning = DividendWarning::default();
     let panel = plan
-        .load_main(&st.data, &binding.source_id, &universe, &mut warning)
+        .load_main(
+            &st.data,
+            &binding.source_id,
+            &universe,
+            &panels.datasets,
+            &mut warning,
+        )
         .map_err(|error| {
             // The panel loader reports an entirely empty source window before
             // returning a panel. This is also a zero-fold result.
@@ -446,8 +513,8 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
     if let Some(walk) = walk {
         let combo = combos.pop().unwrap();
         let folds = walk
-            .folds(&panel, &combo.request, limit)?
-            .collect::<Vec<_>>();
+            .folds(&panel, &combo.request, limit, resampled)?
+            .collect::<Result<Vec<_>>>()?;
         rows.clear();
         for (window, row) in folds {
             let mut req = combo.request.clone();
@@ -461,6 +528,8 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
                 generation: generation.clone(),
                 expressions: combo.prepared.expressions.clone(),
                 inputs: combo.prepared.inputs.clone(),
+                warmup: combo.prepared.warmup.clone(),
+                cut: None,
                 shared: None,
             };
             combos.push(Combo {
@@ -476,6 +545,7 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
         &universe,
         plan,
         panel,
+        panels,
         &mut warning,
     )?);
     ensure!(
@@ -483,6 +553,11 @@ fn preflight(st: &EngineState, request: &CreateSweepRequest, actor: Actor) -> Re
         "data registry or cache changed while preparing this sweep"
     );
     for combo in &mut combos {
+        combo.prepared.cut = Some(shared.plan_cut(
+            &combo.request,
+            &combo.prepared.warmup,
+            walk.is_some() && resampled,
+        )?);
         combo.prepared.shared = Some(shared.clone());
     }
 
@@ -648,9 +723,10 @@ impl PanelRead {
         universe: &UniverseSel,
         end: &str,
         timeframe: Timeframe,
+        datasets: &PinnedDatasets,
         warning: &mut DividendWarning,
     ) -> Result<FactorPanel> {
-        data.factor_panel_at_with_dividend_warning(
+        data.factor_panel_with_datasets(
             source,
             universe,
             Some(&self.start),
@@ -659,6 +735,7 @@ impl PanelRead {
             &self.fields,
             Some(timeframe),
             warning,
+            Some(datasets),
         )
     }
 }
@@ -669,10 +746,25 @@ impl SharedReadPlan {
         data: &DataManager,
         source: &str,
         universe: &UniverseSel,
+        datasets: &PinnedDatasets,
         warning: &mut DividendWarning,
     ) -> Result<FactorPanel> {
+        self.main.load(
+            data,
+            source,
+            universe,
+            &self.end,
+            self.timeframe,
+            datasets,
+            warning,
+        )
+    }
+
+    pub(super) fn panel_fields(&self) -> impl Iterator<Item = &String> {
         self.main
-            .load(data, source, universe, &self.end, self.timeframe, warning)
+            .fields
+            .iter()
+            .chain(self.coarse.values().flat_map(|panel| &panel.fields))
     }
 
     pub(super) fn validate_window(&self, request: &BacktestRequest) -> Result<()> {
@@ -690,6 +782,125 @@ impl SharedReadPlan {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SweepCut {
+    starts: BTreeMap<Timeframe, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resampled_fold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped_tail: Option<i64>,
+}
+
+impl SweepCut {
+    pub(super) fn start(&self, timeframe: Timeframe) -> Result<&str> {
+        self.starts
+            .get(&timeframe)
+            .map(String::as_str)
+            .ok_or(qb_store::InvalidRunEvidence.into())
+    }
+}
+
+pub(super) struct CalculationPanels {
+    pub(super) main: FactorPanel,
+    coarse: BTreeMap<Timeframe, FactorPanel>,
+    cells: Range<usize>,
+}
+
+fn panel_range(panel: &MarketPanel, start: &str, end: &str) -> Result<Range<usize>> {
+    let bounds = bar_window_bounds(start, end)?;
+    Ok(panel.bars.partition_point(|&bar| bar < bounds.start)
+        ..panel.bars.partition_point(|&bar| bar < bounds.end))
+}
+
+fn cut_tail(panel: &FactorPanel, rows: &mut Range<usize>, end: i64) -> Option<i64> {
+    if rows.start >= rows.end {
+        return None;
+    }
+    let index = rows.end - 1;
+    if panel.incomplete_bar_ends(index, false).is_some() || panel.bar_ends[index] > end {
+        rows.end -= 1;
+        Some(panel.bars[index])
+    } else {
+        None
+    }
+}
+
+fn slice_panel(data: &DataManager, panel: &FactorPanel, rows: Range<usize>) -> FactorPanel {
+    if rows == (0..panel.n_dates()) {
+        return panel.clone();
+    }
+    let width = panel.n_symbols();
+    let cells = rows.start * width..rows.end * width;
+    let bars = panel.bars[rows.clone()].to_vec();
+    let mut ret = panel.ret[cells.clone()].to_vec();
+    let mut o2o = panel.open_to_next_open_ret[cells.clone()].to_vec();
+    let mut c2c = panel.close_to_next_close_ret[cells.clone()].to_vec();
+    let mut adv20 = panel.adv20[cells.clone()].to_vec();
+    if !rows.is_empty() {
+        // Standalone panels define derivatives only from observations inside
+        // their read. Interior values already have exactly the same operands.
+        ret[..width].fill(f64::NAN);
+        let last = (rows.len() - 1) * width;
+        o2o[last..].fill(f64::NAN);
+        c2c[last..].fill(f64::NAN);
+        adv20[..rows.len().min(19) * width].fill(f64::NAN);
+    }
+    let bar_to_idx = bars
+        .iter()
+        .enumerate()
+        .map(|(index, &bar)| (bar, index))
+        .collect();
+    data.factor_cache().snapshot(Arc::new(MarketPanel {
+        source_id: panel.source_id.clone(),
+        source_name: panel.source_name.clone(),
+        universe_id: panel.universe_id.clone(),
+        market: panel.market.clone(),
+        price_adjusted: panel.price_adjusted,
+        has_dividends: panel.has_dividends,
+        has_vwap: panel.has_vwap,
+        quality_warnings: panel.quality_warnings,
+        bars,
+        bar_ends: panel.bar_ends[rows].to_vec(),
+        bar_to_idx,
+        timeframe: panel.timeframe,
+        bars_per_year_override: panel.bars_per_year_override,
+        timezone: panel.timezone.clone(),
+        symbols: panel.symbols.clone(),
+        symbol_to_idx: panel.symbol_to_idx.clone(),
+        member: panel.member[cells.clone()].to_vec(),
+        open: panel.open[cells.clone()].to_vec(),
+        high: panel.high[cells.clone()].to_vec(),
+        low: panel.low[cells.clone()].to_vec(),
+        close: panel.close[cells.clone()].to_vec(),
+        volume: panel.volume[cells.clone()].to_vec(),
+        vwap: panel.vwap[cells.clone()].to_vec(),
+        dividend: panel.dividend[cells.clone()].to_vec(),
+        ret,
+        open_to_next_open_ret: o2o,
+        close_to_next_close_ret: c2c,
+        adv20,
+        extra: panel
+            .extra
+            .iter()
+            .map(|(name, values)| (name.clone(), values[cells.clone()].to_vec()))
+            .collect(),
+        categorical: panel
+            .categorical
+            .iter()
+            .map(|(name, column)| {
+                (
+                    name.clone(),
+                    CategoricalColumn {
+                        dict: column.dict.clone(),
+                        codes: column.codes[cells.clone()].to_vec(),
+                    },
+                )
+            })
+            .collect(),
+    }))
+}
+
 type IntradayMatrix = OnceLock<Result<Vec<f64>, String>>;
 
 pub(super) struct SharedPanels {
@@ -697,6 +908,7 @@ pub(super) struct SharedPanels {
     pub(super) plan: SharedReadPlan,
     coarse: BTreeMap<Timeframe, FactorPanel>,
     intraday: BTreeMap<IntradayKey, IntradayMatrix>,
+    evidence_panels: RunPanels,
 }
 
 impl SharedPanels {
@@ -705,10 +917,11 @@ impl SharedPanels {
         source: &str,
         universe: &UniverseSel,
         plan: SharedReadPlan,
+        panels: RunPanels,
     ) -> Result<Self> {
         let mut warning = DividendWarning::default();
-        let panel = plan.load_main(data, source, universe, &mut warning)?;
-        Self::with_main(data, source, universe, plan, panel, &mut warning)
+        let panel = plan.load_main(data, source, universe, &panels.datasets, &mut warning)?;
+        Self::with_main(data, source, universe, plan, panel, panels, &mut warning)
     }
 
     fn with_main(
@@ -717,15 +930,24 @@ impl SharedPanels {
         universe: &UniverseSel,
         plan: SharedReadPlan,
         panel: FactorPanel,
+        mut panels: RunPanels,
         warning: &mut DividendWarning,
     ) -> Result<Self> {
-        let coarse = plan
+        let coarse: BTreeMap<_, _> = plan
             .coarse
             .iter()
             .map(|(&tf, read)| {
                 Ok((
                     tf,
-                    read.load(data, source, universe, &plan.end, tf, warning)?,
+                    read.load(
+                        data,
+                        source,
+                        universe,
+                        &plan.end,
+                        tf,
+                        &panels.datasets,
+                        warning,
+                    )?,
                 ))
             })
             .collect::<Result<_>>()?;
@@ -734,11 +956,16 @@ impl SharedPanels {
             .keys()
             .map(|key| (key.clone(), OnceLock::new()))
             .collect();
+        panels.observe(&panel, None);
+        for (&tf, coarse_panel) in &coarse {
+            panels.observe(coarse_panel, Some(tf));
+        }
         Ok(Self {
             panel,
             plan,
             coarse,
             intraday,
+            evidence_panels: panels,
         })
     }
 
@@ -758,11 +985,106 @@ impl SharedPanels {
             .saturating_add(intraday)
     }
 
-    pub(super) fn observe(&self, panels: &mut super::evidence::RunPanels) {
-        panels.observe(&self.panel, None);
-        for (&timeframe, panel) in &self.coarse {
-            panels.observe(panel, Some(timeframe));
+    pub(super) fn evidence_panels(&self) -> RunPanels {
+        self.evidence_panels.clone()
+    }
+
+    fn plan_cut(
+        &self,
+        request: &BacktestRequest,
+        warmup: &Warmup,
+        resampled_fold: bool,
+    ) -> Result<SweepCut> {
+        let starts: BTreeMap<_, _> = std::iter::once(self.plan.timeframe)
+            .chain(self.coarse.keys().copied())
+            .map(|tf| {
+                Ok((
+                    tf,
+                    warmup.start(
+                        request.window.start(),
+                        &self.panel.market,
+                        self.plan.timeframe,
+                        tf,
+                    )?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let mut rows = panel_range(
+            &self.panel,
+            &starts[&self.plan.timeframe],
+            request.window.end(),
+        )?;
+        let end = bar_window_bound(request.window.end(), true)?;
+        let dropped_tail = if resampled_fold {
+            cut_tail(&self.panel, &mut rows, end)
+        } else {
+            None
+        };
+        Ok(SweepCut {
+            starts,
+            resampled_fold,
+            dropped_tail,
+        })
+    }
+
+    pub(super) fn calculate(
+        &self,
+        data: &DataManager,
+        request: &BacktestRequest,
+        cut: Option<&SweepCut>,
+    ) -> Result<CalculationPanels> {
+        let Some(cut) = cut else {
+            return Ok(CalculationPanels {
+                main: self.panel.clone(),
+                coarse: self.coarse.clone(),
+                cells: 0..self.panel.n_dates() * self.panel.n_symbols(),
+            });
+        };
+        let end = request.window.end();
+        let shared_end = bar_window_bound(&self.plan.end, true)?;
+        let read_end = bar_window_bound(end, true)?.min(shared_end);
+        let start = cut
+            .starts
+            .get(&self.plan.timeframe)
+            .ok_or(qb_store::InvalidRunEvidence)?;
+        let mut rows = panel_range(&self.panel, start, end)?;
+        if cut.resampled_fold {
+            let dropped = cut_tail(&self.panel, &mut rows, read_end);
+            ensure!(
+                dropped == cut.dropped_tail,
+                anyhow::Error::new(qb_store::InvalidRunEvidence).context("重放末桶完整性发生变化")
+            );
+            let test_start = bar_window_bound(request.window.start(), false)?;
+            let remaining = self.panel.bars[rows.clone()]
+                .iter()
+                .filter(|&&bar| bar >= test_start)
+                .count();
+            if dropped.is_some() {
+                ensure!(
+                    remaining >= 2,
+                    "窗口末桶在单跑语义下不完整，剩余 bar 数为 {remaining}"
+                );
+            }
         }
+        let coarse = self
+            .coarse
+            .iter()
+            .map(|(&tf, panel)| {
+                let start = cut.starts.get(&tf).ok_or(qb_store::InvalidRunEvidence)?;
+                let mut range = panel_range(panel, start, end)?;
+                if read_end < shared_end {
+                    cut_tail(panel, &mut range, read_end);
+                }
+                Ok((tf, slice_panel(data, panel, range)))
+            })
+            .collect::<Result<_>>()?;
+        let width = self.panel.n_symbols();
+        let cells = rows.start * width..rows.end * width;
+        Ok(CalculationPanels {
+            main: slice_panel(data, &self.panel, rows),
+            coarse,
+            cells,
+        })
     }
 
     pub(super) fn compute_factor(
@@ -770,12 +1092,13 @@ impl SharedPanels {
         st: &EngineState,
         data: &DataManager,
         factor: &FactorSpec,
+        calculation: &CalculationPanels,
         warning: &mut DividendWarning,
     ) -> Result<Arc<Vec<f64>>> {
         let FactorSource::Dsl { expression } = &factor.source else {
             return qb_factor::compute_factor_cached(
                 data.factor_cache(),
-                &self.panel,
+                &calculation.main,
                 factor,
                 &st.workspace_root,
             );
@@ -788,14 +1111,17 @@ impl SharedPanels {
                 let tf = reference.timeframe;
                 Ok((
                     tf,
-                    self.coarse.get(&tf).ok_or(qb_store::InvalidRunEvidence)?,
+                    calculation
+                        .coarse
+                        .get(&tf)
+                        .ok_or(qb_store::InvalidRunEvidence)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         if analysis.intraday_refs.is_empty() {
             return qb_factor::compute_factor_cached_with_context(
                 data.factor_cache(),
-                &self.panel,
+                &calculation.main,
                 &coarse,
                 factor,
                 &st.workspace_root,
@@ -830,7 +1156,7 @@ impl SharedPanels {
                     .map_err(|error| format!("{error:#}"))
                 });
                 let matrix = matrix.as_ref().map_err(|error| anyhow!("{error}"))?;
-                Ok((key.clone(), matrix.as_slice()))
+                Ok((key.clone(), &matrix[calculation.cells.clone()]))
             })
             .collect::<Result<_>>()?;
         let context = qb_dsl::EvalContext {
@@ -840,64 +1166,148 @@ impl SharedPanels {
                 .collect(),
             intraday_results,
         };
-        qb_factor::compute_factor_with_context(&self.panel, factor, &st.workspace_root, &context)
-            .map(Arc::new)
+        qb_factor::compute_factor_with_context(
+            &calculation.main,
+            factor,
+            &st.workspace_root,
+            &context,
+        )
+        .map(Arc::new)
     }
 }
 
-// The DSL exposes expanded expressions, so nested windows and let bindings
-// contribute their lookbacks along the longest dependency path.
-fn warmup_days(
-    expr: &Expr,
-    market: &str,
-    timeframe: Timeframe,
-    by_timeframe: &mut BTreeMap<Timeframe, u64>,
-) -> u64 {
-    match expr {
-        Expr::Field(name) if name == "ret" => days_for_bars(1, market, timeframe),
-        Expr::Field(name) if name == "adv20" => days_for_bars(20, market, timeframe),
-        Expr::UnaryNeg(child) => warmup_days(child, market, timeframe, by_timeframe),
-        Expr::Binary { lhs, rhs, .. } => warmup_days(lhs, market, timeframe, by_timeframe)
-            .max(warmup_days(rhs, market, timeframe, by_timeframe)),
-        Expr::Tf { target, child, .. } => {
-            let days = warmup_days(child, market, *target, by_timeframe);
-            let entry = by_timeframe.entry(*target).or_default();
-            *entry = (*entry).max(days);
-            0
-        }
-        Expr::Call { name, args } => {
-            let child = args
-                .iter()
-                .map(|arg| warmup_days(arg, market, timeframe, by_timeframe))
-                .max()
-                .unwrap_or(0);
-            let own = if name.starts_with("ts_") {
-                match args.last() {
-                    Some(Expr::Number(bars)) => days_for_bars(*bars as u64, market, timeframe),
-                    Some(Expr::Duration {
-                        n,
-                        unit: DurationUnit::Day,
-                    }) => *n as u64,
-                    Some(Expr::Duration {
-                        n,
-                        unit: DurationUnit::Week,
-                    }) => (*n as u64).saturating_mul(7),
-                    _ => 0,
+/// Frozen overrides for reads that need more history than the legacy defaults.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct Warmup(BTreeMap<Timeframe, u64>);
+
+impl Warmup {
+    pub(super) fn start(
+        &self,
+        anchor: &str,
+        market: &str,
+        main: Timeframe,
+        timeframe: Timeframe,
+    ) -> Result<String> {
+        let days = self
+            .0
+            .get(&timeframe)
+            .copied()
+            .unwrap_or_else(|| legacy_days(market, main, timeframe));
+        bar_window_start_date(anchor)?
+            .checked_sub_days(chrono::Days::new(days))
+            .context("backtest warmup falls outside supported dates")
+            .map(|date| date.to_string())
+    }
+
+    pub(super) fn frozen(&self) -> Option<Self> {
+        (!self.0.is_empty()).then(|| self.clone())
+    }
+}
+
+fn legacy_days(market: &str, main: Timeframe, timeframe: Timeframe) -> u64 {
+    let ratio = bars_per_year(market, main) / bars_per_year(market, timeframe);
+    ((WARMUP_DAYS as f64 * ratio).ceil() as u64).max(WARMUP_DAYS as u64)
+}
+
+struct Clock<'a> {
+    market: &'a str,
+    annual: &'a BTreeMap<Timeframe, f64>,
+}
+
+impl Clock<'_> {
+    fn days(&self, bars: u64, timeframe: Timeframe) -> u64 {
+        let annual = self
+            .annual
+            .get(&timeframe)
+            .copied()
+            .unwrap_or_else(|| bars_per_year(self.market, timeframe));
+        (bars as f64 * 365.25 / annual).ceil() as u64
+    }
+
+    fn window(&self, timeframe: Timeframe, arg: &Expr) -> Result<u64> {
+        let text = match arg {
+            Expr::Number(bars) => (*bars as usize).to_string(),
+            Expr::Duration { n, unit } => format!(
+                "{n}{}",
+                match unit {
+                    DurationUnit::Day => 'd',
+                    DurationUnit::Week => 'w',
                 }
-            } else {
-                0
-            };
-            child.saturating_add(own)
+            ),
+            _ => return Ok(0), // DSL validation handles invalid window arguments.
+        };
+        let bars = timeframe
+            .parse_window_bars(&text, self.market)
+            .map_err(anyhow::Error::msg)?;
+        Ok(self.days(bars as u64, timeframe))
+    }
+
+    // The DSL exposes expanded expressions. Walk each dependency path from
+    // the outermost window to its inputs, including those on coarser panels.
+    fn require(
+        &self,
+        expr: &Expr,
+        timeframe: Timeframe,
+        outer: u64,
+        days: &mut BTreeMap<Timeframe, u64>,
+    ) -> Result<()> {
+        let own = match expr {
+            Expr::Call { name, args } if name.starts_with("ts_") || name == "atr" => args
+                .last()
+                .map_or(Ok(0), |arg| self.window(timeframe, arg))?,
+            Expr::Field(name) if name == "ret" => self.days(1, timeframe),
+            Expr::Field(name) if name == "adv20" => self.days(20, timeframe),
+            _ => 0,
+        };
+        let required = outer.saturating_add(own);
+        let entry = days.entry(timeframe).or_default();
+        *entry = (*entry).max(required);
+        match expr {
+            Expr::UnaryNeg(child) | Expr::UnaryNot(child) => {
+                self.require(child, timeframe, required, days)?
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.require(lhs, timeframe, required, days)?;
+                self.require(rhs, timeframe, required, days)?;
+            }
+            Expr::Tf { target, child, .. } => {
+                self.require(
+                    child,
+                    *target,
+                    required.saturating_add(self.days(1, *target)),
+                    days,
+                )?;
+            }
+            // The fine reader handles its own rolling prehistory per chunk.
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    self.require(arg, timeframe, required, days)?;
+                }
+            }
+            _ => {}
         }
-        _ => 0,
+        Ok(())
     }
 }
 
-fn days_for_bars(bars: u64, market: &str, timeframe: Timeframe) -> u64 {
-    (bars as f64 * 365.25 / bars_per_year(market, timeframe)).ceil() as u64
-}
-
-fn portfolio_warmup(request: &BacktestRequest, timeframe: Timeframe, market: &str) -> Result<u64> {
+pub(super) fn backtest_warmup(
+    data: &DataManager,
+    request: &BacktestRequest,
+    prepared: &PreparedBacktest,
+    inputs: &BacktestInputs,
+) -> Result<Warmup> {
+    let source = data.source_entry(&prepared.binding.source_id)?;
+    let timeframe = prepared.timeframe;
+    let market = &prepared.binding.market;
+    let clock = Clock {
+        market,
+        annual: &source.bars_per_year,
+    };
+    let lag = clock.days(
+        prepared.strategy.execution().signal_lag_bars as u64,
+        timeframe,
+    );
     let portfolio = &request.strategy.portfolio;
     let sizing = match portfolio.sizing.as_ref() {
         Some(
@@ -908,20 +1318,52 @@ fn portfolio_warmup(request: &BacktestRequest, timeframe: Timeframe, market: &st
         Some(SizingSpec::AtrRisk { atr_window, .. }) => Some(atr_window),
         _ => None,
     };
-    let target = portfolio
+    let budget = portfolio
         .budget
         .as_ref()
         .and_then(|budget| budget.target_vol.as_ref());
     let bars = sizing
         .into_iter()
-        .chain(target.map(|target| &target.window))
+        .chain(budget.map(|target| &target.window))
         .try_fold(0usize, |max, window| {
             timeframe
                 .parse_window_bars(window, market)
                 .map(|bars| max.max(bars))
         })
         .map_err(anyhow::Error::msg)?;
-    Ok(days_for_bars(bars as u64, market, timeframe))
+    let mut days = BTreeMap::from([(
+        timeframe,
+        lag.saturating_add(clock.days(bars as u64, timeframe)),
+    )]);
+    for factor in inputs
+        .signal_factors
+        .iter()
+        .chain(&inputs.filter_specs)
+        .chain(prepared.expressions.panel_inputs().map(|rule| &rule.factor))
+    {
+        let FactorSource::Dsl { expression } = &factor.source else {
+            continue;
+        };
+        clock.require(&qb_dsl::parse(expression)?, timeframe, lag, &mut days)?;
+        for reference in qb_dsl::analyze(expression)?.intraday_refs {
+            let fine_per_day = super::intraday_bars_per_day(market, &reference.fine) as f64;
+            let daily_annualizer = source
+                .bars_per_year
+                .get(&Timeframe::D1)
+                .copied()
+                .unwrap_or_else(|| bars_per_year(market, Timeframe::D1));
+            let fine_days = (reference.warmup_bars as f64 * 365.25
+                / (fine_per_day * daily_annualizer))
+                .ceil() as u64;
+            let entry = days.entry(timeframe).or_default();
+            *entry = (*entry).max(fine_days.saturating_add(lag));
+        }
+    }
+    for days in days.values_mut() {
+        *days = days.saturating_add(days.div_ceil(10)).saturating_add(10);
+    }
+    days.retain(|&tf, &mut days| days > legacy_days(market, timeframe, tf));
+    Ok(Warmup(days))
 }
 
 fn plan_reads(
@@ -933,7 +1375,6 @@ fn plan_reads(
     let mut main = PanelRead::default();
     let mut coarse = BTreeMap::<Timeframe, PanelRead>::new();
     let mut intraday = BTreeMap::new();
-    let mut warmup = BTreeMap::<Timeframe, u64>::new();
     for combo in combos {
         let prepared = &combo.prepared;
         ensure!(
@@ -955,57 +1396,50 @@ fn plan_reads(
         } = prepared.inputs.as_ref().expect("sweep inputs prepared");
         main.fields.extend(fields.iter().cloned());
         main.extra_symbols.extend(extra_symbols.iter().cloned());
-        let lag = prepared.strategy.execution().signal_lag_bars as u64;
-        let lag_days = days_for_bars(lag, &binding.market, timeframe);
-        let portfolio_days = portfolio_warmup(&combo.request, timeframe, &binding.market)?;
-        for factor in signal_factors
+        let expressions = &prepared.expressions;
+        for (factor, extra) in signal_factors
             .iter()
             .chain(filter_specs)
-            .chain(prepared.expressions.panel_inputs().map(|rule| &rule.factor))
+            .chain(expressions.rules.values().map(|rule| &rule.factor))
+            .map(|factor| (factor, &[][..]))
+            .chain(
+                expressions
+                    .states
+                    .values()
+                    .flat_map(|state| &state.slots)
+                    .map(|slot| (&slot.factor, expressions.overlay_symbols.as_slice())),
+            )
         {
             let FactorSource::Dsl { expression } = &factor.source else {
                 continue;
             };
-            let mut required = BTreeMap::new();
-            let days = warmup_days(
-                &qb_dsl::parse(expression)?,
-                &binding.market,
-                timeframe,
-                &mut required,
-            );
-            required.insert(timeframe, days);
-            for (tf, days) in required {
-                let entry = warmup.entry(tf).or_default();
-                *entry = (*entry).max(days.saturating_add(lag_days));
-            }
             let analysis = qb_dsl::analyze(expression)?;
             for reference in analysis.coarse_refs {
                 let read = coarse.entry(reference.timeframe).or_default();
                 read.fields.extend(reference.requires);
                 read.extra_symbols.extend(reference.extra_symbols);
+                read.extra_symbols.extend_from_slice(extra);
             }
             for reference in analysis.intraday_refs {
                 intraday.insert(reference.key.clone(), IntradayProjection::from(&reference));
             }
         }
-        let entry = warmup.entry(timeframe).or_default();
-        *entry = (*entry).max(portfolio_days.saturating_add(lag_days));
     }
-    let start = bar_window_start_date(base.window.start())?;
     let set_start = |tf, read: &mut PanelRead| -> Result<()> {
-        let ratio = bars_per_year(&binding.market, timeframe) / bars_per_year(&binding.market, tf);
-        let floor = ((WARMUP_DAYS as f64 * ratio).ceil() as u64).max(WARMUP_DAYS as u64);
-        let own = warmup.get(&tf).copied().unwrap_or(0);
-        let main = if tf == timeframe {
-            0
-        } else {
-            warmup.get(&timeframe).copied().unwrap_or(0)
-        };
-        let days = own.saturating_add(main).saturating_add(7).max(floor);
-        read.start = start
-            .checked_sub_days(chrono::Days::new(days))
-            .context("sweep warmup falls outside supported dates")?
-            .to_string();
+        // Use the parent's start as a lower bound. A walk-forward test starts
+        // later, and its precise warmup is selected after the bar-count check.
+        read.start = combos
+            .iter()
+            .map(|combo| {
+                combo
+                    .prepared
+                    .warmup
+                    .start(base.window.start(), &binding.market, timeframe, tf)
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .min()
+            .expect("at least one combination");
         read.normalize();
         Ok(())
     };
@@ -1087,6 +1521,35 @@ fn heatmap(kind: &SweepKind, rows: &[SweepComboRow]) -> Option<SweepHeatmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fold_at_utc_midnight_excludes_the_next_bucket() {
+        let mut panel = MarketPanel::from_prices(
+            vec!["2024-01-01".into(), "2024-01-02".into()],
+            vec!["CRYPTO:A".into()],
+            vec![1.0; 2],
+            vec![1.0; 2],
+            vec![0.0; 2],
+            vec![true; 2],
+        );
+        panel.market = "CRYPTO".into();
+        panel.bar_ends[0] = panel.bars[1];
+        let parent_end = panel.bar_ends[1];
+        for timeframe in [Timeframe::D1, Timeframe::W1] {
+            panel.timeframe = timeframe;
+            assert_eq!(fold_end(&panel, 0, parent_end).unwrap(), "2024-01-01");
+        }
+        panel.timeframe = Timeframe::H4;
+        assert_eq!(
+            fold_end(&panel, 0, parent_end).unwrap(),
+            "2024-01-01T23:59:59.999Z"
+        );
+        let exact = bar_window_bound("2024-01-01T22:01:00.000Z", true).unwrap();
+        assert_eq!(
+            fold_end(&panel, 0, exact).unwrap(),
+            "2024-01-01T22:01:00.000Z"
+        );
+    }
 
     #[test]
     fn concurrency_is_bounded_by_cpu_and_memory() {

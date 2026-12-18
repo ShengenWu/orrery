@@ -29,7 +29,7 @@ use qb_schema::{
     Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, ExitRule, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo, StrategySpec,
     FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec,
-    SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
+    SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo,
 };
 use qb_store::{OosAccessKind, OosBudgetExceeded, Store};
 use research::RequestActor;
@@ -130,6 +130,8 @@ struct PreparedBacktest {
     generation: Arc<()>,
     expressions: Arc<RuleExpressions>,
     inputs: Option<BacktestInputs>,
+    warmup: sweep::Warmup,
+    cut: Option<sweep::SweepCut>,
     shared: Option<Arc<sweep::SharedPanels>>,
 }
 
@@ -590,7 +592,7 @@ impl EngineState {
         window: Option<[&str; 2]>,
         dividend_warning: &mut DividendWarning,
     ) -> Result<Arc<Vec<f64>>> {
-        self.compute_factor_in(&self.data, panel, factor, universe, window, &[], dividend_warning, None)
+        self.compute_factor_in(&self.data, panel, factor, universe, window, &[], dividend_warning, None, None)
     }
 
     fn compute_factor_in(
@@ -603,6 +605,7 @@ impl EngineState {
         coarse_extra_symbols: &[String],
         dividend_warning: &mut DividendWarning,
         mut panels: Option<&mut evidence::RunPanels>,
+        warmup: Option<&sweep::Warmup>,
     ) -> Result<Arc<Vec<f64>>> {
         let cache = data.factor_cache();
         let qb_schema::FactorSource::Dsl { expression } = &factor.source else {
@@ -615,10 +618,8 @@ impl EngineState {
         for mut coarse_ref in coarse_refs {
             let timeframe = coarse_ref.timeframe;
             let (start, end) = if let Some([start, end]) = window {
-                let ratio = bars_per_year(&panel.market, panel.timeframe)
-                    / bars_per_year(&panel.market, timeframe);
-                let warmup = ((WARMUP_DAYS as f64 * ratio).ceil() as i64).max(WARMUP_DAYS);
-                (Some(shift_date(start, warmup)?), Some(end))
+                let days = warmup.cloned().unwrap_or_default();
+                (Some(days.start(start, &panel.market, panel.timeframe, timeframe)?), Some(end))
             } else {
                 (None, None)
             };
@@ -632,7 +633,7 @@ impl EngineState {
                 &coarse_ref.requires,
                 Some(timeframe),
                 dividend_warning,
-                panels.as_ref().map(|panels| &panels.datasets),
+                panels.as_ref().map(|panels| panels.datasets.as_ref()),
             )?;
             if let Some(panels) = panels.as_deref_mut() {
                 panels.observe(&coarse_panel, Some(timeframe));
@@ -942,7 +943,8 @@ impl EngineState {
         qb_backtest::validate_account_config(execution.account.as_ref(), &binding.market)?;
         Ok(PreparedBacktest {
             binding, timeframe, strategy: Arc::new(strategy), actor: None, generation,
-            expressions: Arc::new(expressions), inputs: None, shared: None,
+            expressions: Arc::new(expressions), inputs: None,
+            warmup: sweep::Warmup::default(), cut: None, shared: None,
         })
     }
 
@@ -1058,6 +1060,51 @@ impl EngineState {
         })
     }
 
+    fn check_backtest_references(
+        &self, data: &DataManager, b: &Binding, references: &BTreeSet<String>, start: &str, end: &str,
+    ) -> Result<()> {
+        if !references.is_empty() {
+            let instruments = data.instruments(&b.source_id)?;
+            let end = bar_window_start_date(end)?.to_string();
+            for raw in references {
+                let symbol = if raw.contains(':') { raw.clone() } else { format!("{}:{}", b.market, raw.to_uppercase()) };
+                ensure!(
+                    instruments.iter().any(|entry| entry.symbol == symbol && entry.start <= end && entry.end.as_str() >= start),
+                    "reference symbol '{raw}' is missing from source '{}' in the requested window", b.source_id,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_strategy_projections(
+        &self, data: &DataManager, b: &Binding, timeframe: Timeframe, expressions: &RuleExpressions,
+        inputs: &BacktestInputs, datasets: &qb_data::dataset::PinnedDatasets,
+    ) -> Result<()> {
+        if !expressions.rules.is_empty() || !expressions.states.is_empty() {
+            let description = data.describe(&b.source_id)?;
+            let mut categorical = description.categorical_fields;
+            categorical.extend(inputs.fields.iter().chain(&inputs.auxiliary_fields)
+                .filter(|field| datasets.contains_field(field)).cloned());
+            for expression in expressions.rules.keys().chain(expressions.states.keys()) {
+                qb_dsl::validate_strategy_expression(expression, &b.market, timeframe, &categorical)?;
+            }
+            if inputs.uses_lifecycle {
+                // A let binding may only conflict with a custom numeric field
+                // when another input projects that field onto the main panel.
+                // Check these names from the projection before reading OOS bars.
+                let mut projection = MarketPanel::from_prices(vec![], vec![], vec![], vec![], vec![], vec![]);
+                projection.extra.extend(inputs.fields.iter().filter(|field| {
+                    description.fields.contains(field) && !categorical.contains(field)
+                }).map(|field| (field.clone(), Vec::new())));
+                for state in expressions.states.values() {
+                    state.compiled.validate_main_bindings(&projection)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn simulate_frozen_request(
         &self,
         req: &BacktestRequest,
@@ -1078,59 +1125,41 @@ impl EngineState {
             let out_of_sample = bar_window_bounds(&w.out_of_sample[0], &w.out_of_sample[1])?;
             ensure!(in_sample.end <= out_of_sample.start, "window must satisfy in_sample end < out_of_sample start in UTC");
         }
-        let start = shift_date(w.start(), WARMUP_DAYS)?;
         let inputs = prepared.inputs.take().map_or_else(
             || self.backtest_inputs(req, &prepared, replay), Ok,
         )?;
-        let BacktestInputs {
-            benchmark, fields, extra_symbols, references, auxiliary_fields, intraday_fields,
-            signal_factors, filter_specs, uses_lifecycle,
-        } = inputs;
-        let PreparedBacktest { binding: b, timeframe, strategy, actor, expressions, shared, .. } = prepared;
+        let warmup = if let Some(replay) = replay {
+            replay.inputs.warmup.clone().unwrap_or_default()
+        } else if prepared.shared.is_some() {
+            prepared.warmup.clone()
+        } else {
+            sweep::backtest_warmup(data, req, &prepared, &inputs)?
+        };
+        let PreparedBacktest { binding: b, timeframe, strategy, actor, expressions, shared, cut, .. } = prepared;
         let execution = strategy.execution();
+        let start = match &cut {
+            Some(cut) => cut.start(timeframe)?.to_owned(),
+            None => warmup.start(w.start(), &b.market, timeframe, timeframe)?,
+        };
         let reg = data.registry();
         let agent_oos = actor == Some(Actor::Agent) && w.has_oos();
-        if !references.is_empty() {
-            let instruments = data.instruments(&b.source_id)?;
-            let end = bar_window_start_date(w.end())?.to_string();
-            for raw in &references {
-                let symbol = if raw.contains(':') { raw.clone() } else { format!("{}:{}", b.market, raw.to_uppercase()) };
-                ensure!(
-                    instruments.iter().any(|entry| entry.symbol == symbol && entry.start <= end && entry.end >= start),
-                    "reference symbol '{raw}' is missing from source '{}' in the requested window", b.source_id,
-                );
-            }
-        }
+        self.check_backtest_references(data, &b, &inputs.references, &start, w.end())?;
         let universe = replay.map_or_else(
             || UniverseSel::Registered(b.universe_id.clone()),
             |plan| plan.universe.clone(),
         );
         let mut dividend_warning = DividendWarning::default();
-        let panel_fields = || fields.iter().chain(&auxiliary_fields);
-        let mut panels = evidence::RunPanels::pin(data, &b.source_id, panel_fields(), replay, persist_oos_count)?;
-        if !expressions.rules.is_empty() || !expressions.states.is_empty() {
-            let description = data.describe(&b.source_id)?;
-            let mut categorical = description.categorical_fields;
-            categorical.extend(panel_fields().filter(|field| panels.datasets.contains_field(field)).cloned());
-            for expression in expressions.rules.keys().chain(expressions.states.keys()) {
-                qb_dsl::validate_strategy_expression(expression, &b.market, timeframe, &categorical)?;
-            }
-            if uses_lifecycle {
-                // A let binding may only conflict with a custom numeric field
-                // when another input projects that field onto the main panel.
-                // Check these names from the projection before reading OOS bars.
-                let mut projection = MarketPanel::from_prices(vec![], vec![], vec![], vec![], vec![], vec![]);
-                projection.extra.extend(fields.iter().filter(|field| {
-                    description.fields.contains(field) && !categorical.contains(field)
-                }).map(|field| (field.clone(), Vec::new())));
-                for state in expressions.states.values() {
-                    state.compiled.validate_main_bindings(&projection)?;
-                }
-            }
-        }
+        let panel_fields = || inputs.fields.iter().chain(&inputs.auxiliary_fields);
+        let mut panels = if let Some(shared) = &shared {
+            shared.evidence_panels()
+        } else {
+            evidence::RunPanels::pin(data, &b.source_id, panel_fields(), replay, persist_oos_count)?
+        };
+        self.validate_strategy_projections(data, &b, timeframe, &expressions, &inputs, &panels.datasets)?;
+        let calculation = shared.as_ref().map(|shared| shared.calculate(data, req, cut.as_ref())).transpose()?;
         let oos_access = if agent_oos {
             research::check_oos_source(
-                data, &b.source_id, timeframe, panel_fields(), &intraday_fields, &panels.datasets,
+                data, &b.source_id, timeframe, panel_fields(), &inputs.intraday_fields, &panels.datasets,
             )?;
             ensure!(!is_cancelled(), BacktestCancelled);
             let hypothesis = req.hypothesis_id.as_deref().ok_or_else(|| anyhow!("缺少 hypothesis_id"))?;
@@ -1139,15 +1168,17 @@ impl EngineState {
         } else {
             None
         };
-        panels.verify(replay)?;
+        if shared.is_none() {
+            panels.verify(replay)?;
+        }
+        let BacktestInputs { benchmark, fields, extra_symbols, signal_factors, filter_specs, .. } = inputs;
         let evidence::RunArtifacts { snapshots: artifacts, files: artifacts_read, drifts: artifact_drifts } = if persist_oos_count {
             evidence::snapshot_artifacts(self, &signal_factors, replay)?
         } else {
             Default::default()
         };
-        let panel = if let Some(shared) = &shared {
-            shared.observe(&mut panels);
-            shared.panel.clone()
+        let panel = if let Some(calculation) = &calculation {
+            calculation.main.clone()
         } else {
             let panel = data.factor_panel_with_datasets(
                 &b.source_id, &universe, Some(&start), Some(w.end()), &extra_symbols, &fields,
@@ -1190,12 +1221,12 @@ impl EngineState {
         let window = Some([w.start(), w.end()]);
         let mut compute = |factor: &FactorSpec, coarse_extra_symbols: &[String]| {
             ensure!(!is_cancelled(), BacktestCancelled);
-            if let Some(shared) = &shared {
-                shared.compute_factor(self, data, factor, &mut dividend_warning)
+            if let (Some(shared), Some(calculation)) = (&shared, &calculation) {
+                shared.compute_factor(self, data, factor, calculation, &mut dividend_warning)
             } else {
                 self.compute_factor_in(
                     data, &panel, factor, &universe, window, coarse_extra_symbols, &mut dividend_warning,
-                    Some(&mut panels),
+                    Some(&mut panels), Some(&warmup),
                 )
             }
         };
@@ -1258,7 +1289,8 @@ impl EngineState {
             Some(evidence::RunCapture::new(
                 req, &output.summary, &panel, reg.source(&b.source_id)?,
                 reg.universe(&b.universe_id)?.clone(), signal_factors, &filter_specs, &expressions,
-                panels, artifacts, artifact_drifts, shared.as_ref().map(|panel| panel.plan.clone()),
+                panels, artifacts, artifact_drifts, shared.as_deref(), cut,
+                if shared.is_none() { warmup.frozen() } else { None },
             )?)
         } else {
             None
