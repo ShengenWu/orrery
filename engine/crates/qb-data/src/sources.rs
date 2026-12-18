@@ -2963,6 +2963,439 @@ mod factor_cache_tests {
         }
     }
 
+    #[cfg(unix)]
+    mod reload_tests {
+        use super::*;
+        use crate::trust::trust_workspace;
+        use std::io::{self, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::thread;
+
+        const DEADLINE: Duration = Duration::from_secs(5);
+
+        // The child acknowledges a real describe request before blocking. A second
+        // pair of gates lets the test attempt delayed writes after revocation.
+        const ADAPTER: &str = r#"#!/bin/sh
+    dir=$3
+    IFS= read -r request || exit 1
+    case "$request" in *'"op":"describe"'*) ;; *) exit 1 ;; esac
+    field=current
+    if [ -p "$dir/continue" ]; then
+        ( IFS= read -r _ < "$dir/late-child" && : > "$dir/child-delayed" ) &
+        printf '%s %s\n' "$$" "$!" > "$dir/ready.tmp"
+        mv "$dir/ready.tmp" "$dir/ready"
+        IFS= read -r field < "$dir/continue" || exit 1
+    fi
+    printf '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"raw","fields":["close","%s"],"natural_order":"by_time"}}\n' "$field"
+    if [ -p "$dir/late-leader" ]; then
+        IFS= read -r _ < "$dir/late-leader" && : > "$dir/leader-delayed"
+    fi
+    "#;
+
+        struct ProbeGate {
+            dir: PathBuf,
+            proceed: File,
+            late_leader: File,
+            late_child: File,
+        }
+
+        impl ProbeGate {
+            fn new(dir: PathBuf) -> Self {
+                fs::create_dir(&dir).unwrap();
+                let gate = |name: &str| {
+                    let path = dir.join(name);
+                    assert!(
+                        Command::new("mkfifo")
+                            .arg(&path)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                };
+                Self {
+                    proceed: gate("continue"),
+                    late_leader: gate("late-leader"),
+                    late_child: gate("late-child"),
+                    dir,
+                }
+            }
+
+            fn ready(&self) -> [u32; 2] {
+                let path = self.dir.join("ready");
+                let raw = wait_for("describe readiness", || fs::read_to_string(&path).ok());
+                fs::remove_file(path).unwrap();
+                let (leader, child) = raw.trim().split_once(' ').unwrap();
+                let leader: u32 = leader.parse().unwrap();
+                let child: u32 = child.parse().unwrap();
+                assert_eq!(process_group(leader), Some(leader));
+                assert_eq!(process_group(child), Some(leader));
+                [leader, child]
+            }
+
+            fn respond(&mut self, field: &str) {
+                writeln!(self.proceed, "{field}").unwrap();
+            }
+
+            fn check_delayed_writes(&mut self) {
+                writeln!(self.late_leader, "write").unwrap();
+                writeln!(self.late_child, "write").unwrap();
+                assert!(!self.dir.join("leader-delayed").exists());
+                assert!(!self.dir.join("child-delayed").exists());
+            }
+        }
+
+        fn wait_for<T>(message: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+            let deadline = Instant::now() + DEADLINE;
+            loop {
+                if let Some(value) = ready() {
+                    return value;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {message}");
+                thread::yield_now();
+            }
+        }
+
+        fn process_group(pid: u32) -> Option<u32> {
+            let output = Command::new("/bin/ps")
+                .args(["-o", "pgid=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            if output.status.success() {
+                Some(
+                    std::str::from_utf8(output.stdout.trim_ascii())
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                )
+            } else {
+                assert!(output.stdout.is_empty(), "{output:?}");
+                None
+            }
+        }
+
+        fn wait_for_exit([leader, child]: [u32; 2]) {
+            wait_for("leader and child PIDs to disappear", || {
+                (process_group(leader).is_none() && process_group(child).is_none()).then_some(())
+            });
+        }
+
+        fn isolated_workspace(test: &str) -> Option<PathBuf> {
+            const ROOT: &str = "QB_RELOAD_LOCK_TEST_ROOT";
+            static NEXT_WORKSPACE: AtomicUsize = AtomicUsize::new(0);
+            if let Some(root) = std::env::var_os(ROOT) {
+                return Some(PathBuf::from(root));
+            }
+            let nonce = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let serial = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("qb-reload-{}-{nonce}-{serial}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let workspace = root.join("workspace");
+            fs::create_dir(&workspace).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{}::{test}", module_path!().split_once("::").unwrap().1),
+                    "--nocapture",
+                ])
+                .env(ROOT, &workspace)
+                .env("QB_TRUSTED_WORKSPACES", root.join("trust.json"))
+                .env("QB_ADAPTER_PROBE_TIMEOUT_MS", "10000")
+                .status()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(status.success(), "{test}");
+            None
+        }
+
+        fn adapter(root: &Path) -> PathBuf {
+            let path = root.join("adapter");
+            fs::write(&path, ADAPTER).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+
+        fn bind_trust(root: &Path, global: &Path) {
+            let digest = sha256_hex(&fs::read(root.join("registry.toml")).unwrap());
+            trust_workspace(root, global, Some(&digest)).unwrap();
+        }
+
+        fn seed_dataset(root: &Path) {
+            let seed = root.join("datasets/fixture");
+            fs::create_dir_all(&seed).unwrap();
+            let metadata = DatasetInfo {
+                id: "fixture".into(),
+                name: None,
+                fields: vec!["fixture_label".into()],
+                sha256: "0".repeat(64),
+                source: "test".into(),
+                row_count: 1,
+                created_at: "2024-01-01T00:00:00Z".into(),
+                updated_at: "2024-01-01T00:00:00Z".into(),
+            };
+            fs::write(
+                seed.join("dataset.toml"),
+                toml::to_string(&metadata).unwrap(),
+            )
+            .unwrap();
+        }
+
+        struct ReloadLockControl {
+            manager: Arc<DataManager>,
+            process: Arc<AdapterProcessControl>,
+            terminated: AtomicUsize,
+            reaped: AtomicUsize,
+        }
+
+        impl RevocableProcess for ReloadLockControl {
+            fn terminate(&self) -> io::Result<bool> {
+                assert!(
+                    self.manager.reload_lock.try_lock().is_ok(),
+                    "reload lock held during terminate"
+                );
+                let signalled = self.process.terminate()?;
+                assert!(signalled, "expected to signal an active group");
+                self.terminated.fetch_add(1, Ordering::Relaxed);
+                Ok(signalled)
+            }
+
+            fn try_reap(&self) -> io::Result<bool> {
+                assert!(
+                    self.manager.reload_lock.try_lock().is_ok(),
+                    "reload lock held during try_reap"
+                );
+                self.reaped.fetch_add(1, Ordering::Relaxed);
+                self.process.try_reap()
+            }
+        }
+
+        #[test]
+        fn revoke_after_blocked_describe_with_reload_lock_released() {
+            let Some(workspace) =
+                isolated_workspace("revoke_after_blocked_describe_with_reload_lock_released")
+            else {
+                return;
+            };
+            let root = workspace.as_path();
+            let mut candidate = ProbeGate::new(root.join("candidate"));
+            let mut companion = ProbeGate::new(root.join("companion"));
+            let exe = adapter(root);
+            let global = root.join("global.toml");
+            let local = root.join("registry.toml");
+            let mut source = layer_source(&candidate.dir);
+            source.adapter = exe.display().to_string();
+            let mut declared = Registry {
+                sources: [("test".into(), source)].into(),
+                ..Registry::default()
+            };
+            declared.write_layer(&local).unwrap();
+            bind_trust(root, &global);
+            let manager = Arc::new(
+                DataManager::open_for_workspace(&global, root, root.join("datasets")).unwrap(),
+            );
+            let installed = manager.source_entry("test").unwrap();
+            let generation = manager.registry.read().unwrap().generation;
+            seed_dataset(root);
+
+            // The reload probe closes its group when describe returns. Keep a
+            // second real probe blocked so the same observation has a live
+            // group to signal and reap through the instrumented control.
+            let prepared =
+                PreparedDescriptionProbe::new(&exe, &[], companion.dir.to_str().unwrap(), &[]).unwrap();
+            let ((mut probe, control), grant) = manager
+                .spawn_trusted_process("companion", || {
+                    let (probe, process) = prepared.spawn()?;
+                    let control = Arc::new(ReloadLockControl {
+                        manager: manager.clone(),
+                        process,
+                        terminated: AtomicUsize::new(0),
+                        reaped: AtomicUsize::new(0),
+                    });
+                    Ok(((probe, control.clone()), control))
+                })
+                .unwrap();
+
+            thread::scope(|scope| {
+                let blocked = scope.spawn(move || probe.describe(DEADLINE + DEADLINE));
+                let companion_group = companion.ready();
+                let reload = scope.spawn(|| manager.reload());
+                let candidate_group = candidate.ready();
+                assert!(!reload.is_finished() && !blocked.is_finished());
+                assert!(matches!(
+                    manager.reload_lock.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                let start = Instant::now();
+                let fresh = declared.sources.get_mut("test").unwrap();
+                fresh.name = "edited while describe was blocked".into();
+                let fresh_path = root.join("fresh");
+                fs::create_dir(&fresh_path).unwrap();
+                fresh.path = fresh_path.display().to_string();
+                declared.write_layer(&local).unwrap();
+                candidate.respond("stale");
+
+                let error = reload
+                    .join()
+                    .unwrap()
+                    .unwrap_err()
+                    .downcast::<SourceDisabledError>()
+                    .unwrap();
+                let rejected = start.elapsed();
+                assert_eq!(error.source_id, "test");
+                assert_eq!(error.status, SourceStatus::Unavailable);
+                assert!(error.detail.contains("untrusted"), "{error}");
+                assert!(blocked.join().unwrap().is_err());
+                wait_for_exit(candidate_group);
+                wait_for_exit(companion_group);
+                eprintln!(
+                    "digest revocation: SourceDisabledError after {rejected:?}, groups {candidate_group:?} and {companion_group:?} gone after {:?}",
+                    start.elapsed()
+                );
+                candidate.check_delayed_writes();
+                companion.check_delayed_writes();
+            });
+
+            let terminations = control.terminated.load(Ordering::Relaxed);
+            let reap_checks = control.reaped.load(Ordering::Relaxed);
+            assert_eq!(terminations, 1);
+            assert!(reap_checks >= 1);
+            eprintln!(
+                "reload lock available in {terminations} terminate and {reap_checks} try_reap callbacks"
+            );
+            assert!(!grant.is_active());
+            let layers = manager.registry.read().unwrap();
+            assert_eq!(layers.generation, generation);
+            assert!(!layers.health.contains_key("test"));
+            drop(layers);
+            assert_eq!(manager.source_entry("test").unwrap(), installed);
+
+            bind_trust(root, &global);
+            manager.reload().unwrap();
+            assert_eq!(
+                manager.source_entry("test").unwrap(),
+                declared.sources["test"]
+            );
+            assert_eq!(
+                manager.describe("test").unwrap().fields,
+                ["close", "current"]
+            );
+            assert!(manager.is_workspace_trusted());
+            let disk = Registry::load_local(root, &local).unwrap().unwrap().0;
+            assert!(same_declared_registry(
+                &manager.local_registry().unwrap(),
+                &disk
+            ));
+        }
+
+        #[test]
+        fn reload_retries_changed_digest_up_to_attempt_limit() {
+            let Some(workspace) =
+                isolated_workspace("reload_retries_changed_digest_up_to_attempt_limit")
+            else {
+                return;
+            };
+            let root = workspace.as_path();
+            let mut gate = ProbeGate::new(root.join("prices"));
+            let global = root.join("global.toml");
+            let local = root.join("registry.toml");
+            let mut source = layer_source(&gate.dir);
+            source.adapter = adapter(root).display().to_string();
+            Registry {
+                sources: [("test".into(), source)].into(),
+                ..Registry::default()
+            }
+            .write_layer(&global)
+            .unwrap();
+            // A global probe remains authorized as the local digest changes.
+            // Give each on-disk candidate a distinct name and probe result.
+            let mut declared = Registry {
+                universes: [("pool".into(), layer_universe("test"))].into(),
+                ..Registry::default()
+            };
+            declared.universes.get_mut("pool").unwrap().name = Some("installed".into());
+            declared.write_layer(&local).unwrap();
+            bind_trust(root, &global);
+            let manager =
+                DataManager::open_for_workspace(&global, root, root.join("datasets")).unwrap();
+            seed_dataset(root);
+            let installed_name = || {
+                manager.local_registry().unwrap().universes["pool"]
+                    .name
+                    .clone()
+                    .unwrap()
+            };
+
+            for exhaust in [false, true] {
+                let name = installed_name();
+                let generation = manager.registry.read().unwrap().generation;
+                let start = Instant::now();
+                let mut groups = Vec::new();
+                let result = thread::scope(|scope| {
+                    let reload = scope.spawn(|| manager.reload());
+                    for attempt in 1..=REGISTRY_ATTEMPTS {
+                        groups.push(gate.ready());
+                        assert!(!reload.is_finished());
+                        assert_eq!(
+                            installed_name(),
+                            name,
+                            "published unfinished attempt {attempt}"
+                        );
+                        assert_eq!(manager.registry.read().unwrap().generation, generation);
+                        if exhaust || attempt < REGISTRY_ATTEMPTS {
+                            declared.universes.get_mut("pool").unwrap().name =
+                                Some(format!("digest-{exhaust}-{attempt}"));
+                            declared.write_layer(&local).unwrap();
+                            bind_trust(root, &global);
+                        }
+                        let label = if exhaust { "discarded" } else { "accepted" };
+                        gate.respond(&format!("{label}_{attempt}"));
+                    }
+                    reload.join().unwrap()
+                });
+                eprintln!(
+                    "digest retry: {REGISTRY_ATTEMPTS} probes in {:?}, exhausted={exhaust}",
+                    start.elapsed()
+                );
+                assert!(
+                    !gate.dir.join("ready").exists(),
+                    "unexpected additional probe"
+                );
+                for group in groups {
+                    wait_for_exit(group);
+                }
+                let expected =
+                    format!("registry changed during all {REGISTRY_ATTEMPTS} reload attempts");
+                if exhaust {
+                    assert!(result.unwrap_err().to_string().contains(&expected));
+                    assert_eq!(installed_name(), name);
+                } else {
+                    result.unwrap();
+                    let disk = Registry::load_local(root, &local).unwrap().unwrap().0;
+                    assert!(same_declared_registry(
+                        &manager.local_registry().unwrap(),
+                        &disk
+                    ));
+                }
+                let layers = manager.registry.read().unwrap();
+                assert_eq!(layers.generation, generation + u64::from(!exhaust));
+                assert_eq!(
+                    layers.health["test"].description.as_ref().unwrap().fields,
+                    ["close".to_string(), format!("accepted_{REGISTRY_ATTEMPTS}")]
+                );
+            }
+        }
+    }
+
     #[test]
     fn workspace_registry_cross_layer_references_survive_writes_and_failed_reloads() {
         let (root, _) = read_cache_fixture("layer-reload");
