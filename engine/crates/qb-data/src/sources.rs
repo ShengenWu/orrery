@@ -2,6 +2,7 @@
 
 use crate::dataset::{self, PinnedDatasets};
 use crate::disk_cache::{CacheStats, ReadCache};
+use crate::events;
 use crate::hash::panel_snapshot_hash;
 use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
 use crate::registry::{Registry, SourceEntry, UniverseEntry, UniverseKind, redact_source_entry, restore_redacted_entry, same_registry_path};
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::RecordBatch;
 use qb_adapter_sdk::client::{AdapterProcess, AdapterProcessControl, DescribeTimeout, PreparedDescriptionProbe};
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
-use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
+use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription, SourceKind};
 use qb_schema::{
     Coverage, DatasetInfo, DatasetSnapshot, FactorSource, InstrumentInfo, MembershipRange, MembershipSource, PanelSnapshotHash,
     SourceInfo, SourceStatus, Timeframe, UniverseSnapshot, WorkspaceTrustInfo, WorkspaceTrustReason, sha256_hex,
@@ -260,6 +261,55 @@ pub struct PanelKey {
     pub extra_symbols: Vec<String>,
     pub fields: Vec<String>,
     pub datasets: Vec<(String, String)>,
+    pub event_sources: Vec<(String, String)>,
+}
+
+/// A request's event field routing. The handles retain the grant used during resolution.
+#[derive(Clone, Default)]
+pub struct ResolvedEvents {
+    sources: BTreeMap<String, (Arc<SourceHandle>, String)>,
+    fields: BTreeMap<String, ResolvedEventField>,
+}
+
+#[derive(Clone)]
+struct ResolvedEventField {
+    source: String,
+    base: String,
+    categorical: bool,
+    count: bool,
+}
+
+impl ResolvedEvents {
+    pub fn contains_field(&self, field: &str) -> bool {
+        self.fields.contains_key(field)
+    }
+
+    pub fn is_categorical(&self, field: &str) -> bool {
+        self.fields.get(field).is_some_and(|field| field.categorical && !field.count)
+    }
+
+    fn project(&self, fields: &[String]) -> BTreeMap<&str, events::Projection> {
+        let mut projected = BTreeMap::<_, events::Projection>::new();
+        for field in fields.iter().filter_map(|name| self.fields.get(name)) {
+            let source = projected.entry(field.source.as_str()).or_default();
+            let column = source.entry(field.base.clone()).or_insert(events::Field {
+                categorical: field.categorical, value: false, count: false,
+            });
+            column.count |= field.count;
+            column.value |= !field.count;
+        }
+        projected
+    }
+
+    fn check_sources<'a>(&self, layers: &RegistryLayers, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        for id in ids {
+            let (handle, _) = &self.sources[id];
+            layers.check_source(id)?;
+            ensure!(layers.effective.source(id)? == &handle.entry, "event source '{id}' changed during the read");
+            handle.execution.authorize(id, &handle.entry)?;
+        }
+        Ok(())
+    }
 }
 
 struct PanelCache {
@@ -301,7 +351,9 @@ impl PanelCache {
     }
 
     fn clear_source(&mut self, source_id: &str) {
-        let keys: Vec<PanelKey> = self.entries.keys().filter(|k| k.source_id == source_id).cloned().collect();
+        let keys: Vec<PanelKey> = self.entries.keys().filter(|k| {
+            k.source_id == source_id || k.event_sources.iter().any(|(id, _)| id == source_id)
+        }).cloned().collect();
         for k in keys {
             if let Some((p, _)) = self.entries.remove(&k) {
                 self.used_bytes -= p.approx_bytes();
@@ -315,6 +367,7 @@ struct CachedPanel {
     hash: OnceLock<PanelSnapshotHash>,
     universe: Option<UniverseSnapshot>,
     datasets: Vec<DatasetSnapshot>,
+    event_sources: BTreeMap<String, SourceEntry>,
     incomplete: Vec<IncompleteBar>,
 }
 
@@ -350,6 +403,10 @@ impl FactorPanel {
 
     pub fn dataset_snapshots(&self) -> &[DatasetSnapshot] {
         &self.cached.datasets
+    }
+
+    pub fn event_sources(&self) -> &BTreeMap<String, SourceEntry> {
+        &self.cached.event_sources
     }
 
     /// Ends of a resampled bar that must be discarded when it terminates the read.
@@ -496,7 +553,7 @@ impl FactorCache {
     /// Bind an in-memory panel to this cache, for callers that build their own panels.
     pub fn snapshot(&self, panel: Arc<MarketPanel>) -> FactorPanel {
         FactorPanel {
-            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None, datasets: Vec::new(), incomplete: Vec::new() }),
+            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new() }),
             generation: self.generation(),
         }
     }
@@ -645,7 +702,8 @@ impl RegistryLayers {
     fn new(global: Registry, local: Option<Registry>) -> Result<Self> {
         let empty = Registry::default();
         let effective = Registry::merge_declared(&global, local.as_ref().unwrap_or(&empty))?;
-        Ok(Self { global, local, effective, ..Self::default() })
+        let health = pending_event_health(&effective);
+        Ok(Self { global, local, effective, health, ..Self::default() })
     }
 
     fn source_is_local(&self, id: &str) -> bool {
@@ -733,6 +791,9 @@ struct SourceHealth {
 }
 
 impl SourceHealth {
+    fn pending() -> Self {
+        Self { retry: Some(Arc::new(OnceLock::new())), ..Self::default() }
+    }
     fn untrusted(error: SourceDisabledError) -> Self {
         Self { status: SourceStatus::Unavailable, detail: Some(error.detail), ..Self::default() }
     }
@@ -760,8 +821,8 @@ impl SourceHealth {
 
     fn from_description(id: &str, description: SourceDescription, local: bool, fields: &DatasetFields) -> Self {
         let description = Arc::new(description);
-        let conflicting: BTreeMap<_, _> = description.fields.iter().chain(&description.categorical_fields)
-            .filter_map(|field| fields.get(field).map(|owners| (field.clone(), owners)))
+        let conflicting: BTreeMap<_, _> = events::declared_fields(&description)
+            .filter_map(|field| fields.get(&field).map(|owners| (field, owners)))
             .collect();
         if conflicting.is_empty() {
             return Self { description: Some(description), ..Self::default() };
@@ -787,6 +848,11 @@ impl SourceHealth {
         }
         Ok(())
     }
+}
+
+fn pending_event_health(registry: &Registry) -> BTreeMap<String, SourceHealth> {
+    registry.sources.iter().filter(|(_, entry)| entry.kind == SourceKind::Events)
+        .map(|(id, _)| (id.clone(), SourceHealth::pending())).collect()
 }
 
 #[derive(Debug)]
@@ -969,11 +1035,24 @@ impl DataManager {
         &self, source_id: &str, source: SourceEntry, universe_id: &str, universe: UniverseEntry,
         auxiliary: Option<(String, SourceEntry)>,
     ) -> Result<Self> {
+        self.from_snapshot_with_events(source_id, source, universe_id, universe, auxiliary, BTreeMap::new())
+    }
+
+    pub fn from_snapshot_with_events(
+        &self, source_id: &str, source: SourceEntry, universe_id: &str, universe: UniverseEntry,
+        auxiliary: Option<(String, SourceEntry)>, event_sources: BTreeMap<String, SourceEntry>,
+    ) -> Result<Self> {
         let current = self.registry.read().unwrap();
         let mut sources = BTreeMap::from([(source_id.to_owned(), source)]);
         if let Some((id, entry)) = auxiliary {
             ensure!(id != source_id && universe.source.as_deref() == Some(id.as_str()), "invalid frozen Universe source");
             sources.insert(id, entry);
+        }
+        for (id, entry) in event_sources {
+            ensure!(id != source_id && entry.kind == SourceKind::Events, "invalid frozen event source '{id}'");
+            if let Some(other) = sources.insert(id.clone(), entry.clone()) {
+                ensure!(other == entry, "inconsistent frozen source '{id}'");
+            }
         }
         let mut frozen_execution = BTreeMap::new();
         for (id, entry) in &sources {
@@ -986,7 +1065,9 @@ impl DataManager {
             universes: [(universe_id.to_owned(), universe)].into(),
             ..Registry::default()
         };
-        let layers = RegistryLayers { effective: registry, frozen_execution, ..RegistryLayers::default() };
+        let layers = RegistryLayers {
+            health: pending_event_health(&registry), effective: registry, frozen_execution, ..RegistryLayers::default()
+        };
         let mut data = Self::with_registry(layers, PathBuf::new(), true);
         data.datasets_dir = self.datasets_dir.clone();
         data.set_intraday_chunk_trading_days(self.intraday_chunk_trading_days());
@@ -1080,8 +1161,75 @@ impl DataManager {
 
     pub fn is_known_categorical_field(&self, source_id: &str, field: &str) -> Result<bool> {
         let desc = self.describe(source_id)?;
-        Ok(desc.categorical_fields.iter().any(|name| name == field)
-            || (!desc.fields.iter().any(|name| name == field) && self.dataset_field_names()?.contains(field)))
+        if desc.categorical_fields.iter().any(|name| name == field) {
+            return Ok(true);
+        }
+        if desc.fields.iter().any(|name| name == field) || crate::panel::is_bar_field(field) {
+            return Ok(false);
+        }
+        if self.dataset_field_names()?.contains(field) {
+            return Ok(true);
+        }
+        let field = field.to_owned();
+        Ok(self.resolve_event_fields(source_id, [&field])?.is_categorical(&field))
+    }
+
+    /// Resolve only names left over after the caller has considered the Dataset catalog.
+    pub fn resolve_event_fields<'a>(
+        &self, source_id: &str, fields: impl IntoIterator<Item = &'a String>,
+    ) -> Result<ResolvedEvents> {
+        let mut resolved = ResolvedEvents::default();
+        let mut unknown: BTreeSet<_> = fields.into_iter().filter(|field| !crate::panel::is_bar_field(field)).collect();
+        if unknown.is_empty() {
+            return Ok(resolved);
+        }
+        let candidates: Vec<_> = self.registry.read().unwrap().effective.sources.iter()
+            .filter(|(_, entry)| entry.kind == SourceKind::Events)
+            .map(|(id, _)| (id.clone(), ())).collect();
+        if candidates.is_empty() {
+            return Ok(resolved);
+        }
+        let primary = self.describe(source_id)?;
+        unknown.retain(|field| !primary.fields.contains(field) && !primary.categorical_fields.contains(field));
+        if unknown.is_empty() {
+            return Ok(resolved);
+        }
+        let descriptions = describe_sources(candidates.into_iter(), |id, ()| {
+            let active = self.require_active_source(id);
+            let layers = self.registry.read().unwrap();
+            let entry = layers.effective.source(id)?;
+            ensure!(entry.kind == SourceKind::Events, "source '{id}' changed while resolving event fields");
+            layers.execution(id).authorize(id, entry)?;
+            let health = layers.health.get(id).context("event source must be probed before resolution")?;
+            let desc = health.description.clone().ok_or_else(|| {
+                active.err().unwrap_or_else(|| anyhow!("source '{id}' changed while resolving event fields"))
+            })?;
+            anyhow::Ok((desc, self.active_handle(id, &layers)))
+        });
+        let mut owners = BTreeMap::new();
+        for (id, result) in descriptions {
+            let Ok((desc, handle)) = result else { continue };
+            let matching: Vec<_> = unknown.iter().filter_map(|field| {
+                events::column(&desc, field).map(|column| (*field, column))
+            }).collect();
+            for (field, _) in &matching {
+                if let Some(other) = owners.insert(field.as_str(), id.clone()) {
+                    bail!("event field '{field}' is declared by sources '{other}' and '{id}'");
+                }
+            }
+            if matching.is_empty() || desc.market != primary.market {
+                continue;
+            }
+            let handle = handle?;
+            let sha = sha256_hex(&serde_json::to_vec(&handle.entry)?);
+            for (field, (base, categorical, count)) in matching {
+                resolved.fields.insert(field.clone(), ResolvedEventField {
+                    source: id.clone(), base: base.to_owned(), categorical, count,
+                });
+            }
+            resolved.sources.insert(id, (handle, sha));
+        }
+        Ok(resolved)
     }
 
     pub fn registry_path(&self) -> &Path {
@@ -1185,6 +1333,7 @@ impl DataManager {
                 next.trust = snapshot.trust.clone();
                 next.grant = snapshot.grant.clone();
                 self.probe_registry(&mut next, Some(&snapshot), registration.as_deref())?;
+                let namespace = self.event_namespace_for_update(&mut next, &snapshot, registration.as_deref())?;
                 for id in next.effective.sources.keys() {
                     let is_registration = registration.as_deref().is_some_and(|source| source.id == id);
                     if next.source_is_local(id) || (!is_registration && requested.sources.get(id) == base.sources.get(id)) {
@@ -1201,6 +1350,7 @@ impl DataManager {
                     if !next.source_is_local(source.id)
                         && let Some(description) = source.report.as_ref().and_then(|report| report.description.clone())
                     {
+                        check_event_namespace(source.id, &description, &namespace)?;
                         let health = SourceHealth::from_description(source.id, description, false, &next.dataset_fields);
                         reject_source_conflict(source.id, &next.dataset_fields, Some(&health))?;
                         if next.health.contains_key(source.id) {
@@ -1414,11 +1564,15 @@ impl DataManager {
                 let disabled = execution.authorize(id, entry).err().map(|error| {
                     SourceHealth::untrusted(error.downcast().expect("adapter execution gate returns SourceDisabledError"))
                 });
-                (disabled.is_some() || !next.dataset_fields.is_empty()).then_some((id.clone(), (entry, execution, disabled)))
+                (disabled.is_some() || entry.kind == SourceKind::Events || !next.dataset_fields.is_empty())
+                    .then_some((id.clone(), (entry, execution, disabled)))
             }),
             |id, (entry, execution, disabled)| -> Result<SourceHealth> {
                 if let Some(disabled) = disabled {
                     return Ok(disabled);
+                }
+                if entry.kind == SourceKind::Events {
+                    return Ok(SourceHealth::pending());
                 }
                 let health = SourceHealth::probe(id, entry, &execution, &next.dataset_fields, true);
                 execution.authorize(id, entry)?;
@@ -1427,6 +1581,53 @@ impl DataManager {
         );
         next.health = health.into_iter().map(|(id, health)| Ok((id, health?))).collect::<Result<_>>()?;
         Ok(())
+    }
+
+    fn event_namespace_for_update(
+        &self, next: &mut RegistryLayers, previous: &RegistryLayers, registration: Option<&PendingSourceRegistration<'_>>,
+    ) -> Result<BTreeMap<String, Arc<SourceDescription>>> {
+        let changed: BTreeSet<_> = next.effective.sources.keys().filter(|id| {
+            !next.same_source(previous, id) || registration.is_some_and(|source| source.id == *id && !next.source_is_local(id))
+        }).cloned().collect();
+        if changed.is_empty() || next.effective.sources.values().all(|entry| entry.kind.is_bars()) {
+            return Ok(BTreeMap::new());
+        }
+        let event_changed = changed.iter().any(|id| next.effective.sources[id].kind == SourceKind::Events);
+        let same_datasets = next.dataset_fields == previous.dataset_fields;
+        let health = describe_sources(next.effective.sources.iter().filter(|(id, entry)| {
+            event_changed || changed.contains(*id) || entry.kind == SourceKind::Events
+        }).map(|(id, entry)| {
+            let execution = registration.filter(|source| source.id == id && !next.source_is_local(id))
+                .map_or_else(|| next.execution(id), |source| source.execution.clone());
+            let cached = next.health.get(id).or_else(|| {
+                (same_datasets && next.same_source(previous, id)).then(|| previous.health.get(id)).flatten()
+            }).filter(|health| health.retry.is_none()).cloned();
+            (id.clone(), (entry, execution, cached))
+        }), |id, (entry, execution, cached)| -> Result<SourceHealth> {
+            if let Err(error) = execution.authorize(id, entry) {
+                return Ok(SourceHealth::untrusted(error.downcast()?));
+            }
+            let health = cached.unwrap_or_else(|| SourceHealth::probe(id, entry, &execution, &next.dataset_fields, false));
+            execution.authorize(id, entry)?;
+            Ok(health)
+        });
+        let mut namespace = BTreeMap::new();
+        for (id, health) in health {
+            let health = health?;
+            if let Some(desc) = &health.description {
+                namespace.insert(id.clone(), desc.clone());
+            }
+            // Preserve existing Bars health and retry behavior when no Dataset probe was required.
+            if next.effective.sources[&id].kind == SourceKind::Events || next.health.contains_key(&id) {
+                next.health.insert(id, health);
+            }
+        }
+        for id in changed {
+            if let Some(desc) = namespace.get(&id) {
+                check_event_namespace(&id, desc, &namespace)?;
+            }
+        }
+        Ok(namespace)
     }
 
     fn dataset_fields_by_owner(&self) -> Result<DatasetFields> {
@@ -1444,7 +1645,7 @@ impl DataManager {
         if !reload && same_datasets {
             for (id, health) in std::mem::take(&mut layers.health) {
                 if next.same_source(layers, &id) {
-                    next.health.insert(id, health);
+                    next.health.entry(id).or_insert(health);
                 }
             }
         }
@@ -1532,6 +1733,7 @@ impl DataManager {
     }
 
     pub fn require_active_panel_sources(&self, id: &str, universe: Option<&str>) -> Result<()> {
+        self.require_bars_source(id)?;
         self.require_active_source(id)?;
         if let Some(universe) = universe {
             let dependency = {
@@ -1546,6 +1748,16 @@ impl DataManager {
         Ok(())
     }
 
+    pub fn require_bars_source(&self, id: &str) -> Result<()> {
+        ensure!(self.registry.read().unwrap().effective.source(id)?.kind.is_bars(),
+            "event source '{id}' cannot be used as the primary bars source");
+        Ok(())
+    }
+
+    pub fn require_active_event_sources(&self, events: &ResolvedEvents) -> Result<()> {
+        events.check_sources(&self.registry.read().unwrap(), events.sources.keys().map(String::as_str))
+    }
+
     /// Dataset registration checks declarations even for disabled sources without using their retry.
     pub(crate) fn dataset_registration_descriptions(&self) -> BTreeMap<String, Result<Arc<SourceDescription>>> {
         let sources = {
@@ -1558,6 +1770,16 @@ impl DataManager {
         };
         describe_sources(sources.into_iter(), |id, (entry, execution, cached, handle)| {
             execution.authorize(id, &entry)?;
+            if entry.kind == SourceKind::Events && cached.is_none() {
+                let active = self.require_active_source(id);
+                let layers = self.registry.read().unwrap();
+                let current = layers.effective.source(id)?;
+                ensure!(current == &entry, "event source '{id}' changed while checking declarations");
+                layers.execution(id).authorize(id, current)?;
+                execution.authorize(id, &entry)?;
+                return layers.health.get(id).and_then(|health| health.description.clone())
+                    .ok_or_else(|| active.err().unwrap_or_else(|| anyhow!("event source '{id}' has no description")));
+            }
             let cached = cached.or_else(|| handle.and_then(|handle| handle.desc.lock().unwrap().clone().map(Arc::new)));
             execution.authorize(id, &entry)?;
             cached.map_or_else(|| probe_description(id, &entry, &execution).map(Arc::new), Ok)
@@ -1576,7 +1798,7 @@ impl DataManager {
         self.handle(id)?.membership(id, name)
     }
 
-    /// Read bars through the adapter and check every batch. Fatal issues reject the read.
+    /// Read through the adapter and check every batch. Fatal issues reject the read.
     pub fn read(&self, id: &str, req: &ReadRequest) -> Result<(Vec<RecordBatch>, Vec<Issue>)> {
         self.handle(id)?.read(id, req)
     }
@@ -1619,6 +1841,11 @@ impl SourceHandle {
     fn read(&self, id: &str, req: &ReadRequest) -> Result<(Vec<RecordBatch>, Vec<Issue>)> {
         let desc = self.describe(id)?;
         let batches = self.call(id, |p| p.read(req))?;
+        if desc.kind == SourceKind::Events {
+            events::validate_batches(&batches, &desc, req, self.entry.delay_ms()?)
+                .with_context(|| format!("source '{id}': invalid event stream"))?;
+            return Ok((batches, Vec::new()));
+        }
         let mut v = StreamValidator::default();
         for b in &batches {
             v.check_batch(&desc, req, b);
@@ -1642,13 +1869,29 @@ impl SourceHandle {
 }
 
 fn validate_declared_description(id: &str, entry: &SourceEntry, desc: &SourceDescription) -> Result<()> {
+    ensure!(entry.kind == desc.kind,
+        "source '{id}': adapter kind {:?} does not match registry kind {:?}", desc.kind, entry.kind);
     ensure!(
-        desc.market == entry.market && desc.frequency == entry.frequency,
+        desc.market == entry.market && (entry.kind == SourceKind::Events || desc.frequency == entry.frequency),
         "source '{id}': adapter reports {} {} but the registry says {} {}",
         desc.market, desc.frequency, entry.market, entry.frequency,
     );
-    if let Some(issue) = validate_description(desc).into_iter().find(|issue| issue.rule == "categorical_field") {
+    if let Some(issue) = validate_description(desc).into_iter().find(|issue| {
+        desc.kind == SourceKind::Events || issue.rule == "categorical_field"
+    }) {
         bail!("source '{id}': invalid adapter description: {issue}");
+    }
+    Ok(())
+}
+
+fn check_event_namespace(id: &str, desc: &SourceDescription, others: &BTreeMap<String, Arc<SourceDescription>>) -> Result<()> {
+    let names: BTreeSet<_> = events::declared_fields(desc).collect();
+    for (other_id, other) in others {
+        if id != other_id && (!desc.kind.is_bars() || !other.kind.is_bars())
+            && let Some(field) = events::declared_fields(other).find(|field| names.contains(field))
+        {
+            bail!("event field '{field}' is declared by sources '{id}' and '{other_id}'");
+        }
     }
     Ok(())
 }
@@ -1684,8 +1927,11 @@ impl DataManager {
         end: Option<String>,
         fields: Vec<String>,
     ) -> Result<(Vec<RecordBatch>, usize)> {
+        self.require_bars_source(source_id)?;
+        let handle = self.handle(source_id)?;
+        ensure!(handle.entry.kind.is_bars(), "event source '{source_id}' cannot be used as the primary bars source");
         let req = ReadRequest { symbols, start, end, fields };
-        let (batches, warnings) = self.read(source_id, &req)?;
+        let (batches, warnings) = handle.read(source_id, &req)?;
         Ok((batches, warnings.len()))
     }
 
@@ -1871,6 +2117,12 @@ impl DataManager {
     }
 
     pub fn source_info(&self, id: &str, probe: bool) -> Result<SourceInfo> {
+        if probe && self.source_entry(id)?.kind == SourceKind::Events {
+            // Build the usual SourceInfo below, including the failure status if the probe failed.
+            self.require_active_source(id).or_else(|error| {
+                if error.is::<SourceDisabledError>() { Ok(()) } else { Err(error) }
+            })?;
+        }
         let (entry, health, handle) = {
             let layers = self.registry.read().unwrap();
             let entry = layers.effective.source(id)?.clone();
@@ -2083,6 +2335,23 @@ impl DataManager {
         warning: &mut DividendWarning,
         pinned: Option<&PinnedDatasets>,
     ) -> Result<FactorPanel> {
+        self.factor_panel_with_inputs(source_id, universe, start, end, extra_symbols, fields, timeframe, warning, pinned, None)
+    }
+
+    /// Use the event routing resolved before the run's Dataset and OOS checks.
+    pub fn factor_panel_with_inputs(
+        &self,
+        source_id: &str,
+        universe: &UniverseSel,
+        start: Option<&str>,
+        end: Option<&str>,
+        extra_symbols: &[String],
+        fields: &[String],
+        timeframe: Option<Timeframe>,
+        warning: &mut DividendWarning,
+        pinned: Option<&PinnedDatasets>,
+        resolved: Option<&ResolvedEvents>,
+    ) -> Result<FactorPanel> {
         let registered_universe = match universe {
             UniverseSel::Registered(id) => Some(id.as_str()),
             _ => None,
@@ -2102,6 +2371,7 @@ impl DataManager {
             let layers = self.registry.read().unwrap();
             let reg = &layers.effective;
             let entry = reg.source(source_id)?;
+            ensure!(entry.kind.is_bars(), "event source '{source_id}' cannot be used as the primary bars source");
             let native = NativeFrequency::parse(&entry.frequency)?;
             let native_timeframe = native.timeframe();
             let timeframe = timeframe.or(native_timeframe).with_context(|| format!(
@@ -2128,6 +2398,7 @@ impl DataManager {
                 extra_symbols: extras.clone(),
                 fields: source_fields.clone(),
                 datasets: Vec::new(),
+                event_sources: Vec::new(),
             };
             let generation = self.factors.generation();
             let handle = self.active_handle(source_id, &layers)?;
@@ -2165,10 +2436,19 @@ impl DataManager {
             source_fields.retain(|field| !datasets.iter().any(|dataset| dataset.fields.contains(field)));
             desc = Some(description);
         }
+        let resolved = match resolved {
+            Some(resolved) => resolved,
+            None => &self.resolve_event_fields(source_id, &source_fields)?,
+        };
+        let event_projections = resolved.project(&source_fields);
+        source_fields.retain(|field| !resolved.contains_field(field));
+        key.event_sources = event_projections.keys().map(|&id| (id.to_owned(), resolved.sources[id].1.clone())).collect();
+        let check_events = |layers: &RegistryLayers| resolved.check_sources(layers, event_projections.keys().copied());
         {
             let layers = self.registry.read().unwrap();
             layers.check_panel_sources(source_id, entry, registered_universe)?;
             check_grants()?;
+            check_events(&layers)?;
             let mut cache = self.cache.lock().unwrap();
             if Arc::ptr_eq(&generation, &self.factors.generation()) {
                 if let Some(cached) = cache.get(&key) {
@@ -2343,6 +2623,18 @@ impl DataManager {
         for dataset in datasets {
             dataset.add_to_panel(&mut panel)?;
         }
+        let mut event_sources = BTreeMap::new();
+        for (&id, fields) in &event_projections {
+            let (handle, _) = &resolved.sources[id];
+            resolved.check_sources(&self.registry.read().unwrap(), [id])?;
+            (|| -> Result<()> {
+                let window = events::Window::new(&panel, &handle.entry)?;
+                let req = window.request(&panel, fields)?;
+                let batches = handle.call(id, |process| process.read(&req))?;
+                events::align_events(&mut panel, &handle.entry, &window, fields, &batches)
+            })().with_context(|| format!("event source '{id}'"))?;
+            event_sources.insert(id.to_owned(), handle.entry.clone());
+        }
         tracing::info!(
             "built panel {}/{}: {} dates x {} symbols in {:.0} ms",
             source_id,
@@ -2366,11 +2658,12 @@ impl DataManager {
             DatasetSnapshot { id: id.clone(), sha256: sha256.clone() }
         }).collect();
         let mut cached = Arc::new(CachedPanel {
-            panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions, incomplete,
+            panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions, event_sources, incomplete,
         });
         let layers = self.registry.read().unwrap();
         layers.check_panel_sources(source_id, entry, registered_universe)?;
         check_grants()?;
+        check_events(&layers)?;
         let mut cache = self.cache.lock().unwrap();
         if Arc::ptr_eq(&generation, &self.factors.generation()) {
             if let Some(existing) = cache.get(&key) {
@@ -2439,7 +2732,15 @@ impl DataManager {
     /// Describe, list instruments, read samples by symbol and by date, and check them against the standard.
     pub fn validate_source(&self, id: &str, symbols: Option<&[String]>) -> Result<ValidationReport> {
         // Start from a fresh process and empty caches so the check reflects the adapter as built now.
-        self.require_active_source(id)?;
+        self.require_active_source(id).map_err(|error| {
+            if error.downcast_ref::<SourceDisabledError>().is_some_and(|error| error.status == SourceStatus::Conflict)
+                && self.source_entry(id).is_ok_and(|entry| entry.kind == SourceKind::Events)
+            {
+                anyhow!("{error:#}")
+            } else {
+                error
+            }
+        })?;
         let handle = {
             let layers = self.registry.read().unwrap();
             let entry = layers.effective.source(id)?;
@@ -2454,6 +2755,17 @@ impl DataManager {
         let report = validate_source_handle(id, Ok(handle.clone()), symbols);
         handle.execution.authorize(id, &handle.entry)?;
         self.require_active_source(id)?;
+        if let Some(description) = &report.description
+            && self.registry.read().unwrap().effective.sources.values().any(|entry| entry.kind == SourceKind::Events)
+        {
+            let namespace = self.dataset_registration_descriptions().into_iter()
+                .filter_map(|(id, result)| result.ok().map(|desc| (id, desc))).collect();
+            check_event_namespace(id, description, &namespace)?;
+            let health = SourceHealth::from_description(id, description.clone(), false, &self.dataset_fields_by_owner()?);
+            if description.kind == SourceKind::Events && health.status == SourceStatus::Conflict {
+                bail!("{}", health.detail.unwrap());
+            }
+        }
         Ok(report)
     }
 
@@ -2518,7 +2830,8 @@ fn validate_source_handle(id: &str, handle: Result<Arc<SourceHandle>>, symbols: 
             Ok((batches, warns)) => {
                 let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
                 if rows == 0 && req.symbols.is_some() {
-                    r.errors.push(format!("{}: no bars returned", what));
+                    let kind = if desc.kind.is_bars() { "bars" } else { "events" };
+                    r.errors.push(format!("{what}: no {kind} returned"));
                 }
                 r.samples.push(SampleRead { what: what.clone(), rows, millis: t.elapsed().as_millis() as u64 });
                 for w in warns.iter().take(5) {
@@ -2749,6 +3062,9 @@ mod factor_cache_tests {
                                 adjustment: "split".into(),
                                 path: dir.display().to_string(),
                                 adapter: "standard".into(),
+                                kind: Default::default(),
+                                delay: None,
+                                ffill_max_age: None,
                                 field_aggregations: Default::default(),
                                 bars_per_year: Default::default(),
                                 adapter_args: Default::default(),
@@ -2865,8 +3181,9 @@ mod factor_cache_tests {
                 extra_symbols: vec![],
                 fields: vec![],
                 datasets: vec![],
+                event_sources: vec![],
             },
-            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None, datasets: Vec::new(), incomplete: Vec::new() }),
+            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new() }),
         );
         result
     }
@@ -2881,6 +3198,9 @@ mod factor_cache_tests {
             adjustment: "raw".into(),
             path: path.to_str().unwrap().into(),
             adapter: "standard".into(),
+            kind: Default::default(),
+            delay: None,
+            ffill_max_age: None,
             field_aggregations: Default::default(),
             bars_per_year: Default::default(),
             adapter_args: Default::default(),
@@ -3241,6 +3561,7 @@ done
             hash: OnceLock::new(),
             universe: None,
             datasets: Vec::new(),
+            event_sources: BTreeMap::new(),
             incomplete,
         });
         let short = resident(vec![IncompleteBar { index: 0, observed_end: 50, nominal_end: 60 }]);
@@ -3277,7 +3598,7 @@ done
             let mut cache = dm.cache.lock().unwrap();
             let mut key = cache.entries.keys().next().unwrap().clone();
             key.timeframe = Timeframe::H4;
-            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None, datasets: Vec::new(), incomplete: Vec::new() }));
+            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new() }));
             assert_eq!(cache.entries.len(), 2);
         }
         assert!(Arc::ptr_eq(&daily, &hit_fixture_panel(&dm)));

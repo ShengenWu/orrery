@@ -77,6 +77,22 @@ pub(super) fn check_oos_source<'a>(
     intraday_fields: &'a std::collections::BTreeSet<String>,
     datasets: &qb_data::dataset::PinnedDatasets,
 ) -> Result<()> {
+    let panel_fields: Vec<_> = panel_fields.collect();
+    let events = data.resolve_event_fields(source, panel_fields.iter().copied().filter(|field| !datasets.contains_field(field)))?;
+    check_oos_source_with_events(data, source, target, panel_fields.into_iter(), intraday_fields, datasets, &events)
+}
+
+pub(super) fn check_oos_source_with_events<'a>(
+    data: &DataManager,
+    source: &str,
+    target: Timeframe,
+    panel_fields: impl Iterator<Item = &'a String>,
+    intraday_fields: &'a std::collections::BTreeSet<String>,
+    datasets: &qb_data::dataset::PinnedDatasets,
+    events: &qb_data::sources::ResolvedEvents,
+) -> Result<()> {
+    data.require_bars_source(source)?;
+    data.require_active_event_sources(events)?;
     let desc = data.describe(source)?;
     match desc.frequency.as_str() {
         "4h" | "1d" => {
@@ -99,7 +115,7 @@ pub(super) fn check_oos_source<'a>(
             qb_data::panel::is_bar_field(field)
                 || desc.fields.contains(field)
                 || desc.categorical_fields.contains(field)
-                || (panel_field && datasets.contains_field(field)),
+                || (panel_field && (datasets.contains_field(field) || events.contains_field(field))),
             "source '{source}' has no field {field}",
         );
     }

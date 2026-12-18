@@ -62,6 +62,7 @@ impl MyAdapter {
 impl Adapter for MyAdapter {
     fn describe(&self) -> Result<SourceDescription> {
         Ok(SourceDescription {
+            kind: Default::default(),
             market: self.market.clone(),
             frequency: "1d".into(),
             timezone: "America/New_York".into(),

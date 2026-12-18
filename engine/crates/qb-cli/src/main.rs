@@ -1171,7 +1171,10 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
                 let (k, v) = a.split_once('=').ok_or_else(|| anyhow!("--arg expects key=value, got '{}'", a))?;
                 adapter_args.insert(k.to_string(), toml::Value::String(v.to_string()));
             }
-            let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter, field_aggregations: Default::default(), bars_per_year: Default::default(), adapter_args };
+            let entry = SourceEntry { name, market: market.clone(), frequency, timezone, currency, adjustment, path: path.display().to_string(), adapter,
+                kind: Default::default(),
+                delay: None,
+                ffill_max_age: None, field_aggregations: Default::default(), bars_per_year: Default::default(), adapter_args };
             let dm = open_registry_for_write(&reg_path)?;
             let registration = dm.register_source_entry_from_cli(&id, &entry, primary, force)?;
             print_registry_warnings(&registration.warnings);

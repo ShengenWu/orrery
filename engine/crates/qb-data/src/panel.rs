@@ -1159,6 +1159,7 @@ mod tests {
     impl Adapter for ToyAdapter {
         fn describe(&self) -> anyhow::Result<SourceDescription> {
             Ok(SourceDescription {
+                kind: Default::default(),
                 market: "US".into(),
                 frequency: "1d".into(),
                 timezone: "America/New_York".into(),

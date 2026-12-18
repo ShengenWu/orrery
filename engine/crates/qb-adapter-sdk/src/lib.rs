@@ -31,14 +31,14 @@
 pub mod client;
 pub mod validate;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::builder::{Date32Builder, Float64Builder, StringBuilder, TimestampMillisecondBuilder};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,19 +61,37 @@ pub enum NaturalOrder {
     ByTime,
 }
 
+/// Row layout and time semantics of a source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    #[default]
+    Bars,
+    Events,
+}
+
+impl SourceKind {
+    pub fn is_bars(&self) -> bool {
+        *self == Self::Bars
+    }
+}
+
 /// Static facts about a source, returned by `describe`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceDescription {
     /// `US` / `CN` / `HK` / `CRYPTO`.
     pub market: String,
-    /// `1d` / `1h` / `5m` / `1m`.
+    /// `1d` / `4h` / `1h` / `5m` / `1m` for bars, `events` or empty for events.
+    #[serde(default)]
     pub frequency: String,
+    #[serde(default, skip_serializing_if = "SourceKind::is_bars")]
+    pub kind: SourceKind,
     /// IANA timezone of the exchange, e.g. `America/New_York`.
     pub timezone: String,
     pub currency: String,
     /// `raw` / `split` / `total_return`.
     pub adjustment: String,
-    /// Bar fields this source can provide (must include the five required fields).
+    /// Numeric fields this source can provide (including the five required fields for bars).
     pub fields: Vec<String>,
     /// Categorical (string) fields this source can provide (disjoint from `fields` and bar/reserved columns).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -140,7 +158,7 @@ pub struct ReadRequest {
     /// Inclusive `YYYY-MM-DD`; `None` = to the end.
     #[serde(default)]
     pub end: Option<String>,
-    /// Bar fields wanted, e.g. `["close","volume","sector"]`. Empty = all available numeric fields.
+    /// Fields wanted, in output order. Empty requests all numeric bar fields or all event fields.
     #[serde(default)]
     pub fields: Vec<String>,
 }
@@ -281,7 +299,7 @@ enum TsBuilder {
     Millis(TimestampMillisecondBuilder),
 }
 
-enum BarColumnBuilder {
+enum ValueBuilder {
     Float64(Float64Builder),
     Utf8(StringBuilder),
 }
@@ -293,7 +311,7 @@ pub struct BarSink {
     schema: SchemaRef,
     symbols: StringBuilder,
     ts: TsBuilder,
-    cols: Vec<BarColumnBuilder>,
+    cols: Vec<ValueBuilder>,
     rows: usize,
     total_rows: usize,
     batches: Vec<RecordBatch>,
@@ -303,8 +321,8 @@ impl BarSink {
     fn new(daily: bool, fields: Vec<String>, categorical_fields: &[String]) -> Self {
         let schema = bar_schema_with_categories(daily, &fields, categorical_fields);
         let cols = schema.fields().iter().skip(2).map(|f| match f.data_type() {
-            DataType::Utf8 => BarColumnBuilder::Utf8(StringBuilder::new()),
-            _ => BarColumnBuilder::Float64(Float64Builder::new()),
+            DataType::Utf8 => ValueBuilder::Utf8(StringBuilder::new()),
+            _ => ValueBuilder::Float64(Float64Builder::new()),
         }).collect();
         BarSink {
             daily,
@@ -357,7 +375,7 @@ impl BarSink {
         self.symbols.append_value(symbol);
         for (f, column) in self.fields.iter().zip(&mut self.cols) {
             match column {
-                BarColumnBuilder::Float64(builder) => {
+                ValueBuilder::Float64(builder) => {
                     let v = if Bar::is_standard(f) { bar.get(f) } else { extra(f).unwrap_or(f64::NAN) };
                     if v.is_nan() {
                         builder.append_null();
@@ -365,7 +383,7 @@ impl BarSink {
                         builder.append_value(v);
                     }
                 }
-                BarColumnBuilder::Utf8(builder) => builder.append_option(category(f)),
+                ValueBuilder::Utf8(builder) => builder.append_option(category(f)),
             }
         }
         self.rows += 1;
@@ -387,8 +405,8 @@ impl BarSink {
         });
         for c in &mut self.cols {
             arrays.push(match c {
-                BarColumnBuilder::Float64(b) => Arc::new(b.finish()),
-                BarColumnBuilder::Utf8(b) => Arc::new(b.finish()),
+                ValueBuilder::Float64(b) => Arc::new(b.finish()),
+                ValueBuilder::Utf8(b) => Arc::new(b.finish()),
             });
         }
         let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
@@ -405,6 +423,201 @@ impl BarSink {
 
     pub fn is_daily(&self) -> bool {
         self.daily
+    }
+}
+
+/// A value for a projected field in an event row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EventValue<'a> {
+    Number(f64),
+    Category(&'a str),
+    Null,
+}
+
+pub(crate) fn event_timestamp_type() -> DataType {
+    DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+}
+
+enum EventAvailability {
+    Present(TimestampMillisecondBuilder),
+    Omitted,
+}
+
+/// Collects events in Arrow batches. Availability is consistent for the whole read.
+pub struct EventSink {
+    fields: Vec<String>,
+    columns: Vec<ValueBuilder>,
+    symbols: StringBuilder,
+    event_time: TimestampMillisecondBuilder,
+    available_at: Option<EventAvailability>,
+    rows: usize,
+    batches: Vec<RecordBatch>,
+}
+
+impl EventSink {
+    fn new(desc: &SourceDescription, fields: Vec<String>) -> Self {
+        let columns = fields
+            .iter()
+            .map(|name| {
+                if desc.categorical_fields.contains(name) {
+                    ValueBuilder::Utf8(StringBuilder::new())
+                } else {
+                    ValueBuilder::Float64(Float64Builder::new())
+                }
+            })
+            .collect();
+        Self {
+            fields,
+            columns,
+            symbols: StringBuilder::new(),
+            event_time: TimestampMillisecondBuilder::new().with_timezone("UTC"),
+            available_at: None,
+            rows: 0,
+            batches: Vec::new(),
+        }
+    }
+
+    /// Fields the engine asked for, in output order.
+    pub fn fields(&self) -> &[String] {
+        &self.fields
+    }
+
+    /// Omit `available_at` even for an empty stream. The source registry must supply a positive delay.
+    pub fn omit_available_at(&mut self) -> Result<()> {
+        ensure!(
+            !matches!(self.available_at, Some(EventAvailability::Present(_))),
+            "cannot omit available_at after emitting explicit timestamps"
+        );
+        self.available_at = Some(EventAvailability::Omitted);
+        Ok(())
+    }
+
+    /// Append a row using UTC epoch milliseconds and exactly the projected fields.
+    /// `None` selects omission of the entire `available_at` column. Use `EventValue::Null`
+    /// for an explicitly missing field value. Field order in the row is arbitrary.
+    pub fn push(
+        &mut self,
+        symbol: &str,
+        event_time: i64,
+        available_at: Option<i64>,
+        values: &[(&str, EventValue<'_>)],
+    ) -> Result<()> {
+        ensure!(
+            split_symbol(symbol).is_some(),
+            "event symbol '{symbol}' must be a global id 'MARKET:CODE'"
+        );
+        ensure!(
+            available_at.is_none_or(|time| time >= event_time),
+            "available_at must be at or after event_time"
+        );
+        if let Some(mode) = &self.available_at {
+            ensure!(
+                matches!(mode, EventAvailability::Present(_)) == available_at.is_some(),
+                "available_at must be supplied for every event or omitted for the entire read"
+            );
+        }
+        ensure!(
+            values.len() == self.fields.len(),
+            "expected {} projected event fields, got {}",
+            self.fields.len(),
+            values.len()
+        );
+        let ordered = self
+            .fields
+            .iter()
+            .zip(&self.columns)
+            .map(|(name, column)| {
+                let (_, value) = values
+                    .iter()
+                    .find(|(field, _)| *field == name)
+                    .with_context(|| format!("missing projected event field '{name}'"))?;
+                ensure!(
+                    matches!(
+                        (column, value),
+                        (_, EventValue::Null)
+                            | (ValueBuilder::Float64(_), EventValue::Number(_))
+                            | (ValueBuilder::Utf8(_), EventValue::Category(_))
+                    ),
+                    "wrong value type for event field '{name}'"
+                );
+                Ok(*value)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mode = self.available_at.get_or_insert_with(|| match available_at {
+            Some(_) => {
+                EventAvailability::Present(TimestampMillisecondBuilder::new().with_timezone("UTC"))
+            }
+            None => EventAvailability::Omitted,
+        });
+        if let (EventAvailability::Present(builder), Some(time)) = (mode, available_at) {
+            builder.append_value(time);
+        }
+        self.symbols.append_value(symbol);
+        self.event_time.append_value(event_time);
+        for (column, value) in self.columns.iter_mut().zip(ordered) {
+            match (column, value) {
+                (ValueBuilder::Float64(builder), EventValue::Number(value)) => {
+                    builder.append_value(value)
+                }
+                (ValueBuilder::Utf8(builder), EventValue::Category(value)) => {
+                    builder.append_value(value)
+                }
+                (ValueBuilder::Float64(builder), EventValue::Null) => builder.append_null(),
+                (ValueBuilder::Utf8(builder), EventValue::Null) => builder.append_null(),
+                _ => unreachable!("event values were checked before appending the row"),
+            }
+        }
+        self.rows += 1;
+        if self.rows >= FLUSH_ROWS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn schema(&self) -> SchemaRef {
+        let mut fields = vec![
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("event_time", event_timestamp_type(), false),
+        ];
+        if !matches!(self.available_at, Some(EventAvailability::Omitted)) {
+            fields.push(Field::new("available_at", event_timestamp_type(), false));
+        }
+        fields.extend(self.fields.iter().zip(&self.columns).map(|(name, column)| {
+            let data_type = match column {
+                ValueBuilder::Float64(_) => DataType::Float64,
+                ValueBuilder::Utf8(_) => DataType::Utf8,
+            };
+            Field::new(name, data_type, true)
+        }));
+        Arc::new(Schema::new(fields))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        let schema = self.schema();
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+        arrays.push(Arc::new(self.symbols.finish()));
+        arrays.push(Arc::new(self.event_time.finish()));
+        if let Some(EventAvailability::Present(builder)) = &mut self.available_at {
+            arrays.push(Arc::new(builder.finish()));
+        }
+        for column in &mut self.columns {
+            arrays.push(match column {
+                ValueBuilder::Float64(builder) => Arc::new(builder.finish()),
+                ValueBuilder::Utf8(builder) => Arc::new(builder.finish()),
+            });
+        }
+        self.batches.push(RecordBatch::try_new(schema, arrays)?);
+        self.rows = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+        self.flush()?;
+        Ok((self.schema(), self.batches))
     }
 }
 
@@ -427,6 +640,12 @@ pub trait Adapter {
     /// Stream the requested bars into `sink`. Read only what the request covers.
     /// Within one symbol, bars must be pushed in strictly increasing `ts` order.
     fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> Result<()>;
+
+    /// Stream requested events into `sink`. Apply the date range to `available_at`, or to
+    /// `event_time` for sources using a configured delay.
+    fn read_events(&self, _req: &ReadRequest, _sink: &mut EventSink) -> Result<()> {
+        bail!("this adapter does not implement read_events")
+    }
 
     /// Optional: point-in-time membership table (e.g. historical index constituents).
     fn membership(&self, name: &str) -> Result<Vec<MembershipRow>> {
@@ -510,7 +729,16 @@ pub fn run_with_args<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(argv: &[S
 /// Resolve which fields to emit for a request.
 pub fn resolve_fields(desc: &SourceDescription, req: &ReadRequest) -> Result<Vec<String>> {
     if req.fields.is_empty() {
+        if desc.kind == SourceKind::Events {
+            return Ok(desc.fields.iter().chain(&desc.categorical_fields).cloned().collect());
+        }
         return Ok(desc.fields.clone());
+    }
+    if desc.kind == SourceKind::Events {
+        let mut seen = HashSet::new();
+        for field in &req.fields {
+            ensure!(seen.insert(field), "duplicate requested event field '{field}'");
+        }
     }
     for f in &req.fields {
         if !desc.fields.contains(f) && !desc.categorical_fields.contains(f) {
@@ -527,10 +755,31 @@ pub fn resolve_fields(desc: &SourceDescription, req: &ReadRequest) -> Result<Vec
 
 /// Run a read in-process and collect the batches (used by `test`, and by the built-in adapter).
 pub fn read_collect<A: Adapter + ?Sized>(adapter: &A, desc: &SourceDescription, req: &ReadRequest) -> Result<Vec<RecordBatch>> {
+    Ok(collect_read(adapter, desc, req)?.1)
+}
+
+fn collect_read<A: Adapter + ?Sized>(
+    adapter: &A,
+    desc: &SourceDescription,
+    req: &ReadRequest,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let fields = resolve_fields(desc, req)?;
-    let mut sink = BarSink::new(desc.is_daily(), fields, &desc.categorical_fields);
-    adapter.read(req, &mut sink)?;
-    Ok(sink.finish()?.1)
+    match desc.kind {
+        SourceKind::Bars => {
+            let mut sink = BarSink::new(desc.is_daily(), fields, &desc.categorical_fields);
+            let schema = sink.schema.clone();
+            adapter.read(req, &mut sink)?;
+            Ok((schema, sink.finish()?.1))
+        }
+        SourceKind::Events => {
+            if let Some(issue) = validate::validate_description(desc).into_iter().next() {
+                bail!("invalid event source description: {issue}");
+            }
+            let mut sink = EventSink::new(desc, fields);
+            adapter.read_events(req, &mut sink)?;
+            sink.finish()
+        }
+    }
 }
 
 /// Serve requests on stdin/stdout until stdin closes.
@@ -565,19 +814,10 @@ pub fn serve<A: Adapter + ?Sized>(adapter: &A) -> Result<()> {
             Request::Instruments => respond(&mut out, adapter.instruments().and_then(|v| Ok(serde_json::to_value(v)?)))?,
             Request::Membership { name } => respond(&mut out, adapter.membership(&name).and_then(|v| Ok(serde_json::to_value(v)?)))?,
             Request::Read(r) => {
-                let fields = match resolve_fields(&desc, &r) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        respond(&mut out, Err(e))?;
-                        continue;
-                    }
-                };
                 // Read fully into memory first so an adapter error can still be reported cleanly
                 // instead of leaving a half-written stream on the pipe.
-                let mut sink = BarSink::new(desc.is_daily(), fields, &desc.categorical_fields);
-                let schema = sink.schema.clone();
-                match adapter.read(&r, &mut sink).and_then(|_| sink.finish()) {
-                    Ok((_, batches)) => {
+                match collect_read(adapter, &desc, &r) {
+                    Ok((schema, batches)) => {
                         write_json(&mut out, &serde_json::json!({"ok": true, "stream": true}))?;
                         let w: &mut dyn Write = &mut out;
                         let mut writer = StreamWriter::try_new(w, &schema)?;

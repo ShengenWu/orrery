@@ -3,6 +3,7 @@
 
 pub mod dataset;
 pub mod disk_cache;
+mod events;
 pub mod hash;
 pub mod indicators;
 pub mod panel;

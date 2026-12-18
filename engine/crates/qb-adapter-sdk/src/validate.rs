@@ -2,13 +2,13 @@
 //! and the engine's per-batch checks.
 
 use crate::{
-    Adapter, InstrumentEntry, MARKETS, REQUIRED_FIELDS, ReadRequest, SourceDescription, date_from_days, is_reserved_field,
-    read_collect, split_symbol,
+    Adapter, InstrumentEntry, MARKETS, REQUIRED_FIELDS, ReadRequest, SourceDescription, SourceKind, collect_read, date_from_days,
+    event_timestamp_type, is_reserved_field, resolve_fields, split_symbol,
 };
 use anyhow::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Float64Type, TimestampMillisecondType};
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use arrow_schema::DataType;
 use chrono::{Datelike, Weekday};
 use serde::Serialize;
@@ -50,10 +50,23 @@ const MAX_ISSUES: usize = 50;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{EventSink, EventValue, FLUSH_ROWS};
+    use arrow_array::{ArrayRef, Float64Array};
+    use std::sync::Arc;
+
+    fn event_description() -> SourceDescription {
+        serde_json::from_value(serde_json::json!({
+            "kind": "events", "market": "US", "timezone": "UTC", "currency": "USD",
+            "adjustment": "raw", "fields": ["eps"], "categorical_fields": ["rating"],
+            "natural_order": "by_time"
+        }))
+        .unwrap()
+    }
 
     #[test]
     fn native_four_hour_is_intraday_and_weekly_is_rejected() {
         let mut desc = SourceDescription {
+            kind: Default::default(),
             market: "CRYPTO".into(),
             frequency: "4h".into(),
             timezone: "UTC".into(),
@@ -71,6 +84,190 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].rule, "frequency");
         assert_eq!(issues[0].expected, "1d / 4h / 1h / 5m / 1m");
+    }
+
+    #[test]
+    fn event_declarations_are_nonempty_disjoint_and_use_unreserved_names() {
+        let mut desc: SourceDescription = serde_json::from_value(serde_json::json!({
+            "kind": "events", "market": "US", "timezone": "UTC", "currency": "USD",
+            "adjustment": "raw", "fields": [], "categorical_fields": ["rating"], "natural_order": "by_time"
+        })).unwrap();
+        assert!(validate_description(&desc).is_empty());
+        for field in ["rating", "rating_count", "available_at", "event_time", "close", "member", "symbol"] {
+            desc.fields = vec![field.into()];
+            assert_eq!(validate_description(&desc)[0].rule, "event_field", "{field}");
+        }
+        desc.fields.clear();
+        desc.categorical_fields.clear();
+        assert_eq!(validate_description(&desc)[0].rule, "event_field");
+    }
+
+    #[test]
+    fn event_sink_projects_requested_fields_and_counts_across_flushes() {
+        let desc = event_description();
+        let req = ReadRequest {
+            fields: vec!["rating".into(), "eps".into()],
+            ..Default::default()
+        };
+        let mut sink = EventSink::new(&desc, resolve_fields(&desc, &req).unwrap());
+        assert_eq!(sink.fields(), ["rating", "eps"]);
+        for _ in 0..=FLUSH_ROWS {
+            sink.push(
+                "US:A",
+                10,
+                Some(20),
+                &[
+                    ("eps", EventValue::Null),
+                    ("rating", EventValue::Category("buy")),
+                ],
+            )
+            .unwrap();
+        }
+        let (schema, batches) = sink.finish().unwrap();
+        let names: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["symbol", "event_time", "available_at", "rating", "eps"]
+        );
+        assert_eq!(
+            batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect::<Vec<_>>(),
+            [FLUSH_ROWS, 1]
+        );
+        for batch in &batches {
+            assert_eq!(batch.schema(), schema);
+            assert_eq!(batch.column(3).as_string::<i32>().value(0), "buy");
+            assert!(batch.column(4).is_null(0));
+        }
+        let (rows, issues) = validate_batches(&desc, &req, &batches);
+        assert_eq!(rows, FLUSH_ROWS + 1);
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn event_sink_rejects_bad_rows_without_committing_availability_or_values() {
+        let desc = event_description();
+        let req = ReadRequest {
+            fields: vec!["eps".into()],
+            ..Default::default()
+        };
+        let mut sink = EventSink::new(&desc, resolve_fields(&desc, &req).unwrap());
+        let good = [("eps", EventValue::Number(4.0))];
+        assert!(sink.push("US:A", 10, Some(20), &[]).is_err());
+        assert!(
+            sink.push(
+                "US:A",
+                10,
+                Some(20),
+                &[("eps", EventValue::Null), ("rating", EventValue::Null)]
+            )
+            .is_err()
+        );
+        assert!(
+            sink.push("US:A", 10, Some(20), &[("rating", EventValue::Null)])
+                .is_err()
+        );
+        assert!(
+            sink.push(
+                "US:A",
+                10,
+                Some(20),
+                &[("eps", EventValue::Category("bad"))]
+            )
+            .is_err()
+        );
+        assert!(sink.push("US:A", 10, Some(9), &good).is_err());
+        sink.push("US:A", 10, None, &good).unwrap();
+        assert!(sink.push("US:A", 10, Some(20), &good).is_err());
+        let (schema, batches) = sink.finish().unwrap();
+        assert!(schema.index_of("available_at").is_err());
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(
+            batches[0].column(2).as_primitive::<Float64Type>().value(0),
+            4.0
+        );
+        assert!(validate_batches(&desc, &req, &batches).1.is_empty());
+
+        let fields = resolve_fields(&desc, &ReadRequest::default()).unwrap();
+        assert_eq!(fields, ["eps", "rating"]);
+        let mut empty = EventSink::new(&desc, fields);
+        empty.omit_available_at().unwrap();
+        let (schema, batches) = empty.finish().unwrap();
+        assert!(schema.index_of("available_at").is_err());
+        assert!(batches.is_empty());
+    }
+
+    fn event_batch(availability: Option<Option<i64>>, bar_key: bool) -> RecordBatch {
+        let mut columns: Vec<(&str, ArrayRef)> = vec![
+            ("symbol", Arc::new(StringArray::from(vec!["US:A"]))),
+            (
+                "event_time",
+                Arc::new(TimestampMillisecondArray::from(vec![10]).with_timezone("UTC")),
+            ),
+            ("eps", Arc::new(Float64Array::from(vec![2.0]))),
+        ];
+        if let Some(time) = availability {
+            columns.push((
+                "available_at",
+                Arc::new(TimestampMillisecondArray::from(vec![time]).with_timezone("UTC")),
+            ));
+        }
+        if bar_key {
+            columns.push((
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(vec![10]).with_timezone("UTC")),
+            ));
+        }
+        RecordBatch::try_from_iter(columns).unwrap()
+    }
+
+    #[test]
+    fn event_validation_rejects_null_early_or_mixed_availability_and_bar_keys() {
+        let desc = event_description();
+        let req = ReadRequest {
+            fields: vec!["eps".into()],
+            ..Default::default()
+        };
+        let valid = event_batch(Some(Some(20)), false);
+        let absent = event_batch(None, false);
+        for batch in [&valid, &absent] {
+            let (rows, issues) = validate_batches(&desc, &req, std::slice::from_ref(batch));
+            assert_eq!(rows, 1);
+            assert!(issues.is_empty());
+        }
+        for (batches, field, detail) in [
+            (
+                vec![event_batch(Some(None), false)],
+                "available_at",
+                "contains null",
+            ),
+            (
+                vec![event_batch(Some(Some(9)), false)],
+                "available_at",
+                "at or after event_time",
+            ),
+            (
+                vec![event_batch(Some(Some(20)), true)],
+                "ts",
+                "unexpected column",
+            ),
+            (
+                vec![absent, valid],
+                "available_at",
+                "changed between batches",
+            ),
+        ] {
+            let (_, issues) = validate_batches(&desc, &req, &batches);
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].column.as_deref(), Some(field));
+            assert!(issues[0].to_string().contains(detail));
+        }
     }
 }
 
@@ -91,11 +288,30 @@ pub fn validate_description(desc: &SourceDescription) -> Vec<Issue> {
     if !MARKETS.contains(&desc.market.as_str()) {
         out.push(issue("market", None, None, None, format!("one of {:?}", MARKETS), desc.market.clone()));
     }
-    if !["1d", "4h", "1h", "5m", "1m"].contains(&desc.frequency.as_str()) {
-        out.push(issue("frequency", None, None, None, "1d / 4h / 1h / 5m / 1m", desc.frequency.clone()));
+    let frequencies: &[&str] = match desc.kind {
+        SourceKind::Bars => &["1d", "4h", "1h", "5m", "1m"],
+        SourceKind::Events => &["events", ""],
+    };
+    if !frequencies.contains(&desc.frequency.as_str()) {
+        let expected = if desc.kind.is_bars() { "1d / 4h / 1h / 5m / 1m" } else { "events or empty" };
+        out.push(issue("frequency", None, None, None, expected, desc.frequency.clone()));
     }
     if !["raw", "split", "total_return"].contains(&desc.adjustment.as_str()) {
         out.push(issue("adjustment", None, None, None, "raw / split / total_return", desc.adjustment.clone()));
+    }
+    if desc.kind == SourceKind::Events {
+        let mut names = HashSet::new();
+        for name in desc.fields.iter().chain(&desc.categorical_fields) {
+            if name.is_empty() || is_reserved_field(name) || matches!(name.as_str(), "event_time" | "available_at" | "member") || name.ends_with("_count") {
+                out.push(issue("event_field", None, None, Some(name), "a non-reserved event field without a _count suffix", "invalid name"));
+            } else if !names.insert(name) {
+                out.push(issue("event_field", None, None, Some(name), "a unique event field", "a duplicate declaration"));
+            }
+        }
+        if desc.fields.is_empty() && desc.categorical_fields.is_empty() {
+            out.push(issue("event_field", None, None, None, "at least one event field", "none declared"));
+        }
+        return out;
     }
     for f in REQUIRED_FIELDS {
         if !desc.fields.iter().any(|x| x == f) {
@@ -124,6 +340,7 @@ pub fn validate_description(desc: &SourceDescription) -> Vec<Issue> {
 #[derive(Default)]
 pub struct StreamValidator {
     last_ts: HashMap<String, i64>,
+    event_availability: Option<bool>,
     pub issues: Vec<Issue>,
     pub rows: usize,
 }
@@ -131,6 +348,10 @@ pub struct StreamValidator {
 impl StreamValidator {
     pub fn check_batch(&mut self, desc: &SourceDescription, req: &ReadRequest, batch: &RecordBatch) {
         if self.issues.len() >= MAX_ISSUES {
+            return;
+        }
+        if desc.kind == SourceKind::Events {
+            self.check_event_batch(desc, req, batch);
             return;
         }
         let schema = batch.schema();
@@ -243,6 +464,207 @@ impl StreamValidator {
             }
         }
     }
+
+    fn check_event_batch(
+        &mut self,
+        desc: &SourceDescription,
+        req: &ReadRequest,
+        batch: &RecordBatch,
+    ) {
+        let columns = match EventColumns::read(desc, req, batch) {
+            Ok(columns) => columns,
+            Err(problem) => {
+                self.issues.push(problem);
+                return;
+            }
+        };
+        let available = columns.available_at.is_some();
+        if *self.event_availability.get_or_insert(available) != available {
+            self.issues.push(issue(
+                "column",
+                None,
+                None,
+                Some("available_at"),
+                "the same layout in every event batch",
+                "availability column changed between batches",
+            ));
+            return;
+        }
+        self.rows += batch.num_rows();
+        for row in 0..batch.num_rows() {
+            if self.issues.len() >= MAX_ISSUES {
+                return;
+            }
+            let symbol = columns.symbol.value(row);
+            let event_time = columns.event_time.value(row);
+            let visible = columns
+                .available_at
+                .map_or(event_time, |column| column.value(row));
+            if visible < event_time {
+                self.issues.push(issue(
+                    "event_availability",
+                    Some(symbol),
+                    Some(event_time.to_string()),
+                    Some("available_at"),
+                    "at or after event_time",
+                    visible.to_string(),
+                ));
+            }
+            if !matches!(split_symbol(symbol), Some((market, _)) if market == desc.market) {
+                self.issues.push(issue(
+                    "symbol_format",
+                    Some(symbol),
+                    None,
+                    Some("symbol"),
+                    format!("{}:CODE", desc.market),
+                    symbol,
+                ));
+            }
+            if !req.wants_symbol(symbol) {
+                self.issues.push(issue(
+                    "pushdown_symbol",
+                    Some(symbol),
+                    None,
+                    None,
+                    "only requested symbols",
+                    "an unrequested symbol",
+                ));
+            }
+            if (req.start.is_some() || req.end.is_some())
+                && chrono::DateTime::from_timestamp_millis(visible)
+                    .is_none_or(|ts| !req.wants_date(ts.date_naive()))
+            {
+                let key = if available {
+                    "available_at"
+                } else {
+                    "event_time"
+                };
+                self.issues.push(issue(
+                    "pushdown_range",
+                    Some(symbol),
+                    Some(visible.to_string()),
+                    Some(key),
+                    format!("within {:?}..{:?}", req.start, req.end),
+                    "outside the requested UTC date range",
+                ));
+            }
+        }
+    }
+}
+
+struct EventColumns<'a> {
+    symbol: &'a StringArray,
+    event_time: &'a TimestampMillisecondArray,
+    available_at: Option<&'a TimestampMillisecondArray>,
+}
+
+impl<'a> EventColumns<'a> {
+    fn read(
+        desc: &SourceDescription,
+        req: &ReadRequest,
+        batch: &'a RecordBatch,
+    ) -> std::result::Result<Self, Issue> {
+        let fields = resolve_fields(desc, req).map_err(|error| {
+            issue(
+                "column",
+                None,
+                None,
+                None,
+                "a valid event projection",
+                error.to_string(),
+            )
+        })?;
+        let schema = batch.schema();
+        let mut seen = HashSet::new();
+        for field in schema.fields() {
+            let name = field.name();
+            if !seen.insert(name.as_str()) {
+                return Err(issue(
+                    "column",
+                    None,
+                    None,
+                    Some(name),
+                    "a unique column",
+                    "duplicate",
+                ));
+            }
+            if name == "ts"
+                || (!matches!(name.as_str(), "symbol" | "event_time" | "available_at")
+                    && !fields.contains(name))
+            {
+                return Err(issue(
+                    "column",
+                    None,
+                    None,
+                    Some(name),
+                    "only event keys and projected fields",
+                    "unexpected column",
+                ));
+            }
+        }
+        let symbol = event_column(batch, "symbol", &DataType::Utf8, false)?.as_string::<i32>();
+        let timestamp = |name| {
+            event_column(batch, name, &event_timestamp_type(), false)
+                .map(|column| column.as_primitive::<TimestampMillisecondType>())
+        };
+        let event_time = timestamp("event_time")?;
+        let available_at = seen
+            .contains("available_at")
+            .then(|| timestamp("available_at"))
+            .transpose()?;
+        for field in fields {
+            let expected = if desc.categorical_fields.contains(&field) {
+                DataType::Utf8
+            } else {
+                DataType::Float64
+            };
+            event_column(batch, &field, &expected, true)?;
+        }
+        Ok(Self {
+            symbol,
+            event_time,
+            available_at,
+        })
+    }
+}
+
+fn event_column<'a>(
+    batch: &'a RecordBatch,
+    name: &str,
+    expected: &DataType,
+    nullable: bool,
+) -> std::result::Result<&'a dyn Array, Issue> {
+    let column = batch.column_by_name(name).ok_or_else(|| {
+        issue(
+            "column",
+            None,
+            None,
+            Some(name),
+            format!("{expected:?}"),
+            "missing",
+        )
+    })?;
+    if column.data_type() != expected {
+        return Err(issue(
+            "column_type",
+            None,
+            None,
+            Some(name),
+            format!("{expected:?}"),
+            format!("{:?}", column.data_type()),
+        ));
+    }
+    if !nullable && column.null_count() != 0 {
+        return Err(issue(
+            "column",
+            None,
+            None,
+            Some(name),
+            "a non-null column",
+            "contains null",
+        ));
+    }
+    Ok(column.as_ref())
 }
 
 /// Validate a list of batches for one request.
@@ -290,15 +712,18 @@ pub fn self_test<A: Adapter + ?Sized>(adapter: &A, opts: &HashMap<String, String
 
     // 1) Full history of a few symbols.
     let fields: Vec<String> = desc.fields.iter().chain(&desc.categorical_fields).cloned().collect();
+    let mut omitted_availability = false;
     for sym in sample_symbols(&instruments, opts.get("symbols").map(String::as_str)) {
         let req = ReadRequest { symbols: Some(vec![sym.clone()]), fields: fields.clone(), ..Default::default() };
         let t = Instant::now();
-        let batches = read_collect(adapter, &desc, &req)?;
+        let (schema, batches) = collect_read(adapter, &desc, &req)?;
+        omitted_availability |= desc.kind == SourceKind::Events && schema.index_of("available_at").is_err();
         let (rows, issues) = validate_batches(&desc, &req, &batches);
         eprintln!("read {} full history: {} rows in {:.0} ms", sym, rows, t.elapsed().as_secs_f64() * 1e3);
         if rows == 0 {
             ok = false;
-            eprintln!("  ISSUE [empty]: expected bars for {}, got none", sym);
+            let rows = if desc.kind.is_bars() { "bars" } else { "events" };
+            eprintln!("  ISSUE [empty]: expected {rows} for {sym}, got none");
         }
         for i in &issues {
             ok = false;
@@ -317,7 +742,8 @@ pub fn self_test<A: Adapter + ?Sized>(adapter: &A, opts: &HashMap<String, String
                 fields,
             };
             let t = Instant::now();
-            let batches = read_collect(adapter, &desc, &req)?;
+            let (schema, batches) = collect_read(adapter, &desc, &req)?;
+            omitted_availability |= desc.kind == SourceKind::Events && schema.index_of("available_at").is_err();
             let (rows, issues) = validate_batches(&desc, &req, &batches);
             eprintln!("read all symbols {}..{}: {} rows in {:.0} ms", start, last_end, rows, t.elapsed().as_secs_f64() * 1e3);
             for i in &issues {
@@ -325,6 +751,10 @@ pub fn self_test<A: Adapter + ?Sized>(adapter: &A, opts: &HashMap<String, String
                 eprintln!("  ISSUE {}", i);
             }
         }
+    }
+
+    if omitted_availability {
+        eprintln!("  NOTE: available_at is omitted. The engine accepts this event stream only with a positive registry delay.");
     }
 
     for name in &desc.memberships {
