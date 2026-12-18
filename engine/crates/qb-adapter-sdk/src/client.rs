@@ -6,7 +6,7 @@ use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use std::fs::{File, OpenOptions};
 use std::fmt;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -27,20 +27,92 @@ impl std::error::Error for DescribeTimeout {}
 
 /// A running adapter process (`<exe> serve --path <raw> [--key value]...`).
 pub struct AdapterProcess {
-    child: Child,
+    child: AdapterChild,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     /// Last lines the adapter wrote to stderr (also forwarded to the engine's stderr).
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
+enum AdapterChild {
+    Direct(Child),
+    Revocable(Arc<AdapterProcessControl>),
+}
+
+/// Termination and reaping share this lock. Neither operation needs the protocol pipes.
+pub struct AdapterProcessControl {
+    state: Mutex<ControlledChild>,
+}
+
+struct ControlledChild {
+    // A child handle retains the group leader's PID until try_wait reaps it. Once
+    // cleared, this control can never signal the old process group again.
+    child: Option<Child>,
+    signalled: bool,
+}
+
+impl AdapterProcessControl {
+    /// Signal the owned process group on Unix. Returns false if reaped or already signalled.
+    pub fn terminate(&self) -> io::Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        if state.signalled {
+            return Ok(false);
+        }
+        let Some(child) = state.child.as_mut() else { return Ok(false) };
+        #[cfg(unix)]
+        kill_process_group(child.id())?;
+        #[cfg(not(unix))]
+        child.kill()?;
+        state.signalled = true;
+        Ok(true)
+    }
+
+    /// Check the leader and reap it if it has exited, without waiting for protocol I/O.
+    pub fn try_reap(&self) -> io::Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        let Some(child) = state.child.as_mut() else { return Ok(true) };
+        match child.try_wait() {
+            Ok(None) => Ok(false),
+            Ok(Some(_)) => {
+                state.child = None;
+                Ok(true)
+            }
+            Err(error) if error.kind() != ErrorKind::Interrupted => {
+                // A failed ownership check cannot authorize a later group signal.
+                state.child = None;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl AdapterProcess {
     pub fn spawn(exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)]) -> Result<Self> {
-        let mut child = adapter_command(exe, leading_args, raw_path, extra)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        Self::spawn_inner(exe, leading_args, raw_path, extra, false)
+    }
+
+    /// Launch a workspace adapter with independent termination control and, on Unix, its own process group.
+    pub fn spawn_revocable(
+        exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)],
+    ) -> Result<(Self, Arc<AdapterProcessControl>)> {
+        let process = Self::spawn_inner(exe, leading_args, raw_path, extra, true)?;
+        let AdapterChild::Revocable(control) = &process.child else { unreachable!() };
+        let control = control.clone();
+        Ok((process, control))
+    }
+
+    fn spawn_inner(
+        exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)], revocable: bool,
+    ) -> Result<Self> {
+        let mut command = adapter_command(exe, leading_args, raw_path, extra);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        if revocable {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn()
             .with_context(|| format!("failed to start adapter {}", exe.display()))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("adapter stdin unavailable"))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("adapter stdout unavailable"))?);
@@ -58,12 +130,19 @@ impl AdapterProcess {
                 t.push_back(line);
             }
         });
+        let child = if revocable {
+            AdapterChild::Revocable(Arc::new(AdapterProcessControl {
+                state: Mutex::new(ControlledChild { child: Some(child), signalled: false }),
+            }))
+        } else {
+            AdapterChild::Direct(child)
+        };
         Ok(Self { child, stdin, stdout, stderr_tail })
     }
 
     fn stderr_summary(&mut self) -> String {
         // Give the reader thread a moment to collect the final lines of a crashing process.
-        let _ = self.child.try_wait();
+        let _ = self.is_alive();
         std::thread::sleep(std::time::Duration::from_millis(50));
         let t = self.stderr_tail.lock().unwrap();
         if t.is_empty() { "no stderr output".to_string() } else { t.iter().cloned().collect::<Vec<_>>().join(" | ") }
@@ -177,7 +256,10 @@ impl AdapterProcess {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match &mut self.child {
+            AdapterChild::Direct(child) => matches!(child.try_wait(), Ok(None)),
+            AdapterChild::Revocable(control) => matches!(control.try_reap(), Ok(false)),
+        }
     }
 }
 
@@ -194,21 +276,26 @@ fn probe_has_exited(pid: u32) -> bool {
 
 fn stop_probe(child: &mut Child) {
     #[cfg(unix)]
-    if let Ok(group) = i32::try_from(child.id()) && group > 0 {
-        // Spawn succeeded with process_group(0), and the leader has not been reaped.
-        let signalled = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{group}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if signalled {
-            return;
-        }
+    if kill_process_group(child.id()).is_ok() {
+        return;
     }
     // Preserve direct-child cleanup on non-Unix or if group signalling fails.
     let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) -> io::Result<()> {
+    // Only call for a child started with process_group(0), before its PID is reaped.
+    let group = i32::try_from(pid).ok().filter(|group| *group > 0)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid adapter process group ID"))?;
+    let status = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{group}")])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("could not terminate adapter process group {group}: {status}")));
+    }
+    Ok(())
 }
 
 fn adapter_command(exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)]) -> Command {
@@ -269,7 +356,55 @@ impl Drop for ProbeOutput {
 
 impl Drop for AdapterProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.child {
+            AdapterChild::Direct(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            AdapterChild::Revocable(control) => {
+                let _ = control.terminate();
+                if matches!(control.try_reap(), Ok(false)) {
+                    let control = control.clone();
+                    // Keep the PID protected until reaped, without waiting in Drop
+                    // or holding the control lock while the kernel stops the group.
+                    std::thread::spawn(move || {
+                        while matches!(control.try_reap(), Ok(false)) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaped_adapter_never_signals_its_old_group() {
+        for summarize_stderr in [false, true] {
+            let (mut adapter, control) = AdapterProcess::spawn_revocable(
+                Path::new("/bin/sh"), &["-c".into(), "exit 0".into()], ".", &[],
+            ).unwrap();
+            let pid = control.state.lock().unwrap().child.as_ref().unwrap().id();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            // Observe exit without waiting here so the tested path does the reaping.
+            while !probe_has_exited(pid) {
+                assert!(Instant::now() < deadline, "fixture {pid} did not exit");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if summarize_stderr {
+                adapter.stderr_summary();
+            } else {
+                assert!(!adapter.is_alive());
+            }
+            assert!(control.state.lock().unwrap().child.is_none());
+            assert!(!control.terminate().unwrap(), "a reaped group must receive no signal");
+            drop(adapter);
+            assert!(!control.terminate().unwrap());
+            println!("reaped PID {pid}: no signal (stderr_summary={summarize_stderr})");
+        }
     }
 }

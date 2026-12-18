@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 const ROOT_VAR: &str = "QB_M91C_SERVER_FIXTURE";
@@ -39,10 +40,29 @@ fn qb_binary() -> PathBuf {
 
 #[test]
 fn workspace_execution_boundary() {
-    if let Some(root) = env::var_os(ROOT_VAR) {
+    isolated_case("workspace_execution_boundary", |root| {
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(exercise(Path::new(&root)));
+            .block_on(exercise(root));
+    });
+}
+
+#[test]
+fn inflight_revocation_terminates_owned_process_groups() {
+    isolated_case(
+        "inflight_revocation_terminates_owned_process_groups",
+        |root| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                exercise_inflight_revocation(&root.join("local"), false).await;
+                exercise_inflight_revocation(&root.join("frozen"), true).await;
+            });
+        },
+    );
+}
+
+fn isolated_case(name: &str, exercise: impl FnOnce(&Path)) {
+    if let Some(root) = env::var_os(ROOT_VAR) {
+        exercise(Path::new(&root));
         return;
     }
     let root = env::temp_dir().join(format!("qb-trust-server-{}", uuid::Uuid::new_v4()));
@@ -51,7 +71,7 @@ fn workspace_execution_boundary() {
     let tmp = root.join("tmp");
     fs::create_dir(&tmp).unwrap();
     let result = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "workspace_execution_boundary", "--nocapture"])
+        .args(["--exact", name, "--nocapture"])
         .env(ROOT_VAR, &root)
         .env("QB_BIN", qb_binary())
         .env("QB_TRUSTED_WORKSPACES", root.join("trust.json"))
@@ -209,15 +229,23 @@ async fn run(router: &Router, source: &str, universe: &str) -> String {
     format!("/api/v1/runs/{}/replay", report["run_id"].as_str().unwrap())
 }
 
-async fn exercise(root: &Path) {
-    let workspace = root.join("workspace");
-    let data = workspace.join("prices");
-    fs::create_dir_all(&data).unwrap();
-    fs::write(
-        workspace.join("quant-bench.toml"),
-        "[workspace]\nname = 'Trust E2E'\ndefault_universe = 'pool'\n",
+async fn read_panel(router: &Router, source: &str) {
+    let body = json!({"source_id":source, "universe_id":"pool", "fields":["close"]});
+    let bytes = request(
+        router,
+        Method::POST,
+        "/api/v1/panel",
+        "application/json",
+        serde_json::to_vec(&body).unwrap(),
+        StatusCode::OK,
     )
-    .unwrap();
+    .await;
+    let mut reader = arrow_ipc::reader::StreamReader::try_new(bytes.as_slice(), None).unwrap();
+    assert!(reader.next().unwrap().unwrap().num_rows() > 0);
+}
+
+fn write_prices(data: &Path) {
+    fs::create_dir_all(data).unwrap();
     let mut csv = String::from("symbol,ts,open,high,low,close,volume\n");
     for (i, day) in [2, 3, 4, 5, 8, 9, 10, 11, 12].into_iter().enumerate() {
         for (symbol, base) in [("US:A", 100), ("US:B", 120), ("US:SPY", 200)] {
@@ -228,6 +256,263 @@ async fn exercise(root: &Path) {
         }
     }
     fs::write(data.join("bars.csv"), csv).unwrap();
+}
+
+fn process_group(pid: u32) -> Option<u32> {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        assert!(output.stdout.trim_ascii().is_empty(), "{output:?}");
+        return None;
+    }
+    Some(
+        std::str::from_utf8(output.stdout.trim_ascii())
+            .unwrap()
+            .parse()
+            .unwrap(),
+    )
+}
+
+async fn wait_for<T>(timeout: Duration, reason: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "{reason}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn exercise_inflight_revocation(root: &Path, frozen: bool) {
+    let workspace = root.join("workspace");
+    let data = workspace.join("prices");
+    write_prices(&data);
+    fs::write(
+        workspace.join("quant-bench.toml"),
+        "[workspace]\nname = 'In-flight trust test'\n",
+    )
+    .unwrap();
+    let local_adapter = workspace.join("local-adapter");
+    fs::write(
+        &local_adapter,
+        r#"#!/bin/sh
+data=$3
+printf '%s\n' "$$" >> "$data/local.starts"
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"read"'*)
+            if [ -f "$data/hold-local" ]; then
+                (
+                    /bin/sleep 3
+                    printf 'finished\n' > "$data/child.delayed"
+                ) &
+                child=$!
+                printf '%s %s\n' "$$" "$child" > "$data/local.pending"
+                /bin/sleep 3
+                printf 'finished\n' > "$data/leader.delayed"
+            fi
+            ;;
+    esac
+    printf '%s\n' "$request" | "$QB_BIN" adapter-standard "$@" || exit $?
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&local_adapter, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let global_adapter = root.join("global-adapter");
+    fs::write(
+        &global_adapter,
+        r#"#!/bin/sh
+data=$3
+printf '%s\n' "$$" >> "$data/global.starts"
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"read"'*)
+            printf '%s\n' "$$" > "$data/global.pending"
+            tries=0
+            while [ ! -f "$data/release-global" ] && [ "$tries" -lt 750 ]; do
+                /bin/sleep 0.02
+                tries=$((tries + 1))
+            done
+            printf 'finished\n' > "$data/global.finished"
+            ;;
+    esac
+    printf '%s\n' "$request" | "$QB_BIN" adapter-standard "$@" || exit $?
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&global_adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    let registry = workspace.join("registry.toml");
+    let credentials = if frozen {
+        ""
+    } else {
+        "api_key = 'fictional-inflight-credential'\n"
+    };
+    let local = format!(
+        "{}{credentials}{}\n[universes.pool]\nmarket = 'US'\ntype = 'static'\nsymbols = ['US:A', 'US:B']\n",
+        source("local", Path::new("./local-adapter"), Path::new("./prices")),
+        source("builtin", Path::new("standard"), Path::new("./prices")),
+    );
+    fs::write(&registry, &local).unwrap();
+    let global = root.join("global.toml");
+    fs::write(&global, source("global", &global_adapter, &data)).unwrap();
+    qb_data::trust::trust_workspace(&workspace, &global, Some(&sha256_hex(local.as_bytes())))
+        .unwrap();
+    let state = EngineState::load_with_registry(&workspace, &global).unwrap();
+    let router = build_router(state.clone());
+    post(
+        &router,
+        "/api/v1/factors",
+        json!({
+            "id":"score","name":"Score","source":{"type":"dsl","expression":"close"}
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+
+    let (path, body) = if frozen {
+        (run(&router, "local", "pool").await, json!({}))
+    } else {
+        ("/api/v1/runs".to_owned(), backtest("local", "pool"))
+    };
+    let adapter_starts = |name: &str| {
+        fs::read_to_string(data.join(name))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let starts_before = adapter_starts("local.starts");
+    fs::write(data.join("hold-local"), "").unwrap();
+    let global_request = tokio::spawn({
+        let router = router.clone();
+        async move { read_panel(&router, "global").await }
+    });
+    let global_pid = wait_for(
+        Duration::from_secs(10),
+        "global adapter did not reach the blocking read",
+        || {
+            fs::read_to_string(data.join("global.pending"))
+                .ok()?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        },
+    )
+    .await;
+    let local_request = tokio::spawn({
+        let router = router.clone();
+        async move { post(&router, &path, body, StatusCode::CONFLICT).await }
+    });
+    let (leader, descendant) = wait_for(
+        Duration::from_secs(10),
+        "local adapter did not reach the blocking read",
+        || {
+            let line = fs::read_to_string(data.join("local.pending")).ok()?;
+            let mut pids = line.split_whitespace().map(|pid| pid.parse::<u32>().ok());
+            Some((pids.next().flatten()?, pids.next().flatten()?))
+        },
+    )
+    .await;
+    assert_eq!(process_group(leader), Some(leader));
+    assert_eq!(process_group(descendant), Some(leader));
+    assert_eq!(process_group(global_pid), process_group(std::process::id()));
+    assert_ne!(process_group(global_pid), Some(leader));
+    assert!(!local_request.is_finished() && !global_request.is_finished());
+
+    let start = Instant::now();
+    assert!(qb_data::trust::untrust_workspace(&workspace).unwrap());
+    let reload = tokio::spawn({
+        let router = router.clone();
+        async move {
+            post(
+                &router,
+                "/api/v1/registry/reload",
+                Value::Null,
+                StatusCode::OK,
+            )
+            .await
+        }
+    });
+    let standard_request = tokio::spawn({
+        let router = router.clone();
+        async move { read_panel(&router, "builtin").await }
+    });
+    let error = tokio::time::timeout_at((start + Duration::from_secs(1)).into(), local_request)
+        .await
+        .expect("in-flight request did not return 409 within one second")
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1));
+    let message = error["error"].as_str().unwrap();
+    assert!(
+        message.contains("untrusted") && message.contains("qb workspace trust"),
+        "{error}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), reload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!state.data.is_workspace_trusted());
+    wait_for(
+        Duration::from_secs(2),
+        "one of the revoked PIDs still exists",
+        || (process_group(leader).is_none() && process_group(descendant).is_none()).then_some(()),
+    )
+    .await;
+    assert!(!global_request.is_finished());
+    assert_eq!(process_group(global_pid), process_group(std::process::id()));
+    fs::write(data.join("release-global"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), global_request)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), standard_request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(data.join("global.finished").exists());
+    assert_eq!(adapter_starts("global.starts"), 1);
+
+    blocked(
+        &router,
+        "/api/v1/runs",
+        backtest("local", "pool"),
+        &data.join("leader.delayed"),
+    )
+    .await;
+    tokio::time::sleep_until((start + Duration::from_millis(3200)).into()).await;
+    assert!(!data.join("leader.delayed").exists() && !data.join("child.delayed").exists());
+    assert_eq!(
+        adapter_starts("local.starts"),
+        starts_before + 1,
+        "revocation restarted the adapter"
+    );
+    println!(
+        "{} blocked read returned 409 in {:.0} ms; PIDs {leader}, {descendant} and both delayed markers absent; global and standard succeeded in {}",
+        if frozen {
+            "frozen"
+        } else {
+            "credential-bearing local"
+        },
+        elapsed.as_secs_f64() * 1000.0,
+        root.display()
+    );
+}
+
+async fn exercise(root: &Path) {
+    let workspace = root.join("workspace");
+    let data = workspace.join("prices");
+    write_prices(&data);
+    fs::write(
+        workspace.join("quant-bench.toml"),
+        "[workspace]\nname = 'Trust E2E'\ndefault_universe = 'pool'\n",
+    )
+    .unwrap();
     let local_marker = root.join("local.started");
     let global_marker = root.join("global.started");
     let local_adapter = workspace.join("local-adapter");

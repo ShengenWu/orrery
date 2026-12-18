@@ -10,7 +10,7 @@ use crate::sessions::Exchange;
 use crate::trust::{ExecutionOrigin, canonical_workspace_path, ensure_adapter_execution_allowed, workspace_trust_info};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::RecordBatch;
-use qb_adapter_sdk::client::{AdapterProcess, DescribeTimeout};
+use qb_adapter_sdk::client::{AdapterProcess, AdapterProcessControl, DescribeTimeout};
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
 use qb_schema::{
@@ -24,7 +24,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Issue rules that mean the adapter is broken (the read is rejected). Others are data-quality warnings.
 const FATAL_RULES: [&str; 7] = ["column", "column_type", "symbol_format", "symbol_market", "order", "pushdown_symbol", "pushdown_range"];
@@ -81,7 +81,7 @@ struct SourceHandle {
 #[derive(Default)]
 struct WorkspaceGrant {
     revoked: RwLock<bool>,
-    processes: Mutex<Vec<Weak<SourceHandle>>>,
+    processes: Mutex<Vec<Weak<AdapterProcessControl>>>,
 }
 
 impl WorkspaceGrant {
@@ -89,13 +89,34 @@ impl WorkspaceGrant {
         !*self.revoked.read().unwrap()
     }
 
+    fn track(&self, process: &Arc<AdapterProcessControl>) {
+        let mut processes = self.processes.lock().unwrap();
+        processes.retain(|control| control.strong_count() > 0);
+        processes.push(Arc::downgrade(process));
+    }
+
     fn revoke(&self) {
+        // Spawn and registration both finish under the grant's read lock.
         *self.revoked.write().unwrap() = true;
-        for handle in std::mem::take(&mut *self.processes.lock().unwrap()).into_iter().filter_map(|handle| handle.upgrade()) {
-            if let Ok(mut process) = handle.process.try_lock() {
-                *process = None;
+        let mut processes: Vec<_> = std::mem::take(&mut *self.processes.lock().unwrap())
+            .into_iter().filter_map(|control| control.upgrade()).collect();
+        for control in &processes {
+            if let Err(error) = control.terminate() {
+                tracing::warn!(%error, "could not signal a revoked workspace adapter");
             }
-            // An in-flight call disposes of its process before releasing the lock.
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            processes.retain(|control| !matches!(control.try_reap(), Ok(true)));
+            if processes.is_empty() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(count = processes.len(), "timed out waiting for revoked workspace adapters to exit");
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
     }
 }
@@ -115,6 +136,12 @@ impl AdapterExecution {
         ensure_adapter_execution_allowed(id, entry, self.origin, grant.as_ref().is_some_and(|revoked| !**revoked))?;
         Ok(grant)
     }
+
+    fn revocable_grant(&self, entry: &SourceEntry) -> Option<&Arc<WorkspaceGrant>> {
+        self.grant.as_ref().filter(|_| {
+            entry.adapter != "standard" && matches!(self.origin, ExecutionOrigin::Local { .. } | ExecutionOrigin::Frozen)
+        })
+    }
 }
 
 impl SourceHandle {
@@ -133,7 +160,7 @@ impl SourceHandle {
     }
 
     /// Run `f` against the resident adapter process, starting it (or restarting it once after a crash).
-    fn call<T>(self: &Arc<Self>, id: &str, f: impl Fn(&mut AdapterProcess) -> Result<T>) -> Result<T> {
+    fn call<T>(&self, id: &str, f: impl Fn(&mut AdapterProcess) -> Result<T>) -> Result<T> {
         let mut guard = self.process.lock().unwrap();
         let mut attempt = 0;
         loop {
@@ -150,29 +177,28 @@ impl SourceHandle {
                 let (exe, lead) = self.entry.adapter_command().with_context(|| format!("source '{}'", id))?;
                 tracing::info!("starting adapter for source '{}': {}", id, exe.display());
                 let args = self.entry.process_args();
-                let process = if self.has_credentials {
+                let (exe, lead) = if self.has_credentials {
                     // The adapter client forwards child stderr verbatim. For credential-bearing
                     // sources, redirect it before exec. Arguments remain separate from shell code.
                     #[cfg(unix)]
                     {
                         let mut argv = vec!["-c".into(), "exec \"$0\" \"$@\" 2>/dev/null".into(), exe.to_string_lossy().into_owned()];
                         argv.extend(lead);
-                        AdapterProcess::spawn(Path::new("/bin/sh"), &argv, &self.entry.path, &args)?
+                        (PathBuf::from("/bin/sh"), argv)
                     }
                     #[cfg(not(unix))]
                     bail!("source '{id}': credential-bearing adapters require a Unix process launcher");
                 } else {
+                    (exe, lead)
+                };
+                let process = if let Some(grant) = self.execution.revocable_grant(&self.entry) {
+                    let (process, control) = AdapterProcess::spawn_revocable(&exe, &lead, &self.entry.path, &args)?;
+                    grant.track(&control);
+                    process
+                } else {
                     AdapterProcess::spawn(&exe, &lead, &self.entry.path, &args)?
                 };
                 *guard = Some(process);
-                if authorization.is_some() && let Some(grant) = &self.execution.grant {
-                    let mut processes = grant.processes.lock().unwrap();
-                    processes.retain(|handle| handle.strong_count() > 0);
-                    let handle = Arc::downgrade(self);
-                    if !processes.iter().any(|registered| registered.ptr_eq(&handle)) {
-                        processes.push(handle);
-                    }
-                }
             }
             drop(authorization);
             let res = f(guard.as_mut().unwrap());
@@ -1278,14 +1304,18 @@ impl DataManager {
     }
 
     fn revoke_changed_grant(&self, trust: Option<&WorkspaceTrustInfo>) {
-        let layers = self.registry.read().unwrap();
-        if let Some(grant) = &layers.grant
-            && grant.is_active()
-            && !trust.zip(layers.trust.as_ref()).is_some_and(|(new, old)| {
+        let grant = {
+            let layers = self.registry.read().unwrap();
+            let still_trusted = trust.zip(layers.trust.as_ref()).is_some_and(|(new, old)| {
                 new.trusted && new.registry_sha256 == old.registry_sha256
-            })
-        {
+            });
+            layers.grant.as_ref().filter(|grant| !still_trusted && grant.is_active()).cloned()
+        };
+        if let Some(grant) = grant {
             grant.revoke();
+            self.handles.lock().unwrap().retain(|_, handle| {
+                !handle.execution.revocable_grant(&handle.entry).is_some_and(|current| Arc::ptr_eq(current, &grant))
+            });
             self.cache.lock().unwrap().clear();
             self.factors.clear();
         }
@@ -1495,7 +1525,7 @@ impl DataManager {
 }
 
 impl SourceHandle {
-    fn describe(self: &Arc<Self>, id: &str) -> Result<SourceDescription> {
+    fn describe(&self, id: &str) -> Result<SourceDescription> {
         self.execution.authorize(id, &self.entry)?;
         if let Some(d) = self.desc.lock().unwrap().clone() {
             return Ok(d);
@@ -1506,7 +1536,7 @@ impl SourceHandle {
         Ok(d)
     }
 
-    fn instruments(self: &Arc<Self>, id: &str) -> Result<Arc<Vec<InstrumentEntry>>> {
+    fn instruments(&self, id: &str) -> Result<Arc<Vec<InstrumentEntry>>> {
         self.execution.authorize(id, &self.entry)?;
         if let Some(v) = self.instruments.lock().unwrap().clone() {
             return Ok(v);
@@ -1518,7 +1548,7 @@ impl SourceHandle {
         Ok(arc)
     }
 
-    fn membership(self: &Arc<Self>, id: &str, name: &str) -> Result<Arc<Vec<MembershipRow>>> {
+    fn membership(&self, id: &str, name: &str) -> Result<Arc<Vec<MembershipRow>>> {
         self.execution.authorize(id, &self.entry)?;
         if let Some(v) = self.memberships.lock().unwrap().get(name).cloned() {
             return Ok(v);
@@ -1528,7 +1558,7 @@ impl SourceHandle {
         Ok(rows)
     }
 
-    fn read(self: &Arc<Self>, id: &str, req: &ReadRequest) -> Result<(Vec<RecordBatch>, Vec<Issue>)> {
+    fn read(&self, id: &str, req: &ReadRequest) -> Result<(Vec<RecordBatch>, Vec<Issue>)> {
         let desc = self.describe(id)?;
         let batches = self.call(id, |p| p.read(req))?;
         let mut v = StreamValidator::default();
