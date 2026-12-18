@@ -285,7 +285,7 @@ pub enum Direction {
     LongShort,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SelectionRule {
     TopN { n: usize },
@@ -335,22 +335,59 @@ pub struct RebalanceConfig {
     pub min_trade_weight: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SelectSpec {
+    Rank {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        long: Option<SelectionRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        short: Option<SelectionRule>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SizingSpec {
+    Equal,
+    Signal,
+    InvVol { window: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BudgetSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_position_weight: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PortfolioConfig {
-    pub direction: Direction,
-    pub selection: SelectionRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionRule>,
     /// DSL filter expressions evaluated on decision bar `t`; a symbol passes iff every filter evaluates to `> 0.0` (`NaN` fails).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<String>,
-    pub weighting: WeightingScheme,
-    pub rebalance: RebalanceSchedule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighting: Option<WeightingScheme>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebalance: Option<RebalanceSchedule>,
     /// Structured rebalance trigger configuration. When set, overrides and ignores the legacy `rebalance` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebalance_config: Option<RebalanceConfig>,
     #[serde(default = "default_max_weight")]
     pub max_position_weight: f64,
-    #[serde(default)]
-    pub allow_leverage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_leverage: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<SelectSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing: Option<SizingSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetSpec>,
 }
 
 fn default_max_weight() -> f64 {
@@ -364,6 +401,16 @@ pub enum FillPrice {
     NextClose,
     VwapNext,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountingMode {
+    Weights,
+    Shares,
+}
+
+pub const DEFAULT_V2_ACCOUNTING: AccountingMode = AccountingMode::Shares;
+pub const DEFAULT_V2_INITIAL_CAPITAL: f64 = 1_000_000.0;
 
 /// Enable a share-based account with capital in account currency.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -422,6 +469,8 @@ pub struct ExecutionConfig {
     pub borrow_rate_annual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<AccountingMode>,
     /// Minimum commission per fill, in account currency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_commission: Option<f64>,
@@ -465,6 +514,7 @@ impl ExecutionConfig {
             cash_rate_annual: 0.0,
             borrow_rate_annual: None,
             account: None,
+            accounting: None,
             min_commission: None,
             impact: None,
             max_participation: None,
@@ -496,6 +546,9 @@ impl ExecutionConfig {
         }
         if let Some(v) = &o.account {
             self.account = Some(v.clone());
+        }
+        if let Some(v) = o.accounting {
+            self.accounting = Some(v);
         }
         if let Some(v) = o.min_commission {
             self.min_commission = Some(v);
@@ -600,6 +653,46 @@ pub fn bars_per_day(market: &str, timeframe: Timeframe) -> Option<usize> {
     }
 }
 
+impl Timeframe {
+    /// Parse a positive bar count or a trading-day/week duration on the given panel.
+    pub fn parse_window_bars(self, window: &str, market: &str) -> Result<usize, String> {
+        let (digits, unit) = match window.as_bytes().last() {
+            Some(b'd' | b'w') => window.split_at(window.len() - 1),
+            _ => (window, ""),
+        };
+        let count = digits.parse::<usize>().ok()
+            .filter(|&count| count > 0 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| format!("invalid window '{window}': expected a positive integer bar count, Nd, or Nw"))?;
+        if unit.is_empty() || (unit == "w" && self == Self::W1) {
+            return Ok(count);
+        }
+        let per_day = bars_per_day(market, self)
+            .ok_or_else(|| "day duration is finer than the 1w panel timeframe".to_string())?;
+        let days = match (unit, market) {
+            ("w", "CRYPTO") => 7,
+            ("w", _) => 5,
+            _ => 1,
+        };
+        count.checked_mul(days).and_then(|days| days.checked_mul(per_day))
+            .ok_or_else(|| "duration window overflows the bar count".to_string())
+    }
+}
+
+#[test]
+fn spec_window_bars_matches_dsl_durations() {
+    assert_eq!(Timeframe::W1.parse_window_bars("20", "US"), Ok(20));
+    assert_eq!(Timeframe::D1.parse_window_bars("60d", "US"), Ok(60));
+    assert_eq!(Timeframe::H4.parse_window_bars("60d", "US"), Ok(120));
+    assert_eq!(Timeframe::D1.parse_window_bars("2w", "US"), Ok(10));
+    assert_eq!(Timeframe::H4.parse_window_bars("2w", "CRYPTO"), Ok(84));
+    assert_eq!(Timeframe::W1.parse_window_bars("2w", "US"), Ok(2));
+    assert!(Timeframe::W1.parse_window_bars("5d", "US").unwrap_err().contains("finer than the 1w"));
+    for invalid in ["", "0", "0d", "-1", "+1", "1.5", "4h", "２", "2 d"] {
+        assert!(Timeframe::D1.parse_window_bars(invalid, "US").unwrap_err().contains("positive integer"), "{invalid}");
+    }
+    assert!(Timeframe::D1.parse_window_bars(&format!("{}w", usize::MAX), "US").unwrap_err().contains("overflows"));
+}
+
 #[test]
 fn bars_per_day_matches_market_calendars() {
     for (market, h4, annual_h4) in [
@@ -640,6 +733,8 @@ pub struct ExecutionOverrides {
     pub borrow_rate_annual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<AccountingMode>,
     /// Minimum commission per fill, in account currency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_commission: Option<f64>,
@@ -701,6 +796,11 @@ fn default_cost_grid() -> Vec<f64> {
 /// Complete declarative specification of a factor-combination strategy.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StrategySpec {
+    /// Omitted for v1 strategies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<Timeframe>,
     pub id: String,
     pub name: String,
     #[serde(default)]

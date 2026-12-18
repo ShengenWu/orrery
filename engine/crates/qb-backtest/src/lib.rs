@@ -78,7 +78,7 @@ fn rebalance_schedule(panel: &MarketPanel, portfolio: &PortfolioConfig, t_start:
     let schedule = match &portfolio.rebalance_config {
         Some(config) => config.schedule.clone(),
         None => RebalanceTrigger::Calendar {
-            period: match portfolio.rebalance {
+            period: match portfolio.rebalance.as_ref().unwrap_or(&RebalanceSchedule::Daily) {
                 RebalanceSchedule::Daily => CalendarPeriod::Day,
                 RebalanceSchedule::WeeklyMon => CalendarPeriod::Week,
                 RebalanceSchedule::MonthlyFirst => CalendarPeriod::Month,
@@ -183,9 +183,13 @@ pub fn run_backtest_with_filters_and_meta(
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
     validate_rebalance_config(spec.portfolio.rebalance_config.as_ref())?;
-    if let SelectionRule::TopNBuffer { entry_n, keep_n } = spec.portfolio.selection {
+    let selection = spec.portfolio.selection.as_ref().ok_or_else(|| anyhow!("missing portfolio.selection"))?;
+    let direction = spec.portfolio.direction.as_ref().ok_or_else(|| anyhow!("missing portfolio.direction"))?;
+    let weighting = spec.portfolio.weighting.as_ref().ok_or_else(|| anyhow!("missing portfolio.weighting"))?;
+    ensure!(spec.portfolio.rebalance.is_some(), "missing portfolio.rebalance");
+    if let SelectionRule::TopNBuffer { entry_n, keep_n } = *selection {
         ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
-        ensure!(matches!(spec.portfolio.direction, Direction::LongOnly), "top_n_buffer requires long_only direction");
+        ensure!(matches!(direction, Direction::LongOnly), "top_n_buffer requires long_only direction");
     }
     if spec.signals.is_empty() {
         return Err(anyhow!("strategy '{}' must specify at least one signal", spec.id));
@@ -236,7 +240,7 @@ pub fn run_backtest_with_filters_and_meta(
     ensure!(!is_cancelled(), BacktestCancelled);
 
     // 2. Rolling 20-day volatility for InvVol20d weighting
-    let vol20 = if matches!(spec.portfolio.weighting, WeightingScheme::InvVol20d) {
+    let vol20 = if matches!(weighting, WeightingScheme::InvVol20d) {
         vol20(panel)
     } else {
         Vec::new()
@@ -251,14 +255,14 @@ pub fn run_backtest_with_filters_and_meta(
     let mut day_ranks: HashMap<usize, (usize, Vec<u32>)> = HashMap::new();
 
     let (leg_budget, effective_cap) = weight_budget(
-        &spec.portfolio.direction, spec.portfolio.allow_leverage, spec.portfolio.max_position_weight,
+        direction, spec.portfolio.allow_leverage.unwrap_or(false), spec.portfolio.max_position_weight,
     );
-    let mut buffer = match spec.portfolio.selection {
+    let mut buffer = match *selection {
         SelectionRule::TopNBuffer { entry_n, keep_n } => Some(BufferPlan {
             entry_n,
             keep_n,
             candidates: vec![Vec::new(); t_len],
-            weighting: &spec.portfolio.weighting,
+            weighting: weighting,
             leg_budget,
             effective_cap,
             vol20: &vol20,
@@ -284,13 +288,13 @@ pub fn run_backtest_with_filters_and_meta(
         let mut target = vec![0.0_f64; n_len];
         let m = candidates.len();
         if m > 0 {
-            let selected_long = select_long(&candidates, &spec.portfolio.selection);
+            let selected_long = select_long(&candidates, selection);
 
             assign_weights(
                 &selected_long,
                 1.0,
                 leg_budget,
-                &spec.portfolio.weighting,
+                weighting,
                 effective_cap,
                 &vol20,
                 t,
@@ -298,13 +302,13 @@ pub fn run_backtest_with_filters_and_meta(
                 &mut target,
             );
 
-            if matches!(spec.portfolio.direction, Direction::LongShort) && m >= 2 {
+            if matches!(direction, Direction::LongShort) && m >= 2 {
                 let selected_short = select_matched_short(&candidates, selected_long.len());
                 assign_weights(
                     &selected_short,
                     -1.0,
                     leg_budget,
-                    &spec.portfolio.weighting,
+                    weighting,
                     effective_cap,
                     &vol20,
                     t,
@@ -1449,20 +1453,25 @@ mod tests {
         fm2.insert("f".into(), f2);
 
         let spec = StrategySpec {
+            spec_version: None,
+            timeframe: None,
             id: "audit".into(),
             name: "audit".into(),
             parent_run_id: None,
             change_note: String::new(),
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
-                direction: Direction::LongOnly,
-                selection: SelectionRule::TopN { n: 1 },
+                direction: Some(Direction::LongOnly),
+                selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],
-                weighting: WeightingScheme::Equal,
-                rebalance: RebalanceSchedule::Daily,
+                weighting: Some(WeightingScheme::Equal),
+                rebalance: Some(RebalanceSchedule::Daily),
                 rebalance_config: None,
                 max_position_weight: 1.0,
-                allow_leverage: false,
+                allow_leverage: Some(false),
+                select: None,
+                sizing: None,
+                budget: None,
             },
             execution_overrides: ExecutionOverrides::default(),
             created_by: "test".into(),
@@ -1493,20 +1502,25 @@ mod tests {
 
     pub(super) fn spec_top1(id: &str) -> StrategySpec {
         StrategySpec {
+            spec_version: None,
+            timeframe: None,
             id: id.into(),
             name: id.into(),
             parent_run_id: None,
             change_note: String::new(),
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
-                direction: Direction::LongOnly,
-                selection: SelectionRule::TopN { n: 1 },
+                direction: Some(Direction::LongOnly),
+                selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],
-                weighting: WeightingScheme::Equal,
-                rebalance: RebalanceSchedule::Daily,
+                weighting: Some(WeightingScheme::Equal),
+                rebalance: Some(RebalanceSchedule::Daily),
                 rebalance_config: None,
                 max_position_weight: 1.0,
-                allow_leverage: false,
+                allow_leverage: Some(false),
+                select: None,
+                sizing: None,
+                budget: None,
             },
             execution_overrides: ExecutionOverrides::default(),
             created_by: "test".into(),
@@ -1818,8 +1832,8 @@ mod tests {
             ] {
                 for drift in [None, Some(0.009)] {
                     let mut spec = spec_top1("matrix");
-                    spec.portfolio.direction = direction.clone();
-                    spec.portfolio.selection = selection.clone();
+                    spec.portfolio.direction = Some(direction.clone());
+                    spec.portfolio.selection = Some(selection.clone());
                     spec.portfolio.max_position_weight = 0.42;
                     spec.portfolio.rebalance_config = Some(RebalanceConfig {
                         schedule: RebalanceTrigger::EveryNBars { n: 6 },
@@ -2012,7 +2026,7 @@ mod tests {
     #[test]
     fn account_shortability_uses_market_presets_and_adapter_overrides() {
         let mut spec = spec_top1("shortability");
-        spec.portfolio.direction = Direction::LongShort;
+        spec.portfolio.direction = Some(Direction::LongShort);
         let prices = [[100.0, 100.0], [105.0, 95.0], [115.0, 85.0], [120.0, 80.0]];
         let factors = HashMap::from([("f".into(), vec![2.0, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0, 1.0])]);
         for (market, shortable) in [("US", true), ("HK", true), ("CN", false), ("CRYPTO", false), ("OTHER", false)] {
@@ -2200,7 +2214,7 @@ mod tests {
         ctx.execution.signal_lag_bars = 0;
         let mut spec = spec_top1("contracts");
         spec.portfolio.max_position_weight = 0.6;
-        spec.portfolio.rebalance = RebalanceSchedule::WeeklyMon;
+        spec.portfolio.rebalance = Some(RebalanceSchedule::WeeklyMon);
         let factors = HashMap::from([("f".into(), vec![1.0; 3])]);
         let mut info = instrument_info("US:A");
         info.multiplier = Some(10.0);
@@ -2346,7 +2360,7 @@ mod tests {
         let config = structured_schedule(RebalanceTrigger::EveryNBars { n: 30 });
 
         for selection in [SelectionRule::TopN { n: 2 }, SelectionRule::TopNBuffer { entry_n: 2, keep_n: 3 }] {
-            spec.portfolio.selection = selection;
+            spec.portfolio.selection = Some(selection);
             spec.portfolio.rebalance_config = Some(config.clone());
             let scheduled_only = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
             assert!(scheduled_only.trades.iter().all(|trade| trade.date == panel.bar_label(2)));
@@ -2374,7 +2388,7 @@ mod tests {
     #[test]
     fn drift_uses_the_current_close_for_each_fill_price() {
         let mut spec = spec_top1("point-in-time-drift");
-        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
         spec.portfolio.rebalance_config = Some(RebalanceConfig {
             schedule: RebalanceTrigger::EveryNBars { n: 30 },
             drift_trigger: Some(0.1),
@@ -2418,7 +2432,7 @@ mod tests {
         ctx.execution.fill_price = FillPrice::NextClose;
         ctx.execution.signal_lag_bars = 2;
         let mut spec = spec_top1("scheduled-queue");
-        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
         spec.portfolio.rebalance_config = Some(RebalanceConfig {
             schedule: RebalanceTrigger::EveryNBars { n: 3 },
             drift_trigger: Some(0.1),
@@ -2440,8 +2454,8 @@ mod tests {
         ctx.execution.spread_bps = 0.0;
         ctx.execution.cash_rate_annual = 0.0;
         let mut spec = spec_top1("min-trade-cash");
-        spec.portfolio.selection = SelectionRule::TopN { n: 3 };
-        spec.portfolio.weighting = WeightingScheme::SignalProportional;
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 3 });
+        spec.portfolio.weighting = Some(WeightingScheme::SignalProportional);
         spec.portfolio.rebalance_config = Some(RebalanceConfig {
             schedule: RebalanceTrigger::EveryNBars { n: 1 },
             drift_trigger: None,
@@ -2463,7 +2477,7 @@ mod tests {
         let panel = panel_from_prices(&[[100.0, 100.0], [100.0, 100.0], [0.001, 100.0]]);
         let ctx = full_panel_context(&panel);
         let mut spec = spec_top1("min-trade-exit");
-        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
         spec.portfolio.rebalance_config = Some(RebalanceConfig {
             schedule: RebalanceTrigger::EveryNBars { n: 1 },
             drift_trigger: None,
@@ -2491,8 +2505,8 @@ mod tests {
             (5, 4, Direction::LongOnly, "1 <= entry_n <= keep_n"),
             (2, 4, Direction::LongShort, "long_only"),
         ] {
-            spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n, keep_n };
-            spec.portfolio.direction = direction;
+            spec.portfolio.selection = Some(SelectionRule::TopNBuffer { entry_n, keep_n });
+            spec.portfolio.direction = Some(direction);
             let error = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).err().unwrap();
             assert!(error.to_string().contains(expected), "{error}");
         }
@@ -2511,7 +2525,7 @@ mod tests {
         ];
         let factors = HashMap::from([("f".into(), scores.as_flattened())]);
         let mut spec = spec_top1("buffer");
-        spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n: 2, keep_n: 4 };
+        spec.portfolio.selection = Some(SelectionRule::TopNBuffer { entry_n: 2, keep_n: 4 });
         let mut ctx = ctx_with_costs(vec![0.0, 125.0]);
         let result = run_backtest(&panel, &factors, &spec, &ctx, "test", 0).unwrap();
         assert_eq!(&result.realized_weights[5..15], [0.5, 0.5, 0.0, 0.0, 0.0].repeat(2));
@@ -2560,7 +2574,7 @@ mod tests {
         let scores = [[3.0, 2.0, 1.0], [2.0, 3.0, 1.0], [2.0, 1.0, 3.0], [0.0; 3], [0.0; 3]];
         let factors = HashMap::from([("f".into(), scores.as_flattened())]);
         let mut spec = spec_top1("lagged-buffer");
-        spec.portfolio.selection = SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 });
         spec.portfolio.max_position_weight = 0.5;
         let mut ctx = ctx_with_costs(vec![]);
         ctx.execution.signal_lag_bars = 2;
@@ -2593,7 +2607,7 @@ mod tests {
         let first = [[1.0, 1.0, 0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0, 1.0, 1.0, 1.0, 1.0], [0.0; 12]];
         let second = [[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0], [0.0; 12]];
         let mut spec = spec_top1("filters");
-        spec.portfolio.selection = SelectionRule::TopN { n: 2 };
+        spec.portfolio.selection = Some(SelectionRule::TopN { n: 2 });
         spec.portfolio.filters = vec!["first".into(), "second".into()];
         let ctx = ctx_with_costs(vec![]);
         let run = |filters: &[&[f64]]| run_backtest_with_filters(&panel, &factors, filters, &spec, &ctx, "test", 0, &|| false);
@@ -2611,7 +2625,7 @@ mod tests {
         let panel = synthetic_panel(false);
         let factors = flip_factor(&panel);
         let mut spec = spec_top1("cancel");
-        spec.portfolio.weighting = WeightingScheme::InvVol20d;
+        spec.portfolio.weighting = Some(WeightingScheme::InvVol20d);
         let ctx = ctx_with_costs(vec![0.0, 5.0]);
 
         // This window fits within one rebalance and one simulation check interval.
@@ -2760,20 +2774,25 @@ mod tests {
         let panel = MarketPanel::from_prices(dates, symbols, open.clone(), open, vec![0.0; 8], vec![true; 8]);
         let fm = HashMap::from([("f".to_string(), vec![1.0; 8])]);
         let spec = StrategySpec {
+            spec_version: None,
+            timeframe: None,
             id: "drift".into(),
             name: "drift".into(),
             parent_run_id: None,
             change_note: String::new(),
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
-                direction: Direction::LongOnly,
-                selection: SelectionRule::TopN { n: 2 },
+                direction: Some(Direction::LongOnly),
+                selection: Some(SelectionRule::TopN { n: 2 }),
                 filters: vec![],
-                weighting: WeightingScheme::Equal,
-                rebalance: RebalanceSchedule::MonthlyFirst,
+                weighting: Some(WeightingScheme::Equal),
+                rebalance: Some(RebalanceSchedule::MonthlyFirst),
                 rebalance_config: None,
                 max_position_weight: 1.0,
-                allow_leverage: false,
+                allow_leverage: Some(false),
+                select: None,
+                sizing: None,
+                budget: None,
             },
             execution_overrides: ExecutionOverrides::default(),
             created_by: "test".into(),

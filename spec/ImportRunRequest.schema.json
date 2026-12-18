@@ -28,6 +28,13 @@
       ],
       "type": "object"
     },
+    "AccountingMode": {
+      "enum": [
+        "weights",
+        "shares"
+      ],
+      "type": "string"
+    },
     "EquityValues": {
       "enum": [
         "equity",
@@ -42,6 +49,16 @@
           "anyOf": [
             {
               "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountingMode"
             },
             {
               "type": "null"

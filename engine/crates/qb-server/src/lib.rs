@@ -649,9 +649,9 @@ impl EngineState {
         let overrides = &req.strategy.execution_overrides;
         validate_execution_costs(overrides)?;
         ensure!(overrides.constraints.is_none() || overrides.account.is_some(), "constraints 须启用 execution.account");
-        if let qb_schema::SelectionRule::TopNBuffer { entry_n, keep_n } = req.strategy.portfolio.selection {
-            ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
-            ensure!(matches!(req.strategy.portfolio.direction, qb_schema::Direction::LongOnly), "top_n_buffer requires long_only direction");
+        if let Some(qb_schema::SelectionRule::TopNBuffer { entry_n, keep_n }) = &req.strategy.portfolio.selection {
+            ensure!(*entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
+            ensure!(matches!(req.strategy.portfolio.direction, Some(qb_schema::Direction::LongOnly)), "top_n_buffer requires long_only direction");
         }
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let mut execution = ExecutionConfig::preset(&b.market).with_overrides(overrides);
@@ -2137,7 +2137,7 @@ done
                 (RebalanceSchedule::MonthlyFirst, CalendarPeriod::Month),
             ] {
                 let mut spec = preview_fixture(&self::panel()).summary.spec;
-                spec.portfolio.rebalance = legacy;
+                spec.portfolio.rebalance = Some(legacy);
                 let old = qb_backtest::run_backtest(&panel, &factors, &spec, &ctx, "equivalence", 0).unwrap();
                 assert!(!old.trades.is_empty());
                 spec.portfolio.rebalance_config = Some(RebalanceConfig {
@@ -2675,7 +2675,7 @@ done
             let saved = state.store.get_run(&executed.run_id).unwrap().unwrap();
             assert_eq!(saved.spec.portfolio.filters, FILTERS);
             assert!(matches!(saved.spec.portfolio.selection,
-                qb_schema::SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 }));
+                Some(qb_schema::SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 })));
         }
 
         #[tokio::test]
