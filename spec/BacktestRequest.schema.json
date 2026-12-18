@@ -1056,6 +1056,12 @@
       },
       "type": "array"
     },
+    "hypothesis_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "source_id": {
       "default": null,
       "description": "Defaults to the market's primary source.",

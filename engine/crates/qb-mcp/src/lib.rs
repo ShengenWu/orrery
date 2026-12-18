@@ -13,7 +13,7 @@ const GUIDES: [(&str, &str, &str); 3] = [
     ("qb://guides/register-source", "注册数据源和标的池", GUIDE_REGISTER_SOURCE),
 ];
 
-const INSTRUCTIONS: &str = "quant-bench: agent-native quant research. Data is registered once (sources + universes, read in place through adapters); factors and strategies never bind data: pick universe_id / source_id / window when evaluating or backtesting. Before touching data registration read qb://guides/register-source; for raw data that is not in the standard format read qb://guides/write-adapter (never convert and store a second copy).";
+const INSTRUCTIONS: &str = "Quant-bench supports agent-native quantitative research. Create a hypothesis before evaluating a factor or running a backtest, and pass its ID as hypothesis_id. Ask a human to approve out-of-sample access before running an OOS window. Register sources and universes once, and use adapters to read data in place. Choose universe_id, source_id and window when evaluating or backtesting. Read qb://guides/register-source before registering data. For raw data outside the standard format, read qb://guides/write-adapter and use an adapter to read the original data.";
 
 /// Run a lightweight MCP JSON-RPC 2.0 stdio server proxying to a running quant-bench-engine HTTP server.
 pub async fn run_stdio_mcp(base_url: String) -> Result<()> {
@@ -239,10 +239,17 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
 fn tool_definitions() -> Value {
     let exported = qb_schema::export_all_schemas();
     let factor_input_schema = mcp_input_schema(&exported, "FactorSpec", &["requires", "scope", "coverage"]);
-    let backtest_input_schema = mcp_input_schema(&exported, "BacktestRequest", &[]);
+    let mut backtest_input_schema = mcp_input_schema(&exported, "BacktestRequest", &[]);
+    backtest_input_schema["properties"]["hypothesis_id"]["description"] = json!("ID of an open hypothesis. Use create_hypothesis before the first trial.");
+    backtest_input_schema["required"].as_array_mut().unwrap().push(json!("hypothesis_id"));
     let import_input_schema = mcp_input_schema(&exported, "ImportRunRequest", &[]);
+    let create_hypothesis_schema = mcp_input_schema(&exported, "CreateHypothesisRequest", &[]);
+    let hypothesis_id_schema = json!({ "type": "string", "description": "ID of the hypothesis." });
+    let mut create_finding_schema = mcp_input_schema(&exported, "CreateFindingRequest", &[]);
+    create_finding_schema["properties"]["hypothesis_id"] = hypothesis_id_schema.clone();
+    create_finding_schema["required"].as_array_mut().unwrap().push(json!("hypothesis_id"));
 
-    json!([
+    let mut tools = json!([
         {
             "name": "get_workspace",
             "description": "Research project overview: default universe, registered sources and universes, per-market primary source, benchmark and execution preset.",
@@ -351,7 +358,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "register_factor",
-            "description": "Register a DSL factor ({type: \"dsl\", expression}) or an external Parquet/CSV artifact factor ({type: \"artifact\", path, date_col?, symbol_col?, value_col?}). Factors never bind data.",
+            "description": "Register a DSL factor ({type: \"dsl\", expression}) or a Parquet/CSV artifact ({type: \"artifact\", path, date_col?, symbol_col?, value_col?}). Set parent_factor_id when deriving it from a registered factor. Factors never bind data.",
             "inputSchema": factor_input_schema
         },
         {
@@ -374,9 +381,10 @@ fn tool_definitions() -> Value {
             "description": "Single-factor IC, RankIC, ICIR, turnover and quantile CAGR on universe x source x window (defaults: workspace universe, market primary source, all dates).",
             "inputSchema": {
                 "type": "object",
-                "required": ["factor_id"],
+                "required": ["factor_id", "hypothesis_id"],
                 "properties": {
                     "factor_id": { "type": "string" },
+                    "hypothesis_id": { "type": "string", "description": "ID of an open hypothesis. Use create_hypothesis before the first trial." },
                     "universe_id": { "type": "string" },
                     "source_id": { "type": "string" },
                     "window": { "type": "array", "items": { "type": "string" }, "description": "[start, end] YYYY-MM-DD" },
@@ -392,7 +400,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_backtest",
-            "description": "Run a strategy on universe x source x window with strict T+1 execution, the market's execution preset (+ strategy overrides), cost sensitivity, and optional IS/OOS split (`window.out_of_sample` may be omitted for exploratory single-window runs).",
+            "description": "Run a strategy on universe x source x window with strict T+1 execution and an optional IS/OOS split. An OOS run spends one access approved by a human.",
             "inputSchema": backtest_input_schema
         },
         {
@@ -523,7 +531,58 @@ fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    let Value::Array(research_tools) = json!([
+        {
+            "name": "list_hypotheses",
+            "description": "List hypotheses, optionally filtered by status and family.",
+            "inputSchema": { "type": "object", "properties": {
+                "status": { "type": "string", "enum": ["draft", "active", "supported", "rejected", "archived"] },
+                "family": { "type": "string" }
+            } }
+        },
+        {
+            "name": "create_hypothesis",
+            "description": "Create a draft hypothesis before evaluating factors or running backtests.",
+            "inputSchema": create_hypothesis_schema
+        },
+        {
+            "name": "get_hypothesis",
+            "description": "Get a hypothesis with findings, approved OOS grants, associated trials and the family trial count.",
+            "inputSchema": { "type": "object", "required": ["hypothesis_id"], "properties": {
+                "hypothesis_id": hypothesis_id_schema
+            } }
+        },
+        {
+            "name": "archive_hypothesis",
+            "description": "Archive a hypothesis. Existing trials and findings remain available.",
+            "inputSchema": { "type": "object", "required": ["hypothesis_id"], "properties": {
+                "hypothesis_id": hypothesis_id_schema
+            } }
+        },
+        {
+            "name": "create_finding",
+            "description": "Append a finding to a hypothesis. To change a concluded verdict, identify an earlier finding in supersedes.",
+            "inputSchema": create_finding_schema
+        },
+        {
+            "name": "list_factor_evals",
+            "description": "List recorded factor evaluations, optionally filtered by hypothesis or factor ID.",
+            "inputSchema": { "type": "object", "properties": {
+                "hypothesis_id": hypothesis_id_schema,
+                "factor_id": { "type": "string" }
+            } }
+        },
+        {
+            "name": "get_trial_counts",
+            "description": "Count research-purpose backtests and factor evaluations across the workspace.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+    ]) else {
+        unreachable!("research tools are an array");
+    };
+    tools.as_array_mut().unwrap().extend(research_tools);
+    tools
 }
 
 /// Convert a `schemars` draft-07 schema from `qb_schema::export_all_schemas()` into a self-contained,
@@ -727,13 +786,30 @@ fn kv_args(v: Option<&Value>) -> Vec<String> {
 }
 
 async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: Value) -> Result<Value> {
-    // Every engine request made for a tool names the tool via `x-qb-agent-tool`, so the engine can broadcast
-    // AgentActivity to the macOS app while reusing the shared HTTP connection pool.
+    // Tag every engine request with its actor and the tool name used for AgentActivity.
     let url = |path: &str| format!("{}{}", base.trim_end_matches('/'), path);
-    let get = |path: &str| client.get(url(path)).header("x-qb-agent-tool", name);
-    let post = |path: &str| client.post(url(path)).header("x-qb-agent-tool", name);
-    let patch = |path: &str| client.patch(url(path)).header("x-qb-agent-tool", name);
+    let request = |method, url| client.request(method, url)
+        .header("x-qb-agent-tool", name)
+        .header("x-qb-actor", "agent");
+    let get = |path: &str| request(reqwest::Method::GET, url(path));
+    let post = |path: &str| request(reqwest::Method::POST, url(path));
+    let patch = |path: &str| request(reqwest::Method::PATCH, url(path));
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let hypothesis_url = |action: Option<&str>| -> Result<String> {
+        let id = s("hypothesis_id");
+        if id.trim().is_empty() {
+            bail!("{name} requires hypothesis_id");
+        }
+        let mut target = reqwest::Url::parse(&url("/api/v1/hypotheses"))?;
+        {
+            let mut segments = target.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?;
+            segments.push(&id);
+            if let Some(action) = action {
+                segments.push(action);
+            }
+        }
+        Ok(target.into())
+    };
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
     let resp = match name {
         "get_workspace" => get("/api/v1/workspace").send().await?,
@@ -814,7 +890,7 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             return Ok(Value::String(out));
         }
         "list_factors" => get("/api/v1/factors").send().await?,
-        "register_factor" => post("/api/v1/factors").json(&args).send().await?,
+        "register_factor" | "create_factor" => post("/api/v1/factors").json(&args).send().await?,
         "factor_correlation" => post("/api/v1/factors/correlation").json(&args).send().await?,
         "evaluate_factor" => {
             post(&format!("/api/v1/factors/{}/evaluate", s("factor_id")))
@@ -823,6 +899,27 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
                 .await?
         }
         "run_backtest" => post("/api/v1/runs").json(&args).send().await?,
+        "list_hypotheses" | "list_factor_evals" => {
+            let (path, filters) = if name == "list_hypotheses" {
+                ("/api/v1/hypotheses", ["status", "family"])
+            } else {
+                ("/api/v1/factor-evals", ["hypothesis_id", "factor_id"])
+            };
+            let query: Vec<_> = filters.into_iter().filter_map(|key| {
+                args.get(key).and_then(Value::as_str).map(|value| (key, value))
+            }).collect();
+            get(path).query(&query).send().await?
+        }
+        "create_hypothesis" => post("/api/v1/hypotheses").json(&args).send().await?,
+        "get_hypothesis" => request(reqwest::Method::GET, hypothesis_url(None)?).send().await?,
+        "archive_hypothesis" => request(reqwest::Method::POST, hypothesis_url(Some("archive"))?).send().await?,
+        "create_finding" => {
+            let target = hypothesis_url(Some("findings"))?;
+            let mut body = args;
+            body.as_object_mut().unwrap().remove("hypothesis_id");
+            request(reqwest::Method::POST, target).json(&body).send().await?
+        }
+        "get_trial_counts" => get("/api/v1/trials").send().await?,
         "import_run" => {
             let mut body = args.clone();
             if body.get("created_by").is_none() {
@@ -1099,6 +1196,9 @@ mod tests {
         }
         assert_eq!(responses[6]["result"]["isError"], true);
         assert!(responses[6]["result"]["content"][0]["text"].as_str().unwrap().contains("open QuantBench"));
+        let listed = responses[1]["result"]["tools"].as_array().unwrap();
+        assert!(listed.iter().any(|tool| tool["name"] == "create_hypothesis"));
+        assert!(listed.iter().all(|tool| !tool["name"].as_str().unwrap().contains("grant")));
         assert_eq!(calls.get(), 1);
     }
 
@@ -1196,9 +1296,15 @@ mod tests {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
         let names: Vec<&str> = arr.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str())).collect();
-        for expected in ["run_backtest", "register_factor", "import_run", "get_run", "compare_runs", "get_chart_bundle", "get_run_symbols", "query_trades"] {
+        for expected in [
+            "run_backtest", "register_factor", "import_run", "get_run", "compare_runs",
+            "get_chart_bundle", "get_run_symbols", "query_trades", "list_hypotheses",
+            "create_hypothesis", "get_hypothesis", "archive_hypothesis", "create_finding",
+            "list_factor_evals", "get_trial_counts",
+        ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }
+        assert!(names.iter().all(|name| !name.contains("grant")));
         for tool in arr {
             let name = tool["name"].as_str().unwrap();
             let schema = &tool["inputSchema"];
@@ -1207,6 +1313,9 @@ mod tests {
         }
 
         let bt = arr.iter().find(|t| t["name"] == "run_backtest").unwrap();
+        assert!(bt["inputSchema"]["required"].as_array().unwrap().contains(&json!("hypothesis_id")));
+        let eval = arr.iter().find(|t| t["name"] == "evaluate_factor").unwrap();
+        assert!(eval["inputSchema"]["required"].as_array().unwrap().contains(&json!("hypothesis_id")));
         let strat_props = &bt["inputSchema"]["properties"]["strategy"]["properties"];
         assert!(strat_props.get("signals").is_some(), "StrategySpec.signals missing");
         assert!(strat_props["portfolio"]["properties"]["selection"]["properties"].get("type").is_some());
@@ -1217,9 +1326,69 @@ mod tests {
         let src_props = &rf["inputSchema"]["properties"]["source"]["properties"];
         assert_eq!(src_props["type"]["enum"], json!(["dsl", "artifact"]));
         assert!(rf["inputSchema"]["properties"].get("requires").is_none());
+        assert_eq!(rf["inputSchema"]["properties"]["parent_factor_id"]["type"], "string");
 
         let symbols = arr.iter().find(|t| t["name"] == "get_run_symbols").unwrap();
         assert_eq!(symbols["inputSchema"]["properties"]["limit"]["minimum"], 1);
+    }
+
+    #[tokio::test]
+    async fn research_dispatch_carries_actor_and_tool_headers_and_never_dispatches_grants() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let fixtures = [
+            ("list_hypotheses", "GET /api/v1/hypotheses?status=draft&family=two+words", json!({"status":"draft","family":"two words"}), None),
+            ("create_hypothesis", "POST /api/v1/hypotheses", json!({"title":"Test","statement":"A claim"}), Some(json!({"title":"Test","statement":"A claim"}))),
+            ("get_hypothesis", "GET /api/v1/hypotheses/study%2F2024", json!({"hypothesis_id":"study/2024"}), None),
+            ("archive_hypothesis", "POST /api/v1/hypotheses/study/archive", json!({"hypothesis_id":"study"}), None),
+            ("create_finding", "POST /api/v1/hypotheses/study/findings", json!({"hypothesis_id":"study","summary":"evidence","verdict":"supported"}), Some(json!({"summary":"evidence","verdict":"supported"}))),
+            ("list_factor_evals", "GET /api/v1/factor-evals?hypothesis_id=study&factor_id=child", json!({"hypothesis_id":"study","factor_id":"child"}), None),
+            ("get_trial_counts", "GET /api/v1/trials", json!({}), None),
+            ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
+            ("create_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
+            ("set_verdict", "PATCH /api/v1/runs/saved/verdict", json!({"run_id":"saved","verdict":"unreviewed"}), Some(json!({"run_id":"saved","verdict":"unreviewed"}))),
+        ];
+        let client_fixtures = fixtures.clone();
+        let server = tokio::spawn(async move {
+            for (tool, request, _, expected_body) in fixtures {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("{request} HTTP/1.1\r\n"));
+                let mut headers = HashMap::new();
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap();
+                    headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                assert_eq!(headers["x-qb-actor"], "agent");
+                assert_eq!(headers["x-qb-agent-tool"], tool);
+                if let Some(expected) = expected_body {
+                    let mut bytes = vec![0; headers["content-length"].parse().unwrap()];
+                    socket.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+                }
+                socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+            }
+        });
+        let client = engine_client().unwrap();
+        for (tool, _, args, _) in client_fixtures {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5), dispatch_tool(&client, &base, tool, args),
+            ).await.unwrap().unwrap();
+            assert_eq!(result, json!({}));
+        }
+        server.await.unwrap();
+        for tool in ["oos-grants", "grant_oos", "grant_oos_budget"] {
+            let error = dispatch_tool(&client, &base, tool, json!({"hypothesis_id":"study"})).await.unwrap_err();
+            assert!(error.to_string().contains("unknown tool"));
+        }
     }
 
     #[tokio::test]

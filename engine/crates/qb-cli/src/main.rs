@@ -331,6 +331,7 @@ fn bench(
             requires: vec![],
             scope: None,
             coverage: None,
+            parent_factor_id: None,
         };
         let strategy = StrategySpec {
             spec_version: None,

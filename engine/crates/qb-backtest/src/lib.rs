@@ -690,6 +690,9 @@ fn simulate_targets(
         yearly_returns,
         spec: spec.clone(),
         origin,
+        hypothesis_id: None,
+        actor: None,
+        purpose: None,
     };
 
     Ok(BacktestOutput {
@@ -820,6 +823,9 @@ pub fn run_from_equity(
         yearly_returns,
         spec: spec.clone(),
         origin: Some(origin),
+        hypothesis_id: None,
+        actor: None,
+        purpose: None,
     };
     Ok(BacktestOutput {
         summary,

@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "delta": {
+      "description": "The number of additional accesses to approve. Must be positive.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "granted_by": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "description": "Why the additional accesses were approved. Must be nonempty.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "delta",
+    "reason"
+  ],
+  "title": "OosGrantRequest",
+  "type": "object"
+}

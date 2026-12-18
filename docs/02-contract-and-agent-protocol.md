@@ -436,3 +436,26 @@ Schema metadata 包含 `source_id`、`universe_id`、`timezone`（来自数据�
 - **单一事实源 Schema 防漂移**：Swift 客户端结构体与 MCP `tools/list` 的 `inputSchema` 严格对齐 `qb-schema` 自动导出的 JSON Schema，避免手工维护两份字段命名。
 - **实验演化谱系（Lineage）**：每次 `run_backtest` 记录 `parent_run_id`、`change_note` 与完整策略配方 `spec`，SQLite 自动维护演化树，清晰追溯每一次参数或因子调整带来的边际变化。
 - **实战稳健性检验（替代教条式盲测计数）**：通过**样本内 vs 样本外（IS/OOS）衰减对比**、**年化换手率**与**4 档交易成本敏感性测试**检验策略真实容量；当 `signal_lag_bars < 1` 或零摩擦成本时，自动生成 `compliance_warnings` 并在 UI 醒目标示。
+
+### 2.5 研究纪律（M8.1）
+
+MCP 发往引擎的请求统一带 `X-QB-Actor: agent`，并继续带 `X-QB-Agent-Tool` 供界面显示工具活动。研究纪律接口在 HTTP 请求省略 `X-QB-Actor` 时按 human 处理。该头只接受值 `agent`，其他值返回 HTTP 400。它服务于本地单用户工作流，请求方可以伪造该头。
+
+| 操作 | REST | MCP |
+|---|---|---|
+| 列出课题，可按 `status`、`family` 筛选 | `GET /api/v1/hypotheses` | `list_hypotheses` |
+| 创建草稿课题 | `POST /api/v1/hypotheses` | `create_hypothesis` |
+| 读取课题、结论、批准记录和关联试验 | `GET /api/v1/hypotheses/{id}` | `get_hypothesis` |
+| 归档课题 | `POST /api/v1/hypotheses/{id}/archive` | `archive_hypothesis` |
+| 追加研究结论 | `POST /api/v1/hypotheses/{id}/findings` | `create_finding` |
+| 人工批准样本外访问 | `POST /api/v1/hypotheses/{id}/oos-grants` | 仅 human HTTP |
+| 列出因子评估，可按 `hypothesis_id`、`factor_id` 筛选 | `GET /api/v1/factor-evals` | `list_factor_evals` |
+| 读取工作区试验计数 | `GET /api/v1/trials` | `get_trial_counts` |
+
+Agent 提交正式回测、回测预览或因子评估时须提供 `hypothesis_id`。Human 可省略，提供的课题必须存在且未归档。首个成功保存的回测或评估会将课题从 `draft` 转为 `active`。追加 `supported` 或 `rejected` 的 Finding 才能形成结论，`inconclusive` 保持原状态。更改已有结论时，`supersedes` 须指向同一课题下的旧 Finding。归档课题仍可查询历史记录，归档后拒绝新增试验和 Finding。研究对象没有 DELETE 路由。
+
+新课题的 agent 样本外额度为 0。Human 可批准正整数 `delta`，并填写非空的 `reason`。Agent 对批准接口的请求返回 HTTP 403。每次 agent 正式回测或预览显式包含样本外窗口时，引擎在第一次读取样本外面板前，在同个 SQLite 事务中确认剩余额度、扣减一次并向 `oos_accesses` 追加访问记录。额度不足时返回 HTTP 403「需要人工批准」，请求不读取面板。扣款后即使读取、计算或保存失败也不退款。访问日志保留课题、访问类型、窗口、发起方和时间，成功保存的正式运行会在同个保存事务里补上 `run_id`。
+
+预览仅返回内存中的结果，保持原有全局 `oos_access_count` 和课题状态。Human 预览不检查或消耗课题额度。Human 的正式样本外回测仍计入原有的全局访问计数。正式回测的 `actor` 与 `purpose` 随摘要保存，导入回测的 `origin` 继续描述导入来源。
+
+每次成功的因子评估都保存 FactorEval，包含绑定的数据源、标的池、周期、窗口、结果和因子哈希。DSL 表达式折叠空白后取 SHA-256，Artifact 以本次计算读取的原始文件字节取 SHA-256。`param_count` 留待参数计数功能填充。工作区和同一 `family` 的试验次数均实时统计研究用途的回测与因子评估，旧回测按 `research` 计入。课题关联的因子从回测信号及因子评估反推。用 `register_factor` 或 `POST /api/v1/factors` 写入 `parent_factor_id` 时，父因子必须已注册，派生链须无环。

@@ -1,0 +1,38 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "created_by": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "family": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "statement": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "statement",
+    "title"
+  ],
+  "title": "CreateHypothesisRequest",
+  "type": "object"
+}

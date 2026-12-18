@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "HypothesisStatus": {
+      "enum": [
+        "draft",
+        "active",
+        "supported",
+        "rejected",
+        "archived"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "created_at": {
+      "type": "string"
+    },
+    "created_by": {
+      "type": "string"
+    },
+    "family": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "oos_budget": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "oos_used": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "statement": {
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/definitions/HypothesisStatus"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "created_at",
+    "created_by",
+    "family",
+    "id",
+    "oos_budget",
+    "oos_used",
+    "statement",
+    "status",
+    "title"
+  ],
+  "title": "Hypothesis",
+  "type": "object"
+}

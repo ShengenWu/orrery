@@ -607,6 +607,7 @@ mod tests {
             requires: vec![],
             scope: None,
             coverage: None,
+            parent_factor_id: None,
         }
     }
 

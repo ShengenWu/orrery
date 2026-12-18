@@ -1,0 +1,211 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Finding": {
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "eval_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hypothesis_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "run_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "supersedes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verdict": {
+          "$ref": "#/definitions/FindingVerdict"
+        }
+      },
+      "required": [
+        "created_at",
+        "created_by",
+        "hypothesis_id",
+        "id",
+        "summary",
+        "verdict"
+      ],
+      "type": "object"
+    },
+    "FindingVerdict": {
+      "enum": [
+        "supported",
+        "rejected",
+        "inconclusive"
+      ],
+      "type": "string"
+    },
+    "Hypothesis": {
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "family": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "oos_budget": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "oos_used": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "statement": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/HypothesisStatus"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "created_at",
+        "created_by",
+        "family",
+        "id",
+        "oos_budget",
+        "oos_used",
+        "statement",
+        "status",
+        "title"
+      ],
+      "type": "object"
+    },
+    "HypothesisStatus": {
+      "enum": [
+        "draft",
+        "active",
+        "supported",
+        "rejected",
+        "archived"
+      ],
+      "type": "string"
+    },
+    "OosGrant": {
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "delta": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "granted_by": {
+          "type": "string"
+        },
+        "hypothesis_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "new_budget": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "created_at",
+        "delta",
+        "granted_by",
+        "hypothesis_id",
+        "id",
+        "new_budget",
+        "reason"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "eval_ids": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "factor_ids": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "family_trials": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/definitions/Finding"
+      },
+      "type": "array"
+    },
+    "hypothesis": {
+      "$ref": "#/definitions/Hypothesis"
+    },
+    "oos_grants": {
+      "items": {
+        "$ref": "#/definitions/OosGrant"
+      },
+      "type": "array"
+    },
+    "run_ids": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "eval_ids",
+    "factor_ids",
+    "family_trials",
+    "findings",
+    "hypothesis",
+    "oos_grants",
+    "run_ids"
+  ],
+  "title": "HypothesisDetail",
+  "type": "object"
+}

@@ -1,6 +1,9 @@
 mod columnar;
 mod migration;
+mod research;
 mod run_files;
+
+pub use research::{OosAccessKind, OosBudgetExceeded};
 
 #[cfg(test)]
 mod tests;
@@ -241,6 +244,7 @@ impl Store {
             ",
         )?;
         let runs = migration::open(&mut conn, state_dir, hooks)?;
+        research::migrate(&mut conn)?;
         let store = Self {
             writer: Mutex::new(conn),
             readers: ReadPool::open(&db_path)?,
@@ -271,6 +275,7 @@ impl Store {
                 requires: Vec::new(),
                 scope: None,
                 coverage: None,
+                parent_factor_id: None,
             },
             FactorSpec {
                 id: "mom_60".into(),
@@ -286,6 +291,7 @@ impl Store {
                 requires: Vec::new(),
                 scope: None,
                 coverage: None,
+                parent_factor_id: None,
             },
             FactorSpec {
                 id: "donchian_80_pos".into(),
@@ -303,6 +309,7 @@ impl Store {
                 requires: Vec::new(),
                 scope: None,
                 coverage: None,
+                parent_factor_id: None,
             },
             FactorSpec {
                 id: "low_vol_20".into(),
@@ -318,6 +325,7 @@ impl Store {
                 requires: Vec::new(),
                 scope: None,
                 coverage: None,
+                parent_factor_id: None,
             },
         ];
         for f in defaults {
@@ -327,14 +335,17 @@ impl Store {
     }
 
     pub fn upsert_factor(&self, spec: &FactorSpec) -> Result<()> {
-        let conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock().unwrap();
         let json = serde_json::to_string(spec)?;
         let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
+        let tx = conn.transaction()?;
+        research::validate_lineage(&tx, spec)?;
+        tx.execute(
             "INSERT INTO factors (id, spec_json, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET spec_json=excluded.spec_json, updated_at=excluded.updated_at",
             params![spec.id, json, now],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -390,6 +401,16 @@ impl Store {
         equity: &[EquityPoint],
         trades: &[TradeRecord],
     ) -> Result<()> {
+        self.save_run_with_oos_access(summary, equity, trades, None)
+    }
+
+    pub fn save_run_with_oos_access(
+        &self,
+        summary: &BacktestRunSummary,
+        equity: &[EquityPoint],
+        trades: &[TradeRecord],
+        oos_access: Option<i64>,
+    ) -> Result<()> {
         validate_run_id(&summary.run_id)?;
         let mut ids = HashSet::with_capacity(trades.len());
         ensure!(
@@ -398,16 +419,35 @@ impl Store {
             summary.run_id,
         );
         let summary_json = serde_json::to_string(summary)?;
+        let actor = summary.actor.map(research::enum_text).transpose()?;
+        let purpose = summary.purpose.map(research::enum_text).transpose()?;
         let mut run = run_files::Publication::stage(&self.runs, &summary.run_id, equity, trades)?;
         let _publication = self.publication.write().unwrap();
         let mut conn = self.writer.lock().unwrap();
         let result = (|| -> Result<()> {
-            run.publish(|| Ok(()))?;
             let tx = conn.transaction()?;
+            let previous: Option<Option<String>> = tx.query_row(
+                "SELECT hypothesis_id FROM runs WHERE run_id = ?1",
+                [&summary.run_id],
+                |row| row.get(0),
+            ).optional()?;
+            ensure!(
+                previous.is_none_or(|id| id == summary.hypothesis_id),
+                "run '{}' already belongs to a different research association",
+                summary.run_id,
+            );
+            if let Some(id) = &summary.hypothesis_id {
+                research::attach_trial(&tx, id)?;
+            }
+            if let Some(access) = oos_access {
+                research::link_oos_run(&tx, access, &summary.run_id, summary.hypothesis_id.as_deref())?;
+            }
+            run.publish(|| Ok(()))?;
             tx.execute(
                 "INSERT OR REPLACE INTO runs
-                    (run_id, strategy_id, parent_run_id, created_at, summary_json, storage, publication)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'parquet', ?6)",
+                    (run_id, strategy_id, parent_run_id, created_at, summary_json, storage,
+                     publication, hypothesis_id, actor, purpose)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'parquet', ?6, ?7, ?8, ?9)",
                 params![
                     summary.run_id,
                     summary.strategy_id,
@@ -415,6 +455,9 @@ impl Store {
                     summary.created_at,
                     summary_json,
                     run.generation,
+                    summary.hypothesis_id,
+                    actor,
+                    purpose,
                 ],
             )?;
             tx.commit()?;

@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "total_evals": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "total_runs": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "total_trials": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "total_evals",
+    "total_runs",
+    "total_trials"
+  ],
+  "title": "TrialCounts",
+  "type": "object"
+}

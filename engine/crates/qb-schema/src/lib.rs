@@ -157,6 +157,8 @@ pub struct FactorSpec {
     /// Recorded by the engine for artifact factors: what the file covers.
     #[serde(default)]
     pub coverage: Option<Coverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_factor_id: Option<String>,
 }
 
 /// Whether a factor needs a universe (`cross_sectional`) or works on any single instrument.
@@ -196,6 +198,8 @@ pub struct FactorEvalRequest {
     pub forward_days: usize,
     #[serde(default = "default_quantiles")]
     pub quantiles: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
 }
 
 /// Pairwise correlation of several factors on one universe / source / window.
@@ -837,6 +841,8 @@ pub struct BacktestRequest {
     pub benchmark: Option<String>,
     #[serde(default = "default_cost_grid")]
     pub cost_sensitivity_bps: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
 }
 
 fn default_cost_grid() -> Vec<f64> {
@@ -961,6 +967,12 @@ pub struct BacktestRunSummary {
     /// Set for runs brought in from outside the engine (`qb import-run`); absent for engine backtests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<RunOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<RunPurpose>,
 }
 
 /// Ephemeral backtest result returned by `/api/v1/runs/preview` for UI Live Sandbox sliders (never saved to SQLite).
@@ -1283,6 +1295,15 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
         "BarsRequest".into(),
         serde_json::to_value(schema_for!(BarsRequest)).unwrap(),
     );
+    map.insert("Hypothesis".into(), serde_json::to_value(schema_for!(Hypothesis)).unwrap());
+    map.insert("Finding".into(), serde_json::to_value(schema_for!(Finding)).unwrap());
+    map.insert("FactorEvalRecord".into(), serde_json::to_value(schema_for!(FactorEvalRecord)).unwrap());
+    map.insert("OosGrant".into(), serde_json::to_value(schema_for!(OosGrant)).unwrap());
+    map.insert("CreateHypothesisRequest".into(), serde_json::to_value(schema_for!(CreateHypothesisRequest)).unwrap());
+    map.insert("CreateFindingRequest".into(), serde_json::to_value(schema_for!(CreateFindingRequest)).unwrap());
+    map.insert("OosGrantRequest".into(), serde_json::to_value(schema_for!(OosGrantRequest)).unwrap());
+    map.insert("HypothesisDetail".into(), serde_json::to_value(schema_for!(HypothesisDetail)).unwrap());
+    map.insert("TrialCounts".into(), serde_json::to_value(schema_for!(TrialCounts)).unwrap());
     map
 }
 
@@ -1322,4 +1343,155 @@ pub struct BarsRequest {
     /// Maximum rows allowed, defaulting to 5,000,000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rows: Option<u64>,
+}
+
+pub const DEFAULT_AGENT_OOS_BUDGET: u64 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Actor {
+    Agent,
+    Human,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPurpose {
+    #[default]
+    Research,
+    Robustness,
+    Replay,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HypothesisStatus {
+    #[default]
+    Draft,
+    Active,
+    Supported,
+    Rejected,
+    Archived,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingVerdict {
+    Supported,
+    Rejected,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Hypothesis {
+    pub id: String,
+    pub title: String,
+    pub statement: String,
+    pub family: String,
+    pub status: HypothesisStatus,
+    pub oos_budget: u64,
+    pub oos_used: u64,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CreateHypothesisRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub title: String,
+    pub statement: String,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Finding {
+    pub id: String,
+    pub hypothesis_id: String,
+    pub verdict: FindingVerdict,
+    pub summary: String,
+    #[serde(default)]
+    pub run_ids: Vec<String>,
+    #[serde(default)]
+    pub eval_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CreateFindingRequest {
+    pub verdict: FindingVerdict,
+    pub summary: String,
+    #[serde(default)]
+    pub run_ids: Vec<String>,
+    #[serde(default)]
+    pub eval_ids: Vec<String>,
+    #[serde(default)]
+    pub supersedes: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OosGrantRequest {
+    /// The number of additional accesses to approve. Must be positive.
+    pub delta: u64,
+    /// Why the additional accesses were approved. Must be nonempty.
+    pub reason: String,
+    #[serde(default)]
+    pub granted_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OosGrant {
+    pub id: String,
+    pub hypothesis_id: String,
+    pub delta: u64,
+    pub reason: String,
+    pub granted_by: String,
+    pub created_at: String,
+    pub new_budget: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FactorEvalRecord {
+    pub eval_id: String,
+    pub factor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    pub expr_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_count: Option<u32>,
+    pub source_id: String,
+    pub universe_id: String,
+    pub timeframe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<[String; 2]>,
+    pub metrics: serde_json::Value,
+    pub origin: Actor,
+    pub purpose: RunPurpose,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TrialCounts {
+    pub total_trials: u64,
+    pub total_runs: u64,
+    pub total_evals: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct HypothesisDetail {
+    pub hypothesis: Hypothesis,
+    pub findings: Vec<Finding>,
+    pub oos_grants: Vec<OosGrant>,
+    pub run_ids: Vec<String>,
+    pub eval_ids: Vec<String>,
+    pub factor_ids: Vec<String>,
+    pub family_trials: u64,
 }

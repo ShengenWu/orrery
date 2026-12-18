@@ -18,6 +18,12 @@
       "minimum": 0.0,
       "type": "integer"
     },
+    "hypothesis_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "quantiles": {
       "default": 5,
       "format": "uint",

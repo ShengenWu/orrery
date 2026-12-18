@@ -104,9 +104,9 @@
 详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §6。
 - [ ] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
 - [ ] 多重检验校正：按假设族统计试验次数与参数个数（含 [13](13-strategy-spec-v2-blueprint.md) §7 的计数规则），自动给出 Deflated Sharpe。
-  - [ ] 因子评估（`evaluate`）作为试验对象落库，记录 `hypothesis_id`、表达式哈希与参数个数；课题试验次数为 `Run` 数与因子评估数之和，同时保留工作区全局累计数，防止拆分课题稀释。
-- [ ] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
-  - [ ] `Factor.parent_factor_id` 派生链显式写入，不自动推断；`Run.hypothesis_id` 可选，agent 模式强制填写；不建 `Hypothesis` ↔ `Factor` 显式多对多表，由课题下的 `Run` 与因子评估反推。
+  - [x] 因子评估（`evaluate`）作为试验对象落库，记录 `hypothesis_id`、表达式哈希与参数个数；课题试验次数为 `Run` 数与因子评估数之和，同时保留工作区全局累计数，防止拆分课题稀释。
+- [x] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
+  - [x] `Factor.parent_factor_id` 派生链显式写入，不自动推断；`Run.hypothesis_id` 可选，agent 模式强制填写；不建 `Hypothesis` ↔ `Factor` 显式多对多表，由课题下的 `Run` 与因子评估反推。
 - [ ] **冻结证据**：每个 `Run` 记录引擎版本、策略与参数哈希，以及逐标的数据快照内容哈希；可按证据原样重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
   - [ ] 同时冻结注册表条目（adapter、path、参数、frequency、复权口径）与标的池展开快照，配合逐标的数据快照内容哈希，确保全局注册表变化后仍可原样重放。
 - [ ] **执行假设显式披露**：运行结果列出 `execution_assumptions` 与已知局限（[13](13-strategy-spec-v2-blueprint.md) §5.6）。

@@ -35,9 +35,26 @@
       ],
       "type": "string"
     },
+    "Actor": {
+      "enum": [
+        "agent",
+        "human"
+      ],
+      "type": "string"
+    },
     "BacktestRunSummary": {
       "description": "Immutable record of one backtest execution.",
       "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Actor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "benchmark": {
           "default": "",
           "type": "string"
@@ -73,6 +90,12 @@
           },
           "description": "Execution rules actually used (preset + overrides)."
         },
+        "hypothesis_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "metrics": {
           "$ref": "#/definitions/RunMetricsBundle"
         },
@@ -91,6 +114,16 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "purpose": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunPurpose"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "run_id": {
@@ -956,6 +989,14 @@
           "type": "string"
         }
       ]
+    },
+    "RunPurpose": {
+      "enum": [
+        "research",
+        "robustness",
+        "replay"
+      ],
+      "type": "string"
     },
     "RunWindow": {
       "description": "In-sample and optional out-of-sample date ranges, inclusive.",
