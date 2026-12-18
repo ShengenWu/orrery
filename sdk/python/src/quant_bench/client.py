@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from http.client import HTTPException
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 from tempfile import NamedTemporaryFile
 import tomllib
 from typing import TYPE_CHECKING
 from urllib import error, request
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from pyarrow import Table
@@ -201,16 +204,27 @@ class QuantBench:
             table = table.to_arrow()
         with NamedTemporaryFile(dir=directory, suffix=".parquet", delete=False) as temporary:
             temporary_path = Path(temporary.name)
+        backup_path = None
         try:
             pq.write_table(table, temporary_path)
+            if os.path.lexists(path):
+                backup_path = path.with_name(f".{path.name}.bak-{uuid4().hex}")
+                try:
+                    os.link(path, backup_path, follow_symlinks=False)
+                except OSError:
+                    shutil.copy2(path, backup_path, follow_symlinks=False)
             temporary_path.replace(path)
+        except OSError:
+            if backup_path is not None:
+                backup_path.unlink(missing_ok=True)
+            raise
         finally:
             temporary_path.unlink(missing_ok=True)
 
         artifact = path
         if self.workspace is not None and path.is_relative_to(self.workspace):
             artifact = path.relative_to(self.workspace)
-        return self._json("POST", "/api/v1/factors", {
+        payload = {
             "id": factor_id,
             "name": factor_id if name is None else name,
             "description": description,
@@ -224,7 +238,32 @@ class QuantBench:
                 "symbol_col": symbol_col,
                 "value_col": value_col,
             },
-        })
+        }
+        try:
+            registered = self._json("POST", "/api/v1/factors", payload)
+        except QuantBenchError as exc:
+            if exc.status_code is None:
+                # The engine may have committed the registration before the connection failed.
+                if backup_path is not None:
+                    raise QuantBenchError(
+                        f"{exc.message}; previous artifact backup is at {backup_path}"
+                    ) from exc
+                raise
+            try:
+                if backup_path is not None:
+                    backup_path.replace(path)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError as rollback_error:
+                exc.add_note(f"Could not roll back {path}: {rollback_error}")
+                if backup_path is not None:
+                    exc.add_note(f"Previous artifact backup is at {backup_path}")
+            raise
+
+        if backup_path is not None:
+            with suppress(OSError):
+                backup_path.unlink(missing_ok=True)
+        return registered
 
     def save_run(self, name: str, payload: dict | None = None, **kwargs) -> dict:
         """Import a run using the engine's weights or equity request format."""
