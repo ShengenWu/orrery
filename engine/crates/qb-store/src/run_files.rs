@@ -8,6 +8,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+const ORPHAN_DIR: &str = ".orphaned";
+
 pub(crate) fn metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(info) => Ok(Some(info)),
@@ -83,6 +85,27 @@ fn remove_owned(path: &Path) -> Result<()> {
     }
     fs::remove_dir(path)?;
     sync_dir(path.parent().unwrap())
+}
+
+fn quarantine_orphan(root: &Path, run_id: &str, path: &Path) -> Result<()> {
+    let quarantine = root.join(ORPHAN_DIR);
+    match metadata(&quarantine)? {
+        Some(info) => ensure!(
+            info.is_dir(),
+            "{} must be a directory",
+            quarantine.display()
+        ),
+        None => {
+            fs::create_dir(&quarantine)?;
+            sync_dir(root)?;
+        }
+    }
+    let dest = quarantine.join(format!("{run_id}-{}", Uuid::new_v4().simple()));
+    fs::rename(path, &dest)?;
+    sync_dir(&quarantine)?;
+    sync_dir(root)?;
+    tracing::warn!(run_id, from = %path.display(), to = %dest.display(), "quarantined orphan run directory");
+    Ok(())
 }
 
 pub(crate) struct Publication<'a> {
@@ -251,6 +274,7 @@ pub(crate) fn recover(conn: &Connection, root: &Path) -> Result<()> {
         .collect::<rusqlite::Result<_>>()?;
     let mut old = BTreeMap::<String, Vec<PathBuf>>::new();
     let mut cleanup = Vec::new();
+    let mut orphans = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -266,7 +290,7 @@ pub(crate) fn recover(conn: &Connection, root: &Path) -> Result<()> {
             (Directory::Current, true) => {}
             (Directory::Current, false) => {
                 if valid_generation(&path, run_id).is_ok() {
-                    cleanup.push(path);
+                    orphans.push((run_id.to_owned(), path));
                 }
             }
             _ => cleanup.push(path),
@@ -282,6 +306,9 @@ pub(crate) fn recover(conn: &Connection, root: &Path) -> Result<()> {
             &paths,
         )?;
         cleanup.extend(paths);
+    }
+    for (run_id, path) in orphans {
+        quarantine_orphan(root, &run_id, &path)?;
     }
     for path in cleanup {
         remove_owned(&path)?;
