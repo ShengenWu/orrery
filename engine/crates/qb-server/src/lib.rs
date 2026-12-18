@@ -3279,7 +3279,7 @@ done
             let (_workspace, state, req) = fixture();
             let mut router = build_router(state.clone());
             for (requested, effective) in [
-                (None, None),
+                (Some(json!({"preset": false})), None),
                 (Some(json!({})), Some(json!({"preset": true, "t_plus_one": false, "lot_size": false}))),
                 (
                     Some(json!({"preset": false, "min_notional": 2_000_000.0})),

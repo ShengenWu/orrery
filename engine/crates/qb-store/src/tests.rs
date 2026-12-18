@@ -1245,12 +1245,37 @@ fn research_attachment_rolls_back_with_parquet_publication_and_respects_archive(
 }
 
 #[test]
+fn opening_an_existing_store_preserves_zero_oos_budget() {
+    let dir = TempDir::new();
+    {
+        let store = Store::open(dir.path()).unwrap();
+        research_hypothesis(&store, "legacy");
+        store
+            .writer
+            .lock()
+            .unwrap()
+            .execute("UPDATE hypotheses SET oos_budget = 0 WHERE id = 'legacy'", [])
+            .unwrap();
+    }
+
+    let store = Store::open(dir.path()).unwrap();
+    let legacy = store.hypothesis_detail("legacy").unwrap();
+    assert_eq!(legacy.hypothesis.oos_budget, 0);
+    assert_eq!(legacy.hypothesis.oos_used, 0);
+    assert!(legacy.oos_grants.is_empty());
+}
+
+#[test]
 fn research_counts_exclude_other_purposes_and_budget_cannot_overflow() {
-    use qb_schema::{Actor, FactorEvalRecord, OosGrantRequest, RunPurpose};
+    use qb_schema::{Actor, DEFAULT_AGENT_OOS_BUDGET, FactorEvalRecord, OosGrantRequest, RunPurpose};
     let dir = TempDir::new();
     let store = Store::open(dir.path()).unwrap();
     research_hypothesis(&store, "a");
     research_hypothesis(&store, "b");
+    assert_eq!(
+        store.hypothesis_detail("a").unwrap().hypothesis.oos_budget,
+        DEFAULT_AGENT_OOS_BUDGET
+    );
     for (index, purpose) in [
         RunPurpose::Research,
         RunPurpose::Robustness,
@@ -1295,7 +1320,7 @@ fn research_counts_exclude_other_purposes_and_budget_cannot_overflow() {
     assert!(store.grant_oos_budget("a", grant(u64::MAX)).is_err());
     assert_eq!(
         store
-            .grant_oos_budget("a", grant(i64::MAX as u64))
+            .grant_oos_budget("a", grant(i64::MAX as u64 - DEFAULT_AGENT_OOS_BUDGET))
             .unwrap()
             .new_budget,
         i64::MAX as u64

@@ -595,6 +595,7 @@ pub enum AccountingMode {
 }
 
 pub const DEFAULT_V2_ACCOUNTING: AccountingMode = AccountingMode::Shares;
+pub const DEFAULT_V2_SHARES_CONSTRAINTS_PRESET: bool = true;
 pub const DEFAULT_V2_INITIAL_CAPITAL: f64 = 1_000_000.0;
 
 /// Enable a share-based account with capital in account currency.
@@ -1513,7 +1514,7 @@ pub struct BarsRequest {
     pub max_rows: Option<u64>,
 }
 
-pub const DEFAULT_AGENT_OOS_BUDGET: u64 = 0;
+pub const DEFAULT_AGENT_OOS_BUDGET: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

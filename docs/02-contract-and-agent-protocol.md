@@ -280,9 +280,9 @@ v2 的 `execution_overrides.accounting` 取 `"shares"` 或 `"weights"`，缺省�
 
 #### 市场约束
 
-在 `strategy.execution_overrides.constraints` 中提供 `MarketConstraints` 对象即可启用市场约束，省略该对象时全部关闭。启用约束须有生效的股数账户。v1 须显式提供 `account`，v2 可使用默认股数账户。运行与预览端点在加载因子前校验配置，非法参数返回 HTTP 400，缺少账户时错误包含「须启用 execution.account」。预览与保存的运行均在 `execution.constraints` 中返回解析后的生效配置。
+新建 v2 股数记账策略省略 `strategy.execution_overrides.constraints` 时，按下表启用市场预设。要完全关闭市场约束，传入 `{"preset":false}` 且不配置任何其他字段。v1 省略约束时保持关闭，启用时须显式提供 `account`。权重记账沿用原有配置规则。运行与预览端点在加载因子前校验配置，非法参数返回 HTTP 400，缺少账户时错误包含「须启用 execution.account」。预览与保存的运行在 `execution.constraints` 中返回生效配置，重放沿用冻结的执行配置。
 
-`preset` 默认为 `true`，按下表填充省略字段。显式设置覆盖预设，例如 A 股配置 `{"t_plus_one":false}` 时仍使用 A 股的涨跌幅和整手预设。`preset: false` 时仅使用显式配置及数据源提供的涨跌停价。`limit_pct` 须为 `(0, 1)` 内的有限数，`min_notional` 须为有限非负数。
+`preset` 默认为 `true`，按下表填充省略字段。显式设置覆盖预设，例如 A 股配置 `{"t_plus_one":false}` 时仍使用 A 股的涨跌幅和整手预设。配置 `preset: false` 并指定其他约束字段时，使用显式配置及数据源提供的涨跌停价。v1 中若显式提供约束对象，`preset: false` 仍使用数据源提供的涨跌停价。`limit_pct` 须为 `(0, 1)` 内的有限数，`min_notional` 须为有限非负数。
 
 | 市场 | `limit_pct` | `t_plus_one` | `lot_size` | `min_notional` |
 |---|---|---|---|---|
@@ -551,7 +551,7 @@ MCP 发往引擎的请求统一带 `X-QB-Actor: agent`，并继续带 `X-QB-Agen
 
 Agent 提交正式回测、回测预览或因子评估时须提供 `hypothesis_id`。Human 可省略，提供的课题必须存在且未归档。首个成功保存的回测、评估或通过预检的 Sweep 会将课题从 `draft` 转为 `active`。追加 `supported` 或 `rejected` 的 Finding 才能形成结论，`inconclusive` 保持原状态。更改已有结论时，`supersedes` 须指向同一课题下的旧 Finding。归档课题仍可查询历史记录，归档后拒绝新增试验和 Finding。研究对象没有 DELETE 路由。
 
-新课题的 agent 样本外额度为 0。Human 可批准正整数 `delta`，并填写非空的 `reason`。Agent 对批准接口的请求返回 HTTP 403。每次 agent 正式回测或预览显式包含样本外窗口时，引擎在第一次读取样本外面板前，在同个 SQLite 事务中确认剩余额度、扣减一次并向 `oos_accesses` 追加访问记录。额度不足时返回 HTTP 403「需要人工批准」，请求不读取面板。扣款后即使读取、计算或保存失败也不退款。访问日志保留课题、访问类型、窗口、发起方和时间，成功保存的正式运行会在同个保存事务里补上 `run_id`。
+每个新课题默认有 1 次 agent 样本外访问额度，第 2 次起须人工批准。已有课题保留库中额度。Human 可批准正整数 `delta`，并填写非空的 `reason`。Agent 对批准接口的请求返回 HTTP 403。每次 agent 正式回测或预览显式包含样本外窗口时，引擎在第一次读取样本外面板前，在同个 SQLite 事务中确认剩余额度、扣减一次并向 `oos_accesses` 追加访问记录。额度不足时返回 HTTP 403「需要人工批准」，请求不读取面板。扣款后即使读取、计算或保存失败也不退款。访问日志保留课题、访问类型、窗口、发起方和时间，成功保存的正式运行会在同个保存事务里补上 `run_id`。
 
 预览仅返回内存中的结果，保持原有全局 `oos_access_count` 和课题状态。Human 预览不检查或消耗课题额度。Human 的正式样本外回测仍计入原有的全局访问计数。正式回测的 `actor` 与 `purpose` 随摘要保存，导入回测的 `origin` 继续描述导入来源。
 

@@ -1529,6 +1529,8 @@ mod tests {
                     constraints.t_plus_one = Some(true);
                 }
                 "limit down" => {
+                    // An explicit field keeps the adapter's limit prices active while disabling T+1.
+                    constraints.t_plus_one = Some(false);
                     panel.extra.insert("limit_down".into(), vec![90.0; 5]);
                     panel.open[2] = 90.0;
                     panel.close[2] = 90.0;

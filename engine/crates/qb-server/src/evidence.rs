@@ -5,7 +5,7 @@ use crate::{
     sweep::{SharedPanels, SharedReadPlan, SweepCut, Warmup},
 };
 use anyhow::{Result, ensure};
-use qb_backtest::{BacktestOutput, resolve_strategy};
+use qb_backtest::{BacktestOutput, ResolvedStrategy};
 use qb_data::{
     DataManager, MarketPanel, SourceEntry, Timeframe, UniverseEntry, UniverseKind, UniverseSel,
     dataset::PinnedDatasets,
@@ -616,7 +616,7 @@ pub(super) fn replay(
                 )?),
         InvalidRunEvidence,
     );
-    let strategy = resolve_strategy(
+    let strategy = ResolvedStrategy::from_frozen_execution(
         &original.spec,
         full.execution.clone(),
         &universe.market,

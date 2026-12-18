@@ -514,14 +514,8 @@ async fn select_rule_agent_validates_dependencies_and_spends_each_grant_once() {
         StatusCode::CREATED,
     ).await;
     turtle["strategy"]["signals"] = json!([{"factor_id": "rule_signal", "weight": 1.0}]);
-    for uri in [PREVIEW, RUNS] {
-        fixture
-            .agent::<Value>(uri, &turtle, StatusCode::FORBIDDEN)
-            .await;
-    }
     assert!(!fixture.read_log().exists());
 
-    fixture.grant().await;
     for (expression, message) in [
         ("ts_mean(pos.return, 5)", "状态变量不能用于时序/截面/多周期算子中"),
         ("close > (", "parse error"),
@@ -577,10 +571,14 @@ async fn select_rule_agent_validates_dependencies_and_spends_each_grant_once() {
             }),
         "{reads}"
     );
-    for uri in [PREVIEW, RUNS] {
-        fixture
-            .agent::<Value>(uri, &turtle, StatusCode::FORBIDDEN)
-            .await;
+    let mut uncached = turtle.clone();
+    uncached["window"]["out_of_sample"][1] = json!("2024-02-28");
+    for request in [&turtle, &uncached] {
+        for uri in [PREVIEW, RUNS] {
+            fixture
+                .agent::<Value>(uri, request, StatusCode::FORBIDDEN)
+                .await;
+        }
     }
     assert_eq!(fs::read_to_string(fixture.read_log()).unwrap(), reads);
 
@@ -608,7 +606,6 @@ async fn select_rule_agent_debits_before_panel_read_and_keeps_charge_on_failure(
     for uri in [PREVIEW, RUNS] {
         let mut fixture = Fixture::new();
         fixture.create_study().await;
-        fixture.grant().await;
         let mut turtle = turtle_request();
         turtle["hypothesis_id"] = json!(STUDY);
         let gate = fixture.dir.0.join("block-read");
