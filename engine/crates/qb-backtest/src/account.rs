@@ -1,3 +1,4 @@
+use super::constraints::{self, LotSize, MinNotional, PriceLimits, TPlusOne};
 use super::costs::{
     Costs, ExecutionCap, FeeQuote, FillCap, FillCapContext, ParticipationCap, unfilled_qty,
 };
@@ -10,7 +11,7 @@ use anyhow::{Result, ensure};
 use qb_data::MarketPanel;
 use qb_schema::{
     AccountConfig, EquityPoint, ExecutionConfig, FillPrice, ImpactModel, InstrumentInfo,
-    TradeRecord, TradeSide,
+    MarketConstraints, TradeRecord, TradeSide,
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -46,6 +47,7 @@ struct InstrumentMeta {
     initial_rate: f64,
     maintenance_rate: f64,
     shortable: bool,
+    lot_size: Option<f64>,
 }
 
 impl InstrumentMeta {
@@ -55,6 +57,7 @@ impl InstrumentMeta {
             initial_rate,
             maintenance_rate,
             shortable: matches!(market, "US" | "HK"),
+            lot_size: None,
         }
     }
 
@@ -89,6 +92,9 @@ pub(super) struct Settings {
     min_commission: Option<f64>,
     sqrt_impact_k: Option<f64>,
     max_participation: Option<f64>,
+    price_limits: Option<PriceLimits>,
+    t_plus_one: bool,
+    min_notional: Option<f64>,
 }
 
 impl Settings {
@@ -96,7 +102,10 @@ impl Settings {
         execution: &ExecutionConfig,
         panel: &MarketPanel,
         instruments: &HashMap<String, InstrumentInfo>,
+        constraints: Option<&MarketConstraints>,
     ) -> Result<Option<Self>> {
+        let constraints =
+            constraints::resolve(constraints, &panel.market, execution.account.is_some())?;
         let Some(config) = &execution.account else {
             return Ok(None);
         };
@@ -110,11 +119,20 @@ impl Settings {
                     .split_once(':')
                     .map(|(market, _)| market)
                     .unwrap_or(&panel.market);
-                let defaults = InstrumentMeta::for_market(market, account_rates);
-                match instruments.get(symbol) {
-                    Some(info) => defaults.with_adapter_info(info),
-                    None => Ok(defaults),
+                let mut meta = InstrumentMeta::for_market(market, account_rates);
+                let info = instruments.get(symbol);
+                if let Some(info) = info {
+                    meta = meta.with_adapter_info(info)?;
                 }
+                if constraints
+                    .as_ref()
+                    .is_some_and(|rules| rules.lot_size == Some(true))
+                {
+                    let lot = info.and_then(|info| info.lot_size);
+                    constraints::validate_lot_size(symbol, lot)?;
+                    meta.lot_size = lot.or_else(|| (market == "CN").then_some(100.0));
+                }
+                Ok(meta)
             })
             .collect::<Result<_>>()?;
         Ok(Some(Self {
@@ -124,6 +142,13 @@ impl Settings {
             min_commission: execution.min_commission,
             sqrt_impact_k: execution.impact.as_ref().map(|ImpactModel::Sqrt { k }| *k),
             max_participation: execution.max_participation,
+            price_limits: constraints
+                .as_ref()
+                .map(|rules| PriceLimits::new(panel, rules.limit_pct)),
+            t_plus_one: constraints
+                .as_ref()
+                .is_some_and(|rules| rules.t_plus_one == Some(true)),
+            min_notional: constraints.and_then(|rules| rules.min_notional),
         }))
     }
 
@@ -167,9 +192,41 @@ struct Ledger<'a> {
     positions: Vec<Position>,
     instruments: &'a [InstrumentMeta],
     costs: Costs,
-    cap: ExecutionCap<'a>,
+    participation: Option<ParticipationCap>,
+    market_rules: Option<MarketRules<'a>>,
     used_notional: Vec<f64>,
     missing_impact_inputs_count: usize,
+}
+
+struct MarketRules<'a> {
+    price_limits: &'a PriceLimits,
+    t_plus_one: Option<TPlusOne>,
+    min_notional: MinNotional,
+}
+
+impl MarketRules<'_> {
+    fn temporary_cap(&self, order: FillCapContext<'_>) -> f64 {
+        if let Some(t_plus_one) = &self.t_plus_one {
+            ExecutionCap(&[self.price_limits, t_plus_one]).allowed_qty(order)
+        } else {
+            ExecutionCap(&[self.price_limits]).allowed_qty(order)
+        }
+    }
+
+    fn eligible_qty(&self, order: FillCapContext<'_>, lot_size: &LotSize) -> (f64, f64) {
+        let rounded = lot_size.allowed_qty(&order);
+        let eligible = ExecutionCap(&[&self.min_notional]).allowed_qty(FillCapContext {
+            requested_qty: rounded,
+            ..order
+        });
+        (rounded, eligible)
+    }
+}
+
+struct CappedFill {
+    target: f64,
+    remaining: f64,
+    market_locked: bool,
 }
 
 struct RebalanceRemainder {
@@ -362,19 +419,18 @@ impl Ledger<'_> {
         true
     }
 
-    fn cap_fill(
+    fn fill_context<'a>(
         &self,
-        panel: &MarketPanel,
+        panel: &'a MarketPanel,
         t: usize,
         s: usize,
         price: f64,
         target: f64,
         is_liquidation: bool,
-    ) -> (f64, f64) {
+    ) -> FillCapContext<'a> {
         let current_qty = self.positions[s].quantity;
         let delta = target - current_qty;
-        let requested_qty = delta.abs();
-        let allowed = self.cap.allowed_qty(FillCapContext {
+        FillCapContext {
             panel,
             t,
             symbol_idx: s,
@@ -383,21 +439,100 @@ impl Ledger<'_> {
             } else {
                 TradeSide::Sell
             },
-            requested_qty,
+            requested_qty: delta.abs(),
             fill_price: price,
             multiplier: self.instruments[s].multiplier,
             current_qty,
             is_close_all: target == 0.0,
             is_liquidation,
             used_notional_on_symbol: self.used_notional[s],
-        });
-        let capped_target = if allowed < requested_qty {
-            current_qty + delta.signum() * allowed
-        } else {
-            target
+        }
+    }
+
+    fn cap_fill(
+        &self,
+        panel: &MarketPanel,
+        t: usize,
+        s: usize,
+        price: f64,
+        target: f64,
+        is_liquidation: bool,
+    ) -> CappedFill {
+        let order = self.fill_context(panel, t, s, price, target, is_liquidation);
+        let delta = target - order.current_qty;
+        let requested = order.requested_qty;
+        let participation = self.participation.as_ref().map(|cap| cap as &dyn FillCap);
+        let participating =
+            ExecutionCap(participation.as_slice()).allowed_qty(FillCapContext { ..order });
+        let Some(rules) = &self.market_rules else {
+            let target = if participating < requested {
+                order.current_qty + delta.signum() * participating
+            } else {
+                target
+            };
+            return CappedFill {
+                target,
+                remaining: unfilled_qty(requested, (target - order.current_qty).abs())
+                    .copysign(delta),
+                market_locked: false,
+            };
         };
-        let remaining = unfilled_qty(requested_qty, (capped_target - current_qty).abs());
-        (capped_target, remaining.copysign(delta))
+        let available = rules.temporary_cap(FillCapContext {
+            requested_qty: participating,
+            ..order
+        });
+        let lot_size = LotSize {
+            lot: self.instruments[s].lot_size,
+            tolerance: 1e-9,
+        };
+        let (rounded, allowed) = rules.eligible_qty(
+            FillCapContext {
+                requested_qty: available,
+                ..order
+            },
+            &lot_size,
+        );
+        let remaining = if available < requested {
+            let (_, eligible) = rules.eligible_qty(FillCapContext { ..order }, &lot_size);
+            // Remove discarded tails from the original request. The difference
+            // between the rounded sizes can include a whole lot held back by a cap.
+            unfilled_qty(eligible, rounded)
+        } else {
+            0.0
+        };
+        CappedFill {
+            target: if allowed == requested {
+                target
+            } else {
+                order.current_qty + delta.signum() * allowed
+            },
+            remaining: remaining.copysign(delta),
+            market_locked: is_liquidation && rules.temporary_cap(order) < requested,
+        }
+    }
+
+    fn resize_after_margin(
+        &self,
+        panel: &MarketPanel,
+        t: usize,
+        s: usize,
+        price: f64,
+        target: f64,
+    ) -> f64 {
+        let Some(rules) = &self.market_rules else {
+            return target;
+        };
+        let order = self.fill_context(panel, t, s, price, target, false);
+        let lot_size = LotSize {
+            lot: self.instruments[s].lot_size,
+            tolerance: 0.0,
+        };
+        let (_, allowed) = rules.eligible_qty(FillCapContext { ..order }, &lot_size);
+        if allowed == order.requested_qty {
+            target
+        } else {
+            order.current_qty + (target - order.current_qty).signum() * allowed
+        }
     }
 
     fn fill(
@@ -410,6 +545,12 @@ impl Ledger<'_> {
         target: f64,
     ) -> (f64, Option<f64>, Option<usize>) {
         let position = &mut self.positions[s];
+        if let Some(rules) = &mut self.market_rules
+            && let Some(t_plus_one) = &mut rules.t_plus_one
+            && target > position.quantity
+        {
+            t_plus_one.record_buy(s, position.quantity, target);
+        }
         let notional = (target - position.quantity) * price * self.instruments[s].multiplier;
         let quote = self.costs.quote(panel, decision_t, s);
         self.missing_impact_inputs_count += usize::from(quote.missing_impact_inputs);
@@ -456,14 +597,20 @@ pub(super) fn simulate(
     orders: Option<OrderSchedule<'_>>,
 ) -> Result<SimResult> {
     let n = panel.n_symbols();
-    let participation = settings.max_participation.map(ParticipationCap);
-    let rules = participation.as_ref().map(|cap| cap as &dyn FillCap);
     let mut book = Ledger {
         cash: settings.initial_capital,
         positions: vec![Position::default(); n],
         instruments: &settings.instruments,
         costs,
-        cap: ExecutionCap(rules.as_slice()),
+        participation: settings.max_participation.map(ParticipationCap),
+        market_rules: settings
+            .price_limits
+            .as_ref()
+            .map(|price_limits| MarketRules {
+                price_limits,
+                t_plus_one: settings.t_plus_one.then(|| TPlusOne(vec![0.0; n])),
+                min_notional: MinNotional(settings.min_notional),
+            }),
         used_notional: vec![0.0; n],
         missing_impact_inputs_count: 0,
     };
@@ -484,6 +631,8 @@ pub(super) fn simulate(
     let mut liquidation: Option<Vec<f64>> = None;
     let mut bankrupt = false;
     let mut margin_warning = false;
+    let mut liquidation_lock_warning = false;
+    let mut liquidation_market_locked = vec![false; n];
     let mut last_target = rebalance.drift_trigger.map(|_| vec![0.0; n]);
     let mut peak = 1.0_f64;
     let mut period_start_equity = settings.initial_capital;
@@ -507,6 +656,16 @@ pub(super) fn simulate(
             ensure!(!is_cancelled(), BacktestCancelled);
         }
         book.used_notional.fill(0.0);
+        liquidation_market_locked.fill(false);
+        if let Some(t_plus_one) = book
+            .market_rules
+            .as_mut()
+            .and_then(|rules| rules.t_plus_one.as_mut())
+            && t > range.0
+            && panel.bar_date(t) != panel.bar_date(t - 1)
+        {
+            t_plus_one.0.fill(0.0);
+        }
         if !bankrupt && let Some(rates) = funding_rates {
             for (s, (position, instrument)) in
                 book.positions.iter().zip(book.instruments).enumerate()
@@ -562,10 +721,11 @@ pub(super) fn simulate(
                 order_book.clear_remainders();
             }
         }
-        if let Some(target) = liquidation.take() {
+        if let Some(mut target) = liquidation.take() {
             let mut retry = false;
-            for (s, quantity) in target.iter().copied().enumerate() {
-                if quantity == book.positions[s].quantity {
+            for (s, quantity) in target.iter_mut().enumerate() {
+                let requested = *quantity;
+                if requested == book.positions[s].quantity {
                     continue;
                 }
                 let price = fill_prices[s].or_else(|| {
@@ -574,8 +734,17 @@ pub(super) fn simulate(
                         .flatten()
                 });
                 if let Some(price) = price {
-                    let (capped, remaining) = book.cap_fill(panel, t, s, price, quantity, true);
+                    let CappedFill {
+                        target: capped,
+                        remaining,
+                        market_locked,
+                    } = book.cap_fill(panel, t, s, price, requested, true);
                     retry |= remaining != 0.0;
+                    liquidation_lock_warning |= market_locked;
+                    liquidation_market_locked[s] = market_locked;
+                    if book.market_rules.is_some() {
+                        *quantity = capped + remaining;
+                    }
                     if capped != book.positions[s].quantity {
                         fees += record_fill(
                             &mut book,
@@ -659,13 +828,16 @@ pub(super) fn simulate(
             );
             capped_quantities.copy_from_slice(&quantities);
             cap_remainders.fill(0.0);
-            if !book.cap.0.is_empty() {
+            if book.participation.is_some() || book.market_rules.is_some() {
                 for (s, capped) in capped_quantities.iter_mut().enumerate() {
                     if let Some(price) = fill_prices[s] {
-                        let (target, remaining) = book.cap_fill(panel, t, s, price, *capped, false);
+                        let CappedFill {
+                            target, remaining, ..
+                        } = book.cap_fill(panel, t, s, price, *capped, false);
                         let held = book.positions[s].quantity;
                         let unit_notional = price * book.instruments[s].multiplier;
-                        if remaining != 0.0
+                        if book.market_rules.is_none()
+                            && remaining != 0.0
                             && (target - held).abs() * unit_notional <= 1e-12 * fill_equity
                         {
                             cap_remainders[s] = *capped - held;
@@ -676,15 +848,43 @@ pub(super) fn simulate(
                         }
                     }
                 }
-                if cap_remainders.iter().any(|&remaining| remaining != 0.0) {
+                if cap_remainders.iter().any(|&remaining| remaining != 0.0)
+                    || (book.market_rules.is_some() && capped_quantities != quantities)
+                {
                     // A blocked reduction can leave less margin for other symbols.
-                    margin_limited |= book.cap_opening_quantities(
-                        &mut capped_quantities,
-                        &marks,
-                        fill_equity,
-                        panel,
-                        decision_t,
-                    );
+                    loop {
+                        let before_margin = book
+                            .market_rules
+                            .is_some()
+                            .then(|| capped_quantities.clone());
+                        if !book.cap_opening_quantities(
+                            &mut capped_quantities,
+                            &marks,
+                            fill_equity,
+                            panel,
+                            decision_t,
+                        ) {
+                            break;
+                        }
+                        margin_limited = true;
+                        let Some(before_margin) = before_margin else {
+                            break;
+                        };
+                        let mut recheck = false;
+                        for (s, target) in capped_quantities.iter_mut().enumerate() {
+                            if let Some(price) = fill_prices[s]
+                                && *target != before_margin[s]
+                            {
+                                let resized = book.resize_after_margin(panel, t, s, price, *target);
+                                // Rounding a reversal can leave some of the original exposure in place.
+                                recheck |= resized.abs() > target.abs();
+                                *target = resized;
+                            }
+                        }
+                        if !recheck {
+                            break;
+                        }
+                    }
                 }
             }
             if margin_limited && !margin_warning && record_trades {
@@ -802,10 +1002,10 @@ pub(super) fn simulate(
             let keep_ratio = (close_equity / init_margin).clamp(0.0, 1.0);
             let targets = liquidation
                 .get_or_insert_with(|| book.positions.iter().map(|p| p.quantity).collect());
-            for (target, position) in targets.iter_mut().zip(&book.positions) {
+            for (s, (target, position)) in targets.iter_mut().zip(&book.positions).enumerate() {
                 let latest = position.quantity.abs() * keep_ratio;
                 *target = position.quantity.signum()
-                    * if participation.is_some() {
+                    * if book.participation.is_some() && !liquidation_market_locked[s] {
                         latest
                     } else {
                         target.abs().min(latest)
@@ -860,7 +1060,12 @@ pub(super) fn simulate(
                 if book.positions[s].quantity != 0.0
                     && let Some(price) = book.positions[s].last_tradable()
                 {
-                    let (capped, remaining) = book.cap_fill(panel, t, s, price, 0.0, true);
+                    let CappedFill {
+                        target: capped,
+                        remaining,
+                        market_locked,
+                    } = book.cap_fill(panel, t, s, price, 0.0, true);
+                    liquidation_lock_warning |= market_locked;
                     if capped != book.positions[s].quantity {
                         fees += record_fill(
                             &mut book,
@@ -950,6 +1155,10 @@ pub(super) fn simulate(
             book.missing_impact_inputs_count,
         ));
     }
+    if record_trades && liquidation_lock_warning {
+        out.warnings
+            .push("强平受一字板或 T+1 锁仓限制，受限部分顺延".into());
+    }
     Ok(out)
 }
 
@@ -982,7 +1191,9 @@ fn settle_order(
     book.cap_opening_quantities(quantities, marks, equity, panel, |_| t.checked_sub(1));
     marks[s] = previous_mark;
 
-    let (target, remaining) = book.cap_fill(panel, t, s, fill.price, quantities[s], false);
+    let CappedFill {
+        target, remaining, ..
+    } = book.cap_fill(panel, t, s, fill.price, quantities[s], false);
     let quantity = (target - held).abs();
     let settlement = OrderSettlement {
         quantity,
@@ -1108,6 +1319,9 @@ mod tests {
                 min_commission: None,
                 sqrt_impact_k: None,
                 max_participation: None,
+                price_limits: None,
+                t_plus_one: false,
+                min_notional: None,
             },
             panel,
             SignalTargets::Precomputed(targets.as_flattened()),
@@ -1143,9 +1357,37 @@ mod tests {
             max_participation,
             ..ExecutionConfig::preset("US")
         };
-        let settings = Settings::resolve(&execution, panel, &HashMap::new())
-            .unwrap()
-            .unwrap();
+        run_with_rules(
+            panel,
+            targets,
+            scheduled,
+            lag,
+            costs,
+            &execution,
+            &HashMap::new(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_rules(
+        panel: &MarketPanel,
+        targets: &[f64],
+        scheduled: &[bool],
+        lag: usize,
+        costs: Costs,
+        execution: &ExecutionConfig,
+        instruments: &HashMap<String, InstrumentInfo>,
+        orders: Option<OrderSchedule<'_>>,
+    ) -> SimResult {
+        let settings = Settings::resolve(
+            execution,
+            panel,
+            instruments,
+            execution.constraints.as_ref(),
+        )
+        .unwrap()
+        .unwrap();
         simulate(
             &settings,
             panel,
@@ -1164,7 +1406,7 @@ mod tests {
             true,
             (0, panel.n_dates() - 1),
             &|| false,
-            None,
+            orders,
         )
         .unwrap()
     }
@@ -1174,6 +1416,559 @@ mod tests {
             (actual - expected).abs() < 1e-9,
             "{actual:.12} != {expected:.12}"
         );
+    }
+
+    fn market_panel<const N: usize>(market: &str, prices: &[[f64; N]]) -> MarketPanel {
+        let mut panel = panel(prices);
+        panel.market = market.into();
+        panel.symbols = (0..N).map(|s| format!("{market}:S{s}")).collect();
+        panel.symbol_to_idx = panel.symbols.iter().cloned().zip(0..N).collect();
+        panel.high.clone_from(&panel.open);
+        panel.low.clone_from(&panel.open);
+        panel
+    }
+
+    fn cn_4h(prices: &[f64]) -> MarketPanel {
+        let mut panel = market_panel("CN", &prices.iter().map(|&p| [p]).collect::<Vec<_>>());
+        let midnight = panel.bars[0];
+        panel.timeframe = qb_schema::Timeframe::H4;
+        panel.timezone = "Asia/Shanghai".into();
+        for (t, start) in panel.bars.iter_mut().enumerate() {
+            // 09:30 and 13:00 local time on each trading day.
+            let offset = if t % 2 == 0 { 90 } else { 300 };
+            *start = midnight + ((t / 2) as i64 * 1440 + offset) * 60_000;
+            panel.bar_ends[t] = *start + 120 * 60_000;
+        }
+        panel.bar_to_idx = panel.bars.iter().copied().zip(0..).collect();
+        panel
+    }
+
+    fn market_execution(market: &str, rules: Option<MarketConstraints>) -> ExecutionConfig {
+        ExecutionConfig {
+            account: Some(AccountConfig {
+                initial_capital: 1000.0,
+                initial_margin_rate: Some(0.5),
+                maintenance_margin_rate: Some(0.25),
+            }),
+            constraints: rules,
+            ..ExecutionConfig::preset(market)
+        }
+    }
+
+    fn rules() -> MarketConstraints {
+        MarketConstraints {
+            preset: false,
+            limit_pct: None,
+            t_plus_one: None,
+            lot_size: None,
+            min_notional: None,
+        }
+    }
+
+    fn instrument(symbol: &str, lot_size: Option<f64>, shortable: bool) -> InstrumentInfo {
+        InstrumentInfo {
+            id: symbol.into(),
+            source_id: "test".into(),
+            start: "2024-01-01".into(),
+            end: "2024-01-31".into(),
+            name: None,
+            kind: None,
+            lot_size,
+            tick_size: None,
+            multiplier: None,
+            margin_rate: None,
+            shortable: Some(shortable),
+        }
+    }
+
+    fn zero_cost() -> Costs {
+        Costs::new(0.0, 0.0, 0.0, None, None)
+    }
+
+    fn market_run(
+        panel: &MarketPanel,
+        targets: &[f64],
+        scheduled: &[bool],
+        rules: MarketConstraints,
+    ) -> SimResult {
+        run_with_rules(
+            panel,
+            targets,
+            scheduled,
+            0,
+            zero_cost(),
+            &market_execution(&panel.market, Some(rules)),
+            &HashMap::new(),
+            None,
+        )
+    }
+
+    fn fills(panel: &MarketPanel, out: &SimResult) -> Vec<(usize, f64, bool)> {
+        out.trades
+            .iter()
+            .map(|trade| {
+                (
+                    panel.bar_index_for_label(&trade.date).unwrap(),
+                    trade.quantity.unwrap(),
+                    trade.partial == Some(true),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_constraints_keeps_fractional_same_day_fills_even_with_limit_fields() {
+        let mut panel = cn_4h(&[100.0; 4]);
+        panel.extra.insert("limit_up".into(), vec![100.0; 4]);
+        panel.extra.insert("limit_down".into(), vec![100.0; 4]);
+        let execution = market_execution("CN", None);
+        let out = run_with_rules(
+            &panel,
+            &[0.25, 0.0, 0.0, 0.0],
+            &[true, true, false, false],
+            0,
+            zero_cost(),
+            &execution,
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(fills(&panel, &out), [(0, 2.5, false), (1, -2.5, false)]);
+        near(out.equity_curve[3].cash.unwrap(), 1000.0);
+    }
+
+    #[test]
+    fn one_word_limits_use_the_previous_cn_trading_day_and_cancel_on_new_rebalance() {
+        let mut panel = cn_4h(&[98.0, 100.0, 110.0, 110.0, 109.0]);
+        let rules = MarketConstraints {
+            preset: true,
+            lot_size: Some(false),
+            ..rules()
+        };
+        let weights = [0.0, 0.0, 0.55, 0.0, 0.0];
+        let scheduled = [false, false, true, false, false];
+        let out = market_run(&panel, &weights, &scheduled, rules.clone());
+        assert_eq!(fills(&panel, &out), [(4, 5.0, false)]);
+
+        panel.close[0] = 100.0;
+        panel.close[1] = f64::NAN;
+        let out = market_run(&panel, &weights, &scheduled, rules.clone());
+        assert_eq!(fills(&panel, &out), [(4, 5.0, false)]);
+
+        let cancelled = market_run(
+            &panel,
+            &weights,
+            &[false, false, true, true, false],
+            rules.clone(),
+        );
+        assert!(cancelled.trades.is_empty());
+
+        panel.low[3] = 109.0;
+        let out = market_run(&panel, &weights, &scheduled, rules);
+        assert_eq!(fills(&panel, &out), [(3, 5.0, false)]);
+    }
+
+    #[test]
+    fn reported_limits_override_both_computed_bands() {
+        let mut panel = market_panel("CN", &[[100.0], [108.0], [107.0], [92.0], [93.0]]);
+        panel.extra.insert(
+            "limit_up".into(),
+            vec![f64::NAN, 108.0, 0.0, f64::NAN, f64::NAN],
+        );
+        panel.extra.insert(
+            "limit_down".into(),
+            vec![f64::NAN, f64::NAN, f64::NAN, 92.0, f64::NAN],
+        );
+        let out = market_run(
+            &panel,
+            &[0.0, 0.54, 0.0, 0.0, 0.0],
+            &[false, true, false, true, false],
+            MarketConstraints {
+                limit_pct: Some(0.1),
+                ..rules()
+            },
+        );
+        assert_eq!(fills(&panel, &out), [(2, 5.0, false), (4, -5.0, false)]);
+    }
+
+    #[test]
+    fn t_plus_one_blocks_same_day_sale_and_reversal_until_the_next_cn_session() {
+        let panel = cn_4h(&[100.0; 5]);
+        let execution = market_execution(
+            "CN",
+            Some(MarketConstraints {
+                t_plus_one: Some(true),
+                ..rules()
+            }),
+        );
+        for (shortable, target, day_two_sale) in [(false, 0.0, -5.0), (true, -0.5, -10.0)] {
+            let symbol = &panel.symbols[0];
+            let meta = HashMap::from([(symbol.clone(), instrument(symbol, None, shortable))]);
+            let out = run_with_rules(
+                &panel,
+                &[0.0, 0.0, 0.5, target, 0.0],
+                &[false, false, true, true, false],
+                0,
+                zero_cost(),
+                &execution,
+                &meta,
+                None,
+            );
+            assert_eq!(
+                fills(&panel, &out),
+                [(2, 5.0, false), (4, day_two_sale, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn t_plus_one_accounts_for_conditional_fills_and_their_same_bar_stop() {
+        use super::super::orders::{IntrabarMode, OrderKind, OrderSpec, TimeInForce};
+        use std::collections::BTreeMap;
+        let panel = cn_4h(&[100.0; 5]);
+        let stop = OrderSpec {
+            id: "stop".into(),
+            symbol_idx: 0,
+            side: TradeSide::Sell,
+            quantity: 3.0,
+            kind: OrderKind::Stop { stop_price: 100.0 },
+            tif: TimeInForce::Gtc,
+            oco_group: None,
+            attached_stop: None,
+            reason: "stop".into(),
+        };
+        let orders = BTreeMap::from([(
+            1,
+            vec![OrderSpec {
+                id: "entry".into(),
+                symbol_idx: 0,
+                side: TradeSide::Buy,
+                quantity: 5.0,
+                kind: OrderKind::Limit { limit_price: 100.0 },
+                tif: TimeInForce::Gtc,
+                oco_group: None,
+                attached_stop: Some(Box::new(stop)),
+                reason: "limit".into(),
+            }],
+        )]);
+        let execution = market_execution(
+            "CN",
+            Some(MarketConstraints {
+                t_plus_one: Some(true),
+                ..rules()
+            }),
+        );
+        let symbol = &panel.symbols[0];
+        let meta = HashMap::from([(symbol.clone(), instrument(symbol, None, true))]);
+        let out = run_with_rules(
+            &panel,
+            &[-0.2, 0.0, 0.0, 0.0, 0.0],
+            &[true, false, false, false, false],
+            0,
+            zero_cost(),
+            &execution,
+            &meta,
+            Some(OrderSchedule {
+                orders: &orders,
+                intrabar: IntrabarMode::WorstCase,
+            }),
+        );
+        assert_eq!(
+            fills(&panel, &out),
+            [(0, -2.0, false), (2, 5.0, false), (4, -3.0, false)]
+        );
+        assert_eq!(out.trades[2].reason, "stop");
+    }
+
+    #[test]
+    fn liquidation_sells_unlocked_shares_and_retries_intraday_purchases_next_day() {
+        let mut panel = cn_4h(&[100.0, 100.0, 100.0, 30.0, 30.0]);
+        panel.close[2] = 30.0;
+        let out = market_run(
+            &panel,
+            &[0.2, 0.0, 1.8, 0.0, 0.0],
+            &[true, false, true, false, false],
+            MarketConstraints {
+                t_plus_one: Some(true),
+                ..rules()
+            },
+        );
+        assert_eq!(
+            fills(&panel, &out),
+            [
+                (0, 2.0, false),
+                (2, 16.0, false),
+                (3, -2.0, true),
+                (4, -16.0, false)
+            ]
+        );
+        assert!(
+            out.trades[2..]
+                .iter()
+                .all(|trade| trade.reason == "liquidation")
+        );
+        assert_eq!(
+            out.warnings
+                .iter()
+                .filter(|w| w.contains("T+1 锁仓限制"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn liquidation_waits_out_a_one_word_limit_down_and_warns_once() {
+        let mut panel = market_panel("CN", &[[100.0], [100.0], [27.0], [27.0], [28.0]]);
+        panel.close[1] = 30.0;
+        panel.extra.insert(
+            "limit_down".into(),
+            vec![f64::NAN, f64::NAN, 27.0, 27.0, f64::NAN],
+        );
+        let out = market_run(
+            &panel,
+            &[1.8; 5],
+            &[true, false, false, false, false],
+            MarketConstraints {
+                limit_pct: Some(0.1),
+                ..rules()
+            },
+        );
+        assert_eq!(fills(&panel, &out), [(0, 18.0, false), (4, -18.0, false)]);
+        assert_eq!(out.trades[1].reason, "liquidation");
+        assert_eq!(
+            out.warnings
+                .iter()
+                .filter(|w| w.contains("一字板或 T+1"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lot_sizes_drop_tails_and_apply_the_cn_fallback_and_hk_metadata() {
+        let panel = market_panel("CN", &[[1.0]; 5]);
+        let lot_rules = MarketConstraints {
+            preset: true,
+            ..rules()
+        };
+        let out = market_run(
+            &panel,
+            &[0.25, 0.0, 0.05, 0.0, 0.0],
+            &[true, false, true, false, false],
+            lot_rules.clone(),
+        );
+        assert_eq!(fills(&panel, &out), [(0, 200.0, false), (2, -100.0, false)]);
+        let boundary = market_run(
+            &panel,
+            &[(100.0 - 1e-12) / 1000.0; 5],
+            &[true, false, false, false, false],
+            lot_rules.clone(),
+        );
+        assert_eq!(fills(&panel, &boundary), [(0, 100.0, false)]);
+
+        for (market, metadata_lot, expected) in [
+            ("HK", None, 250.0),
+            ("HK", Some(60.0), 240.0),
+            ("CN", Some(60.0), 240.0),
+        ] {
+            let panel = market_panel(market, &[[1.0]; 2]);
+            let symbol = &panel.symbols[0];
+            let meta = HashMap::from([(symbol.clone(), instrument(symbol, metadata_lot, false))]);
+            let execution = market_execution(market, Some(lot_rules.clone()));
+            let out = run_with_rules(
+                &panel,
+                &[0.25; 2],
+                &[true, false],
+                0,
+                zero_cost(),
+                &execution,
+                &meta,
+                None,
+            );
+            assert_eq!(fills(&panel, &out), [(0, expected, false)]);
+        }
+    }
+
+    #[test]
+    fn participation_defers_whole_lots_without_carrying_a_non_round_target_tail() {
+        let mut panel = market_panel("CN", &[[1.0]; 4]);
+        panel.volume = vec![300.0, 200.0, 1000.0, 1000.0];
+        let mut execution = market_execution(
+            "CN",
+            Some(MarketConstraints {
+                lot_size: Some(true),
+                ..rules()
+            }),
+        );
+        execution.max_participation = Some(0.5);
+        let out = run_with_rules(
+            &panel,
+            &[0.25; 4],
+            &[true, false, false, false],
+            0,
+            zero_cost(),
+            &execution,
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(fills(&panel, &out), [(0, 100.0, true), (1, 100.0, false)]);
+        near(out.equity_curve[3].cash.unwrap(), 800.0);
+    }
+
+    #[test]
+    fn truncated_odd_lot_close_conserves_the_entire_close_quantity() {
+        let mut panel = market_panel("CN", &[[1.0]; 3]);
+        panel.volume = vec![300.0, 200.0, 100.0];
+        let mut ledger = Ledger {
+            cash: 750.0,
+            positions: vec![Position {
+                quantity: 250.0,
+                ..Position::default()
+            }],
+            instruments: &[InstrumentMeta {
+                lot_size: Some(100.0),
+                ..InstrumentMeta::for_market("CN", (1.0, 1.0))
+            }],
+            costs: zero_cost(),
+            participation: Some(ParticipationCap(0.5)),
+            market_rules: Some(MarketRules {
+                price_limits: &PriceLimits::new(&panel, None),
+                t_plus_one: None,
+                min_notional: MinNotional(Some(1000.0)),
+            }),
+            used_notional: vec![0.0],
+            missing_impact_inputs_count: 0,
+        };
+        for (t, (expected_target, expected_remaining)) in
+            [(150.0, -150.0), (50.0, -50.0), (0.0, 0.0)]
+                .into_iter()
+                .enumerate()
+        {
+            ledger.used_notional.fill(0.0);
+            let fill = ledger.cap_fill(&panel, t, 0, 1.0, 0.0, false);
+            assert_eq!(
+                (fill.target, fill.remaining),
+                (expected_target, expected_remaining)
+            );
+            ledger.fill(&panel, 0, t, None, 1.0, fill.target);
+        }
+        near(ledger.cash, 1000.0);
+    }
+
+    #[test]
+    fn a_participation_remainder_uses_the_next_fill_price_for_minimum_notional() {
+        let mut panel = market_panel("CN", &[[1.0], [2.0], [2.0]]);
+        panel.volume = vec![400.0, 1000.0, 1000.0];
+        let mut execution = market_execution(
+            "CN",
+            Some(MarketConstraints {
+                lot_size: Some(true),
+                min_notional: Some(150.0),
+                ..rules()
+            }),
+        );
+        execution.max_participation = Some(0.5);
+        let out = run_with_rules(
+            &panel,
+            &[0.3; 3],
+            &[true, false, false],
+            0,
+            zero_cost(),
+            &execution,
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(fills(&panel, &out), [(0, 200.0, true), (1, 100.0, false)]);
+    }
+
+    #[test]
+    fn minimum_notional_is_checked_after_rounding_and_exempts_closes() {
+        let mut panel = market_panel("CN", &[[1.0], [1.0], [2.0], [1.0], [1.0]]);
+        panel.volume.fill(10_000.0);
+        let out = market_run(
+            &panel,
+            &[0.25, 0.35, 0.0, 0.0, 0.0],
+            &[true, true, false, true, false],
+            MarketConstraints {
+                lot_size: Some(true),
+                min_notional: Some(225.0),
+                ..rules()
+            },
+        );
+        assert_eq!(fills(&panel, &out), [(1, 300.0, false), (3, -300.0, false)]);
+
+        let below = market_run(
+            &panel,
+            &[0.25; 5],
+            &[true, false, false, false, false],
+            MarketConstraints {
+                lot_size: Some(true),
+                min_notional: Some(225.0),
+                ..rules()
+            },
+        );
+        assert!(below.trades.is_empty());
+        let close = market_run(
+            &panel,
+            &[0.0, 0.0, 0.4, 0.0, 0.0],
+            &[false, false, true, true, false],
+            MarketConstraints {
+                lot_size: Some(true),
+                min_notional: Some(225.0),
+                ..rules()
+            },
+        );
+        assert_eq!(
+            fills(&panel, &close),
+            [(2, 200.0, false), (3, -200.0, false)]
+        );
+    }
+
+    #[test]
+    fn second_margin_check_preserves_lots_and_minimum_notional() {
+        let mut panel = market_panel("CN", &[[1.0, 3.0]; 3]);
+        panel.extra.insert(
+            "limit_down".into(),
+            vec![f64::NAN, f64::NAN, 1.0, f64::NAN, f64::NAN, f64::NAN],
+        );
+        for (min_notional, expected) in [
+            (
+                None,
+                vec![(0, 1000.0, false), (1, 300.0, false), (2, -1000.0, false)],
+            ),
+            (Some(920.0), vec![(0, 1000.0, false), (2, -1000.0, false)]),
+        ] {
+            let out = market_run(
+                &panel,
+                &[1.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                &[true, true, false],
+                MarketConstraints {
+                    lot_size: Some(true),
+                    min_notional,
+                    ..rules()
+                },
+            );
+            assert_eq!(fills(&panel, &out), expected);
+        }
+    }
+
+    #[test]
+    fn margin_precheck_charges_the_minimum_commission_for_each_symbol() {
+        let panel = panel(&[[100.0; 2]; 2]);
+        let out = run_costs(
+            &panel,
+            &[1.0, 1.0, 0.0, 0.0],
+            &[true, false],
+            0,
+            Costs::new(0.0, 0.0, 0.0, Some(10.0), None),
+            None,
+        );
+        assert_eq!(out.trades.len(), 2);
+        for trade in &out.trades {
+            near(trade.quantity.unwrap(), 9.8);
+        }
+        near(out.equity_curve[0].equity, 0.98);
+        near(out.equity_curve[0].margin_used.unwrap(), 980.0);
+        near(out.equity_curve[0].cash.unwrap(), -980.0);
     }
 
     #[test]
