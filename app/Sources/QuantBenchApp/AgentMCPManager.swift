@@ -107,35 +107,7 @@ enum AgentMCPManager {
 
     /// Resolve an absolute path to the `qb` executable so GUI-spawned Coding Agents never hit PATH issues.
     static func resolveQbBinary() -> String {
-        let fm = FileManager.default
-        if let envBin = ProcessInfo.processInfo.environment["QB_BIN"], !envBin.isEmpty, fm.isExecutableFile(atPath: envBin) {
-            return envBin
-        }
-
-        // Walk ancestors from the app bundle / executable to find `<repo>/engine/target/{release,debug}/qb`.
-        let roots = [Bundle.main.bundleURL, URL(fileURLWithPath: CommandLine.arguments.first ?? "")]
-        for start in roots {
-            var dir = start
-            for _ in 0..<7 {
-                dir = dir.deletingLastPathComponent()
-                let rel = dir.appendingPathComponent("engine/target/release/qb").path
-                if fm.isExecutableFile(atPath: rel) { return rel }
-                let dbg = dir.appendingPathComponent("engine/target/debug/qb").path
-                if fm.isExecutableFile(atPath: dbg) { return dbg }
-            }
-        }
-
-        let home = fm.homeDirectoryForCurrentUser
-        let candidates = [
-            home.appendingPathComponent(".cargo/bin/qb").path,
-            home.appendingPathComponent(".local/bin/qb").path,
-            "/opt/homebrew/bin/qb",
-            "/usr/local/bin/qb"
-        ]
-        if let hit = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
-            return hit
-        }
-        return "qb"
+        EngineProcessManager.resolveQbBinary()?.path ?? "qb"
     }
 
     /// Scan all supported Coding Agents on disk (installed ones sorted first).
@@ -173,16 +145,16 @@ enum AgentMCPManager {
     }
 
     /// Write `quant-bench` MCP configuration into the chosen Coding Agent's config file, preserving all other entries.
-    static func install(_ kind: CodingAgentKind, engineURL: String) throws {
-        let qbPath = resolveQbBinary()
-        let args = ["mcp", "--engine-url", engineURL]
+    static func install(_ kind: CodingAgentKind, workspacePath: String?, engineURL: String) throws {
+        let command = commandPath(workspacePath: workspacePath)
+        let args = arguments(workspacePath: workspacePath, engineURL: engineURL)
         let url = kind.primaryConfigURL
         let fm = FileManager.default
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         if kind == .codex {
             let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-            let updated = upsertCodexToml(existing, command: qbPath, args: args)
+            let updated = upsertCodexToml(existing, block: codexBlock(command: command, args: args))
             try updated.write(to: url, atomically: true, encoding: .utf8)
             return
         }
@@ -203,81 +175,77 @@ enum AgentMCPManager {
             }
         }
 
+        updateJSON(&root, kind: kind, command: command, args: args)
+        let text = try formatJSON(root) + "\n"
+        try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// Snippet or CLI command for users who prefer manual paste.
+    static func snippet(for kind: CodingAgentKind, workspacePath: String?, engineURL: String) -> String {
+        let command = commandPath(workspacePath: workspacePath)
+        let args = arguments(workspacePath: workspacePath, engineURL: engineURL)
+        switch kind {
+        case .claudeCode:
+            return "claude mcp add --scope user quant-bench -- \(launchCommand(workspacePath: workspacePath, engineURL: engineURL))"
+        case .codex:
+            return codexBlock(command: command, args: args)
+        case .zcode, .antigravity, .cursor:
+            var root: [String: Any] = [:]
+            updateJSON(&root, kind: kind, command: command, args: args)
+            return (try? formatJSON(root)) ?? ""
+        }
+    }
+
+    static func launchCommand(workspacePath: String?, engineURL: String) -> String {
+        let command = shellQuoted(commandPath(workspacePath: workspacePath))
+        if let workspacePath { return "\(command) mcp --workspace \(shellQuoted(workspacePath))" }
+        return "\(command) mcp --engine-url \(shellQuoted(engineURL))"
+    }
+
+    // A nil workspace path denotes an explicitly configured external engine.
+    private static func commandPath(workspacePath: String?) -> String {
+        EngineProcessManager.mcpQbCommandPath()
+    }
+
+    private static func arguments(workspacePath: String?, engineURL: String) -> [String] {
+        if let workspacePath { return ["mcp", "--workspace", workspacePath] }
+        return ["mcp", "--engine-url", engineURL]
+    }
+
+    private static func shellQuoted(_ value: String) -> String {
+        if value.contains("!") { return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let escaped = value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "$", with: "\\$")
+            .replacingOccurrences(of: "\u{60}", with: "\\\u{60}")
+        return "\"\(escaped)\""
+    }
+
+    private static func updateJSON(_ root: inout [String: Any], kind: CodingAgentKind, command: String, args: [String]) {
+        var entry: [String: Any] = ["command": command, "args": args]
         switch kind {
         case .zcode:
             // ZCode strict schema (`~/.zcode/cli/config.json` -> `mcp.servers["quant-bench"]`).
             var mcp = (root["mcp"] as? [String: Any]) ?? [:]
             var servers = (mcp["servers"] as? [String: Any]) ?? [:]
-            servers[serverKey] = [
-                "type": "stdio",
-                "command": qbPath,
-                "args": args
-            ]
+            entry["type"] = "stdio"
+            servers[serverKey] = entry
             mcp["servers"] = servers
             root["mcp"] = mcp
-        case .claudeCode:
+        case .claudeCode, .antigravity, .cursor:
             var servers = (root["mcpServers"] as? [String: Any]) ?? [:]
-            servers[serverKey] = [
-                "type": "stdio",
-                "command": qbPath,
-                "args": args
-            ]
-            root["mcpServers"] = servers
-        case .antigravity, .cursor:
-            var servers = (root["mcpServers"] as? [String: Any]) ?? [:]
-            servers[serverKey] = [
-                "command": qbPath,
-                "args": args
-            ]
+            if kind == .claudeCode { entry["type"] = "stdio" }
+            servers[serverKey] = entry
             root["mcpServers"] = servers
         case .codex:
             break
         }
 
-        let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        var text = String(data: out, encoding: .utf8) ?? "{}"
-        if !text.hasSuffix("\n") { text.append("\n") }
-        try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    /// Snippet or CLI command for users who prefer manual paste.
-    static func snippet(for kind: CodingAgentKind, engineURL: String) -> String {
-        let qb = resolveQbBinary()
-        switch kind {
-        case .claudeCode:
-            return "claude mcp add --scope user quant-bench -- \"\(qb)\" mcp --engine-url \(engineURL)"
-        case .codex:
-            return """
-            [mcp_servers.quant-bench]
-            command = "\(qb)"
-            args = ["mcp", "--engine-url", "\(engineURL)"]
-            """
-        case .zcode:
-            return """
-            {
-              "mcp": {
-                "servers": {
-                  "quant-bench": {
-                    "type": "stdio",
-                    "command": "\(qb)",
-                    "args": ["mcp", "--engine-url", "\(engineURL)"]
-                  }
-                }
-              }
-            }
-            """
-        case .antigravity, .cursor:
-            return """
-            {
-              "mcpServers": {
-                "quant-bench": {
-                  "command": "\(qb)",
-                  "args": ["mcp", "--engine-url", "\(engineURL)"]
-                }
-              }
-            }
-            """
-        }
+    private static func formatJSON(_ root: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
     }
 
     // MARK: - Private helpers
@@ -315,14 +283,29 @@ enum AgentMCPManager {
         return patterns.contains { toml.contains($0) }
     }
 
-    private static func upsertCodexToml(_ existing: String, command: String, args: [String]) -> String {
-        let argsLiteral = args.map { "\"\($0)\"" }.joined(separator: ", ")
-        let block = """
+    private static func tomlString(_ value: String) -> String {
+        var result = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\\": result += "\\\\"
+            case "\"": result += "\\\""
+            case "\u{0}"..."\u{1F}", "\u{7F}": result += String(format: "\\u%04X", scalar.value)
+            default: result.unicodeScalars.append(scalar)
+            }
+        }
+        return result + "\""
+    }
+
+    private static func codexBlock(command: String, args: [String]) -> String {
+        let argsLiteral = args.map(tomlString).joined(separator: ", ")
+        return """
         [mcp_servers.quant-bench]
-        command = "\(command)"
+        command = \(tomlString(command))
         args = [\(argsLiteral)]
         """
+    }
 
+    private static func upsertCodexToml(_ existing: String, block: String) -> String {
         let headers = [
             "[mcp_servers.quant-bench]",
             "[mcp_servers.\"quant-bench\"]",

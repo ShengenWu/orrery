@@ -54,10 +54,11 @@
 ## 3. 进程与运行模型
 
 ### 3.1 单二进制 Daemon 模式
-- `quant-bench-engine` 编译为单个 Rust 可执行文件，监听本地回环地址 `127.0.0.1:<port>`（默认动态分配或固定 `17321`，写入 `<workspace>/.quant-bench/daemon.json` 供 CLI/MCP/App 自动发现）。
-- **拉起方式**：
-  - 打开 macOS App 时，App 自动检测当前 Workspace 是否已有运行中的 Engine；若无，则以子进程方式拉起，并在退出时按策略优雅关闭或驻留。
-  - 纯命令行 / Agent 使用时，通过 `qb serve` 或 MCP server 自动拉起同一个 Engine，不强制打开 GUI。
+- macOS Release `QuantBench.app` 仅支持 Apple Silicon（`arm64`）。Rust 引擎是 `Contents/MacOS/qb` 中的独立可执行文件。App 每次启动时更新稳定符号链接 `~/Library/Application Support/quant-bench/bin/qb`，供 Agent 配置使用。
+- App 使用 `~/Library/Application Support/quant-bench/workspaces/default` 作为默认工作区。「打开工作区…」可记住另一个目录，重启后切换。显式配置外部引擎地址时，App 直接连接该地址。本地模式下，App 先复用匹配当前工作区的现有引擎，再在需要时运行内置的 `qb serve --workspace <dir> --init-if-missing --exit-on-stdin-eof`。引擎负责创建目录和最小 `quant-bench.toml`，并保留已有配置。
+- `qb serve` 监听回环地址 `127.0.0.1`。省略 `--port` 时首选 `17321`，占用时回退到 `0` 由系统分配。显式端口按原值绑定。监听器绑定后先发布工作区状态目录中的 `daemon.json`（默认为 `<workspace>/.quant-bench/daemon.json`），再向标准输出刷新单行握手 `{"event":"listening","port":N}`。App 据此连接 REST 与 WebSocket。
+- App 退出时只关闭自己托管的引擎，关闭其标准输入并发送 `SIGTERM`。`SIGTERM`、`SIGINT` 和启用 `--exit-on-stdin-eof` 时的标准输入 EOF 都会关闭 WebSocket、停止接收新请求，并给在途 HTTP 请求最多 5 秒完成，随后清理 `daemon.json`。App 托管引擎的标准错误追加写入 `~/Library/Logs/QuantBench/engine.log`。
+- CLI 可独立用 `qb serve` 启动引擎。Agent 用 `qb mcp --workspace <dir>` 按工作区发现并校验本地引擎，在连接失败后可重新发现变更的端口。`qb mcp --engine-url <url>` 连接显式地址。
 
 ### 3.2 数据注册表与 Workspace
 

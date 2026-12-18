@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (() -> Void)?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -13,6 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
     }
 }
 
@@ -36,12 +42,20 @@ struct QuantBenchApp: App {
                 .environmentObject(appState)
                 .preferredColorScheme(currentAppearance.preferredColorScheme)
                 .frame(minWidth: 1180, minHeight: 740)
+                .onAppear { appDelegate.onWillTerminate = { appState.shutdownEngine() } }
                 .task {
                     await appState.bootstrap()
                 }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("打开工作区…") { appState.openWorkspacePanel() }
+                    .keyboardShortcut("o", modifiers: .command)
+                Button("在 Finder 中显示工作区") { appState.revealWorkspaceInFinder() }
+            }
+        }
 
         Settings {
             SettingsView()
@@ -56,6 +70,19 @@ final class AppState: ObservableObject {
     private var factorEvalGen: UInt64 = 0
     private var factorCorrGen: UInt64 = 0
     let client: EngineClient
+    let engineManager = EngineProcessManager()
+    private let explicitExternalEngineURL: URL?
+    private var didBootstrap = false
+    private var isShuttingDown = false
+
+    @Published private(set) var engineMode: EngineMode = .managed
+    @Published private(set) var engineStartError: String?
+    @Published private(set) var workspaceURL: URL
+
+    var mcpTarget: (workspacePath: String?, engineURL: String) {
+        let path = explicitExternalEngineURL == nil ? workspaceURL.path : nil
+        return (path, (explicitExternalEngineURL ?? client.baseURL).absoluteString)
+    }
 
     @Published var isConnected = false
     @Published var isAgentLive = false
@@ -135,14 +162,52 @@ final class AppState: ObservableObject {
     @Published var recentAgentLog: [String] = []
 
     init() {
-        let url = ProcessInfo.processInfo.environment["QB_ENGINE_URL"]
-            ?? UserDefaults.standard.string(forKey: "engineURL").flatMap { s in
-                let t = s.trimmingCharacters(in: .whitespaces)
-                guard let u = URL(string: t), u.scheme?.hasPrefix("http") == true, u.host != nil else { return nil }
-                return t
-            }
-            ?? "http://127.0.0.1:17321"
-        self.client = EngineClient(baseURLString: url)
+        let env = ProcessInfo.processInfo.environment
+        explicitExternalEngineURL = Self.httpURL(env["QB_ENGINE_URL"])
+            ?? Self.httpURL(UserDefaults.standard.string(forKey: "engineURL"))
+        var path = UserDefaults.standard.string(forKey: "workspacePath")
+        #if DEBUG
+        if let override = env["QB_WORKSPACE"], !override.isEmpty { path = override }
+        #endif
+        if let path, !path.isEmpty {
+            workspaceURL = URL(fileURLWithPath: path, isDirectory: true)
+        } else {
+            workspaceURL = EngineProcessManager.defaultWorkspaceURL
+        }
+        client = EngineClient()
+    }
+
+    private static func httpURL(_ value: String?) -> URL? {
+        guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: text), let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
+
+    func openWorkspacePanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = workspaceURL
+        guard panel.runModal() == .OK, let chosen = panel.url else { return }
+        UserDefaults.standard.set(chosen.path, forKey: "workspacePath")
+        statusBanner = "已选择工作区，重启应用后生效"
+    }
+
+    func revealWorkspaceInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([workspaceURL])
+    }
+
+    func openEngineLog() {
+        let log = EngineProcessManager.logURL
+        if FileManager.default.fileExists(atPath: log.path) {
+            NSWorkspace.shared.open(log)
+        } else {
+            let directory = log.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            NSWorkspace.shared.activateFileViewerSelecting([directory])
+        }
     }
 
     /// The universe factor evaluation runs on (explicit choice, else the workspace default).
@@ -179,6 +244,9 @@ final class AppState: ObservableObject {
     }
 
     func bootstrap() async {
+        guard !didBootstrap, !isShuttingDown else { return }
+        didBootstrap = true
+        _ = EngineProcessManager.syncStableQbSymlink()
         refreshAgentMCPStatuses()
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -189,7 +257,23 @@ final class AppState: ObservableObject {
                 self?.refreshAgentMCPStatuses()
             }
         }
+        let result = await engineManager.startIfNeeded(workspace: workspaceURL, explicitURL: explicitExternalEngineURL)
+        guard !isShuttingDown else { return }
+        switch result {
+        case .success(let connection):
+            client.baseURL = connection.baseURL
+            engineMode = connection.mode
+            engineStartError = nil
+        case .failure(let error):
+            engineStartError = error.message
+            isConnected = false
+            statusBanner = error.message
+            initialLoadDone = true
+            return
+        }
+
         await refreshAll()
+        guard !isShuttingDown else { return }
         client.connectEvents(
             onEvent: { [weak self] data in
                 Task { @MainActor in
@@ -205,7 +289,14 @@ final class AppState: ObservableObject {
         )
     }
 
+    func shutdownEngine() {
+        isShuttingDown = true
+        client.disconnectEvents()
+        engineManager.stopManagedEngine()
+    }
+
     func refreshAll() async {
+        guard engineStartError == nil else { return }
         do {
             async let wsReq = client.fetchWorkspace()
             async let facReq = client.fetchFactors()
