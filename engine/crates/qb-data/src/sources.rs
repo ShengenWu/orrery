@@ -9,20 +9,21 @@ use crate::resample::{IncompleteBar, NativeFrequency, discard_incomplete_bar, in
 use crate::sessions::Exchange;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::RecordBatch;
-use qb_adapter_sdk::client::AdapterProcess;
+use qb_adapter_sdk::client::{AdapterProcess, DescribeTimeout};
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
 use qb_schema::{
     Coverage, DatasetInfo, DatasetSnapshot, FactorSource, InstrumentInfo, MembershipRange, MembershipSource, PanelSnapshotHash,
-    SourceInfo, Timeframe, UniverseSnapshot, sha256_hex,
+    SourceInfo, SourceStatus, Timeframe, UniverseSnapshot, sha256_hex,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Issue rules that mean the adapter is broken (the read is rejected). Others are data-quality warnings.
 const FATAL_RULES: [&str; 7] = ["column", "column_type", "symbol_format", "symbol_market", "order", "pushdown_symbol", "pushdown_range"];
@@ -523,19 +524,217 @@ pub struct DataManager {
     read_io_hook: Option<Box<dyn Fn(ReadIo) + Send + Sync>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RegistryLayers {
+    generation: u64,
     global: Registry,
     local: Option<Registry>,
     effective: Registry,
+    dataset_fields: Arc<DatasetFields>,
+    health: BTreeMap<String, SourceHealth>,
 }
 
 impl RegistryLayers {
     fn new(global: Registry, local: Option<Registry>) -> Result<Self> {
         let empty = Registry::default();
         let effective = Registry::merge_declared(&global, local.as_ref().unwrap_or(&empty))?;
-        Ok(Self { global, local, effective })
+        Ok(Self { global, local, effective, ..Self::default() })
     }
+
+    fn source_is_local(&self, id: &str) -> bool {
+        self.local.as_ref().is_some_and(|local| local.sources.contains_key(id))
+    }
+
+    fn same_source(&self, other: &Self, id: &str) -> bool {
+        self.effective.sources.get(id) == other.effective.sources.get(id)
+            && self.source_is_local(id) == other.source_is_local(id)
+    }
+}
+
+type DatasetFields = BTreeMap<String, BTreeSet<String>>;
+
+#[derive(Clone, Default)]
+struct SourceHealth {
+    status: SourceStatus,
+    detail: Option<String>,
+    conflicting_fields: Vec<String>,
+    description: Option<Arc<SourceDescription>>,
+    retry: Option<Arc<OnceLock<SourceHealth>>>,
+}
+
+impl SourceHealth {
+    fn unavailable(id: &str, error: anyhow::Error, retryable: bool) -> Self {
+        let reason = format!("{error:#}").split_whitespace().collect::<Vec<_>>().join(" ");
+        Self {
+            status: SourceStatus::Unavailable,
+            detail: Some(format!("无法探测数据源「{id}」（{reason}），请检查适配器路径或配置后重载注册表。")),
+            retry: retryable.then(|| Arc::new(OnceLock::new())),
+            ..Self::default()
+        }
+    }
+
+    fn probe(id: &str, entry: &SourceEntry, local: bool, fields: &DatasetFields, first_probe: bool) -> Self {
+        let description = match probe_description(id, entry) {
+            Ok(description) => description,
+            Err(error) => return Self::unavailable(id, error, first_probe),
+        };
+        Self::from_description(id, description, local, fields)
+    }
+
+    fn from_description(id: &str, description: SourceDescription, local: bool, fields: &DatasetFields) -> Self {
+        let description = Arc::new(description);
+        let conflicting: BTreeMap<_, _> = description.fields.iter().chain(&description.categorical_fields)
+            .filter_map(|field| fields.get(field).map(|owners| (field.clone(), owners)))
+            .collect();
+        if conflicting.is_empty() {
+            return Self { description: Some(description), ..Self::default() };
+        }
+        let origin = if local { "工作区本地 registry.toml" } else { "全局注册表" };
+        let conflicts = conflicting.iter().map(|(field, owners)| {
+            format!("{field}（Dataset {}）", owners.iter().cloned().collect::<Vec<_>>().join("、"))
+        }).collect::<Vec<_>>().join("、");
+        Self {
+            status: SourceStatus::Conflict,
+            detail: Some(format!(
+                "{origin}中的数据源「{id}」存在字段冲突：{conflicts}，请重命名或移除该源，或在本工作区移除对应 Dataset。"
+            )),
+            conflicting_fields: conflicting.into_keys().collect(),
+            description: Some(description),
+            retry: None,
+        }
+    }
+
+    fn check(&self, id: &str) -> Result<()> {
+        if let Some(detail) = &self.detail {
+            bail!(SourceDisabledError { source_id: id.into(), status: self.status, detail: detail.clone() });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct SourceDisabledError {
+    pub source_id: String,
+    pub status: SourceStatus,
+    pub detail: String,
+}
+
+impl std::fmt::Display for SourceDisabledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for SourceDisabledError {}
+
+fn probe_description(id: &str, entry: &SourceEntry) -> Result<SourceDescription> {
+    let (exe, args) = entry.adapter_command().with_context(|| format!("source '{id}'"))?;
+    let timeout = std::env::var("QB_ADAPTER_PROBE_TIMEOUT_MS").ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&millis| millis > 0)
+        .unwrap_or(5_000);
+    let description = AdapterProcess::probe_description(
+        &exe, &args, &entry.path, &entry.process_args(), Duration::from_millis(timeout),
+    ).map_err(|error| {
+        if error.is::<DescribeTimeout>() || redact_source_entry(entry).1.is_empty() {
+            error
+        } else {
+            anyhow!("credential-bearing adapter request failed")
+        }
+    })?;
+    validate_declared_description(id, entry, &description)?;
+    Ok(description)
+}
+
+fn describe_sources<T: Send, U: Send>(
+    sources: impl Iterator<Item = (String, T)>,
+    describe: impl Fn(&str, T) -> U + Sync,
+) -> BTreeMap<String, U> {
+    std::thread::scope(|scope| {
+        sources.map(|(id, input)| {
+            let describe = &describe;
+            scope.spawn(move || (describe(&id, input), id))
+        }).collect::<Vec<_>>().into_iter().map(|task| {
+            let (description, id) = task.join().unwrap();
+            (id, description)
+        }).collect()
+    })
+}
+
+const REGISTRY_ATTEMPTS: usize = 3;
+
+fn same_declared_registry(left: &Registry, right: &Registry) -> bool {
+    left.sources == right.sources && left.universes == right.universes && left.markets == right.markets
+}
+
+pub struct SourceRegistration {
+    pub report: ValidationReport,
+    pub warnings: Vec<String>,
+    pub skipped: bool,
+}
+
+struct PendingSourceRegistration<'a> {
+    id: &'a str,
+    entry: &'a SourceEntry,
+    primary: bool,
+    force: bool,
+    report: Option<ValidationReport>,
+    skipped: bool,
+}
+
+impl PendingSourceRegistration<'_> {
+    fn sample(&mut self, candidate: &RegistryLayers) {
+        self.sample_with_health(candidate.health.get(self.id).filter(|_| !candidate.source_is_local(self.id)));
+    }
+
+    fn sample_with_health(&mut self, health: Option<&SourceHealth>) {
+        if self.report.is_some() {
+            return;
+        }
+        let handle = health.map_or(Ok(()), |health| health.check(self.id))
+            .map(|()| Arc::new(SourceHandle::new(self.entry.clone())));
+        self.report = Some(validate_source_handle(self.id, handle, None));
+    }
+
+    fn skip(&mut self) {
+        let report = self.report.get_or_insert_with(|| ValidationReport::new(self.id));
+        report.ok = false;
+        report.errors.push("登记跳过：同 ID 已被并发修改".into());
+        self.skipped = true;
+    }
+}
+
+fn reject_source_conflict(id: &str, fields: &DatasetFields, health: Option<&SourceHealth>) -> Result<()> {
+    if let Some(health) = health.filter(|health| health.status == SourceStatus::Conflict) {
+        let field = &health.conflicting_fields[0];
+        let dataset = fields[field].iter().next().unwrap();
+        bail!("dataset field '{field}' from dataset '{dataset}' is already declared by source '{id}'");
+    }
+    Ok(())
+}
+
+fn apply_registry_changes<T: Clone + PartialEq>(
+    kind: &str,
+    base: &BTreeMap<String, T>,
+    requested: &BTreeMap<String, T>,
+    current: &mut BTreeMap<String, T>,
+) -> Result<()> {
+    for id in base.keys().chain(requested.keys().filter(|id| !base.contains_key(*id))) {
+        let old = base.get(id);
+        let new = requested.get(id);
+        if old == new {
+            continue;
+        }
+        ensure!(
+            current.get(id) == old,
+            "{kind} '{id}' changed concurrently while updating the registry; retry the operation"
+        );
+        match new {
+            Some(value) => { current.insert(id.clone(), value.clone()); }
+            None => { current.remove(id); }
+        }
+    }
+    Ok(())
 }
 
 fn shadowed_changes<T: PartialEq>(
@@ -565,9 +764,9 @@ impl DataManager {
 
     /// Open both files together so either layer may refer to sources in the other.
     pub fn open_for_workspace(registry_path: &Path, workspace_root: &Path, datasets_dir: PathBuf) -> Result<Self> {
-        Self::with_registry(RegistryLayers::default(), registry_path.to_path_buf(), false)
-            .with_datasets_dir(datasets_dir)
-            .with_local_registry(workspace_root)
+        let mut data = Self::with_registry(RegistryLayers::default(), registry_path.to_path_buf(), false);
+        data.datasets_dir = Some(datasets_dir);
+        data.with_local_registry(workspace_root)
     }
 
     pub fn with_local_registry(mut self, workspace_root: &Path) -> Result<Self> {
@@ -588,7 +787,7 @@ impl DataManager {
             universes: [(universe_id.to_owned(), universe)].into(),
             ..Registry::default()
         };
-        let layers = RegistryLayers { global: registry.clone(), local: None, effective: registry };
+        let layers = RegistryLayers { global: registry.clone(), effective: registry, ..RegistryLayers::default() };
         let mut data = Self::with_registry(layers, PathBuf::new(), true);
         data.datasets_dir = self.datasets_dir.clone();
         data.set_intraday_chunk_trading_days(self.intraday_chunk_trading_days());
@@ -618,9 +817,10 @@ impl DataManager {
         }
     }
 
-    pub fn with_datasets_dir(mut self, dir: PathBuf) -> Self {
+    pub fn with_datasets_dir(mut self, dir: PathBuf) -> Result<Self> {
         self.datasets_dir = Some(dir);
-        self
+        self.reload()?;
+        Ok(self)
     }
 
     pub(crate) fn datasets_dir(&self) -> Option<&Path> {
@@ -679,7 +879,7 @@ impl DataManager {
     }
 
     pub fn is_source_shadowed(&self, id: &str) -> bool {
-        self.registry.read().unwrap().local.as_ref().is_some_and(|local| local.sources.contains_key(id))
+        self.registry.read().unwrap().source_is_local(id)
     }
 
     pub fn is_universe_shadowed(&self, id: &str) -> bool {
@@ -710,92 +910,311 @@ impl DataManager {
     pub fn update_registry_with_warnings(
         &self, f: impl FnOnce(&mut Registry) -> Result<()>,
     ) -> Result<(Registry, Vec<String>)> {
-        let mut layers = self.registry.write().unwrap();
-        let mut global = layers.global.clone();
-        f(&mut global)?;
-        let next = RegistryLayers::new(global, layers.local.clone())?;
-        if layers.effective.sources != next.effective.sources {
-            self.validate_dataset_fields(&next.effective, false)?;
+        let base = self.read_global_registry()?;
+        let mut requested = base.clone();
+        f(&mut requested)?;
+        self.update_registry_from(&base, &requested, None)
+    }
+
+    fn update_registry_from(
+        &self,
+        base: &Registry,
+        requested: &Registry,
+        mut registration: Option<&mut PendingSourceRegistration<'_>>,
+    ) -> Result<(Registry, Vec<String>)> {
+        for _ in 0..REGISTRY_ATTEMPTS {
+            let snapshot = self.registry.read().unwrap().clone();
+            let disk_bytes = registration.as_ref().map(|_| self.read_registry_bytes()).transpose()?;
+            let disk = self.read_global_registry()?;
+            if let Some(source) = registration.as_deref_mut()
+                && disk.sources.get(source.id) != base.sources.get(source.id)
+            {
+                source.skip();
+                return Ok((snapshot.effective, Vec::new()));
+            }
+            let candidate = (|| -> Result<RegistryLayers> {
+                let mut global = disk.clone();
+                apply_registry_changes("source", &base.sources, &requested.sources, &mut global.sources)?;
+                apply_registry_changes("universe", &base.universes, &requested.universes, &mut global.universes)?;
+                apply_registry_changes("market", &base.markets, &requested.markets, &mut global.markets)?;
+                if let Some(source) = registration.as_deref().filter(|source| source.primary) {
+                    global.markets.entry(source.entry.market.clone()).or_default().primary_source = Some(source.id.into());
+                }
+                let mut next = RegistryLayers::new(global, snapshot.local.clone())?;
+                self.probe_registry(&mut next, Some(&snapshot))?;
+                for id in next.effective.sources.keys() {
+                    let is_registration = registration.as_deref().is_some_and(|source| source.id == id);
+                    if next.source_is_local(id) || (!is_registration && requested.sources.get(id) == base.sources.get(id)) {
+                        continue;
+                    }
+                    let health = next.health.get(id).or_else(|| snapshot.health.get(id).filter(|_| {
+                        next.dataset_fields == snapshot.dataset_fields && next.same_source(&snapshot, id)
+                    }));
+                    reject_source_conflict(id, &next.dataset_fields, health)?;
+                }
+                if let Some(source) = registration.as_deref_mut().filter(|source| !source.force) {
+                    source.sample(&next);
+                    // The sample may have described a newer adapter than the health probe.
+                    if !next.source_is_local(source.id)
+                        && let Some(description) = source.report.as_ref().and_then(|report| report.description.clone())
+                    {
+                        let health = SourceHealth::from_description(source.id, description, false, &next.dataset_fields);
+                        reject_source_conflict(source.id, &next.dataset_fields, Some(&health))?;
+                        if next.health.contains_key(source.id) {
+                            next.health.insert(source.id.into(), health);
+                        }
+                    }
+                }
+                Ok(next)
+            })();
+            // Serialize the actual file writes of independent CLI and server managers.
+            // Health checks and sampling finish before either lock is taken.
+            let file_lock = self.lock_registry_file()?;
+            let mut layers = self.registry.write().unwrap();
+            if layers.generation != snapshot.generation {
+                continue;
+            }
+            let current_disk = self.read_global_registry()?;
+            if let Some(source) = registration.as_deref_mut()
+                && current_disk.sources.get(source.id) != base.sources.get(source.id)
+            {
+                source.skip();
+                return Ok((snapshot.effective, Vec::new()));
+            }
+            if !same_declared_registry(&disk, &current_disk)
+                || matches!(disk_bytes, Some(bytes) if bytes != self.read_registry_bytes()?)
+            {
+                continue;
+            }
+            let next = candidate?;
+            let warnings: Vec<_> = match &layers.local {
+                Some(local) => shadowed_changes("source", &disk.sources, &next.global.sources, &local.sources)
+                    .chain(shadowed_changes("universe", &disk.universes, &next.global.universes, &local.universes))
+                    .chain(shadowed_changes("market", &disk.markets, &next.global.markets, &local.markets))
+                    .collect(),
+                None => Vec::new(),
+            };
+            if registration.as_deref().is_some_and(|source| {
+                !source.force && source.report.as_ref().is_some_and(|report| !report.ok)
+            }) {
+                return Ok((layers.effective.clone(), warnings));
+            }
+            next.global.write_layer(&self.registry_path)?;
+            let forced_health = registration.as_deref().filter(|source| source.force && !next.source_is_local(source.id))
+                .and_then(|source| next.health.get(source.id)).cloned();
+            let retired = self.install_registry(&mut layers, next, false);
+            let effective = layers.effective.clone();
+            drop(layers);
+            drop(file_lock);
+            drop(retired);
+            for warning in &warnings {
+                tracing::warn!("{warning}");
+            }
+            if let Some(source) = registration.as_deref_mut().filter(|source| source.force) {
+                source.sample_with_health(forced_health.as_ref());
+            }
+            return Ok((effective, warnings));
         }
-        next.global.write_layer(&self.registry_path)?;
-        let warnings: Vec<_> = match &layers.local {
-            Some(local) => shadowed_changes("source", &layers.global.sources, &next.global.sources, &local.sources)
-                .chain(shadowed_changes("universe", &layers.global.universes, &next.global.universes, &local.universes))
-                .chain(shadowed_changes("market", &layers.global.markets, &next.global.markets, &local.markets))
-                .collect(),
-            None => Vec::new(),
-        };
-        for warning in &warnings {
-            tracing::warn!("{warning}");
+        bail!("registry changed during all {REGISTRY_ATTEMPTS} update attempts; retry the operation")
+    }
+
+    pub fn register_source_entry(
+        &self, id: &str, entry: &SourceEntry, primary: bool, force: bool,
+    ) -> Result<SourceRegistration> {
+        let base = self.read_global_registry()?;
+        let mut requested = base.clone();
+        requested.sources.insert(id.into(), entry.clone());
+        let mut registration = PendingSourceRegistration { id, entry, primary, force, report: None, skipped: false };
+        let (_, warnings) = self.update_registry_from(&base, &requested, Some(&mut registration))?;
+        let report = registration.report.expect("registration completed with a sample or a concurrent change");
+        Ok(SourceRegistration { report, warnings, skipped: registration.skipped })
+    }
+
+    fn read_registry_bytes(&self) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(&self.registry_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some).with_context(|| format!("failed to read {}", self.registry_path.display())),
         }
-        self.install_registry(&mut layers, next, false);
-        Ok((layers.effective.clone(), warnings))
+    }
+
+    fn read_global_registry(&self) -> Result<Registry> {
+        Ok(Registry::read_layer(&self.registry_path)?.unwrap_or_default())
+    }
+
+    fn lock_registry_file(&self) -> Result<File> {
+        let path = self.registry_path.with_extension("toml.lock");
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// Re-read both files without writing them, keeping the current layers on error.
     pub fn reload(&self) -> Result<()> {
-        let mut layers = self.registry.write().unwrap();
-        let global = Registry::read_layer(&self.registry_path)?.unwrap_or_default();
-        let local = match (&self.workspace_root, &self.local_registry_path) {
-            (Some(root), Some(path)) if !same_registry_path(path, &self.registry_path) => Registry::load_local(root, path)?,
-            _ => None,
-        };
-        let next = RegistryLayers::new(global, local)?;
-        self.validate_dataset_fields(&next.effective, true)?;
-        self.install_registry(&mut layers, next, true);
+        for _ in 0..REGISTRY_ATTEMPTS {
+            let generation = self.registry.read().unwrap().generation;
+            let candidate = (|| -> Result<RegistryLayers> {
+                let global = self.read_global_registry()?;
+                let local = match (&self.workspace_root, &self.local_registry_path) {
+                    (Some(root), Some(path)) if !same_registry_path(path, &self.registry_path) => Registry::load_local(root, path)?,
+                    _ => None,
+                };
+                let mut next = RegistryLayers::new(global, local)?;
+                self.probe_registry(&mut next, None)?;
+                Ok(next)
+            })();
+            if let Ok(next) = &candidate && !same_declared_registry(&next.global, &self.read_global_registry()?) {
+                continue;
+            }
+            let mut layers = self.registry.write().unwrap();
+            if layers.generation == generation {
+                let retired = self.install_registry(&mut layers, candidate?, true);
+                drop(layers);
+                drop(retired);
+                return Ok(());
+            }
+        }
+        bail!("registry changed during all {REGISTRY_ATTEMPTS} reload attempts; retry the operation")
+    }
+
+    fn probe_registry(&self, next: &mut RegistryLayers, previous: Option<&RegistryLayers>) -> Result<()> {
+        next.dataset_fields = Arc::new(self.dataset_fields_by_owner()?);
+        if !next.dataset_fields.is_empty() {
+            next.health = describe_sources(
+                next.effective.sources.iter().filter(|(id, _)| {
+                    previous.is_none_or(|old| old.dataset_fields != next.dataset_fields || !next.same_source(old, id))
+                }).map(|(id, entry)| (id.clone(), entry)),
+                |id, entry| SourceHealth::probe(id, entry, next.source_is_local(id), &next.dataset_fields, true),
+            );
+        }
         Ok(())
     }
 
-    fn validate_dataset_fields(&self, registry: &Registry, reload: bool) -> Result<()> {
-        let datasets = self.list_datasets()?;
-        if datasets.is_empty() {
-            return Ok(());
+    fn dataset_fields_by_owner(&self) -> Result<DatasetFields> {
+        let mut fields = DatasetFields::new();
+        for dataset in self.list_datasets()? {
+            for field in dataset.fields {
+                fields.entry(field).or_default().insert(dataset.id.clone());
+            }
         }
-        for (id, entry) in &registry.sources {
-            // Probe the candidate entry directly while the layer write lock is held.
-            let current = if reload {
-                None
-            } else {
-                self.handles.lock().unwrap().get(id).filter(|handle| handle.entry == *entry).cloned()
-            };
-            let handle = current.unwrap_or_else(|| Arc::new(SourceHandle::new(entry.clone())));
-            let desc = match handle.describe(id) {
-                Ok(desc) => desc,
-                Err(error) => {
-                    tracing::warn!(source_id = id, %error, "skipping unavailable source during dataset field validation");
-                    continue;
+        Ok(fields)
+    }
+
+    fn install_registry(&self, layers: &mut RegistryLayers, mut next: RegistryLayers, reload: bool) -> Vec<Arc<SourceHandle>> {
+        let same_datasets = layers.dataset_fields == next.dataset_fields;
+        if !reload && same_datasets {
+            for (id, health) in std::mem::take(&mut layers.health) {
+                if next.same_source(layers, &id) {
+                    next.health.insert(id, health);
                 }
-            };
-            for dataset in &datasets {
-                for field in &dataset.fields {
-                    ensure!(
-                        !desc.fields.contains(field) && !desc.categorical_fields.contains(field),
-                        "dataset field '{field}' from dataset '{}' is already declared by source '{id}'",
-                        dataset.id
-                    );
+            }
+        }
+        let mut retired = Vec::new();
+        if reload || !same_datasets || layers.effective.sources != next.effective.sources || layers.effective.universes != next.effective.universes {
+            let mut handles = self.handles.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap();
+            handles.retain(|id, handle| {
+                let keep = !reload && same_datasets && next.same_source(layers, id);
+                if !keep {
+                    retired.push(handle.clone());
                 }
+                keep
+            });
+            // A changed source can supply the membership for another source's panel.
+            cache.clear();
+            self.factors.clear();
+        }
+        next.generation = layers.generation + 1;
+        *layers = next;
+        retired
+    }
+
+    fn active_handle(&self, id: &str, layers: &RegistryLayers) -> Result<Arc<SourceHandle>> {
+        let entry = layers.effective.source(id)?;
+        let health = layers.health.get(id);
+        if let Some(health) = health {
+            health.check(id)?;
+        }
+        let mut handles = self.handles.lock().unwrap();
+        Ok(handles.entry(id.into()).or_insert_with(|| {
+            let mut handle = SourceHandle::new(entry.clone());
+            if let Some(description) = health.and_then(|health| health.description.as_deref()) {
+                *handle.desc.get_mut().unwrap() = Some(description.clone());
+            }
+            Arc::new(handle)
+        }).clone())
+    }
+
+    fn handle(&self, id: &str) -> Result<Arc<SourceHandle>> {
+        self.require_active_source(id)?;
+        self.active_handle(id, &self.registry.read().unwrap())
+    }
+
+    /// Check source health without fetching any market data.
+    pub fn require_active_source(&self, id: &str) -> Result<()> {
+        self.check_source_health(id, false)
+    }
+
+    fn check_source_health(&self, id: &str, allow_missing: bool) -> Result<()> {
+        loop {
+            let (retry, entry, local) = {
+                let layers = self.registry.read().unwrap();
+                if allow_missing && !layers.effective.sources.contains_key(id) {
+                    return Ok(());
+                }
+                let entry = layers.effective.source(id)?;
+                let Some(health) = layers.health.get(id) else { return Ok(()) };
+                let Some(retry) = &health.retry else { return health.check(id) };
+                (retry.clone(), entry.clone(), layers.source_is_local(id))
+            };
+            let probed = retry.get_or_init(|| match self.dataset_fields_by_owner() {
+                Ok(fields) => SourceHealth::probe(id, &entry, local, &fields, false),
+                Err(error) => SourceHealth::unavailable(id, error.context("读取 Dataset 字段失败"), false),
+            });
+            let mut layers = self.registry.write().unwrap();
+            if layers.health.get(id).and_then(|health| health.retry.as_ref()).is_some_and(|current| Arc::ptr_eq(current, &retry)) {
+                layers.health.insert(id.into(), probed.clone());
+                return probed.check(id);
+            }
+        }
+    }
+
+    /// Frozen replay can use a removed source, but respects a current workspace's stop state.
+    pub fn require_active_source_if_registered(&self, id: &str) -> Result<()> {
+        self.check_source_health(id, true)
+    }
+
+    pub fn require_active_panel_sources(&self, id: &str, universe: Option<&str>) -> Result<()> {
+        self.require_active_source(id)?;
+        if let Some(universe) = universe {
+            let dependency = {
+                let layers = self.registry.read().unwrap();
+                let entry = layers.effective.universe(universe)?;
+                (entry.kind != UniverseKind::Static).then(|| entry.source.clone()).flatten()
+            };
+            if let Some(dependency) = dependency.filter(|dependency| dependency != id) {
+                self.require_active_source(&dependency)?;
             }
         }
         Ok(())
     }
 
-    fn install_registry(&self, layers: &mut RegistryLayers, next: RegistryLayers, reload: bool) {
-        if reload || layers.effective.sources != next.effective.sources || layers.effective.universes != next.effective.universes {
-            let mut handles = self.handles.lock().unwrap();
-            let mut cache = self.cache.lock().unwrap();
-            handles.retain(|id, _| !reload && layers.effective.sources.get(id) == next.effective.sources.get(id));
-            // A changed source can supply the membership for another source's panel.
-            cache.clear();
-            self.factors.clear();
-        }
-        *layers = next;
-    }
-
-    fn handle(&self, id: &str) -> Result<Arc<SourceHandle>> {
-        let registry = self.registry.read().unwrap();
-        let entry = registry.effective.source(id)?;
-        let mut handles = self.handles.lock().unwrap();
-        Ok(handles.entry(id.to_string()).or_insert_with(|| Arc::new(SourceHandle::new(entry.clone()))).clone())
+    /// Dataset registration checks declarations even for disabled sources without using their retry.
+    pub(crate) fn dataset_registration_descriptions(&self) -> BTreeMap<String, Result<Arc<SourceDescription>>> {
+        let sources = {
+            let layers = self.registry.read().unwrap();
+            let handles = self.handles.lock().unwrap();
+            layers.effective.sources.iter().map(|(id, entry)| {
+                let description = layers.health.get(id).and_then(|health| health.description.clone());
+                (id.clone(), (entry.clone(), description, handles.get(id).cloned()))
+            }).collect::<Vec<_>>()
+        };
+        describe_sources(sources.into_iter(), |id, (entry, cached, handle)| {
+            let cached = cached.or_else(|| handle.and_then(|handle| handle.desc.lock().unwrap().clone().map(Arc::new)));
+            cached.map_or_else(|| probe_description(id, &entry).map(Arc::new), Ok)
+        })
     }
 
     pub fn describe(&self, id: &str) -> Result<SourceDescription> {
@@ -822,19 +1241,7 @@ impl SourceHandle {
             return Ok(d);
         }
         let d = self.call(id, |p| p.describe())?;
-        if d.market != self.entry.market || d.frequency != self.entry.frequency {
-            bail!(
-                "source '{}': adapter reports {} {} but the registry says {} {}",
-                id,
-                d.market,
-                d.frequency,
-                self.entry.market,
-                self.entry.frequency
-            );
-        }
-        if let Some(issue) = validate_description(&d).into_iter().find(|issue| issue.rule == "categorical_field") {
-            bail!("source '{}': invalid adapter description: {}", id, issue);
-        }
+        validate_declared_description(id, &self.entry, &d)?;
         *self.desc.lock().unwrap() = Some(d.clone());
         Ok(d)
     }
@@ -882,6 +1289,18 @@ impl SourceHandle {
         }
         Ok((batches, warn))
     }
+}
+
+fn validate_declared_description(id: &str, entry: &SourceEntry, desc: &SourceDescription) -> Result<()> {
+    ensure!(
+        desc.market == entry.market && desc.frequency == entry.frequency,
+        "source '{id}': adapter reports {} {} but the registry says {} {}",
+        desc.market, desc.frequency, entry.market, entry.frequency,
+    );
+    if let Some(issue) = validate_description(desc).into_iter().find(|issue| issue.rule == "categorical_field") {
+        bail!("source '{id}': invalid adapter description: {issue}");
+    }
+    Ok(())
 }
 
 impl DataManager {
@@ -1088,7 +1507,19 @@ impl DataManager {
     }
 
     pub fn source_info(&self, id: &str, probe: bool) -> Result<SourceInfo> {
-        let entry = self.source_entry(id)?;
+        let (entry, health, handle) = {
+            let layers = self.registry.read().unwrap();
+            let entry = layers.effective.source(id)?.clone();
+            let health = layers.health.get(id).cloned().unwrap_or_default();
+            let handle = if !health.status.is_active() {
+                None
+            } else if probe {
+                Some(self.active_handle(id, &layers)?)
+            } else {
+                self.handles.lock().unwrap().get(id).cloned()
+            };
+            (entry, health, handle)
+        };
         let mut info = SourceInfo {
             id: id.to_string(),
             name: entry.name.clone(),
@@ -1105,12 +1536,15 @@ impl DataManager {
             memberships: Vec::new(),
             coverage: None,
             error: None,
+            status: health.status,
+            status_detail: health.detail,
+            conflicting_fields: health.conflicting_fields,
         };
-        let h = self.handle(id)?;
+        let Some(h) = handle else { return Ok(info) };
         let cached_desc = h.desc.lock().unwrap().clone();
         let desc = match cached_desc {
             Some(d) => Some(d),
-            None if probe => match self.describe(id) {
+            None if probe => match h.describe(id) {
                 Ok(d) => Some(d),
                 Err(e) => {
                     info.error = Some(format!("{:#}", e));
@@ -1128,7 +1562,7 @@ impl DataManager {
         let cached_inst = h.instruments.lock().unwrap().clone();
         let inst = match cached_inst {
             Some(v) => Some(v),
-            None if probe && info.error.is_none() => match self.instruments(id) {
+            None if probe && info.error.is_none() => match h.instruments(id) {
                 Ok(v) => Some(v),
                 Err(e) => {
                     info.error = Some(format!("{:#}", e));
@@ -1282,6 +1716,10 @@ impl DataManager {
         warning: &mut DividendWarning,
         pinned: Option<&PinnedDatasets>,
     ) -> Result<FactorPanel> {
+        self.require_active_panel_sources(source_id, match universe {
+            UniverseSel::Registered(id) => Some(id.as_str()),
+            _ => None,
+        })?;
         ensure!(
             self.fresh_reads == matches!(universe, UniverseSel::Frozen { .. }),
             "frozen universe selection requires a snapshot data manager",
@@ -1584,6 +2022,20 @@ pub struct ValidationReport {
     pub warnings: Vec<String>,
 }
 
+impl ValidationReport {
+    fn new(id: &str) -> Self {
+        Self {
+            source_id: id.into(),
+            ok: false,
+            description: None,
+            instruments: 0,
+            samples: Vec::new(),
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SampleRead {
     pub what: String,
@@ -1595,9 +2047,20 @@ impl DataManager {
     /// Describe, list instruments, read samples by symbol and by date, and check them against the standard.
     pub fn validate_source(&self, id: &str, symbols: Option<&[String]>) -> ValidationReport {
         // Start from a fresh process and empty caches so the check reflects the adapter as built now.
-        self.handles.lock().unwrap().remove(id);
+        let handle = (|| {
+            let layers = self.registry.read().unwrap();
+            let entry = layers.effective.source(id)?;
+            if let Some(health) = layers.health.get(id) {
+                health.check(id)?;
+            }
+            let handle = Arc::new(SourceHandle::new(entry.clone()));
+            let retired = self.handles.lock().unwrap().insert(id.into(), handle.clone());
+            drop(layers);
+            drop(retired);
+            Ok(handle)
+        })();
         self.cache.lock().unwrap().clear_source(id);
-        validate_source_handle(id, self.handle(id), symbols)
+        validate_source_handle(id, handle, symbols)
     }
 
     /// Sample a specific entry with a private handle, leaving the effective source and its caches alone.
@@ -1607,15 +2070,7 @@ impl DataManager {
 }
 
 fn validate_source_handle(id: &str, handle: Result<Arc<SourceHandle>>, symbols: Option<&[String]>) -> ValidationReport {
-    let mut r = ValidationReport {
-        source_id: id.to_string(),
-        ok: false,
-        description: None,
-        instruments: 0,
-        samples: Vec::new(),
-        errors: Vec::new(),
-        warnings: Vec::new(),
-    };
+    let mut r = ValidationReport::new(id);
     let (handle, desc) = match handle.and_then(|handle| handle.describe(id).map(|desc| (handle, desc))) {
         Ok(described) => described,
         Err(e) => {
@@ -2154,6 +2609,49 @@ mod factor_cache_tests {
             Ok(())
         }).unwrap();
         assert_eq!(Registry::load(&path).unwrap().sources["global"].name, "written");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn active_source_json_is_byte_compatible_with_the_legacy_shape() {
+        let legacy = concat!(
+            r#"{"id":"demo","name":"Demo","market":"US","frequency":"1d","timezone":"UTC","currency":"USD","#,
+            r#""adjustment":"raw","path":"/fixture","adapter":"standard","fields":[],"natural_order":null,"#,
+            r#""memberships":[],"coverage":null,"error":null}"#,
+        );
+        let source = serde_json::from_str::<SourceInfo>(legacy).unwrap();
+        assert!(source.status.is_active());
+        assert_eq!(source.status_detail, None);
+        assert!(source.conflicting_fields.is_empty());
+        assert_eq!(serde_json::to_string(&source).unwrap(), legacy);
+    }
+
+    #[test]
+    fn source_registration_only_publishes_a_failed_sample_when_forced() {
+        let (root, manager) = read_cache_fixture("registration-sampling");
+        let old = manager.source_entry("test").unwrap();
+        manager.update_registry(|next| {
+            next.sources.insert("primary".into(), old.clone());
+            next.markets.entry("US".into()).or_default().primary_source = Some("primary".into());
+            Ok(())
+        }).unwrap();
+        let alternate = SourceEntry {
+            adapter: root.join("missing-adapter").display().to_string(),
+            ..old.clone()
+        };
+        let before = format!("# preserve this annotation\n\n{}", fs::read_to_string(manager.registry_path()).unwrap());
+        fs::write(manager.registry_path(), &before).unwrap();
+        let registration = manager.register_source_entry("test", &alternate, true, false).unwrap();
+        assert!(!registration.report.ok && !registration.skipped);
+        assert_eq!(manager.source_entry("test").unwrap(), old);
+        assert_eq!(fs::read_to_string(manager.registry_path()).unwrap(), before);
+
+        let forced = manager.register_source_entry("test", &alternate, true, true).unwrap();
+        assert!(!forced.report.ok && !forced.skipped);
+        let persisted = Registry::load(manager.registry_path()).unwrap();
+        assert_eq!(persisted.sources["test"], alternate);
+        assert_eq!(persisted.sources["primary"], old);
+        assert_eq!(persisted.markets["US"].primary_source.as_deref(), Some("test"));
         fs::remove_dir_all(root).unwrap();
     }
 

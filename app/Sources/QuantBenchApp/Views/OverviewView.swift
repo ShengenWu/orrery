@@ -407,6 +407,9 @@ struct OverviewView: View {
     private func sandboxPanel(baseRun: BacktestRunSummary, unsupportedReason: String?) -> some View {
         let unusedFactors = appState.factors.filter { f in !sandboxSignals.contains(where: { $0.factorId == f.id }) }
         let hasChanges = sandboxPreview != nil && unsupportedReason == nil
+        let summary = sandboxPreview?.summary
+        let market = appState.workspace?.universe(summary?.universeId)?.market
+        let saveSource = appState.backtestSource(summary?.sourceId, market: market)
 
         return Panel(title: "调参沙盒", detail: hasChanges ? "实时预览中（未落库）" : nil) {
             HStack(spacing: 8) {
@@ -424,7 +427,7 @@ struct OverviewView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isSavingSandbox)
+                    .disabled(isSavingSandbox || isPreviewing || saveSource?.isActive != true)
                 }
             }
         } content: {
@@ -482,7 +485,7 @@ struct OverviewView: View {
 
                     sandboxControls(baseRun: baseRun)
 
-                    if let sandboxError {
+                    if let sandboxError = sandboxError ?? saveSource?.statusDetail {
                         Text(sandboxError)
                             .font(.caption)
                             .foregroundStyle(QB.statusError)
@@ -673,13 +676,27 @@ struct OverviewView: View {
     }
 
     private func commitSandbox(baseRun: BacktestRunSummary) async {
-        guard appState.selectedRun?.runId == baseRun.runId,
-              let payload = buildSandboxPayload(baseRun: baseRun, forCommit: true) else { return }
+        let generation = previewGen
+        guard !isSavingSandbox, !isPreviewing, isCurrentPreview(generation, runId: baseRun.runId),
+              let sourceId = sandboxPreview?.summary.sourceId, !sourceId.isEmpty,
+              var payload = buildSandboxPayload(baseRun: baseRun, forCommit: true) else { return }
+        if let requestedSource = payload["source_id"] as? String {
+            guard requestedSource == sourceId else { return }
+        } else {
+            payload["source_id"] = sourceId
+        }
+        let market = appState.workspace?.universe(sandboxPreview?.summary.universeId)?.market
         guard let backtest = appState.beginBacktest() else { return }
         defer { appState.endBacktest(backtest) }
         isSavingSandbox = true
         defer { isSavingSandbox = false }
         do {
+            let active = try await appState.recheckBacktestSource(sourceId, market: market)
+            guard isCurrentPreview(generation, runId: baseRun.runId) else { return }
+            guard active else {
+                sandboxError = appState.backtestSource(sourceId, market: market)?.statusDetail
+                return
+            }
             let saved = try await appState.client.runBacktest(payload: payload)
             if let runs = try? await appState.client.fetchRuns() {
                 appState.runs = runs
@@ -691,6 +708,7 @@ struct OverviewView: View {
             await appState.loadRunSymbols(runId: saved.runId)
             appState.statusBanner = "已保存沙盒派生运行"
         } catch {
+            guard isCurrentPreview(generation, runId: baseRun.runId) else { return }
             sandboxError = error.localizedDescription
         }
     }

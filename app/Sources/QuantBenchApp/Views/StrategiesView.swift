@@ -190,6 +190,7 @@ private struct BacktestComposer: View {
 
     private var universe: UniverseInfo? { appState.workspace?.universe(universeId) }
     private var market: MarketInfo? { appState.workspace?.market(universe?.market) }
+    private var sourceOptions: [SourceInfo] { appState.sources(forMarket: universe?.market) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -230,8 +231,8 @@ private struct BacktestComposer: View {
                 }
 
                 Picker("数据源", selection: $sourceId) {
-                    Text("默认（\(appState.sourceName(market?.primarySource))）").tag(String?.none)
-                    ForEach(appState.sources(forMarket: universe?.market)) { s in
+                    Text("未选择").tag(String?.none)
+                    ForEach(sourceOptions) { s in
                         Text(s.name).tag(Optional(s.id))
                     }
                 }
@@ -283,12 +284,16 @@ private struct BacktestComposer: View {
                     .keyboardShortcut(.cancelAction)
                 Button(isRunning ? "回测中…" : "运行回测") { Task { await run() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(isRunning || selectedFactorIds.isEmpty || strategyName.isEmpty || universeId == nil)
+                    .disabled(isRunning || selectedFactorIds.isEmpty || strategyName.isEmpty || universeId == nil
+                              || !sourceOptions.contains(where: { $0.id == sourceId }))
             }
         }
         .padding(20)
         .frame(width: 520)
         .onAppear(perform: prefill)
+        .onChange(of: sourceOptions.map(\.id)) { _, ids in
+            if let sourceId, !ids.contains(sourceId) { self.sourceId = nil }
+        }
         .task { if appState.sources.isEmpty { await appState.loadSources() } }
     }
 
@@ -303,7 +308,8 @@ private struct BacktestComposer: View {
         let run = appState.selectedRun
         universeId = run?.universeId.flatMap { $0.isEmpty ? nil : $0 }
             ?? appState.effectiveEvalUniverse?.id
-        sourceId = run?.sourceId.flatMap { $0.isEmpty ? nil : $0 }
+        let preferred = run == nil ? appState.primarySource(forMarket: universe?.market) : run?.sourceId
+        sourceId = sourceOptions.first(where: { $0.id == preferred })?.id
         if let w = run?.window, w.inSample.count == 2, w.outOfSample.count == 2 {
             isStart = w.inSample[0]
             oosStart = w.outOfSample[0]
@@ -313,10 +319,9 @@ private struct BacktestComposer: View {
         if selectedFactorIds.isEmpty, let first = appState.factors.first { selectedFactorIds = [first.id] }
     }
 
-    /// Last date of the chosen source (or the market's primary), else today.
+    /// Last date of the chosen source, else today.
     private var dataEnd: String {
-        let id = sourceId ?? market?.primarySource
-        return appState.sources.first(where: { $0.id == id })?.coverage?.dateRange.last
+        sourceOptions.first(where: { $0.id == sourceId })?.coverage?.dateRange.last
             ?? QB.dateParser.string(from: Date())
     }
 
@@ -326,7 +331,8 @@ private struct BacktestComposer: View {
     }
 
     private func run() async {
-        guard let universeId else { return }
+        guard let universeId, let sourceId, sourceOptions.contains(where: { $0.id == sourceId }) else { return }
+        let sourceMarket = self.universe?.market
         guard QB.date(isStart) != nil, QB.date(oosStart) != nil, let isEnd = dayBefore(oosStart) else {
             errorMsg = "日期格式应为 YYYY-MM-DD"
             return
@@ -340,7 +346,7 @@ private struct BacktestComposer: View {
         let signals = selectedFactorIds.sorted().map { ["factor_id": $0, "weight": 1.0] }
         var overrides: [String: Any] = [:]
         if let slip = slippageOverride { overrides["slippage_bps"] = slip }
-        var payload: [String: Any] = [
+        let payload: [String: Any] = [
             "strategy": [
                 "id": strategyName.lowercased().replacingOccurrences(of: " ", with: "_"),
                 "name": strategyName,
@@ -359,14 +365,19 @@ private struct BacktestComposer: View {
                 "created_by": "human:ui"
             ] as [String: Any],
             "universe_id": universeId,
+            "source_id": sourceId,
             "window": [
                 "in_sample": [isStart, isEnd],
                 "out_of_sample": [oosStart, end]
             ],
             "cost_sensitivity_bps": [0.0, 5.0, 10.0, 20.0]
         ]
-        if let sourceId { payload["source_id"] = sourceId }
         do {
+            guard try await appState.recheckBacktestSource(sourceId, market: sourceMarket) else {
+                if self.sourceId == sourceId { self.sourceId = nil }
+                return
+            }
+            guard self.sourceId == sourceId, self.universeId == universeId else { return }
             let summary = try await appState.client.runBacktest(payload: payload)
             let ms = Date().timeIntervalSince(t0) * 1000.0
             appState.selectedRunId = summary.runId

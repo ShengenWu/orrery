@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 const FIXTURE_ROOT: &str = "QB_M91A_FIXTURE_ROOT";
@@ -62,6 +62,7 @@ fn local_registry_end_to_end() {
         .env("QB_BIN", &qb)
         .env("QB_REGISTRY", root.join("global.toml"))
         .env("QB_READ_CACHE_DIR", &cache)
+        .env("QB_ADAPTER_PROBE_TIMEOUT_MS", "900")
         .env_remove("QB_NO_READ_CACHE")
         .status()
         .unwrap();
@@ -333,6 +334,18 @@ async fn request(
     body: Vec<u8>,
     expected: StatusCode,
 ) -> (HeaderMap, Value) {
+    request_from(router, method, uri, content_type, body, expected, None).await
+}
+
+async fn request_from(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    expected: StatusCode,
+    actor: Option<&str>,
+) -> (HeaderMap, Value) {
     async fn send(
         mut service: impl axum::ServiceExt<
             Request<Body>,
@@ -344,12 +357,15 @@ async fn request(
         poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
         service.call(request).await.unwrap()
     }
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(method)
         .uri(uri)
         .header("content-type", content_type)
         .body(Body::from(body))
         .unwrap();
+    if let Some(actor) = actor {
+        request.headers_mut().insert("x-qb-actor", actor.parse().unwrap());
+    }
     let response = send(router.clone().into_service(), request).await;
     let (parts, body) = response.into_parts();
     let body = to_bytes(body, usize::MAX).await.unwrap();
@@ -405,13 +421,17 @@ fn assert_local_only(body: Value) {
 }
 
 fn dataset_ipc() -> Vec<u8> {
+    label_ipc("sector")
+}
+
+fn label_ipc(field: &str) -> Vec<u8> {
     let batch = RecordBatch::try_from_iter([
         (
             "symbol",
             Arc::new(StringArray::from(vec!["US:A"])) as arrow_array::ArrayRef,
         ),
         ("ts", Arc::new(Date32Array::from(vec![19_724]))),
-        ("sector", Arc::new(StringArray::from(vec!["Tech"]))),
+        (field, Arc::new(StringArray::from(vec!["Tech"]))),
     ])
     .unwrap();
     let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
@@ -668,6 +688,29 @@ async fn check_datasets(
     )
     .await;
     assert_eq!(registered["fields"], json!(["sector"]));
+    let mut vendor = a.data.source_entry("demo").unwrap();
+    vendor.name = "Vendor".into();
+    #[cfg(unix)]
+    let sweep_reader = {
+        let fixture = ProbeFixture::new(ws_a, "sweep_reader", "active");
+        fs::copy(ws_a.join("data/bars/prices.csv"), fixture.dir.join("prices.csv")).unwrap();
+        fixture
+    };
+    a.data.update_registry(|registry| {
+        registry.sources.insert("vendor".into(), vendor.clone());
+        #[cfg(unix)]
+        registry.sources.insert("sweep_reader".into(), sweep_reader.entry());
+        registry.universes.insert("vendor_members".into(), qb_data::UniverseEntry {
+            name: None, market: "US".into(), kind: qb_data::UniverseKind::All,
+            symbols: Vec::new(), source: Some("vendor".into()), membership: None,
+        });
+        Ok(())
+    }).unwrap();
+    let mut vendor_run = run_payload("vendor", "pool");
+    let (_, saved_run) = json_request(router, Method::POST, "/api/v1/runs", vendor_run.clone(), StatusCode::CREATED).await;
+    assert_panel_price(&a.data, "vendor", "pool");
+    assert_panel_price(&a.data, "demo", "vendor_members");
+    assert_panel_price(&a.data, "demo", "vendor_members");
     let global_before = fs::read(global_path).unwrap();
     let (_, error) = json_request(
         router,
@@ -684,6 +727,7 @@ async fn check_datasets(
             .contains("dataset field 'sector'"),
         "{error}"
     );
+    assert_eq!(fs::read(global_path).unwrap(), global_before);
 
     for workspace in [ws_a, ws_b] {
         let path = workspace.join("registry.toml");
@@ -691,34 +735,122 @@ async fn check_datasets(
         local.push_str(&source_section("categories", "./data/categories"));
         fs::write(path, local).unwrap();
     }
-    let (_, error) = json_request(
+    // A different workspace can add a global definition with no conflict in that workspace.
+    let b = EngineState::load(ws_b).unwrap();
+    let mut outside = b.data.global_registry();
+    outside.sources.insert("independent".into(), vendor);
+    outside.sources.get_mut("vendor").unwrap().path = ws_a.join("data/categories").display().to_string();
+    outside.save(global_path).unwrap();
+    let global_conflicting = format!(
+        "# Preserve the operator's annotated registry.\n\n{}",
+        fs::read_to_string(global_path).unwrap().replace("[sources.independent]", "# Another source\n[sources.independent]"),
+    ).into_bytes();
+    let original_sha = qb_schema::sha256_hex(&global_conflicting);
+    fs::write(global_path, &global_conflicting).unwrap();
+    let local_conflicting = fs::read(ws_a.join("registry.toml")).unwrap();
+    json_request(
         router,
         Method::POST,
         "/api/v1/registry/reload",
         Value::Null,
-        StatusCode::BAD_REQUEST,
+        StatusCode::OK,
     )
     .await;
-    assert!(
-        error["error"]
-            .as_str()
-            .unwrap()
-            .contains("dataset field 'sector'"),
-        "{error}"
-    );
-    assert!(a.data.source_entry("categories").is_err());
-    let failed_open =
-        DataManager::open_for_workspace(global_path, ws_a, ws_a.join(".quant-bench/datasets"))
-            .err()
-            .unwrap();
-    assert!(
-        failed_open.to_string().contains("dataset field 'sector'"),
-        "{failed_open}"
-    );
-    assert_eq!(fs::read(global_path).unwrap(), global_before);
+    let cold = DataManager::open_for_workspace(global_path, ws_a, ws_a.join(".quant-bench/datasets")).unwrap();
+    let detail = conflict_detail(router, "vendor", "全局注册表").await;
+    assert_eq!(cold.source_info("vendor", false).unwrap().status_detail.as_deref(), Some(detail.as_str()));
+    let local_detail = conflict_detail(router, "categories", "工作区本地 registry.toml").await;
+    assert_eq!(cold.source_info("categories", false).unwrap().status_detail.as_deref(), Some(local_detail.as_str()));
+    assert_panel_price(&a.data, "demo", "pool");
+    assert_eq!(fs::read(global_path).unwrap(), global_conflicting);
+    assert_eq!(fs::read(ws_a.join("registry.toml")).unwrap(), local_conflicting);
+
+    let (_, workspace_info) = json_request(router, Method::GET, "/api/v1/workspace", Value::Null, StatusCode::OK).await;
+    assert_eq!(source_by_id(&workspace_info["sources"], "vendor")["status_detail"], detail);
+    let saved_id = saved_run["run_id"].as_str().unwrap();
+    for (path, body) in [
+        ("/api/v1/runs", vendor_run.clone()),
+        ("/api/v1/runs/preview", vendor_run.clone()),
+        ("/api/v1/factors/score/evaluate", json!({"source_id":"vendor","universe_id":"pool"})),
+        ("/api/v1/factors/correlation", json!({"source_id":"vendor","universe_id":"pool","factor_ids":["score"]})),
+        ("/api/v1/panel", json!({"source_id":"vendor","universe_id":"pool"})),
+        ("/api/v1/panel", json!({"source_id":"demo","universe_id":"vendor_members","start":"2024-01-02","end":"2024-01-12"})),
+        ("/api/v1/bars", json!({"source_id":"vendor","symbols":["US:A"],"start":"2024-01-02","end":"2024-01-12"})),
+        (&format!("/api/v1/runs/{saved_id}/replay"), json!({})),
+    ] {
+        let (_, error) = json_request(router, Method::POST, path, body, StatusCode::CONFLICT).await;
+        assert_eq!(error["error"], detail, "{path}: {error}");
+    }
+    for path in ["/api/v1/chart/US:A?source=vendor", "/api/v1/sources/vendor/instruments",
+        &format!("/api/v1/chart/US:A?run_id={saved_id}")] {
+        let (_, error) = json_request(router, Method::GET, path, Value::Null, StatusCode::CONFLICT).await;
+        assert_eq!(error["error"], detail, "{path}: {error}");
+    }
+    json_request(router, Method::POST, "/api/v1/hypotheses",
+        json!({"id":"vendor_oos","title":"Disabled vendor","statement":"Disabled source does not spend an OOS grant","family":"test"}),
+        StatusCode::CREATED).await;
+    json_request(router, Method::POST, "/api/v1/hypotheses/vendor_oos/oos-grants",
+        json!({"delta":1,"reason":"Test grant"}), StatusCode::CREATED).await;
+    vendor_run["hypothesis_id"] = json!("vendor_oos");
+    #[cfg(unix)]
+    let starts_before_sweep = sweep_reader.pids("starts");
+    let dependent_source = if cfg!(unix) { "sweep_reader" } else { "demo" };
+    assert_sweeps_reject_disabled_source(router, a, &vendor_run, dependent_source, &detail).await;
+    #[cfg(unix)]
+    {
+        assert_eq!(sweep_reader.pids("starts"), starts_before_sweep);
+        assert!(!sweep_reader.dir.join("market-reads").exists());
+    }
+    vendor_run["window"]["out_of_sample"] = json!(["2024-01-15", "2024-01-31"]);
+    let (_, error) = request_from(router, Method::POST, "/api/v1/runs/preview", "application/json",
+        vendor_run.to_string().into_bytes(), StatusCode::CONFLICT, Some("agent")).await;
+    assert_eq!(error["error"], detail);
+    let (_, hypothesis) = json_request(router, Method::GET, "/api/v1/hypotheses/vendor_oos", Value::Null, StatusCode::OK).await;
+    assert_eq!(hypothesis["hypothesis"]["oos_used"], 0);
+
+    let (_, error) = request(router, Method::POST, endpoint, media, data.clone(), StatusCode::BAD_REQUEST).await;
+    assert!(error["error"].as_str().unwrap().contains("dataset field 'sector' is already declared by source 'categories'"));
+    assert_eq!(fs::read(global_path).unwrap(), global_conflicting);
+    json_request(router, Method::POST, "/api/v1/sources",
+        source_json("vendor", &ws_a.join("missing")), StatusCode::UNPROCESSABLE_ENTITY).await;
+    assert_eq!(conflict_detail(router, "vendor", "全局注册表").await, detail);
+    assert_eq!(fs::read(global_path).unwrap(), global_conflicting);
+    let empty = ws_a.join("data/empty");
+    fs::create_dir(&empty).unwrap();
+    let output = cli(ws_a, &[
+        "source", "register", "vendor", "--name", "invalid", "--market", "US",
+        "--timezone", "America/New_York", "--currency", "USD", "--adjustment", "raw",
+        "--path", empty.to_str().unwrap(), "--adapter", "standard", "--primary",
+    ], false);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sample check failed"));
+    assert_eq!(fs::read(global_path).unwrap(), global_conflicting);
+    assert_eq!(qb_schema::sha256_hex(&fs::read(global_path).unwrap()), original_sha);
+    println!("HTTP 422 and CLI --primary preserved annotated registry SHA-256 {original_sha}");
+
+    let mut force_conflict = source_json("vendor", &ws_a.join("data/categories"));
+    force_conflict["force"] = json!(true);
+    json_request(router, Method::POST, "/api/v1/sources", force_conflict, StatusCode::BAD_REQUEST).await;
+    assert_eq!(fs::read(global_path).unwrap(), global_conflicting);
+    let mut force_failure = source_json("forced_http", &empty);
+    force_failure["force"] = json!(true);
+    let (_, report) = json_request(router, Method::POST, "/api/v1/sources", force_failure, StatusCode::UNPROCESSABLE_ENTITY).await;
+    assert_eq!(report["ok"], false);
+    assert!(Registry::load(global_path).unwrap().sources.contains_key("forced_http"));
+
+    fs::write(ws_a.join(".quant-bench/daemon.json"), br#"{"port":0}"#).unwrap();
+    let output = cli(ws_a, &[
+        "source", "register", "forced_cli", "--name", "invalid", "--market", "US",
+        "--timezone", "America/New_York", "--currency", "USD", "--adjustment", "raw",
+        "--path", empty.to_str().unwrap(), "--adapter", "standard", "--primary", "--force",
+    ], true);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("RESULT: FAIL"));
+    let forced = Registry::load(global_path).unwrap();
+    assert!(forced.sources.contains_key("forced_cli") && forced.sources.contains_key("independent"));
+    assert_eq!(forced.markets["US"].primary_source.as_deref(), Some("forced_cli"));
 
     // The second workspace has no conflicting Dataset yet, so the local source can load.
-    let b = EngineState::load(ws_b).unwrap();
+    b.data.reload().unwrap();
+    assert!(b.data.source_info("vendor", false).unwrap().status.is_active());
     let router = build_router(b);
     let (_, error) = request(
         &router,
@@ -755,6 +887,84 @@ async fn check_datasets(
     println!("CLI Dataset stderr: {}", stderr.trim());
 }
 
+async fn assert_sweeps_reject_disabled_source(
+    router: &Router, state: &EngineState, base: &Value, dependent_source: &str, detail: &str,
+) {
+    let cache_dir = state.data.read_cache_stats().path;
+    let cache_entries = || {
+        let mut entries: Vec<_> = fs::read_dir(&cache_dir).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            (entry.path(), metadata.len(), metadata.modified().unwrap())
+        }).collect();
+        entries.sort_unstable();
+        entries
+    };
+    let stale = SystemTime::UNIX_EPOCH + Duration::from_secs(120);
+    for (path, _, _) in cache_entries() {
+        fs::File::options().write(true).open(path).unwrap().set_modified(stale).unwrap();
+    }
+    let cache_before = cache_entries();
+    assert!(!cache_before.is_empty(), "the fixture must have a primed disk cache");
+    let run_ids = || state.store.list_runs().unwrap().into_iter().map(|run| run.run_id).collect::<Vec<_>>();
+    let runs_before = run_ids();
+    assert!(state.store.list_sweeps().unwrap().is_empty());
+    for (source, universe) in [("vendor", "pool"), (dependent_source, "vendor_members")] {
+        let mut strategy = base.clone();
+        strategy["source_id"] = json!(source);
+        strategy["universe_id"] = json!(universe);
+        let sweep = json!({
+            "base": strategy,
+            "kind": {"type":"grid", "axes":[{"pointer":"/portfolio/selection/n","values":[1,2]}]},
+        });
+        let (_, error) = request_from(
+            router, Method::POST, "/api/v1/sweeps", "application/json",
+            sweep.to_string().into_bytes(), StatusCode::CONFLICT, Some("agent"),
+        ).await;
+        assert_eq!(error, json!({"error": detail}));
+    }
+    assert!(state.store.list_sweeps().unwrap().is_empty());
+    assert_eq!(run_ids(), runs_before, "a rejected sweep must not create child runs");
+    let (_, hypothesis) = json_request(
+        router, Method::GET, "/api/v1/hypotheses/vendor_oos", Value::Null, StatusCode::OK,
+    ).await;
+    assert_eq!(hypothesis["hypothesis"]["oos_used"], 0);
+    assert_eq!(cache_entries(), cache_before, "a rejected sweep must not use or populate the disk read cache");
+    println!("Agent Sweep rejected disabled primary and universe sources with exact 409 detail, no sweep, runs, OOS debit or cache access");
+}
+
+fn assert_panel_price(data: &DataManager, source: &str, universe: &str) {
+    let panel = data.panel(source, &UniverseSel::Registered(universe.into()), Some("2024-01-02"), Some("2024-01-12"), &[]).unwrap();
+    assert_eq!(panel.close[0], 101.0);
+}
+
+fn source_by_id<'a>(sources: &'a Value, id: &str) -> &'a Value {
+    sources.as_array().unwrap().iter().find(|source| source["id"] == id).unwrap()
+}
+
+async fn conflict_detail(router: &Router, id: &str, origin: &str) -> String {
+    let (_, sources) = json_request(router, Method::GET, "/api/v1/sources?probe=false", Value::Null, StatusCode::OK).await;
+    let source = source_by_id(&sources, id);
+    assert_eq!(source["status"], "conflict");
+    assert_eq!(source["conflicting_fields"], json!(["sector"]));
+    let detail = source["status_detail"].as_str().unwrap();
+    for expected in [origin, "sector", "Dataset sectors", "请重命名或移除该源，或在本工作区移除对应 Dataset"] {
+        assert!(detail.contains(expected), "{detail}");
+    }
+    detail.into()
+}
+
+fn run_payload(source_id: &str, universe_id: &str) -> Value {
+    json!({
+        "strategy":{
+            "id":"local_registry", "name":"Local registry",
+            "signals":[{"factor_id":"score","weight":1.0}],
+            "portfolio":{"direction":"long_only","selection":{"type":"top_n","n":1},"weighting":"equal","rebalance":"daily"},
+        },
+        "source_id":source_id, "universe_id":universe_id, "window":{"in_sample":["2024-01-02","2024-01-12"]},
+    })
+}
+
 async fn check_evidence(router: &Router, ws_a: &Path) {
     json_request(
         router,
@@ -766,14 +976,7 @@ async fn check_evidence(router: &Router, ws_a: &Path) {
         StatusCode::CREATED,
     )
     .await;
-    let (_, run) = json_request(router, Method::POST, "/api/v1/runs", json!({
-        "strategy":{
-            "id":"local_registry", "name":"Local registry",
-            "signals":[{"factor_id":"score","weight":1.0}],
-            "portfolio":{"direction":"long_only","selection":{"type":"top_n","n":1},"weighting":"equal","rebalance":"daily"},
-        },
-        "source_id":"demo", "universe_id":"pool", "window":{"in_sample":["2024-01-02","2024-01-12"]},
-    }), StatusCode::CREATED).await;
+    let (_, run) = json_request(router, Method::POST, "/api/v1/runs", run_payload("demo", "pool"), StatusCode::CREATED).await;
     let path = ws_a
         .join(".quant-bench/runs")
         .join(run["run_id"].as_str().unwrap())
@@ -803,6 +1006,378 @@ async fn exercise(root: &Path) {
     check_writes(&router, &a, &ws_a, &global_path).await;
     check_evidence(&router, &ws_a).await;
     check_datasets(&router, &a, &ws_a, &ws_b, &global_path).await;
+    #[cfg(unix)]
+    {
+        check_probe_health(root).await;
+        check_registry_races(root);
+        check_registration_overlap(root).await;
+    }
+}
+
+#[cfg(unix)]
+struct ProbeFixture {
+    dir: PathBuf,
+    executable: PathBuf,
+}
+
+#[cfg(unix)]
+impl ProbeFixture {
+    fn new(root: &Path, id: &str, mode: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join(id);
+        fs::create_dir(&dir).unwrap();
+        let executable = root.join("probe-adapter");
+        if !executable.exists() {
+            fs::write(&executable, r#"#!/bin/sh
+[ "$1" = "fixture-ready" ] && exit 0
+dir="$3"
+printf '%s\n' "$$" >> "$dir/starts"
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"describe"'*)
+            printf '%s\n' "$$" >> "$dir/describes"
+            fields=''
+            case "$(cat "$dir/mode")" in
+                error) printf '%s\n' '{"ok":false,"error":"fixture unavailable"}'; continue ;;
+                changed_error) printf '%s\n' '{"ok":false,"error":"still unavailable"}'; continue ;;
+                hang|orphan_success|orphan_error)
+                    ( /bin/sleep 2; printf '%s\n' "$$" > "$dir/late"; printf '%s\n' inherited_stdout ) &
+                    printf '%s\n' "$!" >> "$dir/descendants"
+                    case "$(cat "$dir/mode")" in
+                        hang) wait; continue ;;
+                        orphan_error) printf '%s\n' '{"ok":false,"error":"completed probe error"}'; exit 0 ;;
+                    esac
+                    ;;
+                gate|gate_conflict)
+                    while [ ! -f "$dir/allow.$$" ]; do /bin/sleep 0.01; done
+                    if [ "$(cat "$dir/mode")" = gate_conflict ]; then fields=',"categorical_fields":["sector"]'; fi
+                    ;;
+                conflict) fields=',"categorical_fields":["sector","region"]' ;;
+                conflict_sample_failure) fields=',"categorical_fields":["sector"]' ;;
+            esac
+            printf '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"America/New_York","currency":"USD","adjustment":"raw","fields":["open","high","low","close","volume"],"natural_order":"by_time"%s}}\n' "$fields"
+            if [ "$(cat "$dir/mode")" = orphan_success ]; then exit 0; fi
+            ;;
+        *'"op":"instruments"'*)
+            case "$(cat "$dir/mode")" in
+                sample_success|sample_failure|conflict_sample_failure)
+                    printf '%s\n' "$$" >> "$dir/samples"
+                    while [ ! -f "$dir/allow.$$" ]; do /bin/sleep 0.01; done
+                    if [ "$(cat "$dir/mode")" != sample_success ]; then
+                        printf '%s\n' '{"ok":false,"error":"fixture sample rejected"}'
+                        continue
+                    fi
+                    ;;
+            esac
+            printf '%s\n' '{"ok":true,"result":[{"symbol":"US:A","start":"2024-01-02","end":"2024-01-12"}]}'
+            ;;
+        *'"op":"read"'*)
+            printf '%s\n' "$request" >> "$dir/market-reads"
+            printf '%s\n' "$request" | "$QB_BIN" adapter-standard "$@" || exit $?
+            ;;
+        *'"op":"membership"'*)
+            printf '%s\n' "$$" >> "$dir/memberships"
+            printf '%s\n' '{"ok":true,"result":[{"symbol":"US:A","start":"2024-01-02"}]}'
+            ;;
+    esac
+done
+"#).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(Command::new(&executable).arg("fixture-ready").status().unwrap().success());
+        }
+        let fixture = Self { dir, executable };
+        fixture.mode(mode);
+        fixture
+    }
+
+    fn mode(&self, value: &str) {
+        fs::write(self.dir.join("mode"), value).unwrap();
+    }
+
+    fn pids(&self, operation: &str) -> Vec<String> {
+        fs::read_to_string(self.dir.join(operation)).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    fn wait_for_describe(&self, count: usize) -> String {
+        self.wait_for_request("describes", count)
+    }
+
+    fn wait_for_request(&self, operation: &str, count: usize) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pid) = self.pids(operation).get(count - 1) { return pid.clone() }
+            assert!(Instant::now() < deadline, "request {count} did not start for {}", self.dir.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn release(&self, pid: &str) {
+        fs::write(self.dir.join(format!("allow.{pid}")), []).unwrap();
+    }
+
+    fn entry(&self) -> qb_data::SourceEntry {
+        let mut json = source_json("fixture", &self.dir);
+        json["adapter"] = json!(self.executable);
+        serde_json::from_value(json).unwrap()
+    }
+}
+
+#[cfg(unix)]
+fn fixture_dataset(workspace: &Path, global: &Path) {
+    let writer = DataManager::open(&global.with_extension("blank.toml")).unwrap()
+        .with_datasets_dir(workspace.join(".quant-bench/datasets")).unwrap();
+    qb_data::dataset::register_from_ipc(&writer, "sectors", None, "probe fixture".into(), dataset_ipc().as_slice()).unwrap();
+}
+
+#[cfg(unix)]
+async fn check_probe_health(root: &Path) {
+    let ws = workspace(root, "probe-workspace", 101.0);
+    let global = root.join("probe-global.toml");
+    let warm = ProbeFixture::new(&ws, "warm", "active");
+    let hung_a = ProbeFixture::new(&ws, "hung_a", "hang");
+    let hung_b = ProbeFixture::new(&ws, "hung_b", "hang");
+    let orphan_success = ProbeFixture::new(&ws, "orphan_success", "orphan_success");
+    let orphan_error = ProbeFixture::new(&ws, "orphan_error", "orphan_error");
+    let cold = ProbeFixture::new(&ws, "cold", "error");
+    let conflicting = ProbeFixture::new(&ws, "conflicting", "error");
+    let still_bad = ProbeFixture::new(&ws, "still_bad", "error");
+    let fixtures = [("warm", &warm), ("hung_a", &hung_a), ("hung_b", &hung_b),
+        ("orphan_success", &orphan_success), ("orphan_error", &orphan_error),
+        ("cold", &cold), ("conflicting", &conflicting), ("still_bad", &still_bad)];
+    let registry = Registry {
+        sources: fixtures.iter().map(|(id, fixture)| (id.to_string(), fixture.entry())).collect(),
+        ..Registry::default()
+    };
+    registry.save(&global).unwrap();
+    let dormant = EngineState::load_with_registry(&ws, &global).unwrap();
+    dormant.data.reload().unwrap();
+    for (_, fixture) in fixtures { assert!(fixture.pids("starts").is_empty()); }
+    drop(dormant);
+
+    fixture_dataset(&ws, &global);
+    let start = Instant::now();
+    let state = EngineState::load_with_registry(&ws, &global).unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(890) && elapsed < Duration::from_millis(1600), "{elapsed:?}");
+    for (id, hung) in [("hung_a", &hung_a), ("hung_b", &hung_b)] {
+        let health = state.data.source_info(id, false).unwrap();
+        assert_eq!(health.status, qb_schema::SourceStatus::Unavailable);
+        assert!(health.status_detail.unwrap().contains("describe 超过 0.9 秒未响应"));
+        assert_eq!(hung.pids("descendants").len(), 1);
+    }
+    assert!(state.data.source_info("orphan_success", false).unwrap().status.is_active());
+    assert!(state.data.source_info("orphan_error", false).unwrap().status_detail.unwrap().contains("completed probe error"));
+    for fixture in [&hung_a, &hung_b, &orphan_success, &orphan_error] {
+        let pids = fixture.pids("starts");
+        assert_eq!(pids.len(), 1);
+        let status = Command::new("/bin/ps").args(["-p", &pids[0], "-o", "pid="]).stdout(Stdio::null()).status().unwrap();
+        assert!(!status.success(), "probe leader {} was not reaped", pids[0]);
+        assert_eq!(fixture.pids("descendants").len(), 1);
+    }
+    println!("zero adapter starts without Dataset; timed-out adapters reaped after parallel startup {elapsed:?}");
+
+    let router = build_router(state.clone());
+    let (_, sources) = json_request(&router, Method::GET, "/api/v1/sources", Value::Null, StatusCode::OK).await;
+    for id in ["hung_a", "hung_b", "cold", "conflicting", "still_bad"] {
+        assert_eq!(source_by_id(&sources, id)["status"], "unavailable");
+    }
+    assert_eq!(cold.pids("describes").len(), 1);
+    state.data.membership("warm", "old").unwrap();
+    let resident = warm.pids("memberships");
+    assert_eq!(resident.len(), 1);
+    let media = "application/vnd.apache.arrow.stream";
+    let (headers, _) = request(&router, Method::POST, "/api/v1/datasets?id=regions&source=test",
+        media, label_ipc("region"), StatusCode::CREATED).await;
+    let warnings = headers["x-qb-warning"].to_str().unwrap();
+    assert!(warnings.contains("source 'cold' could not be described"));
+    assert!(warnings.contains("source 'hung_a' could not be described"));
+    assert_eq!(warm.pids("describes").len(), 1);
+    state.data.membership("warm", "new").unwrap();
+    assert_eq!(warm.pids("memberships"), [resident[0].clone(), resident[0].clone()]);
+
+    let labels = ws.join("desk.arrow");
+    fs::write(&labels, label_ipc("desk")).unwrap();
+    let output = isolated_cli(&qb_binary(), &ws, &global)
+        .args(["dataset", "register", "--workspace", ".", "--id", "desks", "--file"])
+        .arg(&labels).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("warning: source 'cold' could not be described"));
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["id"], "desks");
+    // The subsequent bounded probes above take us past the original descendants' marker deadline.
+    assert!(start.elapsed() > Duration::from_secs(2));
+    for fixture in [&hung_a, &hung_b, &orphan_success, &orphan_error] {
+        assert!(!fixture.dir.join("late").exists(), "{} left a descendant running", fixture.dir.display());
+    }
+    println!("successful, failed, and timed-out probe groups left no late marker");
+
+    let probe_count = cold.pids("describes").len();
+    cold.mode("active");
+    std::thread::scope(|scope| {
+        let uses: Vec<_> = (0..4).map(|_| scope.spawn(|| state.data.describe("cold").unwrap())).collect();
+        for used in uses { used.join().unwrap(); }
+    });
+    assert_eq!(cold.pids("describes").len(), probe_count + 1);
+    assert!(state.data.source_info("cold", false).unwrap().status.is_active());
+
+    let conflict_count = conflicting.pids("describes").len();
+    conflicting.mode("conflict");
+    let (_, error) = json_request(&router, Method::GET, "/api/v1/sources/conflicting/instruments",
+        Value::Null, StatusCode::CONFLICT).await;
+    let info = state.data.source_info("conflicting", false).unwrap();
+    assert_eq!(info.status, qb_schema::SourceStatus::Conflict);
+    assert_eq!(info.conflicting_fields, ["region", "sector"]);
+    let detail = info.status_detail.unwrap();
+    assert!(detail.contains("region（Dataset regions）") && detail.contains("sector（Dataset sectors）"));
+    assert_eq!(error["error"], detail);
+    assert_eq!(conflicting.pids("describes").len(), conflict_count + 1);
+
+    let bad_count = still_bad.pids("describes").len();
+    still_bad.mode("changed_error");
+    for _ in 0..2 {
+        let (_, error) = json_request(&router, Method::GET, "/api/v1/sources/still_bad/instruments",
+            Value::Null, StatusCode::CONFLICT).await;
+        let info = state.data.source_info("still_bad", true).unwrap();
+        assert_eq!(error["error"], info.status_detail.unwrap());
+        assert!(error["error"].as_str().unwrap().contains("still unavailable"));
+    }
+    assert_eq!(still_bad.pids("describes").len(), bad_count + 1);
+    still_bad.mode("active");
+    hung_a.mode("active");
+    hung_b.mode("active");
+    state.data.reload().unwrap();
+    assert!(state.data.source_info("still_bad", false).unwrap().status.is_active());
+    assert!(state.data.source_info("hung_a", false).unwrap().status.is_active());
+    println!("listing and Dataset registration preserve the first-use retry; parallel uses share one describe");
+}
+
+#[cfg(unix)]
+fn check_registry_races(root: &Path) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ws = workspace(root, "race-workspace", 101.0);
+    let global = root.join("race-global.toml");
+    let gate = ProbeFixture::new(&ws, "gate", "active");
+    let late = ProbeFixture::new(&ws, "late", "gate");
+    let registry = Registry { sources: [("gate".into(), gate.entry())].into(), ..Registry::default() };
+    registry.save(&global).unwrap();
+    fixture_dataset(&ws, &global);
+    let data = DataManager::open_for_workspace(&global, &ws, ws.join(".quant-bench/datasets")).unwrap();
+    let write_market = |value: &str| data.update_registry(|next| {
+        next.markets.entry("US".into()).or_default().default_benchmark = Some(value.into());
+        Ok(())
+    }).unwrap();
+
+    gate.mode("gate");
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| data.reload());
+        let first = gate.wait_for_describe(2);
+        write_market("US:QQQ");
+        gate.release(&first);
+        gate.release(&gate.wait_for_describe(3));
+        worker.join().unwrap().unwrap();
+    });
+    assert_eq!(data.global_registry().markets["US"].default_benchmark.as_deref(), Some("US:QQQ"));
+    assert_eq!(Registry::load(&global).unwrap().markets["US"].default_benchmark.as_deref(), Some("US:QQQ"));
+
+    let local_path = ws.join("registry.toml");
+    let local_after = fs::read_to_string(&local_path).unwrap() + &source_section("candidate", "./data/bars");
+    fs::write(&local_path, local_after).unwrap();
+    gate.mode("gate_conflict");
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| data.reload());
+        for (count, benchmark) in [(4, "US:ONE"), (5, "US:TWO"), (6, "US:THREE")] {
+            let pid = gate.wait_for_describe(count);
+            write_market(benchmark);
+            gate.release(&pid);
+        }
+        assert!(worker.join().unwrap().unwrap_err().to_string().contains("all 3 reload attempts"));
+    });
+    assert!(data.source_entry("candidate").is_err());
+    assert!(data.source_info("gate", false).unwrap().status.is_active());
+    assert_eq!(data.global_registry().markets["US"].default_benchmark.as_deref(), Some("US:THREE"));
+
+    let called = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| data.update_registry(|next| {
+            called.fetch_add(1, Ordering::Relaxed);
+            next.sources.insert("late".into(), late.entry());
+            Ok(())
+        }));
+        let first = late.wait_for_describe(1);
+        write_market("US:FOUR");
+        late.release(&first);
+        late.release(&late.wait_for_describe(2));
+        worker.join().unwrap().unwrap();
+    });
+    let persisted = Registry::load(&global).unwrap();
+    assert_eq!(called.load(Ordering::Relaxed), 1);
+    assert!(persisted.sources.contains_key("late"));
+    assert_eq!(persisted.markets["US"].default_benchmark.as_deref(), Some("US:FOUR"));
+    println!("reload retries preserved concurrent writes and discarded all three stale drafts; update closure ran once");
+}
+
+#[cfg(unix)]
+async fn check_registration_overlap(root: &Path) {
+    let ws = workspace(root, "registration-workspace", 101.0);
+    let global = root.join("registration-global.toml");
+    let fixture = ProbeFixture::new(&ws, "registration", "conflict_sample_failure");
+    fs::copy(ws.join("data/bars/prices.csv"), fixture.dir.join("prices.csv")).unwrap();
+    fixture_dataset(&ws, &global);
+    let state = EngineState::load_with_registry(&ws, &global).unwrap();
+    let router = build_router(state.clone());
+    let old = state.data.source_entry("demo").unwrap();
+    state.data.update_registry(|next| {
+        next.sources.insert("vendor".into(), old.clone());
+        Ok(())
+    }).unwrap();
+    let mut body = source_json("vendor", &fixture.dir);
+    body["adapter"] = json!(fixture.executable);
+    let before_conflict = fs::read(&global).unwrap();
+    let (_, error) = json_request(&router, Method::POST, "/api/v1/sources", body, StatusCode::BAD_REQUEST).await;
+    assert!(error["error"].as_str().unwrap().contains("dataset field 'sector'"));
+    assert!(fixture.pids("samples").is_empty());
+    assert_eq!(fs::read(&global).unwrap(), before_conflict);
+
+    let competing = DataManager::open(&global).unwrap();
+    for (count, mode, edit, skip, expected) in [
+        (1, "sample_failure", "unrelated", false, StatusCode::UNPROCESSABLE_ENTITY),
+        (2, "sample_failure", "vendor", true, StatusCode::UNPROCESSABLE_ENTITY),
+        (3, "sample_success", "unrelated", false, StatusCode::CREATED),
+        (4, "sample_success", "vendor", true, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        fixture.mode(mode);
+        let before = fs::read(&global).unwrap();
+        let previous_vendor = Registry::load(&global).unwrap().sources["vendor"].name.clone();
+        let router = router.clone();
+        let mut body = source_json("vendor", &fixture.dir);
+        body["adapter"] = json!(fixture.executable);
+        let registered_name = format!("candidate {count}");
+        body["name"] = json!(registered_name);
+        let request = tokio::spawn(async move {
+            json_request(&router, Method::POST, "/api/v1/sources", body, expected).await
+        });
+        let pid = fixture.wait_for_request("samples", count);
+        assert_eq!(fs::read(&global).unwrap(), before, "candidate appeared before sampling completed");
+        let editor = if count % 2 == 0 { &competing } else { &state.data };
+        let concurrent_name = format!("edit {count}");
+        editor.update_registry(|next| {
+            next.sources.insert(edit.into(), qb_data::SourceEntry { name: concurrent_name.clone(), ..old.clone() });
+            Ok(())
+        }).unwrap();
+        let concurrent_bytes = fs::read(&global).unwrap();
+        fixture.release(&pid);
+        let (_, report) = request.await.unwrap();
+        let errors = report["errors"].to_string();
+        assert_eq!(errors.contains("fixture sample rejected"), mode == "sample_failure", "{report}");
+        assert_eq!(errors.contains("登记跳过：同 ID 已被并发修改"), skip, "{report}");
+        let persisted = Registry::load(&global).unwrap();
+        assert_eq!(persisted.sources["unrelated"].name, if count < 3 { "edit 1" } else { "edit 3" });
+        let winner = if skip { &concurrent_name } else if expected == StatusCode::CREATED { &registered_name } else { &previous_vendor };
+        assert_eq!(&persisted.sources["vendor"].name, winner);
+        if expected != StatusCode::CREATED {
+            assert_eq!(fs::read(&global).unwrap(), concurrent_bytes);
+        }
+    }
+    println!("samples used private candidates; same-ID edits skipped publication and unrelated edits survived successful publication");
 }
 
 fn category_prices_fixture() -> Vec<u8> {

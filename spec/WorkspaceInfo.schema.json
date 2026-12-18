@@ -275,6 +275,12 @@
           },
           "type": "array"
         },
+        "conflicting_fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "coverage": {
           "anyOf": [
             {
@@ -334,6 +340,15 @@
           "description": "Raw data location.",
           "type": "string"
         },
+        "status": {
+          "$ref": "#/definitions/SourceStatus"
+        },
+        "status_detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "timezone": {
           "type": "string"
         }
@@ -352,6 +367,15 @@
         "timezone"
       ],
       "type": "object"
+    },
+    "SourceStatus": {
+      "description": "Whether a registered source can be used in this workspace.",
+      "enum": [
+        "active",
+        "conflict",
+        "unavailable"
+      ],
+      "type": "string"
     },
     "UniverseInfo": {
       "description": "A named set of instruments inside one market.",

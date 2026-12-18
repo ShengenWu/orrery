@@ -26,6 +26,22 @@ pub struct Coverage {
     pub date_range: [String; 2],
 }
 
+/// Whether a registered source can be used in this workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceStatus {
+    #[default]
+    Active,
+    Conflict,
+    Unavailable,
+}
+
+impl SourceStatus {
+    pub fn is_active(&self) -> bool {
+        *self == Self::Active
+    }
+}
+
 /// A registered data source (raw data read in place through an adapter).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SourceInfo {
@@ -55,6 +71,12 @@ pub struct SourceInfo {
     pub coverage: Option<Coverage>,
     /// Last adapter error, if the source could not be started or read.
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "SourceStatus::is_active")]
+    pub status: SourceStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_fields: Vec<String>,
 }
 
 /// A named set of instruments inside one market.
@@ -1385,6 +1407,7 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     let mut map = BTreeMap::new();
     map.insert("WorkspaceInfo".into(), serde_json::to_value(schema_for!(WorkspaceInfo)).unwrap());
     map.insert("SourceInfo".into(), serde_json::to_value(schema_for!(SourceInfo)).unwrap());
+    map.insert("SourceStatus".into(), serde_json::to_value(schema_for!(SourceStatus)).unwrap());
     map.insert("DatasetInfo".into(), serde_json::to_value(schema_for!(DatasetInfo)).unwrap());
     map.insert("UniverseInfo".into(), serde_json::to_value(schema_for!(UniverseInfo)).unwrap());
     map.insert("InstrumentInfo".into(), serde_json::to_value(schema_for!(InstrumentInfo)).unwrap());

@@ -122,9 +122,9 @@ struct ChartReplayView: View {
 
             Picker("数据源", selection: Binding(
                 get: { appState.chartSourceId },
-                set: { appState.chartSourceId = $0; Task { await appState.loadChart() } }
+                set: { appState.selectChartSource($0); Task { await appState.loadChart() } }
             )) {
-                Text("默认（\(appState.sourceName(defaultSource))）").tag(String?.none)
+                Text(appState.sourceName(appState.defaultChartSourceId)).tag(String?.none)
                 let list = appState.chartSources(forMarket: market)
                 if !list.isEmpty { Divider() }
                 ForEach(list) { s in
@@ -201,7 +201,7 @@ struct ChartReplayView: View {
     private var intraday: Bool { appState.chartBundle?.isIntraday ?? false }
 
     private var chartTimezone: String {
-        appState.chartBundle?.timezone ?? appState.sourceTimezone(appState.chartSourceId ?? defaultSource)
+        appState.chartBundle?.timezone ?? appState.sourceTimezone(appState.chartSourceId ?? appState.defaultChartSourceId)
     }
 
     /// Trades inside the selected range, or all of them.
@@ -218,12 +218,6 @@ struct ChartReplayView: View {
     private func clearBrush() {
         appState.brushedRange = nil
         Task { await appState.syncUiContext() }
-    }
-
-    /// Run source if overlaying a run, else the market's primary source.
-    private var defaultSource: String? {
-        if let src = appState.selectedRun?.sourceId, !src.isEmpty, appState.selectedRunId != nil { return src }
-        return appState.primarySource(forMarket: market)
     }
 
     /// Only runs whose universe is in this instrument's market can have traded it.

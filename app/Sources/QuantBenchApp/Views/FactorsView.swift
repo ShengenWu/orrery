@@ -143,7 +143,7 @@ struct FactorsView: View {
     private var scopeControls: some View {
         let universe = appState.effectiveEvalUniverse
         let sources = appState.sources(forMarket: universe?.market)
-        let primary = appState.primarySource(forMarket: universe?.market)
+        let primary = appState.defaultEvalSourceId
         return HStack(spacing: 16) {
             Picker("标的池", selection: Binding(
                 get: { universe?.id },
@@ -460,7 +460,7 @@ private struct NewFactorSheet: View {
     private var availableFields: [String] {
         var base = ["close", "ret", "adv20", "volume", "vwap", "open", "high", "low", "dividend"]
         let allSources = appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
-        let extras = Set(allSources.flatMap(\.fields)).subtracting(DataView.barFields).sorted()
+        let extras = Set(allSources.filter(\.isActive).flatMap(\.fields)).subtracting(DataView.barFields).sorted()
         base.append(contentsOf: extras)
         return base
     }

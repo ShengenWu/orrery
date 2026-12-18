@@ -1,12 +1,12 @@
-use super::{ApiError, EngineState, blocking, err_resp};
+use super::{ApiError, EngineState, blocking, err_resp, registry_warning_headers};
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::get,
 };
-use qb_data::dataset::register_from_ipc;
+use qb_data::dataset::register_from_ipc_with_warnings;
 use qb_schema::DatasetInfo;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -53,9 +53,9 @@ async fn register(
     State(state): State<Arc<EngineState>>,
     Query(query): Query<Registration>,
     body: Bytes,
-) -> Result<(StatusCode, Json<DatasetInfo>), ApiError> {
-    let info = blocking(&state, move |state| {
-        register_from_ipc(
+) -> Result<(StatusCode, HeaderMap, Json<DatasetInfo>), ApiError> {
+    let (info, warnings) = blocking(&state, move |state| {
+        register_from_ipc_with_warnings(
             &state.data,
             &query.id,
             query.name,
@@ -64,5 +64,5 @@ async fn register(
         )
     })
     .await?;
-    Ok((StatusCode::CREATED, Json(info)))
+    Ok((StatusCode::CREATED, registry_warning_headers(&warnings), Json(info)))
 }

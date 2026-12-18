@@ -180,6 +180,8 @@ final class AppState: ObservableObject {
     /// Sources with fields and coverage (probing starts adapters, so this loads with the 数据 page).
     @Published var sources: [SourceInfo] = []
     @Published var isLoadingSources = false
+    @Published private(set) var isReloadingRegistry = false
+    private var sourceLoadGeneration: UInt64 = 0
 
     @Published var factors: [FactorSpec] = []
     @Published var selectedFactorId: String?
@@ -187,8 +189,11 @@ final class AppState: ObservableObject {
     @Published var factorEvalError: String?
     @Published var isEvaluating = false
     /// Factor evaluation scope: nil means the workspace default universe / the market's primary source.
-    @Published var evalUniverseId: String?
+    @Published var evalUniverseId: String? {
+        didSet { if oldValue != evalUniverseId { evalRequiresSource = false } }
+    }
     @Published var evalSourceId: String?
+    @Published private var evalRequiresSource = false
     @Published var evalWindow: EvalWindow = .all
     /// Two or more factors selected: the factor page compares them instead of evaluating one.
     @Published var compareFactorIds: [String] = []
@@ -207,6 +212,8 @@ final class AppState: ObservableObject {
     @Published var selectedSymbol: String = "US:SPY"
     /// nil: the run's source, else the market's primary source.
     @Published var chartSourceId: String?
+    @Published private var chartRequiresSource = false
+    private var chartLoadGeneration: UInt64 = 0
     @Published var showSymbolSearch = false
     @Published var chartError: String?
     @Published var isLoadingChart = false
@@ -401,6 +408,7 @@ final class AppState: ObservableObject {
         workspace = nil
         sources = []
         isLoadingSources = false
+        isReloadingRegistry = false
         factors = []
         selectedFactorId = nil
         factorEval = nil
@@ -408,6 +416,7 @@ final class AppState: ObservableObject {
         isEvaluating = false
         evalUniverseId = nil
         evalSourceId = nil
+        evalRequiresSource = false
         evalWindow = .all
         compareFactorIds = []
         factorCorr = nil
@@ -420,6 +429,7 @@ final class AppState: ObservableObject {
         runSymbols = [:]
         selectedSymbol = "US:SPY"
         chartSourceId = nil
+        chartRequiresSource = false
         chartError = nil
         isLoadingChart = false
         chartFactorId = nil
@@ -461,18 +471,44 @@ final class AppState: ObservableObject {
         workspace?.universe(evalUniverseId ?? workspace?.defaultUniverse) ?? workspace?.universes.first
     }
 
+    private var latestSources: [SourceInfo] { sources.isEmpty ? (workspace?.sources ?? []) : sources }
+
     /// Sources usable with a market (same market, daily).
     func sources(forMarket market: String?) -> [SourceInfo] {
-        (workspace?.sources ?? []).filter { $0.market == market && $0.frequency == "1d" }
+        latestSources.filter { $0.isActive && $0.market == market && $0.frequency == "1d" }
     }
 
     /// Every source of a market, intraday included (the K-line page can show any of them).
     func chartSources(forMarket market: String?) -> [SourceInfo] {
-        (workspace?.sources ?? []).filter { $0.market == market }
+        latestSources.filter { $0.isActive && $0.market == market }
     }
 
     func primarySource(forMarket market: String?) -> String? {
-        workspace?.market(market)?.primarySource
+        guard let primary = workspace?.market(market)?.primarySource else { return nil }
+        return chartSources(forMarket: market).contains(where: { $0.id == primary }) ? primary : nil
+    }
+
+    var defaultEvalSourceId: String? {
+        guard !evalRequiresSource else { return nil }
+        let market = effectiveEvalUniverse?.market
+        let primary = primarySource(forMarket: market)
+        return sources(forMarket: market).first(where: { $0.id == primary })?.id
+    }
+
+    private var chartRun: BacktestRunSummary? {
+        runs.first(where: { $0.runId == selectedRunId })
+    }
+
+    private var historicalChartSourceId: String? {
+        chartRun?.sourceId.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    var defaultChartSourceId: String? {
+        let market = marketOf(selectedSymbol)
+        if let historicalChartSourceId {
+            return chartSources(forMarket: market).first(where: { $0.id == historicalChartSourceId })?.id
+        }
+        return chartRequiresSource ? nil : primarySource(forMarket: market)
     }
 
     func universeName(_ id: String?) -> String {
@@ -481,8 +517,8 @@ final class AppState: ObservableObject {
     }
 
     func sourceName(_ id: String?) -> String {
-        guard let id, !id.isEmpty else { return "—" }
-        return workspace?.source(id)?.name ?? id
+        guard let id, !id.isEmpty else { return "未选择" }
+        return latestSources.first(where: { $0.id == id })?.name ?? id
     }
 
     func sourceTimezone(_ id: String?) -> String {
@@ -653,7 +689,13 @@ final class AppState: ObservableObject {
             let (ws, fetchedFactors, fetchedRuns) = try await (wsReq, facReq, runsReq)
             guard isCurrentGeneration(generation), didRetryDisconnect == startedAfterRetry else { return }
 
+            let priorEval = evalSourceId ?? defaultEvalSourceId
+            let priorChart = chartSourceId ?? defaultChartSourceId
             self.workspace = ws
+            sourceLoadGeneration &+= 1
+            sources = []
+            isLoadingSources = false
+            reconcileSourceSelections(priorEval: priorEval, priorChart: priorChart)
             self.isConnected = true
             if !ws.sources.contains(where: { $0.market == marketOf(selectedSymbol) }),
                let m = ws.markets.first {
@@ -728,9 +770,7 @@ final class AppState: ObservableObject {
     func openChartForRun(_ run: BacktestRunSummary, symbol: String? = nil) {
         guard canUseWorkspace else { return }
         selectedRunId = run.runId
-        if let src = run.sourceId, !src.isEmpty {
-            chartSourceId = src
-        }
+        chartSourceId = nil
         if let symbol {
             selectedSymbol = symbol
         } else if let rows = runSymbols[run.runId],
@@ -753,13 +793,75 @@ final class AppState: ObservableObject {
     }
 
     func loadSources() async {
-        guard canUseWorkspace else { return }
+        guard canUseWorkspace, !isLoadingSources else { return }
         let generation = workspaceGeneration
+        let sourceGeneration = sourceLoadGeneration
         isLoadingSources = true
-        defer { if workspaceGeneration == generation { isLoadingSources = false } }
-        if let list = try? await client.fetchSources(probe: true), isCurrentGeneration(generation) {
-            sources = list
+        defer {
+            if workspaceGeneration == generation, sourceLoadGeneration == sourceGeneration {
+                isLoadingSources = false
+            }
         }
+        if let list = try? await client.fetchSources(probe: true),
+           isCurrentGeneration(generation), sourceLoadGeneration == sourceGeneration {
+            applySources(list)
+        }
+    }
+
+    private func applySources(_ list: [SourceInfo]) {
+        let priorEval = evalSourceId ?? defaultEvalSourceId
+        let priorChart = chartSourceId ?? defaultChartSourceId
+        sources = list
+        workspace?.sources = list
+        reconcileSourceSelections(priorEval: priorEval, priorChart: priorChart)
+    }
+
+    private func reconcileSourceSelections(priorEval: String?, priorChart: String?) {
+        if let priorEval, !sources(forMarket: effectiveEvalUniverse?.market).contains(where: { $0.id == priorEval }) {
+            evalSourceId = nil
+            evalRequiresSource = true
+            factorEvalGen &+= 1
+            factorCorrGen &+= 1
+            factorEval = nil
+            factorCorr = nil
+            isEvaluating = false
+            isCorrelating = false
+        }
+        if let priorChart, !chartSources(forMarket: marketOf(selectedSymbol)).contains(where: { $0.id == priorChart }) {
+            chartSourceId = nil
+            chartRequiresSource = true
+            chartBundle = nil
+            chartLoadGeneration &+= 1
+            isLoadingChart = false
+        }
+    }
+
+    func reloadRegistry() async {
+        guard canUseWorkspace, !isReloadingRegistry else { return }
+        let generation = workspaceGeneration
+        isReloadingRegistry = true
+        defer { if workspaceGeneration == generation { isReloadingRegistry = false } }
+        do {
+            try await client.reloadRegistry()
+            guard isCurrentGeneration(generation) else { return }
+            await refreshAll()
+            if isCurrentGeneration(generation), selectedTab != .data { await loadSources() }
+        } catch {
+            if isCurrentGeneration(generation) { statusBanner = error.localizedDescription }
+        }
+    }
+
+    func backtestSource(_ id: String?, market: String?) -> SourceInfo? {
+        latestSources.first { $0.id == id && (market == nil || $0.market == market) }
+    }
+
+    func recheckBacktestSource(_ id: String, market: String?) async throws -> Bool {
+        let generation = workspaceGeneration
+        let list = try await client.fetchSources(probe: false)
+        guard isCurrentGeneration(generation) else { return false }
+        let active = list.contains { $0.id == id && (market == nil || $0.market == market) && $0.isActive }
+        if !active { applySources(list) }
+        return active
     }
 
     func evaluateSelectedFactor(factorId: String) async {
@@ -768,13 +870,19 @@ final class AppState: ObservableObject {
         if selectedFactorId != factorId { selectedFactorId = factorId }
         factorEvalGen &+= 1
         let gen = factorEvalGen
+        guard let sourceId = evalSourceId ?? defaultEvalSourceId else {
+            factorEval = nil
+            factorEvalError = nil
+            isEvaluating = false
+            return
+        }
         isEvaluating = true
         defer { if workspaceGeneration == generation, factorEvalGen == gen { isEvaluating = false } }
         do {
             let result = try await client.evaluateFactor(
                 id: factorId,
                 universeId: evalUniverseId,
-                sourceId: evalSourceId,
+                sourceId: sourceId,
                 window: evalWindow.range(endingAt: workspaceDataEnd)
             )
             guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId else { return }
@@ -794,13 +902,19 @@ final class AppState: ObservableObject {
         if compareFactorIds != ids { compareFactorIds = ids }
         factorCorrGen &+= 1
         let gen = factorCorrGen
+        guard let sourceId = evalSourceId ?? defaultEvalSourceId else {
+            factorCorr = nil
+            factorCorrError = nil
+            isCorrelating = false
+            return
+        }
         isCorrelating = true
         defer { if workspaceGeneration == generation, factorCorrGen == gen { isCorrelating = false } }
         do {
             let r = try await client.factorCorrelation(
                 ids: ids,
                 universeId: evalUniverseId,
-                sourceId: evalSourceId,
+                sourceId: sourceId,
                 window: evalWindow.range(endingAt: workspaceDataEnd)
             )
             guard isCurrentGeneration(generation), factorCorrGen == gen, compareFactorIds == ids else { return }
@@ -883,33 +997,54 @@ final class AppState: ObservableObject {
     func loadChart() async {
         guard canUseWorkspace, !selectedSymbol.isEmpty else { return }
         let generation = workspaceGeneration
+        chartLoadGeneration &+= 1
+        let load = chartLoadGeneration
         // Cross-sectional sub-chart factors need a universe: the run's, else the evaluation universe.
-        let universe = selectedRun?.universeId.flatMap { $0.isEmpty ? nil : $0 } ?? effectiveEvalUniverse?.id
+        let universe = chartRun?.universeId.flatMap { $0.isEmpty ? nil : $0 } ?? effectiveEvalUniverse?.id
+        if let chartSourceId, !chartSources(forMarket: marketOf(selectedSymbol)).contains(where: { $0.id == chartSourceId }) {
+            self.chartSourceId = nil
+            chartRequiresSource = true
+        }
+        guard let sourceId = historicalChartSourceId ?? chartSourceId ?? defaultChartSourceId else {
+            chartBundle = nil
+            chartError = nil
+            isLoadingChart = false
+            return
+        }
         isLoadingChart = true
-        defer { if workspaceGeneration == generation { isLoadingChart = false } }
+        defer { if workspaceGeneration == generation, chartLoadGeneration == load { isLoadingChart = false } }
         do {
             let bundle = try await client.fetchChartBundle(
                 instrumentId: selectedSymbol,
-                sourceId: chartSourceId,
+                sourceId: sourceId,
                 universeId: universe,
                 runId: selectedRunId,
                 factorId: chartFactorId
             )
-            guard isCurrentGeneration(generation) else { return }
+            guard isCurrentGeneration(generation), chartLoadGeneration == load else { return }
             chartBundle = bundle
             chartError = nil
         } catch {
-            guard isCurrentGeneration(generation) else { return }
+            guard isCurrentGeneration(generation), chartLoadGeneration == load else { return }
+            chartBundle = nil
             chartError = error.localizedDescription
         }
         await syncUiContext()
+    }
+
+    func selectChartSource(_ id: String?) {
+        chartRequiresSource = id == nil && defaultChartSourceId == nil
+        chartSourceId = id
+        if let id, let historicalChartSourceId, historicalChartSourceId != id {
+            selectedRunId = nil
+        }
     }
 
     /// Jump to an instrument's K-line (from ⌘K search or an Agent).
     func openInstrument(_ id: String, sourceId: String?) {
         guard canUseWorkspace else { return }
         selectedSymbol = id
-        chartSourceId = sourceId
+        selectChartSource(sourceId)
         if let run = selectedRun, !runCanHold(run, id) { selectedRunId = nil }
         selectedTab = .chart
         workspaceTask { _ in await self.loadChart() }
@@ -1096,8 +1231,12 @@ final class AppState: ObservableObject {
         if let tabStr = cmd.tab, let tab = SidebarTab(agentName: tabStr) {
             selectedTab = tab
         }
-        if let src = cmd.sourceId { chartSourceId = src }
-        if let rid = cmd.runId { selectedRunId = rid }
+        if let rid = cmd.runId {
+            selectedRunId = rid
+            chartSourceId = nil
+        } else if let src = cmd.sourceId {
+            selectChartSource(src)
+        }
         if let fid = cmd.factorId { chartFactorId = fid }
         if let sym = cmd.instrumentId { selectedSymbol = sym }
 

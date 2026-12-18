@@ -78,6 +78,12 @@ final class EngineClient {
         try await getQuery("/api/v1/sources", [URLQueryItem(name: "probe", value: probe ? "true" : "false")])
     }
 
+    func reloadRegistry() async throws {
+        struct Empty: Encodable {}
+        struct Reload: Decodable { let ok: Bool }
+        let _: Reload = try await post("/api/v1/registry/reload", body: Empty())
+    }
+
     func searchInstruments(sourceId: String, query: String, limit: Int = 20) async throws -> [InstrumentInfo] {
         try await getQuery("/api/v1/sources/\(sourceId)/instruments", [
             URLQueryItem(name: "q", value: query),
