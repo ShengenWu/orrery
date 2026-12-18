@@ -2,6 +2,7 @@ mod import;
 mod panel;
 
 use anyhow::{Result, anyhow, bail, ensure};
+use chrono::{DateTime, Datelike, Days, NaiveDate};
 use axum::{
     Json, Router,
     extract::{
@@ -15,8 +16,9 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use qb_backtest::BacktestCancelled;
-use qb_data::{DataManager, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig, sources::FactorPanel};
+use qb_data::{DataManager, MarketPanel, PanelBuilder, Registry, SourceEntry, Timeframe, UniverseEntry, UniverseSel, WorkspaceConfig, sources::FactorPanel};
 use qb_data::panel::{bar_window_bounds, bar_window_start_date};
+use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
@@ -24,7 +26,7 @@ use qb_schema::{
 };
 use qb_store::Store;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -112,6 +114,146 @@ pub struct Binding {
 fn shift_date(date: &str, days: i64) -> Result<String> {
     let d = bar_window_start_date(date)?;
     Ok((d - chrono::Duration::days(days)).format("%Y-%m-%d").to_string())
+}
+
+struct IntradayChunk {
+    rows: std::ops::Range<usize>,
+    start_ms: i64,
+    end_ms: i64,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    trading_days: usize,
+}
+
+fn intraday_trading_days(market: &str, start: NaiveDate, end: NaiveDate) -> usize {
+    let days = ((end - start).num_days() + 1).max(0) as usize;
+    if !matches!(market, "US" | "CN" | "HK") {
+        return days;
+    }
+    let weekday = start.weekday().num_days_from_monday() as usize;
+    days / 7 * 5 + (0..days % 7).filter(|offset| (weekday + offset) % 7 < 5).count()
+}
+
+fn intraday_bars_per_day(market: &str, fine: &str) -> usize {
+    let minutes: usize = match market {
+        "US" => 390,
+        "CN" => 240,
+        "HK" => 330,
+        _ => 1440,
+    };
+    let bar_minutes = match fine {
+        "1m" => 1,
+        "5m" => 5,
+        "1h" => 60,
+        _ => unreachable!("the DSL only accepts 1m, 5m and 1h"),
+    };
+    minutes.div_ceil(bar_minutes)
+}
+
+fn intraday_chunks(panel: &MarketPanel, max_days: usize) -> Vec<IntradayChunk> {
+    // The supported exchanges' regular sessions fit within the UTC date
+    // named by the exchange trading day, including all 4h bars of that day.
+    let mut chunks = Vec::new();
+    let mut t0 = 0;
+    while t0 < panel.n_dates() {
+        let start_ms = panel.bars[t0];
+        let start_date = panel.bar_date(t0);
+        let mut t1 = t0;
+        let mut days = 0usize;
+        while t1 < panel.n_dates() && days < max_days {
+            let date = panel.bar_date(t1);
+            let mut next = t1 + 1;
+            while next < panel.n_dates() && panel.bar_date(next) == date {
+                next += 1;
+            }
+            let group_days = if panel.timeframe == Timeframe::W1 && panel.bar_ends[next - 1] > panel.bars[t1] {
+                let last = DateTime::from_timestamp_millis(panel.bar_ends[next - 1] - 1).unwrap().date_naive();
+                intraday_trading_days(&panel.market, date, last).max(1)
+            } else {
+                1
+            };
+            if days > 0 && days.saturating_add(group_days) > max_days {
+                break;
+            }
+            days = days.saturating_add(group_days);
+            t1 = next;
+        }
+        let end_ms = panel.bar_ends[t1 - 1];
+        if start_ms < end_ms {
+            let end_date = DateTime::from_timestamp_millis(end_ms - 1).unwrap().date_naive();
+            chunks.push(IntradayChunk {
+                rows: t0..t1, start_ms, end_ms, start_date, end_date,
+                trading_days: days.max(intraday_trading_days(&panel.market, start_date, end_date)),
+            });
+        }
+        t0 = t1;
+    }
+    chunks
+}
+
+struct IntradayRead<'a> {
+    reference: &'a IntradayRef,
+    symbols: Vec<String>,
+    fields: Vec<String>,
+    coverage_start: Option<NaiveDate>,
+    fine_bars_per_day: usize,
+    bytes_per_cell: usize,
+    max_bytes: usize,
+}
+
+impl IntradayRead<'_> {
+    fn lookback_days(&self) -> u64 {
+        if self.reference.warmup_bars == 0 {
+            2
+        } else {
+            (self.reference.warmup_bars.div_ceil(self.fine_bars_per_day) as u64)
+                .saturating_mul(2).saturating_add(21)
+        }
+    }
+
+    fn read_start(&self, chunk: &IntradayChunk, lookback: u64) -> NaiveDate {
+        let requested = chunk.start_date.checked_sub_days(Days::new(lookback)).unwrap_or(NaiveDate::MIN);
+        requested.max(self.coverage_start.unwrap_or(NaiveDate::MIN).min(chunk.start_date))
+    }
+
+    fn check_memory(&self, panel: &MarketPanel, chunk: &IntradayChunk, start: NaiveDate) -> Result<()> {
+        // The adapter buffers the entire inclusive date request. Reserve room
+        // for its prehistory when the calendar padding or a retry exceeds the DSL warmup.
+        let padding = intraday_trading_days(&panel.market, start, chunk.start_date.pred_opt().unwrap_or(start))
+            .saturating_mul(self.fine_bars_per_day);
+        let bars = chunk.trading_days.saturating_mul(self.fine_bars_per_day)
+            .saturating_add(self.reference.warmup_bars.max(padding));
+        let estimated = bars.saturating_mul(self.symbols.len()).saturating_mul(self.bytes_per_cell);
+        ensure!(
+            estimated <= self.max_bytes,
+            "单块盘中数据估算内存超出上限，请缩小 universe 或时间窗（估算 {estimated} 字节，上限 {} 字节）",
+            self.max_bytes
+        );
+        Ok(())
+    }
+}
+
+fn reduce_intraday_chunk(
+    panel: &MarketPanel,
+    fine: &MarketPanel,
+    chunk: &IntradayChunk,
+    reference: &IntradayRef,
+    out: &mut [f64],
+) -> Result<()> {
+    let values = qb_dsl::eval_intraday_expr(fine, reference)?;
+    let columns: Vec<_> = panel.symbols.iter().map(|symbol| fine.resolve_symbol(symbol)).collect();
+    for t in chunk.rows.clone() {
+        let lower = fine.bars.partition_point(|&ts| ts < panel.bars[t]);
+        let upper = fine.bars.partition_point(|&ts| ts < panel.bar_ends[t]);
+        for (s, &column) in columns.iter().enumerate() {
+            if let Some(column) = column {
+                out[panel.idx(t, s)] = reference.reducer.reduce(
+                    (lower..upper).map(|i| values[fine.idx(i, column)]),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 impl EngineState {
@@ -231,7 +373,7 @@ impl EngineState {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
-        let extra_symbols = Self::factor_extra_symbols(&factor)?;
+        let extra_symbols = self.factor_extra_symbols(&factor, &b.source_id)?;
         let panel = self.data.factor_panel_at(&b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires, req.timeframe)?;
         let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
         let mat = self.compute_factor(&panel, &factor, &universe, request_window)?;
@@ -254,7 +396,7 @@ impl EngineState {
         let fields: Vec<String> = factors.iter().flat_map(|f| f.requires.iter().cloned()).collect();
         let mut extra_symbols = Vec::new();
         for factor in &factors {
-            extra_symbols.extend(Self::factor_extra_symbols(factor)?);
+            extra_symbols.extend(self.factor_extra_symbols(factor, &b.source_id)?);
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
@@ -273,9 +415,13 @@ impl EngineState {
         qb_factor::factor_correlation(&panel, &mats, req.forward_days, [&window[0], &window[1]], &b.universe_id)
     }
 
-    fn factor_extra_symbols(factor: &FactorSpec) -> Result<Vec<String>> {
+    fn factor_extra_symbols(&self, factor: &FactorSpec, source_id: &str) -> Result<Vec<String>> {
         match &factor.source {
-            qb_schema::FactorSource::Dsl { expression } => Ok(qb_dsl::analyze(expression)?.extra_symbols),
+            qb_schema::FactorSource::Dsl { expression } => {
+                let analysis = qb_dsl::analyze(expression)?;
+                self.validate_intraday_source(source_id, &analysis.intraday_refs)?;
+                Ok(analysis.extra_symbols)
+            }
             qb_schema::FactorSource::Artifact { .. } => Ok(Vec::new()),
         }
     }
@@ -291,7 +437,9 @@ impl EngineState {
         let qb_schema::FactorSource::Dsl { expression } = &factor.source else {
             return qb_factor::compute_factor_cached(cache, panel, factor, &self.workspace_root);
         };
-        let coarse_refs = qb_dsl::analyze(expression)?.coarse_refs;
+        let analysis = qb_dsl::analyze(expression)?;
+        self.validate_intraday_source(&panel.source_id, &analysis.intraday_refs)?;
+        let coarse_refs = analysis.coarse_refs;
         for coarse_ref in &coarse_refs {
             qb_dsl::validate_tf_target(panel.timeframe, coarse_ref.timeframe)?;
         }
@@ -318,13 +466,136 @@ impl EngineState {
             coarse.push((timeframe, coarse_panel));
         }
         let coarse: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
-        qb_factor::compute_factor_cached_with_coarse(
+        qb_factor::compute_factor_cached_with_context(
             cache,
             panel,
             &coarse,
             factor,
             &self.workspace_root,
+            || self.compute_intraday(panel, &analysis.intraday_refs),
         )
+    }
+
+    fn validate_intraday_source(&self, source_id: &str, references: &[IntradayRef]) -> Result<()> {
+        if !references.is_empty() {
+            let actual = self.data.source_frequency(source_id)?;
+            for reference in references {
+                let fine = &reference.fine;
+                ensure!(
+                    fine == &actual,
+                    "缺少原生 {fine} 细粒度数据源（当前数据源 `{source_id}` 原生频率为 `{actual}`）"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_intraday(
+        &self,
+        panel: &MarketPanel,
+        references: &[IntradayRef],
+    ) -> Result<BTreeMap<IntradayKey, Vec<f64>>> {
+        if references.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let chunks = intraday_chunks(panel, self.data.intraday_chunk_trading_days());
+        if chunks.is_empty() || panel.n_symbols() == 0 {
+            return Ok(references.iter().map(|r| {
+                (r.key.clone(), vec![f64::NAN; panel.n_dates() * panel.n_symbols()])
+            }).collect());
+        }
+        let description = self.data.describe(&panel.source_id)?;
+        let instruments = self.data.instruments(&panel.source_id)?;
+        let mut plans = Vec::with_capacity(references.len());
+        let max_bytes = self.data.intraday_chunk_max_bytes();
+        let fine_bars_per_day = intraday_bars_per_day(&panel.market, &references[0].fine);
+        for reference in references {
+            let mut symbols: BTreeSet<_> = panel.symbols.iter().cloned().collect();
+            for raw in &reference.extra_symbols {
+                let symbol = if raw.contains(':') {
+                    raw.clone()
+                } else {
+                    format!("{}:{}", panel.market, raw.to_uppercase())
+                };
+                ensure!(
+                    symbols.contains(&symbol) || instruments.iter().any(|entry| entry.symbol == symbol),
+                    "intraday: reference symbol '{raw}' is missing from the source"
+                );
+                symbols.insert(symbol);
+            }
+            let coverage_start = instruments.iter()
+                .filter(|i| symbols.contains(&i.symbol))
+                .filter_map(|i| i.start.parse::<NaiveDate>().ok())
+                .min();
+            let mut fields = ["open", "high", "low", "close", "volume"].map(str::to_string).to_vec();
+            fields.extend(["vwap", "dividend"].into_iter()
+                .map(str::to_string)
+                .filter(|field| description.fields.contains(field)));
+            let mut extra_count = 0usize;
+            for field in &reference.requires {
+                if !qb_data::panel::is_bar_field(field) {
+                    ensure!(description.fields.contains(field) || description.categorical_fields.contains(field),
+                        "source '{}' has no field {field} required by intraday", panel.source_id);
+                    fields.push(field.clone());
+                    extra_count += 1;
+                }
+            }
+            let plan = IntradayRead {
+                reference,
+                symbols: symbols.into_iter().collect(),
+                fields,
+                coverage_start,
+                fine_bars_per_day,
+                bytes_per_cell: (12usize.saturating_add(extra_count)).saturating_mul(8),
+                max_bytes,
+            };
+            // Check every initial range before issuing the first extra adapter read.
+            for chunk in &chunks {
+                let start = plan.read_start(chunk, plan.lookback_days());
+                plan.check_memory(panel, chunk, start)?;
+            }
+            plans.push(plan);
+        }
+
+        let mut results = BTreeMap::new();
+        for plan in plans {
+            let mut matrix = vec![f64::NAN; panel.n_dates() * panel.n_symbols()];
+            for chunk in &chunks {
+                let mut lookback = plan.lookback_days();
+                let mut start = plan.read_start(chunk, lookback);
+                let mut retries = 0;
+                loop {
+                    plan.check_memory(panel, chunk, start)?;
+                    let (batches, warnings) = self.data.read_raw_chunk(
+                        &panel.source_id, Some(plan.symbols.clone()),
+                        Some(start.to_string()), Some(chunk.end_date.to_string()), plan.fields.clone(),
+                    )?;
+                    let mut builder = PanelBuilder::for_timeframe(Timeframe::H4);
+                    let start_ms = start.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
+                    DataManager::add_raw_chunk_to_panel(&mut builder, batches, &plan.symbols, start_ms, chunk.end_ms)?;
+                    let fine = builder.finish(
+                        &panel.source_id, &panel.source_name, &panel.universe_id,
+                        &panel.market, panel.price_adjusted, |_, _| false, warnings,
+                    )?;
+                    let before = fine.bars.partition_point(|&ts| ts < chunk.start_ms);
+                    if before < plan.reference.warmup_bars && (plan.coverage_start.is_some() || retries < 4) {
+                        lookback = lookback.saturating_mul(2);
+                        let earlier = plan.read_start(chunk, lookback);
+                        if earlier < start {
+                            start = earlier;
+                            retries += 1;
+                            continue;
+                        }
+                    }
+                    if !fine.bars.is_empty() {
+                        reduce_intraday_chunk(panel, &fine, chunk, plan.reference, &mut matrix)?;
+                    }
+                    break;
+                }
+            }
+            results.insert(plan.reference.key.clone(), matrix);
+        }
+        Ok(results)
     }
 
     fn factor_matrices(
@@ -380,12 +651,13 @@ impl EngineState {
         let mut extra_symbols = vec![benchmark.clone()];
         for sig in &req.strategy.signals {
             let factor = self.factor(&sig.factor_id)?;
-            extra_symbols.extend(Self::factor_extra_symbols(&factor)?);
+            extra_symbols.extend(self.factor_extra_symbols(&factor, &b.source_id)?);
             fields.extend(factor.requires);
         }
         let mut filter_specs = Vec::new();
         for expression in &req.strategy.portfolio.filters {
             let analysis = qb_dsl::analyze(expression)?;
+            self.validate_intraday_source(&b.source_id, &analysis.intraday_refs)?;
             extra_symbols.extend(analysis.extra_symbols);
             fields.extend(analysis.requires.iter().cloned());
             filter_specs.push(FactorSpec {
@@ -521,6 +793,15 @@ impl EngineState {
         let src_entry = reg.source(&source_id)?;
         let frequency = src_entry.frequency.clone();
         let timezone = src_entry.timezone.clone();
+        if let Some(factor_id) = factor_id
+            && let Some(factor) = self.store.get_factor(factor_id)?
+            && let qb_schema::FactorSource::Dsl { expression } = &factor.source
+            && let Ok(analysis) = qb_dsl::analyze(expression)
+            && !analysis.intraday_refs.is_empty()
+        {
+            self.validate_intraday_source(&source_id, &analysis.intraday_refs)?;
+            bail!("盘中聚合因子暂不支持在图表副图中展示（待 M5.9b 按目标周期出图）");
+        }
         let intraday = !matches!(frequency.as_str(), "1d" | "4h");
         // Finer intraday sources return the latest candles only.
         let (panel, candles) = if intraday {
@@ -558,7 +839,7 @@ impl EngineState {
         let mut sub_series = Vec::new();
         if let (Some(fid), Some(panel)) = (factor_id, panel.as_ref()) {
             let f = self.factor(fid)?;
-            let mut extra_symbols = Self::factor_extra_symbols(&f)?;
+            let mut extra_symbols = self.factor_extra_symbols(&f, &source_id)?;
             let (fpanel, universe) = if f.scope == Some(FactorScope::TimeSeries) {
                 let universe = UniverseSel::Symbols(vec![sym.clone()]);
                 if extra_symbols.is_empty() && f.requires.iter().all(|r| qb_data::panel::is_bar_field(r)) {
