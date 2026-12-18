@@ -41,12 +41,10 @@ struct DataView: View {
         }
         .task {
             ensureSelection()
-            if appState.sources.isEmpty {
-                await appState.loadSources()
-                ensureSelection()
-            }
+            await appState.loadSources()
+            ensureSelection()
         }
-        .onChange(of: sources.count) { _, _ in ensureSelection() }
+        .onChange(of: sources.map(\.id)) { _, _ in ensureSelection() }
         .onChange(of: universes.count) { _, _ in ensureSelection() }
     }
 
@@ -63,8 +61,8 @@ struct DataView: View {
         }
         if let firstSource = sources.first {
             selection = .source(firstSource.id)
-        } else if let firstUniverse = universes.first {
-            selection = .universe(firstUniverse.id)
+        } else {
+            selection = universes.first.map { .universe($0.id) }
         }
     }
 
@@ -72,13 +70,27 @@ struct DataView: View {
 
     private var sidebar: some View {
         List(selection: $selection) {
-            Section("数据源") {
+            Section {
                 ForEach(sources) { s in
                     SourceRow(
                         source: s,
-                        isPrimary: appState.primarySource(forMarket: s.market) == s.id
+                        isPrimary: appState.workspace?.market(s.market)?.primarySource == s.id
                     )
                     .tag(Selection.source(s.id))
+                }
+            } header: {
+                HStack {
+                    Text("数据源")
+                    Spacer()
+                    Button {
+                        Task { await appState.reloadRegistry() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("重载注册表")
+                    .accessibilityLabel("重载注册表")
+                    .disabled(appState.isReloadingRegistry)
                 }
             }
 
@@ -130,7 +142,7 @@ struct DataView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .topTrailing) {
-            if appState.isLoadingSources {
+            if appState.isLoadingSources || appState.isReloadingRegistry {
                 ProgressView().controlSize(.small).padding(16)
             }
         }
@@ -141,7 +153,7 @@ struct DataView: View {
     private func sourceDetail(_ s: SourceInfo) -> some View {
         let barFields = s.fields.filter { Self.barFields.contains($0) }
         let extraFields = s.fields.filter { !Self.barFields.contains($0) }
-        let isPrimary = appState.primarySource(forMarket: s.market) == s.id
+        let isPrimary = appState.workspace?.market(s.market)?.primarySource == s.id
 
         return VStack(alignment: .leading, spacing: 22) {
             VStack(alignment: .leading, spacing: 10) {
@@ -161,7 +173,7 @@ struct DataView: View {
                     Button(validatingId == s.id ? "校验中…" : "重新校验") {
                         Task { await validate(s.id) }
                     }
-                    .disabled(validatingId != nil)
+                    .disabled(validatingId != nil || !s.isActive)
                 }
 
                 HStack(spacing: 8) {
@@ -174,6 +186,19 @@ struct DataView: View {
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
+                }
+            }
+
+            if !s.isActive {
+                if !s.conflictingFields.isEmpty {
+                    LabeledContent("冲突字段") {
+                        Text(s.conflictingFields.joined(separator: ", "))
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+                if let detail = s.statusDetail {
+                    Text(detail).font(.callout).textSelection(.enabled)
                 }
             }
 
@@ -283,6 +308,7 @@ struct DataView: View {
     @ViewBuilder
     private func sourceStatusBadge(_ s: SourceInfo) -> some View {
         let (color, text): (Color, String) = {
+            if let label = s.status.disabledLabel { return (.secondary, label) }
             if s.error != nil { return (QB.statusError, "无法读取") }
             if s.coverage != nil { return (QB.statusOk, "可用") }
             return (.secondary, "待检查")
@@ -412,6 +438,7 @@ private struct SourceRow: View {
     let isPrimary: Bool
 
     private var dotColor: Color {
+        if !source.isActive { return .secondary.opacity(0.4) }
         if source.error != nil { return QB.statusError }
         if source.coverage != nil { return QB.statusOk }
         return .secondary.opacity(0.4)
@@ -423,9 +450,12 @@ private struct SourceRow: View {
                 Circle().fill(dotColor).frame(width: 7, height: 7)
                 Text(source.name)
                     .font(.body.weight(.medium))
+                    .foregroundStyle(source.isActive ? .primary : .secondary)
                     .lineLimit(1)
                 Spacer()
-                if isPrimary {
+                if let label = source.status.disabledLabel {
+                    Text(label).font(.caption).foregroundStyle(.secondary)
+                } else if isPrimary {
                     Text("主")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -437,6 +467,16 @@ private struct SourceRow: View {
                 .lineLimit(1)
         }
         .padding(.vertical, 3)
+    }
+}
+
+private extension SourceStatus {
+    var disabledLabel: String? {
+        switch self {
+        case .active: nil
+        case .conflict: "冲突"
+        case .unavailable: "不可用"
+        }
     }
 }
 
@@ -631,7 +671,7 @@ private struct RegisterUniverseSheet: View {
 
     private var marketSources: [SourceInfo] {
         let all = appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
-        return all.filter { $0.market == market }
+        return all.filter { $0.isActive && $0.market == market }
     }
 
     var body: some View {

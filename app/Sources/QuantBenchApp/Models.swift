@@ -7,7 +7,7 @@ struct WorkspaceInfo: Codable, Hashable {
     let baseCurrency: String
     let defaultUniverse: String?
     let registryPath: String
-    let sources: [SourceInfo]
+    var sources: [SourceInfo]
     let universes: [UniverseInfo]
     let markets: [MarketInfo]
 
@@ -44,6 +44,10 @@ struct Coverage: Codable, Hashable {
     }
 }
 
+enum SourceStatus: String, Codable, Hashable {
+    case active, conflict, unavailable
+}
+
 /// A registered data source: raw data read in place through an adapter.
 struct SourceInfo: Codable, Identifiable, Hashable {
     let id: String
@@ -61,12 +65,42 @@ struct SourceInfo: Codable, Identifiable, Hashable {
     let memberships: [String]
     let coverage: Coverage?
     let error: String?
+    let status: SourceStatus
+    let statusDetail: String?
+    let conflictingFields: [String]
 
     enum CodingKeys: String, CodingKey {
         case id, name, market, frequency, timezone, currency, adjustment, path, adapter, fields, memberships, coverage, error
+        case status
         case categoricalFields = "categorical_fields"
         case naturalOrder = "natural_order"
+        case statusDetail = "status_detail"
+        case conflictingFields = "conflicting_fields"
     }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        market = try values.decode(String.self, forKey: .market)
+        frequency = try values.decode(String.self, forKey: .frequency)
+        timezone = try values.decode(String.self, forKey: .timezone)
+        currency = try values.decode(String.self, forKey: .currency)
+        adjustment = try values.decode(String.self, forKey: .adjustment)
+        path = try values.decode(String.self, forKey: .path)
+        adapter = try values.decode(String.self, forKey: .adapter)
+        fields = try values.decode([String].self, forKey: .fields)
+        categoricalFields = try values.decodeIfPresent([String].self, forKey: .categoricalFields)
+        naturalOrder = try values.decodeIfPresent(String.self, forKey: .naturalOrder)
+        memberships = try values.decode([String].self, forKey: .memberships)
+        coverage = try values.decodeIfPresent(Coverage.self, forKey: .coverage)
+        error = try values.decodeIfPresent(String.self, forKey: .error)
+        status = try values.decodeIfPresent(SourceStatus.self, forKey: .status) ?? .active
+        statusDetail = try values.decodeIfPresent(String.self, forKey: .statusDetail)
+        conflictingFields = try values.decodeIfPresent([String].self, forKey: .conflictingFields) ?? []
+    }
+
+    var isActive: Bool { status == .active }
 
     var adjustmentLabel: String {
         switch adjustment {

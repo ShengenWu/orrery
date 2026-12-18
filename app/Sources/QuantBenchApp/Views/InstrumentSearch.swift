@@ -93,7 +93,8 @@ struct InstrumentSearchSheet: View {
     }
 
     private func search(_ q: String) async -> [Hit] {
-        let sources = (appState.workspace?.sources ?? []).filter { $0.frequency == "1d" }
+        let allSources = appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
+        let sources = allSources.filter { $0.isActive && $0.frequency == "1d" }
         var merged: [String: (InstrumentInfo, [String])] = [:]
         var order: [String] = []
         await withTaskGroup(of: [InstrumentInfo].self) { group in
