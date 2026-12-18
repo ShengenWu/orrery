@@ -35,6 +35,7 @@ final class EngineProcessManager {
     private var startupTimer: Task<Void, Never>?
     private var isStarting = false
     private var isStopping = false
+    var onManagedExit: ((Int32) -> Void)?
 
     private nonisolated static func isExecutableFile(_ url: URL) -> Bool {
         let fm = FileManager.default
@@ -162,7 +163,7 @@ final class EngineProcessManager {
                         self.finishStartup(.success(connection))
                     case .failure(let error):
                         self.finishStartup(.failure(error))
-                        self.stopChild()
+                        self.stopChildAsync()
                     }
                 }
             }
@@ -183,7 +184,7 @@ final class EngineProcessManager {
                 }
                 guard let self else { return }
                 self.finishStartup(.failure(EngineStartError(message: "引擎启动超时")))
-                self.stopChild()
+                self.stopChildAsync()
             }
         }
     }
@@ -197,6 +198,7 @@ final class EngineProcessManager {
 
     private func didExit(_ identity: ObjectIdentifier, status: Int32) {
         guard let managedProcess, ObjectIdentifier(managedProcess) == identity else { return }
+        let shouldNotify = startup == nil && !isStopping
         if startup != nil {
             let reason = Self.lastLogLine() ?? "引擎提前退出（退出码 \(status)）"
             finishStartup(.failure(EngineStartError(message: reason)))
@@ -205,23 +207,40 @@ final class EngineProcessManager {
         stdinPipe = nil
         self.managedProcess = nil
         managedConnection = nil
+        if shouldNotify { onManagedExit?(status) }
     }
 
     private func stopChild() {
         guard let process = managedProcess else { return }
         try? stdinPipe?.fileHandleForWriting.close()
-        if process.isRunning {
-            process.terminate()
-            let deadline = DispatchTime.now() + .seconds(5)
-            while process.isRunning && DispatchTime.now() < deadline {
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
-        process.waitUntilExit()
+        if process.isRunning { process.terminate() }
+        Self.waitForChildExit(process)
         managedProcess = nil
         stdinPipe = nil
         managedConnection = nil
+    }
+
+    private func stopChildAsync() {
+        let process = managedProcess
+        let input = stdinPipe
+        managedProcess = nil
+        stdinPipe = nil
+        managedConnection = nil
+        try? input?.fileHandleForWriting.close()
+        guard let process else { return }
+        if process.isRunning { process.terminate() }
+        DispatchQueue.global(qos: .utility).async {
+            Self.waitForChildExit(process)
+        }
+    }
+
+    private nonisolated static func waitForChildExit(_ process: Process) {
+        let deadline = DispatchTime.now() + .seconds(5)
+        while process.isRunning && DispatchTime.now() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        process.waitUntilExit()
     }
 
     private nonisolated static func openStartupLog() throws -> FileHandle {

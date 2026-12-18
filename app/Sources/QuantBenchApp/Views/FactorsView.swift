@@ -103,7 +103,8 @@ struct FactorsView: View {
             if !appState.compareFactorIds.isEmpty { appState.compareFactorIds = [] }
             if appState.factorCorr != nil { appState.factorCorr = nil }
             if appState.factorCorrError != nil { appState.factorCorrError = nil }
-            if id == appState.selectedFactorId && !wasComparing { return }
+            if id == appState.selectedFactorId && !wasComparing
+                && appState.factorEval != nil && appState.factorEvalError == nil { return }
             if appState.selectedFactorId != id { appState.selectedFactorId = id }
             Task { await appState.evaluateSelectedFactor(factorId: id) }
         }

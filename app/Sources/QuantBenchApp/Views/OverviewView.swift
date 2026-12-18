@@ -169,34 +169,36 @@ struct OverviewView: View {
                     }
                 }
             }
-            HStack(spacing: 8) {
-                if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
-                if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
-                if let w = run.window {
-                    if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
-                        FactTag(text: "样本内 \(span(w.inSample))")
-                        FactTag(text: "样本外 \(span(w.outOfSample))")
-                    } else {
-                        FactTag(text: "区间 \(span(w.inSample))")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
+                    if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
+                    if let w = run.window {
+                        if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
+                            FactTag(text: "样本内 \(span(w.inSample))")
+                            FactTag(text: "样本外 \(span(w.outOfSample))")
+                        } else {
+                            FactTag(text: "区间 \(span(w.inSample))")
+                        }
+                    } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
+                        FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow))")
                     }
-                } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
-                    FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow))")
+                    if let origin = run.origin {
+                        FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
+                            .help(origin.report ?? origin.path)
+                    }
+                    if let parent = parentRun {
+                        lineageParentChip(run: run, parent: parent)
+                    }
+                    if !childRuns.isEmpty {
+                        lineageChildrenMenu(run: run, children: childRuns)
+                    }
+                    Spacer()
+                    Text(run.runId)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .textSelection(.enabled)
                 }
-                if let origin = run.origin {
-                    FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
-                        .help(origin.report ?? origin.path)
-                }
-                if let parent = parentRun {
-                    lineageParentChip(run: run, parent: parent)
-                }
-                if !childRuns.isEmpty {
-                    lineageChildrenMenu(run: run, children: childRuns)
-                }
-                Spacer()
-                Text(run.runId)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .textSelection(.enabled)
             }
             if let recipe = recipeTags(run), !recipe.isEmpty {
                 HStack(spacing: 8) {
@@ -438,48 +440,75 @@ struct OverviewView: View {
 
                 Divider()
 
-                HStack(spacing: 20) {
-                    if baseRun.spec?.portfolio.selection.type == "top_n" {
-                        Stepper("Top \(sandboxTopN)", value: $sandboxTopN, in: 1...50)
-                            .font(.callout.monospacedDigit())
-                            .fixedSize()
-                            .onChange(of: sandboxTopN) { _, _ in schedulePreview(baseRun: baseRun) }
-                    }
-
-                    Picker("加权", selection: $sandboxWeighting) {
-                        Text("等权").tag("equal")
-                        Text("20日低波").tag("inv_vol20d")
-                        Text("信号强度").tag("signal_proportional")
-                    }
-                    .fixedSize()
-                    .onChange(of: sandboxWeighting) { _, _ in schedulePreview(baseRun: baseRun) }
-
-                    Picker("调仓", selection: $sandboxRebalance) {
-                        Text("每日").tag("daily")
-                        Text("每周一").tag("weekly_mon")
-                        Text("每月首日").tag("monthly_first")
-                    }
-                    .pickerStyle(.segmented)
-                    .fixedSize()
-                    .onChange(of: sandboxRebalance) { _, _ in schedulePreview(baseRun: baseRun) }
-
-                    HStack(spacing: 8) {
-                        Text("滑点")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Slider(value: $sandboxSlippage, in: 0...30, step: 1)
-                            .frame(width: 110)
-                            .onChange(of: sandboxSlippage) { _, _ in schedulePreview(baseRun: baseRun) }
-                        Text("\(Int(sandboxSlippage)) bp")
-                            .font(.callout.monospacedDigit())
-                            .frame(width: 44, alignment: .trailing)
-                    }
-                }
+                sandboxControls(baseRun: baseRun)
 
                 if let sandboxError {
                     Text(sandboxError)
                         .font(.caption)
                         .foregroundStyle(QB.statusError)
+                }
+            }
+        }
+    }
+
+    private func sandboxControls(baseRun: BacktestRunSummary) -> some View {
+        let selection = Group {
+            if baseRun.spec?.portfolio.selection.type == "top_n" {
+                Stepper("Top \(sandboxTopN)", value: $sandboxTopN, in: 1...50)
+                    .font(.callout.monospacedDigit())
+                    .fixedSize()
+                    .onChange(of: sandboxTopN) { _, _ in schedulePreview(baseRun: baseRun) }
+            }
+        }
+
+        let weighting = Picker("加权", selection: $sandboxWeighting) {
+            Text("等权").tag("equal")
+            Text("20日低波").tag("inv_vol20d")
+            Text("信号强度").tag("signal_proportional")
+        }
+        .fixedSize()
+        .onChange(of: sandboxWeighting) { _, _ in schedulePreview(baseRun: baseRun) }
+
+        let rebalance = Picker("调仓", selection: $sandboxRebalance) {
+            Text("每日").tag("daily")
+            Text("每周一").tag("weekly_mon")
+            Text("每月首日").tag("monthly_first")
+        }
+        .pickerStyle(.segmented)
+        .fixedSize()
+        .onChange(of: sandboxRebalance) { _, _ in schedulePreview(baseRun: baseRun) }
+
+        let slippage = HStack(spacing: 8) {
+            Text("滑点")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            Slider(value: $sandboxSlippage, in: 0...30, step: 1)
+                .frame(width: 110)
+                .onChange(of: sandboxSlippage) { _, _ in schedulePreview(baseRun: baseRun) }
+            Text("\(Int(sandboxSlippage)) bp")
+                .font(.callout.monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(width: 44, alignment: .trailing)
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 20) {
+                selection
+                weighting
+                rebalance
+                slippage
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 20) {
+                    selection
+                    weighting
+                }
+                HStack(spacing: 20) {
+                    rebalance
+                    slippage
                 }
             }
         }

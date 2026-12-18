@@ -74,6 +74,8 @@ final class AppState: ObservableObject {
     private let explicitExternalEngineURL: URL?
     private var didBootstrap = false
     private var isShuttingDown = false
+    private var didRetryDisconnect = false
+    private var isRecoveringEngine = false
 
     @Published private(set) var engineMode: EngineMode = .managed
     @Published private(set) var engineStartError: String?
@@ -246,6 +248,9 @@ final class AppState: ObservableObject {
     func bootstrap() async {
         guard !didBootstrap, !isShuttingDown else { return }
         didBootstrap = true
+        engineManager.onManagedExit = { [weak self] _ in
+            Task { @MainActor in await self?.recoverEngineOnce() }
+        }
         _ = EngineProcessManager.syncStableQbSymlink()
         refreshAgentMCPStatuses()
         NotificationCenter.default.addObserver(
@@ -273,20 +278,64 @@ final class AppState: ObservableObject {
         }
 
         await refreshAll()
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, !didRetryDisconnect else { return }
+        attachEvents()
+    }
+
+    private func attachEvents() {
+        let isRetryConnection = didRetryDisconnect
         client.connectEvents(
             onEvent: { [weak self] data in
                 Task { @MainActor in
-                    self?.handleEvent(data)
+                    guard let self, !self.isShuttingDown,
+                          self.didRetryDisconnect == isRetryConnection else { return }
+                    self.handleEvent(data)
                 }
             },
             onStatus: { [weak self] ok in
                 Task { @MainActor in
-                    self?.isAgentLive = ok
-                    if !ok { self?.agentWorking = false }
+                    guard let self, !self.isShuttingDown,
+                          self.didRetryDisconnect == isRetryConnection else { return }
+                    self.isAgentLive = ok
+                    guard !ok else { return }
+                    self.agentWorking = false
+                    if self.isConnected && self.engineMode != .external
+                        && !self.isRecoveringEngine && !self.didRetryDisconnect {
+                        Task { [weak self] in await self?.recoverEngineOnce() }
+                    }
+                    if self.engineMode != .external { self.isConnected = false }
                 }
             }
         )
+    }
+
+    private func recoverEngineOnce() async {
+        guard !isShuttingDown, !isRecoveringEngine, !didRetryDisconnect,
+              engineMode != .external else { return }
+        isRecoveringEngine = true
+        didRetryDisconnect = true
+        defer { isRecoveringEngine = false }
+        isConnected = false
+        isAgentLive = false
+        agentWorking = false
+        client.disconnectEvents()
+
+        let result = await engineManager.startIfNeeded(workspace: workspaceURL, explicitURL: nil)
+        guard !isShuttingDown else { return }
+        switch result {
+        case .success(let connection):
+            client.baseURL = connection.baseURL
+            engineMode = connection.mode
+            engineStartError = nil
+            statusBanner = nil
+            await refreshAll()
+            if !isShuttingDown && isConnected { attachEvents() }
+        case .failure(let error):
+            engineStartError = error.message
+            isConnected = false
+            statusBanner = error.message
+            initialLoadDone = true
+        }
     }
 
     func shutdownEngine() {
@@ -297,11 +346,13 @@ final class AppState: ObservableObject {
 
     func refreshAll() async {
         guard engineStartError == nil else { return }
+        let startedAfterRetry = didRetryDisconnect
         do {
             async let wsReq = client.fetchWorkspace()
             async let facReq = client.fetchFactors()
             async let runsReq = client.fetchRuns()
             let (ws, fetchedFactors, fetchedRuns) = try await (wsReq, facReq, runsReq)
+            guard !isShuttingDown, didRetryDisconnect == startedAfterRetry else { return }
 
             self.workspace = ws
             self.isConnected = true
@@ -335,6 +386,7 @@ final class AppState: ObservableObject {
                 await loadSources()
             }
         } catch {
+            guard !isShuttingDown, didRetryDisconnect == startedAfterRetry else { return }
             self.isConnected = false
             self.statusBanner = "无法连接引擎 (\(client.baseURL.absoluteString))：\(error.localizedDescription)"
         }

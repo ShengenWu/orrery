@@ -269,6 +269,8 @@ struct FactTag: View {
         Text(text)
             .font(mono ? .callout.monospaced() : .callout.monospacedDigit())
             .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
             .overlay(Capsule().strokeBorder(.separator))
