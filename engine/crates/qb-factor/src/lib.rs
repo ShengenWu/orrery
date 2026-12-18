@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, bail};
 use qb_data::{
     MarketPanel,
-    panel::scan_artifact_coverage,
+    panel::{bar_window_bounds, scan_artifact_coverage},
     sources::{FactorCache, FactorPanel},
 };
 use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve, bars_per_year};
@@ -110,6 +110,7 @@ pub fn evaluate_factor(
     n_quantiles: usize,
     window: [&str; 2],
 ) -> Result<FactorEvaluation> {
+    let bounds = bar_window_bounds(window[0], window[1])?;
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
     let h = forward_days.max(1);
@@ -131,8 +132,7 @@ pub fn evaluate_factor(
             break;
         }
         // Only score dates inside the window (the panel may include warm-up history before it).
-        let date = panel.bar_label(t);
-        if date.as_str() < window[0] || panel.bar_label(exit_t).as_str() > window[1] {
+        if panel.bars[t] < bounds.start || panel.bars[exit_t] >= bounds.end {
             continue;
         }
         let mut pairs: Vec<(usize, f64, f64, f64)> = Vec::new();
@@ -166,7 +166,7 @@ pub fn evaluate_factor(
         if let Some(ic) = pearson(&xs, &ys) {
             ics.push(ic);
             ic_series.push(DateValuePoint {
-                date,
+                date: panel.bar_label(t),
                 value: ic,
             });
         }
@@ -290,6 +290,7 @@ pub fn factor_correlation(
     if k < 2 {
         bail!("need at least two factors");
     }
+    let bounds = bar_window_bounds(window[0], window[1])?;
     let t_len = panel.n_dates();
     let n = panel.n_symbols();
     let h = forward_days.max(1);
@@ -300,7 +301,7 @@ pub fn factor_correlation(
 
     let mut t = 0usize;
     while t + 1 + h < t_len {
-        if panel.bar_label(t).as_str() < window[0] || panel.bar_label(t + 1 + h).as_str() > window[1] {
+        if panel.bars[t] < bounds.start || panel.bars[t + 1 + h] >= bounds.end {
             t += 1;
             continue;
         }

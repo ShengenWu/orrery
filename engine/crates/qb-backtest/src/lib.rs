@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow, ensure};
 use chrono::Datelike;
 use qb_data::MarketPanel;
+use qb_data::panel::bar_window_bounds;
 use qb_schema::{
     BacktestRunSummary, CalendarPeriod, CostSensitivityPoint, Direction, EquityPoint, ExecutionConfig, FillPrice,
     PerformanceMetrics, PortfolioConfig, RebalanceConfig, RebalanceSchedule, RebalanceTrigger, RunMetricsBundle,
@@ -542,6 +543,12 @@ fn run_from_weights_inner(
     // Cost sensitivity grid
     let mut cost_sensitivity = Vec::new();
     let has_oos = ctx.window.has_oos();
+    let [is_start, is_end] = window_bar_labels(panel, &ctx.window.in_sample)?;
+    let [oos_start, oos_end] = if has_oos {
+        window_bar_labels(panel, &ctx.window.out_of_sample)?
+    } else {
+        [is_start.clone(), is_end.clone()]
+    };
     for &bps in &ctx.cost_sensitivity_bps {
         ensure!(!is_cancelled(), BacktestCancelled);
         let s_run = simulate_with_cost(
@@ -562,8 +569,8 @@ fn run_from_weights_inner(
         let oos_m = if has_oos {
             compute_metrics(
                 &s_run.equity_curve,
-                Some(&ctx.window.out_of_sample[0]),
-                Some(&ctx.window.out_of_sample[1]),
+                Some(&oos_start),
+                Some(&oos_end),
                 &s_run.trades,
                 false,
                 annual_days,
@@ -584,8 +591,8 @@ fn run_from_weights_inner(
     let full_metrics = compute_metrics(&sim.equity_curve, None, None, &sim.trades, false, annual_days, rf_annual);
     let is_metrics = compute_metrics(
         &sim.equity_curve,
-        Some(&ctx.window.in_sample[0]),
-        Some(&ctx.window.in_sample[1]),
+        Some(&is_start),
+        Some(&is_end),
         &sim.trades,
         false,
         annual_days,
@@ -594,8 +601,8 @@ fn run_from_weights_inner(
     let oos_metrics = if has_oos {
         compute_metrics(
             &sim.equity_curve,
-            Some(&ctx.window.out_of_sample[0]),
-            Some(&ctx.window.out_of_sample[1]),
+            Some(&oos_start),
+            Some(&oos_end),
             &sim.trades,
             false,
             annual_days,
@@ -608,8 +615,8 @@ fn run_from_weights_inner(
     let bench_oos = if has_oos {
         compute_metrics(
             &sim.equity_curve,
-            Some(&ctx.window.out_of_sample[0]),
-            Some(&ctx.window.out_of_sample[1]),
+            Some(&oos_start),
+            Some(&oos_end),
             &[],
             true,
             annual_days,
@@ -618,8 +625,8 @@ fn run_from_weights_inner(
     } else {
         compute_metrics(
             &sim.equity_curve,
-            Some(&ctx.window.in_sample[0]),
-            Some(&ctx.window.in_sample[1]),
+            Some(&is_start),
+            Some(&is_end),
             &[],
             true,
             annual_days,
@@ -643,6 +650,7 @@ fn run_from_weights_inner(
         strategy_name: spec.name.clone(),
         universe_id: panel.universe_id.clone(),
         source_id: panel.source_id.clone(),
+        timeframe: Some(panel.timeframe),
         window: ctx.window.clone(),
         benchmark: ctx.benchmark.clone(),
         execution: exec.clone(),
@@ -747,17 +755,29 @@ fn assign_weights(
 
 /// First and last panel index inside the run window.
 pub fn window_range(panel: &MarketPanel, window: &RunWindow) -> Result<(usize, usize)> {
-    let t_start = (0..panel.n_dates())
-        .find(|&t| panel.bar_label(t).as_str() >= window.start())
-        .ok_or_else(|| {
-            let last = panel.n_dates().checked_sub(1).map(|t| panel.bar_label(t)).unwrap_or_default();
-            anyhow!("no data on or after {} (data ends {})", window.start(), last)
-        })?;
-    let t_end = (0..panel.n_dates()).rfind(|&t| panel.bar_label(t).as_str() <= window.end()).unwrap_or(0);
-    if t_end <= t_start {
+    let range = window_bar_indices(panel, window.start(), window.end())?;
+    if range.start == panel.n_dates() {
+        let last = panel.n_dates().checked_sub(1).map(|t| panel.bar_label(t)).unwrap_or_default();
+        return Err(anyhow!("no data on or after {} (data ends {})", window.start(), last));
+    }
+    if range.len() < 2 {
         return Err(anyhow!("window {}..{} contains no trading days", window.start(), window.end()));
     }
-    Ok((t_start, t_end))
+    Ok((range.start, range.end - 1))
+}
+
+fn window_bar_indices(panel: &MarketPanel, start: &str, end: &str) -> Result<std::ops::Range<usize>> {
+    let bounds = bar_window_bounds(start, end)?;
+    Ok(panel.bars.partition_point(|&bar| bar < bounds.start)..panel.bars.partition_point(|&bar| bar < bounds.end))
+}
+
+fn window_bar_labels(panel: &MarketPanel, [start, end]: &[String; 2]) -> Result<[String; 2]> {
+    let range = window_bar_indices(panel, start, end)?;
+    if range.is_empty() {
+        // Every bar label sorts after the empty upper bound.
+        return Ok([String::new(), String::new()]);
+    }
+    Ok([panel.bar_label(range.start), panel.bar_label(range.end - 1)])
 }
 
 /// Metrics for a result that exists only as an equity series (no positions, so no trades or cost grid).
@@ -827,6 +847,7 @@ pub fn run_from_equity(
         strategy_name: spec.name.clone(),
         universe_id: universe_id.to_string(),
         source_id: source_id.to_string(),
+        timeframe: None,
         window: w.clone(),
         benchmark: ctx.benchmark.clone(),
         execution: ctx.execution.clone(),
