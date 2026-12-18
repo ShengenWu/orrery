@@ -451,7 +451,13 @@ fn startup_restores_only_valid_old_copy_and_preserves_unknown_directories() {
     );
     let orphan = root.join("orphan");
     fs::create_dir(&orphan).unwrap();
-    columnar::write(&orphan, "orphan", &[], &[]).unwrap();
+    columnar::write(
+        &orphan,
+        "orphan",
+        &[equity(7.0)],
+        &[trade("orphan", "t", "2024-01-02", "US:A", None)],
+    )
+    .unwrap();
     let old_orphan = root.join(format!("orphan.old-{}", Uuid::new_v4().simple()));
     fs::create_dir(&old_orphan).unwrap();
     let unknown = root.join("keep-me");
@@ -483,6 +489,50 @@ fn startup_restores_only_valid_old_copy_and_preserves_unknown_directories() {
     assert!(fake_tmp.is_dir());
     #[cfg(unix)]
     assert!(fs::symlink_metadata(symlink).unwrap().is_symlink());
+    let quarantine = root.join(".orphaned");
+    let entries: Vec<_> = fs::read_dir(&quarantine)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let saved = &entries[0];
+    let name = saved.file_name().unwrap().to_str().unwrap();
+    let token = name.strip_prefix("orphan-").unwrap();
+    assert_eq!(token.len(), 32);
+    assert!(Uuid::parse_str(token).is_ok());
+    let equity_bytes = fs::read(saved.join(columnar::EQUITY)).unwrap();
+    let trades_bytes = fs::read(saved.join(columnar::TRADES)).unwrap();
+    assert_eq!(
+        columnar::read_equity(File::open(saved.join(columnar::EQUITY)).unwrap())
+            .unwrap()
+            .0[0]
+            .equity,
+        7.0
+    );
+    assert_eq!(
+        columnar::read_trades(File::open(saved.join(columnar::TRADES)).unwrap(), "orphan")
+            .unwrap()
+            .0[0]
+            .id,
+        "t"
+    );
+    drop(store);
+    drop(Store::open(dir.path()).unwrap());
+    assert_eq!(
+        fs::read_dir(&quarantine)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>(),
+        entries
+    );
+    assert_eq!(
+        fs::read(saved.join(columnar::EQUITY)).unwrap(),
+        equity_bytes
+    );
+    assert_eq!(
+        fs::read(saved.join(columnar::TRADES)).unwrap(),
+        trades_bytes
+    );
     let names: Vec<_> = fs::read_dir(root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -492,6 +542,48 @@ fn startup_restores_only_valid_old_copy_and_preserves_unknown_directories() {
             .iter()
             .any(|name| name.to_string_lossy().starts_with("same."))
     );
+}
+
+#[test]
+fn startup_rejects_invalid_quarantine_destination() {
+    for symlink in [false, true] {
+        #[cfg(not(unix))]
+        if symlink {
+            continue;
+        }
+        let dir = TempDir::new();
+        let store = Store::open(dir.path()).unwrap();
+        let root = store.runs.clone();
+        let orphan = root.join("orphan");
+        fs::create_dir(&orphan).unwrap();
+        columnar::write(&orphan, "orphan", &[equity(7.0)], &[]).unwrap();
+        let destination = root.join(".orphaned");
+        let external = dir.path().join("external");
+        fs::create_dir(&external).unwrap();
+        if symlink {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&external, &destination).unwrap();
+        } else {
+            fs::write(&destination, "untouched").unwrap();
+        }
+        drop(store);
+        assert!(Store::open(dir.path()).is_err());
+        assert_eq!(
+            columnar::read_equity(File::open(orphan.join(columnar::EQUITY)).unwrap())
+                .unwrap()
+                .0[0]
+                .equity,
+            7.0
+        );
+        assert!(orphan.join(columnar::TRADES).is_file());
+        assert_eq!(fs::read_dir(&external).unwrap().count(), 0);
+        if symlink {
+            assert!(fs::symlink_metadata(&destination).unwrap().is_symlink());
+            assert_eq!(fs::read_link(&destination).unwrap(), external);
+        } else {
+            assert_eq!(fs::read(&destination).unwrap(), b"untouched");
+        }
+    }
 }
 
 #[test]
