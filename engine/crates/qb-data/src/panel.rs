@@ -923,6 +923,97 @@ mod tests {
     }
 
     #[test]
+    fn categorical_columns_share_codes_and_follow_bar_alignment() {
+        use arrow_array::{ArrayRef, Date32Array, Float64Array, StringArray};
+        use std::sync::Arc;
+
+        let jan_2 =
+            qb_adapter_sdk::days_since_epoch(chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap());
+        let batch = |rows: &[(&str, i32, f64, Option<f64>, Option<&str>)]| {
+            let symbol = StringArray::from_iter_values(rows.iter().map(|row| row.0));
+            let ts = Date32Array::from_iter_values(rows.iter().map(|row| jan_2 + row.1));
+            let close = Float64Array::from_iter_values(rows.iter().map(|row| row.2));
+            let book = Float64Array::from_iter(rows.iter().map(|row| row.3));
+            let sector = StringArray::from_iter(rows.iter().map(|row| row.4));
+            RecordBatch::try_from_iter([
+                ("symbol", Arc::new(symbol) as ArrayRef),
+                ("ts", Arc::new(ts) as ArrayRef),
+                ("close", Arc::new(close) as ArrayRef),
+                ("book", Arc::new(book) as ArrayRef),
+                ("sector", Arc::new(sector) as ArrayRef),
+            ])
+            .unwrap()
+        };
+
+        let mut builder = PanelBuilder::new();
+        builder
+            .add_batch(&batch(&[
+                ("US:A", 0, 10.0, Some(11.0), Some("Tech")),
+                ("US:A", 1, 10.0, Some(12.0), Some("Tech")),
+            ]))
+            .unwrap();
+        builder
+            .add_batch(&batch(&[
+                ("US:B", 0, 21.0, Some(21.0), Some("Tech")),
+                ("US:B", 1, 20.0, None, None),
+                ("US:A", 2, f64::INFINITY, Some(900.0), Some("Filtered")),
+                ("US:B", 2, 22.0, Some(23.0), Some("")),
+                ("US:A", 3, 10.0, Some(13.0), Some("Tech")),
+            ]))
+            .unwrap();
+        let mut panel = builder
+            .finish("toy", "Toy", "u", "US", true, |_, _| true, 0)
+            .unwrap();
+
+        assert_eq!(
+            panel.dates,
+            ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+        );
+        assert_eq!(panel.symbols, ["US:A", "US:B"]);
+        let sector = panel.categorical_field("sector").unwrap();
+        let book = panel.field("book").unwrap();
+        let tech = sector.codes[0];
+        let empty = sector.codes[5];
+        assert_ne!(tech, empty);
+        assert_eq!(
+            sector.codes,
+            [
+                tech,
+                tech,
+                tech,
+                MISSING_CATEGORY,
+                MISSING_CATEGORY,
+                empty,
+                tech,
+                MISSING_CATEGORY
+            ]
+        );
+        let cells = [
+            (Some("Tech"), Some(11.0)),
+            (Some("Tech"), Some(21.0)),
+            (Some("Tech"), Some(12.0)),
+            (None, None), // Explicit nulls on B.
+            (None, None), // Non-finite close on A.
+            (Some(""), Some(23.0)),
+            (Some("Tech"), Some(13.0)),
+            (None, None), // Missing bar on B.
+        ];
+        for (idx, (category, numeric)) in cells.into_iter().enumerate() {
+            assert_eq!(sector.get(idx), category, "sector at cell {idx}");
+            match numeric {
+                Some(value) => assert_eq!(book[idx], value, "book at cell {idx}"),
+                None => assert!(book[idx].is_nan(), "book at cell {idx}"),
+            }
+        }
+
+        let category_bytes = sector.approx_bytes();
+        let total_bytes = panel.approx_bytes();
+        panel.categorical.clear();
+        assert!(category_bytes > 0);
+        assert_eq!(total_bytes, panel.approx_bytes() + category_bytes);
+    }
+
+    #[test]
     fn loads_parquet_factor_artifact() {
         use arrow_array::{Date32Array, Float64Array, StringArray};
         use arrow_schema::{Field, Schema};
