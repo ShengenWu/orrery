@@ -1,0 +1,6 @@
+id = "demo_momentum"
+lang = "python"
+name = "Demo · 20-session momentum"
+description = "Equal-weight up to three US stocks ranked by 20-session price return."
+lookback_bars = 20
+fields = ["close"]
