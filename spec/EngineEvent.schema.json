@@ -305,6 +305,14 @@
             }
           ]
         },
+        "borrow_rate_annual": {
+          "description": "Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "cash_rate_annual": {
           "default": 0.0,
           "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",
@@ -354,6 +362,14 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "borrow_rate_annual": {
+          "description": "Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
           ]
         },
         "cash_rate_annual": {

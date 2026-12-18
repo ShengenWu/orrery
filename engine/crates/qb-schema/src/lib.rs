@@ -391,6 +391,9 @@ pub struct ExecutionConfig {
     /// Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.
     #[serde(default)]
     pub cash_rate_annual: f64,
+    /// Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrow_rate_annual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
 }
@@ -424,6 +427,7 @@ impl ExecutionConfig {
             slippage_bps,
             spread_bps,
             cash_rate_annual: 0.0,
+            borrow_rate_annual: None,
             account: None,
         }
     }
@@ -446,6 +450,9 @@ impl ExecutionConfig {
         }
         if let Some(v) = o.cash_rate_annual {
             self.cash_rate_annual = v;
+        }
+        if let Some(v) = o.borrow_rate_annual {
+            self.borrow_rate_annual = Some(v);
         }
         if let Some(v) = &o.account {
             self.account = Some(v.clone());
@@ -576,6 +583,9 @@ pub struct ExecutionOverrides {
     pub spread_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cash_rate_annual: Option<f64>,
+    /// Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrow_rate_annual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
 }

@@ -130,8 +130,14 @@ impl TradingDay {
                 let interval = four_hour_bucket(bar, session.clone());
                 // A crossing source bar contains prices from after the target cutoff.
                 if actual_end > interval.end {
+                    let frequency = match native {
+                        NativeFrequency::Intraday(ms) if ms == 60 * MINUTE => "1h".into(),
+                        NativeFrequency::Intraday(ms) => format!("{}m", ms / MINUTE),
+                        NativeFrequency::H4 => "4h".into(),
+                        NativeFrequency::D1 => "1d".into(),
+                    };
                     bail!(
-                        "数据源 1h bar 未与交易时段 4h 分桶边界对齐（美股需从 09:30 起算），请改用 5m/1m 数据源，或改用 1d/1w 目标周期"
+                        "数据源 {frequency} bar 未与交易时段 4h 分桶边界对齐（美股需从 09:30 起算），请改用 5m/1m 数据源，或改用 1d/1w 目标周期"
                     );
                 }
                 (interval.start, interval.start, interval.end)
@@ -251,7 +257,7 @@ pub(crate) fn resample(
                                     field_aggregations
                                         .get(name)
                                         .copied()
-                                        .unwrap_or(FieldAgg::Last),
+                                        .unwrap_or(if name == "funding_rate" { FieldAgg::Sum } else { FieldAgg::Last }),
                                 ),
                             }
                         })
@@ -332,7 +338,7 @@ mod tests {
 
     const NAN: f64 = f64::NAN;
     const CORE: [&str; 7] = ["open", "high", "low", "close", "volume", "vwap", "dividend"];
-    const EXTRAS: [&str; 12] = [
+    const EXTRAS: [&str; 13] = [
         "amount",
         "split_ratio",
         "last",
@@ -345,6 +351,7 @@ mod tests {
         "ret",
         "open_to_next_open_ret",
         "adv20",
+        "funding_rate",
     ];
 
     #[derive(Clone, Copy)]
@@ -585,7 +592,7 @@ mod tests {
             let start = start + day * 1440 * MINUTE;
             let price = 10.0 + day as f64;
             let values =
-                |x, amount, split| [amount, split, x, x, x, x, x, x, x, 1000.0, 1000.0, 1000.0];
+                |x, amount, split| [amount, split, x, x, x, x, x, x, x, 1000.0, 1000.0, 1000.0, NAN];
             let row = |minutes, core, extras, category| Sample {
                 bar: start + minutes * MINUTE,
                 symbol: "CRYPTO:A",
@@ -683,6 +690,35 @@ mod tests {
         assert_eq!(panel.close_to_next_close_ret[0], (13.0 + 3.0) / 12.0 - 1.0);
         assert!(panel.adv20[panel.idx(18, 0)].is_nan());
         assert_eq!(panel.adv20[panel.idx(19, 0)], 86.0);
+    }
+
+    #[test]
+    fn funding_rates_sum_by_default_and_accept_an_explicit_aggregation() {
+        let mut rows = ["00", "04", "08", "12", "16", "20"].map(|hour| {
+            sample(&format!("2024-01-01T{hour}:00:00Z"), "CRYPTO:A")
+        });
+        let funding_col = EXTRAS.iter().position(|&name| name == "funding_rate").unwrap();
+        for row in rows.iter_mut().step_by(2) {
+            row.extras[funding_col] = 0.0001;
+        }
+        for (aggs, expected) in [
+            (BTreeMap::new(), 0.0003),
+            (BTreeMap::from([("funding_rate".into(), FieldAgg::Last)]), 0.0001),
+        ] {
+            let panel = build("CRYPTO", NativeFrequency::H4, Timeframe::D1, &rows, &aggs, |_, _| true).unwrap();
+            assert_eq!(panel.n_dates(), 1);
+            assert!((panel.extra["funding_rate"][0] - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn misaligned_four_hour_bucket_reports_the_native_frequency() {
+        for (frequency, bar) in [("1h", "17:00:00"), ("5m", "17:29:00"), ("1m", "17:29:30")] {
+            let rows = [sample(&format!("2024-07-01T{bar}Z"), "US:A")];
+            let error = build("US", NativeFrequency::parse(frequency).unwrap(), Timeframe::H4, &rows,
+                &BTreeMap::new(), |_, _| true).err().unwrap();
+            assert!(error.to_string().contains(&format!("数据源 {frequency} bar 未与交易时段 4h 分桶边界对齐")));
+        }
     }
 
     #[test]
