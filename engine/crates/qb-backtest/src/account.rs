@@ -1,6 +1,7 @@
+use super::orders::{OrderBook, OrderFill, OrderSchedule};
 use super::{
     BacktestCancelled, PendingRebalance, RebalancePlan, SignalTargets, SimResult, benchmark_return,
-    open_price, trade_reason, update_basis_on_trade,
+    open_price, trade_reason, update_basis_on_trade, vwap_next_return, vwap_price,
 };
 use anyhow::{Result, ensure};
 use qb_data::MarketPanel;
@@ -247,10 +248,11 @@ impl Ledger<'_> {
     }
 }
 
-fn fill_at(panel: &MarketPanel, i: usize, fill_price: &FillPrice) -> Option<f64> {
+pub(super) fn fill_at(panel: &MarketPanel, i: usize, fill_price: &FillPrice) -> Option<f64> {
     let price = match fill_price {
         FillPrice::NextOpen => open_price(panel, i),
         FillPrice::NextClose => panel.close[i],
+        FillPrice::VwapNext => return vwap_price(panel, i),
     };
     (price.is_finite() && price > 0.0).then_some(price)
 }
@@ -270,6 +272,7 @@ pub(super) fn simulate(
     record_trades: bool,
     range: (usize, usize),
     is_cancelled: &(dyn Fn() -> bool + Sync),
+    orders: Option<OrderSchedule<'_>>,
 ) -> Result<SimResult> {
     let n = panel.n_symbols();
     let mut book = Ledger {
@@ -289,6 +292,7 @@ pub(super) fn simulate(
         warnings: Vec::new(),
     };
     let mut pending = VecDeque::new();
+    let mut order_book = orders.map(|schedule| OrderBook::new(schedule.intrabar)).transpose()?;
     let mut liquidation: Option<Vec<f64>> = None;
     let mut bankrupt = false;
     let mut margin_warning = false;
@@ -341,6 +345,7 @@ pub(super) fn simulate(
         };
 
         let mut fees = 0.0;
+        let liquidating = liquidation.is_some();
         if let Some(target) = liquidation.take() {
             let mut retry = false;
             for (s, quantity) in target.iter().copied().enumerate() {
@@ -443,6 +448,19 @@ pub(super) fn simulate(
             }
         }
 
+        if let Some(order_book) = &mut order_book {
+            order_book.process_bar_with(panel, t, fill_price, |fill| {
+                if bankrupt || liquidating {
+                    return 0.0;
+                }
+                let (quantity, fee) = settle_order(
+                    &mut book, &mut out, panel, run_id, t, fill, &mut marks, &mut quantities,
+                );
+                fees += fee;
+                quantity
+            })?;
+        }
+
         // Margin and drift decisions only use information available at this bar's close.
         for (s, position) in book.positions.iter_mut().enumerate() {
             let close = panel.close[panel.idx(t, s)];
@@ -475,6 +493,15 @@ pub(super) fn simulate(
                     "{} 维持保证金不足，下一根 bar 强平减仓",
                     panel.bar_label(t)
                 ));
+            }
+        }
+
+        if !bankrupt
+            && let Some(order_book) = &mut order_book
+            && let Some(submitted) = orders.and_then(|schedule| schedule.orders.get(&t))
+        {
+            for order in submitted {
+                order_book.submit(order.clone())?;
             }
         }
 
@@ -546,10 +573,13 @@ pub(super) fn simulate(
             let interval_return = match fill_price {
                 FillPrice::NextOpen => panel.open_to_next_open_ret[i],
                 FillPrice::NextClose => panel.close_to_next_close_ret[i],
+                FillPrice::VwapNext => vwap_next_return(panel, t, s).unwrap_or(f64::NAN),
             };
             if t + 1 < panel.n_dates() {
                 let next = panel.idx(t + 1, s);
-                *mark = fill_at(panel, next, fill_price).unwrap_or(*mark);
+                if !matches!(fill_price, FillPrice::VwapNext) || interval_return.is_finite() {
+                    *mark = fill_at(panel, next, fill_price).unwrap_or(*mark);
+                }
                 let dividend = panel.dividend[next];
                 if interval_return.is_finite() && dividend.is_finite() {
                     book.cash +=
@@ -585,6 +615,46 @@ pub(super) fn simulate(
         });
     }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_order(
+    book: &mut Ledger<'_>,
+    out: &mut SimResult,
+    panel: &MarketPanel,
+    run_id: &str,
+    t: usize,
+    fill: &OrderFill,
+    marks: &mut [f64],
+    quantities: &mut [f64],
+) -> (f64, f64) {
+    let s = fill.symbol_idx;
+    let held = book.positions[s].quantity;
+    let mut target = match fill.side {
+        TradeSide::Buy => held + fill.quantity,
+        TradeSide::Sell => held - fill.quantity,
+    };
+    if !book.instruments[s].shortable {
+        target = target.max(0.0);
+    }
+    let previous_mark = std::mem::replace(&mut marks[s], fill.price);
+    let equity = book.equity(marks);
+    for (quantity, position) in quantities.iter_mut().zip(&book.positions) {
+        *quantity = position.quantity;
+    }
+    quantities[s] = target;
+    book.cap_opening_quantities(quantities, marks, equity);
+    marks[s] = previous_mark;
+
+    let target = quantities[s];
+    let quantity = (target - held).abs();
+    if quantity == 0.0 {
+        return (0.0, 0.0);
+    }
+    let fee = record_fill(
+        book, out, panel, run_id, t, s, fill.price, target, equity, Some(fill.reason.clone()),
+    );
+    (quantity, fee)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -693,6 +763,7 @@ mod tests {
             record_trades,
             (0, panel.n_dates() - 1),
             &|| false,
+            None,
         )
         .unwrap()
     }
