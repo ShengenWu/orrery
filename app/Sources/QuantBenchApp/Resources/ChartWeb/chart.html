@@ -270,6 +270,23 @@
     volumeSeries.setData(vols);
   }
 
+  function seriesData(points, gapStyle) {
+    let previous;
+    let gap = false;
+    return points.map(point => {
+      const time = tv(point.date);
+      if (!Number.isFinite(point.value)) {
+        gap = !!previous;
+        return { time };
+      }
+      // Lightweight Charts v4 drops whitespace when drawing the line between values.
+      if (gap) Object.assign(previous, gapStyle);
+      previous = { time, value: point.value };
+      gap = false;
+      return previous;
+    });
+  }
+
   function refreshMarkers() {
     if (!candleSeries) return;
     const markers = allTrades.map(tr => {
@@ -517,7 +534,7 @@
         const byTime = new Map();
         pts.forEach(p => byTime.set(label(tv(p.date)), p.value));
         const lastVal = pts.length ? pts[pts.length - 1].value : NaN;
-        line.setData(pts.map(p => ({ time: tv(p.date), value: p.value })));
+        line.setData(seriesData(pts, { color: 'transparent' }));
 
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -602,8 +619,9 @@
           byTime,
           lastVal: spts.length ? spts[spts.length - 1].value : NaN,
         };
-        subLineSeries.setData(spts.map(p => Number.isFinite(p.value)
-          ? { time: tv(p.date), value: p.value } : { time: tv(p.date) }));
+        subLineSeries.setData(seriesData(spts, {
+          lineColor: 'transparent', topColor: 'transparent', bottomColor: 'transparent',
+        }));
       } else {
         subMeta = null;
         subLegendEl.textContent = '';

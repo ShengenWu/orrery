@@ -26,7 +26,7 @@ use qb_data::panel::{bar_window_bounds, bar_window_start_date};
 use qb_data::sources::{DividendWarning, FactorPanel, builder_for_source};
 use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
-    Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
+    Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, ChartValuePoint,
     EngineEvent, ExecutionConfig, ExitRule, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo, StrategySpec,
     FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo,
@@ -1506,31 +1506,26 @@ impl EngineState {
                 candles = fpanel.symbol_candles(&sym)?;
             }
             let mat = self.compute_factor(&fpanel, &f, &universe, None, &mut dividend_warning)?;
-            if let Some(&s_idx) = fpanel.symbol_to_idx.get(&sym) {
-                let n = fpanel.n_symbols();
-                let points = (0..fpanel.n_dates())
-                    .filter_map(|t| {
-                        let i = t * n + s_idx;
-                        let value = mat[i];
-                        // Undefined intraday factor values serialize as null on the matching candle.
-                        let show = if intraday_factor {
-                            fpanel.close[i].is_finite()
-                        } else {
-                            value.is_finite()
-                        };
-                        show.then(|| DateValuePoint { date: fpanel.bar_label(t), value })
-                    })
-                    .collect();
-                sub_series.push(SubSeries { id: f.id, name: f.name, points });
-            }
+            let symbol_index = fpanel.symbol_to_idx.get(&sym).copied();
+            let points = candles.iter().map(|candle| {
+                let value = symbol_index
+                    .zip(fpanel.bar_index_for_label(&candle.time))
+                    .map(|(symbol, bar)| mat[fpanel.idx(bar, symbol)])
+                    .filter(|value| value.is_finite());
+                ChartValuePoint { date: candle.time.clone(), value }
+            }).collect();
+            sub_series.push(SubSeries { id: f.id, name: f.name, points });
         }
 
         // Overlays: 20- and 60-bar simple moving averages on close.
         let mut overlays = Vec::new();
         for win in [20usize, 60usize] {
-            let points = candles.windows(win).map(|window| DateValuePoint {
-                date: window[win - 1].time.clone(),
-                value: window.iter().map(|c| c.close).sum::<f64>() / win as f64,
+            let points = candles.windows(win).map(|window| {
+                let value = window.iter().map(|c| c.close).sum::<f64>() / win as f64;
+                ChartValuePoint {
+                    date: window[win - 1].time.clone(),
+                    value: value.is_finite().then_some(value),
+                }
             }).collect();
             overlays.push(SubSeries { id: format!("sma_{win}"), name: format!("SMA {win}"), points });
         }
@@ -2473,12 +2468,12 @@ done
             register(&state, "rank", r#"cs_rank(close / ref("US:SPY", close))"#);
             let chart = state.build_chart_bundle(MEMBERS[0], Some(SOURCE), Some(UNIVERSE), None, Some("spy")).unwrap();
             let points = &chart.sub_series[0].points;
-            assert_eq!(points.iter().map(|p| p.value).collect::<Vec<_>>(), [200., 202., 204., 206., 208., 210.]);
+            assert_eq!(points.iter().map(|p| p.value.expect("the reference factor must have a value on every chart bar")).collect::<Vec<_>>(), [200., 202., 204., 206., 208., 210.]);
             assert_eq!(points[0].date, START);
             assert_eq!(points.last().unwrap().date, END);
             let chart = state.build_chart_bundle(MEMBERS[0], Some(SOURCE), Some(UNIVERSE), None, Some("rank")).unwrap();
             assert_eq!(chart.sub_series[0].points.len(), BARS as usize);
-            assert!(chart.sub_series[0].points.iter().all(|p| (p.value - 0.1).abs() < 1e-12));
+            assert!(chart.sub_series[0].points.iter().all(|p| (p.value.expect("the cross-sectional rank must have a value on every chart bar") - 0.1).abs() < 1e-12));
         }
     }
 

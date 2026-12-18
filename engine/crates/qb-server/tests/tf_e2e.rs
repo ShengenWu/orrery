@@ -336,12 +336,13 @@ async fn send(
     app.call(request).await.unwrap()
 }
 
-fn points(chart: &ChartBundle) -> BTreeMap<&str, f64> {
+fn points(chart: &ChartBundle, warmup_bars: usize) -> BTreeMap<&str, f64> {
     assert_eq!(chart.sub_series.len(), 1);
-    chart.sub_series[0]
-        .points
-        .iter()
-        .map(|point| (point.date.as_str(), point.value))
+    let points = &chart.sub_series[0].points;
+    assert_eq!(points.len(), chart.candles.len());
+    assert_eq!(points.iter().filter(|point| point.value.is_none()).count(), warmup_bars);
+    points.iter()
+        .filter_map(|point| point.value.map(|value| (point.date.as_str(), value)))
         .collect()
 }
 
@@ -364,7 +365,7 @@ async fn weekly_close_first_appears_when_the_week_finishes() {
     let factor = fixture.register("weekly", "tf('1w', close)").await;
     assert!(factor.requires.is_empty());
     let chart = fixture.chart("weekly", "daily").await;
-    let series = points(&chart);
+    let series = points(&chart, 4);
     assert!(!series.contains_key("2024-03-13"));
     assert_eq!(
         series["2024-03-20"],
@@ -382,7 +383,7 @@ async fn daily_close_is_visible_at_the_end_of_the_second_us_four_hour_bar() {
     fixture.add_source("four_hour", Timeframe::H4, START, false);
     fixture.register("daily", "tf('1d', close)").await;
     let chart = fixture.chart("daily", "four_hour").await;
-    let series = points(&chart);
+    let series = points(&chart, 1);
     assert_eq!(
         series["2024-03-26T13:30:00Z"],
         price(date("2024-03-25"), "US:A", true)
@@ -399,7 +400,7 @@ async fn a_week_with_a_friday_holiday_uses_thursday_close_when_followed_by_later
     fixture.add_source("daily", Timeframe::D1, START, false);
     fixture.register("weekly", "tf('1w', close)").await;
     let chart = fixture.chart("weekly", "daily").await;
-    let series = points(&chart);
+    let series = points(&chart, 4);
     assert_eq!(
         series["2024-03-27"],
         price(date("2024-03-22"), "US:A", false)
@@ -488,8 +489,9 @@ async fn future_daily_and_weekly_prices_cannot_change_any_earlier_tf_value() {
             .await;
         let original = fixture.chart(factor, "original").await;
         let perturbed = fixture.chart(factor, "perturbed").await;
-        let before = points(&original);
-        let after = points(&perturbed);
+        let warmup_bars = if factor == "daily" { 1 } else { 9 };
+        let before = points(&original, warmup_bars);
+        let after = points(&perturbed, warmup_bars);
         let earlier_bars: Vec<_> = original
             .candles
             .iter()
@@ -640,7 +642,7 @@ async fn nested_tf_ref_and_filters_drive_trades_without_adding_spy_to_the_pool()
         .await;
     assert!(factor.requires.is_empty());
     let chart = fixture.chart("nested", "four_hour").await;
-    let series = points(&chart);
+    let series = points(&chart, 9);
     let friday = date("2024-03-22");
     assert_eq!(
         series["2024-03-26T13:30:00Z"],

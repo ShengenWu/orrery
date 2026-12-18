@@ -55,19 +55,22 @@
       ],
       "type": "object"
     },
-    "DateValuePoint": {
+    "ChartValuePoint": {
       "properties": {
         "date": {
           "type": "string"
         },
         "value": {
+          "description": "Null when the series has no finite value at this bar.",
           "format": "double",
-          "type": "number"
+          "type": [
+            "number",
+            "null"
+          ]
         }
       },
       "required": [
-        "date",
-        "value"
+        "date"
       ],
       "type": "object"
     },
@@ -122,7 +125,7 @@
         },
         "points": {
           "items": {
-            "$ref": "#/definitions/DateValuePoint"
+            "$ref": "#/definitions/ChartValuePoint"
           },
           "type": "array"
         }

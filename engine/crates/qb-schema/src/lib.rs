@@ -1341,10 +1341,17 @@ pub struct ChartAnnotation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ChartValuePoint {
+    pub date: String,
+    /// Null when the series has no finite value at this bar.
+    pub value: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SubSeries {
     pub id: String,
     pub name: String,
-    pub points: Vec<DateValuePoint>,
+    pub points: Vec<ChartValuePoint>,
 }
 
 /// Complete chart payload for TradingView Lightweight Charts.

@@ -152,6 +152,11 @@ done
             ("close", "close"),
             ("rank", "cs_rank(intraday('5m', close, 'mean'))"),
             ("warmup", "ts_mean(intraday('5m', close, 'mean'), 2)"),
+            ("daily_warmup", "ts_mean(close, 2)"),
+            (
+                "daily_gaps",
+                "where(close == 124, log(0), where(close == 126, close * 1e308, where(close == 128, -close * 1e308, close)))",
+            ),
         ] {
             state
                 .register_factor(
@@ -262,20 +267,8 @@ async fn intraday_factor_uses_the_cross_section_and_the_candle_grid() {
                 .map(|bar| &bar.time)
                 .eq(points.iter().map(|point| &point.date))
         );
-        assert!(points.iter().all(|p| p.value == 0.75));
+        assert!(points.iter().all(|p| p.value == Some(0.75)));
     }
-    let warmup = fixture
-        .request(
-            "/api/v1/chart/CRYPTO:B?source=fine&factor_id=warmup&timeframe=4h",
-            None,
-            StatusCode::OK,
-        )
-        .await;
-    assert_eq!(
-        warmup["sub_series"][0]["points"][0]["date"],
-        warmup["candles"][0]["time"]
-    );
-    assert_eq!(warmup["sub_series"][0]["points"][0]["value"], Value::Null);
     for query in [
         "source=fine&factor_id=rank",
         "source=four&factor_id=rank&timeframe=4h",
@@ -288,6 +281,70 @@ async fn intraday_factor_uses_the_cross_section_and_the_candle_grid() {
             )
             .await;
     }
+}
+
+async fn assert_chart_round_trip(
+    fixture: &Fixture,
+    source: &str,
+    timeframe: &str,
+    factor: &str,
+    missing: &[usize],
+) {
+    let query = format!("source={source}&timeframe={timeframe}");
+    let plain = fixture.chart(&query).await;
+    let raw = fixture
+        .request(
+            &format!("/api/v1/chart/CRYPTO:B?{query}&factor_id={factor}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        raw["candles"],
+        serde_json::to_value(&plain.candles).unwrap()
+    );
+    let chart: ChartBundle = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(chart.frequency, timeframe);
+    assert_eq!(serde_json::to_value(&chart).unwrap(), raw);
+    assert_eq!(chart.sub_series.len(), 1);
+    let points = &chart.sub_series[0].points;
+    assert_eq!(chart.candles.len(), points.len());
+    assert!(points.len() > *missing.last().unwrap() + 1);
+    assert!(
+        chart
+            .candles
+            .iter()
+            .zip(points)
+            .all(|(bar, point)| bar.time == point.date)
+    );
+    let wire_points = raw["sub_series"][0]["points"].as_array().unwrap();
+    for (index, (point, wire)) in points.iter().zip(wire_points).enumerate() {
+        if missing.contains(&index) {
+            assert_eq!(point.value, None, "expected a gap at {}", point.date);
+            assert_eq!(wire.get("value"), Some(&Value::Null));
+        } else {
+            assert!(
+                point
+                    .value
+                    .is_some_and(|value| value.is_finite() && value > 0.0),
+                "expected a finite positive factor value at {}",
+                point.date
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn intraday_and_daily_warmup_points_round_trip_as_null() {
+    let fixture = Fixture::new();
+    assert_chart_round_trip(&fixture, "fine", "4h", "warmup", &[0]).await;
+    assert_chart_round_trip(&fixture, "daily", "1d", "daily_warmup", &[0]).await;
+}
+
+#[tokio::test]
+async fn non_finite_values_inside_the_series_preserve_the_daily_candles() {
+    let fixture = Fixture::new();
+    assert_chart_round_trip(&fixture, "daily", "1d", "daily_gaps", &[4, 6, 8]).await;
 }
 
 #[tokio::test]
