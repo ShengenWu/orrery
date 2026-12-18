@@ -97,7 +97,7 @@ cs_neutralize(ret, sector, size)
 
 `ref("US:SPY", expr)` 在当前数据源和面板周期上计算数值表达式 `expr`，每根 bar 取参照标的对应的值并广播到所有标的。首参是非空字符串字面量，服务端公式请使用当前数据源的全局标的 ID。例如 `close / ref("US:SPY", ts_mean(close, "20d"))` 将股价除以 SPY 的 20 日均价。
 
-因子评估、相关性、回测信号、组合过滤和图表副图会将引用合并进面板的 `extra_symbols`。池外参照标的保留为非成员，选股只使用池内标的。面板缺少参照标的时求值报错。`expr` 内禁止使用 `cs_*` 或 `group_*` 截面算子，`ref` 可参与外层截面运算。多周期 `tf(...)` 与盘中聚合 `intraday(...)` 留待 M5.3b。
+因子评估、相关性、回测信号、组合过滤和图表副图会将引用合并进面板的 `extra_symbols`。池外参照标的保留为非成员，选股只使用池内标的。面板缺少参照标的时求值报错。`expr` 内禁止使用 `cs_*` 或 `group_*` 截面算子，`ref` 可参与外层截面运算。多周期 `tf(...)` 已支持，语义见 [docs/02](02-contract-and-agent-protocol.md#dsl-多周期对齐-tftarget-expr)，盘中聚合 `intraday(...)` 留待 M5.3b-intraday。
 
 ---
 
