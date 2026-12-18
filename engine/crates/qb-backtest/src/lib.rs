@@ -24,7 +24,7 @@ use qb_schema::{
     YearlyReturnRow, bars_per_year,
 };
 use select::{Picks, rank_candidates, select_sides};
-use sizing::{assign_weights, volatility};
+use sizing::{Sizing, SizingContext, SizingWarnings, assign_fixed_weights, assign_weights, relative_weights, volatility};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -177,13 +177,12 @@ pub fn run_resolved_strategy(
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
     ensure!(strategy.timeframe == panel.timeframe, "resolved strategy timeframe conflicts with panel timeframe");
+    strategy.validate_native_signals()?;
+    strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
     for field in strategy.categorical_fields() {
         ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
     }
     let spec = &strategy.spec;
-    if spec.signals.is_empty() {
-        return Err(anyhow!("strategy '{}' must specify at least one signal", spec.id));
-    }
 
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
@@ -204,7 +203,7 @@ pub fn run_resolved_strategy(
     // 1. Composite signal matrix [T x N]
     let mut composite = vec![f64::NAN; total];
     let weight_sum: f64 = spec.signals.iter().map(|s| s.weight.abs()).sum::<f64>().max(1e-12);
-    if total > 0 {
+    if total > 0 && !spec.signals.is_empty() {
         let signals: Vec<_> = spec.signals.iter().map(|sw| {
             let matrix = factor_matrices
                 .get(&sw.factor_id)
@@ -229,8 +228,12 @@ pub fn run_resolved_strategy(
 
     ensure!(!is_cancelled(), BacktestCancelled);
 
-    // 2. Rolling volatility for inverse-volatility sizing.
-    let volatility = volatility(panel, strategy.sizing);
+    // 2. Indicators used by the resolved sizing rule.
+    let volatility = volatility(panel, &strategy.sizing);
+    let atr = match strategy.sizing {
+        Sizing::AtrRisk { atr_window, .. } => qb_data::wilder_atr(panel, atr_window),
+        _ => Vec::new(),
+    };
 
     ensure!(!is_cancelled(), BacktestCancelled);
 
@@ -240,22 +243,28 @@ pub fn run_resolved_strategy(
     // Per rebalance day t: (candidate_count, rank_1based_per_symbol (0 = not ranked))
     let mut day_ranks: HashMap<usize, (usize, Vec<u32>)> = HashMap::new();
 
-    let select = &strategy.select;
-    let has_both_sides = select.long.is_some() && select.short.is_some();
+    let select = strategy.select.as_ref();
+    let has_both_sides = select.is_some_and(|select| select.long.is_some() && select.short.is_some());
     let (leg_budget, effective_cap) = weight_budget(&strategy.budget, has_both_sides, strategy.is_from_v1);
     let builder = TargetBuilder {
-        strategy, panel, volatility: &volatility, leg_budget, effective_cap,
+        strategy,
+        sizing: SizingContext { panel, sizing: &strategy.sizing, volatility: &volatility, atr: &atr, warnings: None },
+        filter_matrices,
+        leg_budget,
+        effective_cap,
     };
-    let mut buffered_candidates = select.uses_buffer().then(|| vec![Vec::new(); t_len]);
+    let mut buffered_candidates = select.is_some_and(resolve::ResolvedSelect::uses_buffer)
+        .then(|| vec![Vec::new(); t_len]);
     let mut signal_weights = if buffered_candidates.is_none() { vec![0.0; total] } else { Vec::new() };
     let mut diagnostics = if buffered_candidates.is_none()
-        && (select.grouping.is_some() || strategy.budget.can_warn())
+        && (select.is_some_and(|select| select.grouping.is_some())
+            || strategy.budget.can_warn() || strategy.sizing.can_warn())
     {
         vec![DecisionDiagnostics::default(); t_len]
     } else {
         Vec::new()
     };
-    let group_column = select.grouping.as_ref().map(|group| {
+    let group_column = select.and_then(|select| select.grouping.as_ref()).map(|group| {
         panel.categorical_field(&group.field).expect("validated selection category")
     });
 
@@ -266,28 +275,31 @@ pub fn run_resolved_strategy(
         if !signal_rebalance[t] && drift_trigger.is_none() {
             continue;
         }
-        let candidates = rank_candidates(panel, &composite, filter_matrices, t);
-
-        if let Some(buffered) = &mut buffered_candidates {
-            buffered[t] = candidates;
-            continue;
-        }
-
         let row = t * n_len..(t + 1) * n_len;
-        let codes = group_column.map(|column| &column.codes[row.clone()]);
-        let picks = select_sides(select, &candidates, codes, None);
-        let result = builder.size(t, &picks, &mut signal_weights[row]);
+        let picks = if let Some(select) = select {
+            let candidates = rank_candidates(panel, &composite, filter_matrices, t);
+            if let Some(buffered) = &mut buffered_candidates {
+                buffered[t] = candidates;
+                continue;
+            }
+
+            let codes = group_column.map(|column| &column.codes[row.clone()]);
+            let picks = select_sides(select, &candidates, codes, None);
+            let m = candidates.len();
+            if m > 0 {
+                let mut ranks = vec![0u32; n_len];
+                for (rank_idx, &(s, _)) in candidates.iter().enumerate() {
+                    ranks[s] = (rank_idx + 1) as u32;
+                }
+                day_ranks.insert(t, (m, ranks));
+            }
+            Some(picks)
+        } else {
+            None
+        };
+        let result = builder.size(t, picks.as_ref(), &mut signal_weights[row]);
         if let Some(bar) = diagnostics.get_mut(t) {
             *bar = result;
-        }
-
-        let m = candidates.len();
-        if m > 0 {
-            let mut ranks = vec![0u32; n_len];
-            for (rank_idx, &(s, _)) in candidates.iter().enumerate() {
-                ranks[s] = (rank_idx + 1) as u32;
-            }
-            day_ranks.insert(t, (m, ranks));
         }
     }
 
@@ -525,7 +537,7 @@ fn simulate_targets(
     let simulate = |bps, record_trades| {
         let warnings = Cell::new(DecisionWarnings::default());
         let signal_targets = if record_trades && (!diagnostics.is_empty()
-            || (strategy.budget.can_warn()
+            || ((strategy.budget.can_warn() || strategy.sizing.can_warn())
                 && matches!(signal_targets, SignalTargets::Dynamic(DynamicTargets::Buffered { .. }))))
         {
             SignalTargets::Observed { targets: &signal_targets, diagnostics, warnings: &warnings }
@@ -829,6 +841,7 @@ struct SimResult {
 struct DecisionDiagnostics {
     missing_categories: usize,
     budget: BudgetWarnings,
+    sizing: u8,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -837,6 +850,7 @@ struct DecisionWarnings {
     missing_bars: usize,
     target_vol_skipped: usize,
     net_unreachable: usize,
+    sizing: u8,
 }
 
 impl DecisionWarnings {
@@ -845,9 +859,11 @@ impl DecisionWarnings {
         self.missing_bars += usize::from(diagnostics.missing_categories > 0);
         self.target_vol_skipped += usize::from(diagnostics.budget.target_vol_skipped);
         self.net_unreachable += usize::from(diagnostics.budget.net_unreachable);
+        self.sizing |= diagnostics.sizing;
     }
 
     fn append_to(self, warnings: &mut Vec<String>) {
+        warnings.extend(SizingWarnings::from_flags(self.sizing).messages());
         if self.missing_cells > 0 {
             warnings.push(format!(
                 "select.group_by skipped {} candidates with missing categories across {} decision bars",
@@ -871,37 +887,37 @@ impl DecisionWarnings {
 
 struct TargetBuilder<'a> {
     strategy: &'a ResolvedStrategy,
-    panel: &'a MarketPanel,
-    volatility: &'a [f64],
+    sizing: SizingContext<'a>,
+    filter_matrices: &'a [&'a [f64]],
     leg_budget: f64,
     effective_cap: f64,
 }
 
 impl TargetBuilder<'_> {
-    fn size(&self, t: usize, picks: &Picks, target: &mut [f64]) -> DecisionDiagnostics {
-        for (sign, side) in [(1.0, &picks.long), (-1.0, &picks.short)] {
-            // MatchLong assigns shorts second, preserving the v1 overlap overwrite.
-            assign_weights(
-                side,
-                sign,
-                self.leg_budget,
-                self.strategy.sizing,
-                self.effective_cap,
-                self.volatility,
-                t,
-                target.len(),
-                target,
-            );
+    fn size(&self, t: usize, picks: Option<&Picks>, target: &mut [f64]) -> DecisionDiagnostics {
+        let warnings = SizingWarnings::default();
+        let sizing = SizingContext { warnings: Some(&warnings), ..self.sizing };
+        let mut overflow = BTreeMap::new();
+        if let Some(picks) = picks {
+            for (sign, side) in [(1.0, &picks.long), (-1.0, &picks.short)] {
+                // MatchLong assigns shorts second, preserving the legacy overlap overwrite.
+                assign_weights(side, sign, self.leg_budget, self.effective_cap, sizing, t, target, &mut overflow);
+            }
+        } else if let Sizing::Fixed { weights } = sizing.sizing {
+            assign_fixed_weights(weights, self.filter_matrices, sizing, t, target);
         }
         let budget = &self.strategy.budget;
-        let budget = if !self.strategy.is_from_v1 && budget.has_additional_limits() {
-            apply_limits(self.panel, t, budget, target)
+        let unnormalized = sizing.sizing.is_unnormalized();
+        let budget = if !self.strategy.is_from_v1 && (unnormalized || budget.has_additional_limits()) {
+            let overflow_log_gross = if unnormalized { relative_weights(target, &overflow) } else { None };
+            apply_limits(sizing.panel, t, budget, target, overflow_log_gross)
         } else {
             BudgetWarnings::default()
         };
         DecisionDiagnostics {
-            missing_categories: picks.missing_categories,
+            missing_categories: picks.map_or(0, |picks| picks.missing_categories),
             budget,
+            sizing: warnings.take(),
         }
     }
 }
@@ -931,13 +947,13 @@ impl DynamicTargets<'_> {
                 builder,
             } => {
                 let picks = select_sides(
-                    &builder.strategy.select,
+                    builder.strategy.select.as_ref().expect("buffered targets require selection"),
                     &candidates[t],
                     None,
                     Some(drifted),
                 );
                 let mut weights = vec![0.0; n];
-                let diagnostics = builder.size(t, &picks, &mut weights);
+                let diagnostics = builder.size(t, Some(&picks), &mut weights);
                 if let Some(cap) = builder.strategy.budget.max_turnover {
                     cap_turnover(&mut weights, drifted, cap);
                 }
@@ -1566,7 +1582,7 @@ mod tests {
     use super::*;
     use crate::sizing::Sizing;
     use qb_schema::{
-        Direction, ExecutionConfig, ExecutionOverrides, PortfolioConfig, RebalanceConfig,
+        BudgetSpec, Direction, ExecutionConfig, ExecutionOverrides, PortfolioConfig, RebalanceConfig,
         RebalanceSchedule, RunOriginKind, RunWindow, SelectionRule, SignalWeight, WeightingScheme,
     };
     use std::collections::HashMap;
@@ -1894,6 +1910,394 @@ mod tests {
         assert_eq!(v1_matrix_fingerprint(&legacy), v1_matrix_fingerprint(&current));
         let non_equal = &current.realized_weights[20 * 2..21 * 2];
         assert!(non_equal.iter().all(|weight| *weight > 0.0) && non_equal[0] != non_equal[1]);
+    }
+
+    fn v2_sizing(sizing: qb_schema::SizingSpec, long: Option<SelectionRule>) -> StrategySpec {
+        let mut spec = spec_top1("sizing");
+        spec.spec_version = Some(2);
+        spec.portfolio.direction = None;
+        spec.portfolio.selection = None;
+        spec.portfolio.weighting = None;
+        spec.portfolio.rebalance = None;
+        spec.portfolio.allow_leverage = None;
+        spec.portfolio.select = long.map(|rule| qb_schema::SelectSpec::Rank { long: Some(rule), short: None, group_by: None, per_group_n: None });
+        spec.portfolio.sizing = Some(sizing);
+        if spec.portfolio.select.is_none() {
+            spec.signals.clear();
+        }
+        spec
+    }
+
+    #[test]
+    fn sizing_diagonal_risk_parity_matches_inv_vol_bit_for_bit() {
+        use qb_schema::{CovarianceMethod, SizingSpec};
+
+        let panel = synthetic_panel(false);
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        let factors = flip_factor(&panel);
+        for window in ["9", "20"] {
+            let mut spec = v2_sizing(SizingSpec::InvVol { window: window.into() }, Some(SelectionRule::TopN { n: 2 }));
+            let inv = run_backtest(&panel, &factors, &spec, &ctx, "sizing", 0).unwrap();
+            spec.portfolio.sizing = Some(SizingSpec::RiskParity { window: window.into(), cov: CovarianceMethod::Diag });
+            let diag = run_backtest(&panel, &factors, &spec, &ctx, "sizing", 0).unwrap();
+            assert_eq!(v1_matrix_fingerprint(&inv), v1_matrix_fingerprint(&diag));
+        }
+    }
+
+    #[test]
+    fn sizing_fixed_allows_cash_and_applies_membership_price_and_filters() {
+        use qb_schema::SizingSpec;
+
+        let mut panel = panel_from_prices(&[[100.0; 2]; 5]);
+        panel.member[4] = false;
+        panel.close[5] = f64::NAN;
+        let mut filter = vec![1.0; 10];
+        filter[6] = 0.0;
+        filter[7] = f64::INFINITY;
+        let mut ctx = full_panel_context(&panel);
+        ctx.benchmark = "US:A".into();
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        ctx.execution.fill_price = FillPrice::NextOpen;
+        ctx.cost_sensitivity_bps = vec![0.0, 10.0, 20.0];
+        for weights in [[0.6, 0.4], [0.4, 0.2]] {
+            let mut spec = v2_sizing(SizingSpec::Fixed {
+                weights: panel.symbols.iter().cloned().zip(weights).collect(),
+            }, None);
+            spec.portfolio.filters.push("filter".into());
+            let factors = HashMap::<String, Vec<f64>>::new();
+            let out = run_backtest_with_filters(&panel, &factors, &[&filter], &spec, &ctx, "fixed", 0, &|| false).unwrap();
+            assert!(out.composite_signal.iter().all(|value| value.is_nan()));
+            assert_eq!(&out.realized_weights[2..6], &weights.repeat(2));
+            assert_eq!(&out.realized_weights[6..], &[0.0; 4]);
+            assert_eq!(out.summary.cost_sensitivity.len(), 3);
+            assert_eq!(out.summary.snooping_guard.compliance_warnings, ["fixed sizing left cash for ineligible assets"]);
+        }
+    }
+
+    #[test]
+    fn sizing_fixed_supports_calendar_and_drift_orders() {
+        use qb_schema::SizingSpec;
+
+        let panel = panel_from_prices(&[[100.0, 100.0], [100.0, 100.0], [200.0, 100.0], [200.0, 100.0], [200.0, 100.0]]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.benchmark = "US:A".into();
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        ctx.execution.fill_price = FillPrice::NextClose;
+        let mut spec = v2_sizing(SizingSpec::Fixed {
+            weights: BTreeMap::from([("US:A".into(), 0.4), ("US:B".into(), 0.2)]),
+        }, None);
+        spec.portfolio.rebalance_config = Some(structured_schedule(RebalanceTrigger::Calendar {
+            period: CalendarPeriod::Month, nth_bar: 1,
+        }));
+        let factors = HashMap::<String, Vec<f64>>::new();
+        let scheduled = run_backtest(&panel, &factors, &spec, &ctx, "fixed", 0).unwrap();
+        assert!(scheduled.trades.iter().all(|trade| trade.date == panel.bar_label(1)));
+        assert!(scheduled.realized_weights[6] > 0.4);
+
+        spec.portfolio.rebalance_config.as_mut().unwrap().drift_trigger = Some(0.1);
+        let drifted = run_backtest(&panel, &factors, &spec, &ctx, "fixed", 0).unwrap();
+        assert_eq!(&drifted.realized_weights[6..8], &[0.4, 0.2]);
+        assert!(drifted.trades.iter().any(|trade| trade.date == panel.bar_label(3)));
+    }
+
+    #[test]
+    fn sizing_fixed_computes_optional_signals_and_rejects_missing_panel_symbols() {
+        use qb_schema::SizingSpec;
+
+        let panel = panel_from_prices(&[[100.0; 2]; 3]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        let mut spec = v2_sizing(SizingSpec::Fixed {
+            weights: BTreeMap::from([("US:A".into(), 0.4)]),
+        }, None);
+        spec.signals = vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }];
+        let factors = HashMap::from([("f".into(), vec![2.0; 6])]);
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "fixed", 0).unwrap();
+        assert_eq!(out.composite_signal, vec![2.0; 6]);
+        spec.portfolio.sizing = Some(SizingSpec::Fixed {
+            weights: BTreeMap::from([("US:ABSENT".into(), 0.4)]),
+        });
+        let error = run_backtest(&panel, &factors, &spec, &ctx, "fixed", 0).err().unwrap();
+        assert!(error.to_string().contains("US:ABSENT' is absent from the market panel"));
+    }
+
+    #[test]
+    fn sizing_rejects_nonfinite_parameters_from_rust_callers() {
+        use qb_schema::SizingSpec;
+
+        for (sizing, field) in [
+            (SizingSpec::VolTarget { annual: f64::NAN, window: "20".into() }, "annual"),
+            (SizingSpec::AtrRisk { risk_per_trade: f64::INFINITY, stop_atr: 2.0, atr_window: "20".into() }, "risk_per_trade"),
+            (SizingSpec::AtrRisk { risk_per_trade: 0.01, stop_atr: f64::NAN, atr_window: "20".into() }, "stop_atr"),
+            (SizingSpec::Fixed { weights: BTreeMap::from([("US:A".into(), f64::NEG_INFINITY)]) }, "weights"),
+        ] {
+            let selection = (!matches!(sizing, SizingSpec::Fixed { .. })).then_some(SelectionRule::TopN { n: 1 });
+            let spec = v2_sizing(sizing, selection);
+            let error = resolve_strategy(&spec, ExecutionConfig::preset("US"), "US", Timeframe::D1).unwrap_err();
+            assert!(error.to_string().starts_with(&format!("portfolio.sizing.{field}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn sizing_new_ranked_rules_work_with_top_n_buffer_and_cost_grid() {
+        use qb_schema::{CovarianceMethod, SizingSpec};
+
+        let mut panel = panel_from_prices(&[[100.0; 3]; 20]);
+        panel.high.fill(102.0);
+        panel.low.fill(98.0);
+        for (t, row) in panel.ret.chunks_exact_mut(3).enumerate() {
+            row.copy_from_slice(&[
+                (t % 3) as f64 * 0.01, (t % 5) as f64 * 0.01, (t % 2) as f64 * 0.01,
+            ]);
+        }
+        let factors = HashMap::from([("f".into(), [3.0, 2.0, 1.0].repeat(20))]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.benchmark = "US:A".into();
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        ctx.cost_sensitivity_bps = vec![0.0, 10.0, 20.0];
+        for (sizing, message, full_budget) in [
+            (SizingSpec::RiskParity { window: "12".into(), cov: CovarianceMethod::Full },
+                "risk_parity full fell back to diag: too few complete return rows", true),
+            (SizingSpec::VolTarget { annual: 0.03, window: "3".into() },
+                "vol_target left cash for assets with invalid volatility", false),
+            (SizingSpec::AtrRisk { risk_per_trade: 0.01, atr_window: "3".into(), stop_atr: 2.0 },
+                "atr_risk left cash for assets with invalid ATR or close", false),
+        ] {
+            let mut spec = v2_sizing(sizing, Some(SelectionRule::TopNBuffer { entry_n: 2, keep_n: 3 }));
+            let out = run_backtest(&panel, &factors, &spec, &ctx, "sizing", 0).unwrap();
+            assert!(out.trades.iter().any(|trade| trade.reason == "entry"));
+            assert_eq!(out.summary.cost_sensitivity.len(), 3);
+            assert_eq!(out.summary.snooping_guard.compliance_warnings, [message]);
+            let weights = &out.realized_weights[57..60];
+            assert!(weights[0] > 0.0 && weights[1] > 0.0 && weights[2] == 0.0);
+            assert_eq!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-12, full_budget);
+            if !full_budget {
+                spec.portfolio.budget = Some(BudgetSpec { gross_max: Some(0.05), max_position_weight: Some(0.02), ..BudgetSpec::default() });
+                let capped = run_backtest(&panel, &factors, &spec, &ctx, "sizing", 0).unwrap();
+                let weights = &capped.realized_weights[57..60];
+                assert!(weights[..2].iter().all(|w| *w > 0.0 && *w <= 0.02));
+                assert!(weights.iter().sum::<f64>() < 0.05);
+            }
+        }
+    }
+
+    #[test]
+    fn sizing_cost_grid_cannot_report_buffered_warnings() {
+        let panel = panel_from_prices(&[[100.0; 2]]);
+        let spec = v2_sizing(qb_schema::SizingSpec::VolTarget { annual: 0.1, window: "20".into() },
+            Some(SelectionRule::TopNBuffer { entry_n: 1, keep_n: 2 }));
+        let strategy = resolve_strategy(&spec, ExecutionConfig::preset("US"), "US", Timeframe::D1).unwrap();
+        let plan = DynamicTargets::Buffered {
+            candidates: &[vec![(0, 2.0), (1, 1.0)]],
+            builder: TargetBuilder {
+                strategy: &strategy,
+                sizing: SizingContext {
+                    panel: &panel, sizing: &strategy.sizing, volatility: &[1.0, f64::NAN], atr: &[], warnings: None,
+                },
+                filter_matrices: &[], leg_budget: 1.0, effective_cap: 1.0,
+            },
+        };
+        let warnings = Cell::new(DecisionWarnings::default());
+        let targets = SignalTargets::Dynamic(&plan);
+        let observed = SignalTargets::Observed { targets: &targets, diagnostics: &[], warnings: &warnings };
+        // Different holdings can select different assets in the grid.
+        PendingRebalance::new(0, 1, observed, &[0.1, 0.0]);
+        let grid = PendingRebalance::new(0, 1, targets, &[0.0, 0.1]);
+        assert_eq!(grid.target(targets, 2), &[0.0, 0.0]);
+        let mut messages = Vec::new();
+        warnings.get().append_to(&mut messages);
+        assert!(messages.is_empty());
+        PendingRebalance::new(0, 1, observed, &[0.0, 0.1]);
+        warnings.get().append_to(&mut messages);
+        assert_eq!(messages, ["vol_target left cash for assets with invalid volatility"]);
+    }
+
+    #[test]
+    fn sizing_fixed_respects_default_gross_and_preserves_cash_below_it() {
+        use qb_schema::SizingSpec;
+
+        let panel = panel_from_prices(&[[100.0; 2]; 3]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        let factors = HashMap::<String, Vec<f64>>::new();
+        for (weights, cap, expected) in [
+            ([0.8, 0.5], None, [0.8 / 1.3, 0.5 / 1.3]),
+            ([0.4, 0.2], None, [0.4, 0.2]),
+            ([0.8, 0.5], Some(0.55), [0.55, 0.5 / 1.3]),
+        ] {
+            let mut spec = v2_sizing(SizingSpec::Fixed {
+                weights: panel.symbols.iter().cloned().zip(weights).collect(),
+            }, None);
+            spec.portfolio.budget = cap.map(|cap| BudgetSpec {
+                max_position_weight: Some(cap), ..BudgetSpec::default()
+            });
+            let out = run_backtest(&panel, &factors, &spec, &ctx, "fixed-gross", 0).unwrap();
+            for (actual, expected) in out.realized_weights[2..4].iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn sizing_fixed_composes_net_group_and_dynamic_turnover_limits() {
+        use qb_schema::SizingSpec;
+
+        let mut panel = panel_from_prices(&[[100.0; 3]; 5]);
+        panel.categorical.insert("sector".into(), qb_data::CategoricalColumn {
+            dict: vec!["one".into(), "two".into()],
+            codes: [0, 0, 1].repeat(5),
+        });
+        let mut ctx = full_panel_context(&panel);
+        ctx.benchmark = "US:A".into();
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        ctx.cost_sensitivity_bps = vec![0.0, 20.0, 100.0];
+        let mut spec = v2_sizing(SizingSpec::Fixed {
+            weights: BTreeMap::from([("US:A".into(), 0.6), ("US:B".into(), 0.3), ("US:C".into(), -0.2)]),
+        }, None);
+        spec.portfolio.budget = Some(BudgetSpec {
+            gross_max: Some(2.0),
+            net_min: Some(-0.1),
+            net_max: Some(0.4),
+            max_group_weight: Some(BTreeMap::from([("sector".into(), 0.3)])),
+            max_turnover: Some(0.25),
+            ..BudgetSpec::default()
+        });
+        let factors = HashMap::<String, Vec<f64>>::new();
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "fixed-budget", 0).unwrap();
+        // Net cap reduces the longs to 0.6. Sector then cuts them to 0.3.
+        // The first two decision bars move 0.25 each toward [0.2, 0.1, -0.2].
+        for (actual, expected) in out.realized_weights[3..9].iter()
+            .zip([0.1, 0.05, -0.1, 0.2, 0.1, -0.2])
+        {
+            assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+        }
+        assert_eq!(out.summary.cost_sensitivity.len(), 3);
+        assert!(out.summary.snooping_guard.compliance_warnings.is_empty());
+
+        spec.portfolio.budget = Some(BudgetSpec { net_min: Some(0.0), ..BudgetSpec::default() });
+        spec.portfolio.sizing = Some(SizingSpec::Fixed {
+            weights: BTreeMap::from([("US:A".into(), 0.2), ("US:B".into(), -0.6)]),
+        });
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "fixed-net-min", 0).unwrap();
+        assert_eq!(&out.realized_weights[3..6], &[0.2, -0.2, 0.0]);
+    }
+
+    #[test]
+    fn sizing_atr_risk_applies_portfolio_target_vol_before_gross_and_position_caps() {
+        use qb_schema::{SizingSpec, TargetVolSpec};
+
+        let mut panel = panel_from_prices(&[[100.0; 2]; 12]);
+        for (t, row) in panel.ret.chunks_exact_mut(2).enumerate() {
+            let sign = if t % 2 == 0 { 1.0 } else { -1.0 };
+            row.copy_from_slice(&[sign * 0.02, sign * 0.01]);
+        }
+        for (high, low) in panel.high.chunks_exact_mut(2).zip(panel.low.chunks_exact_mut(2)) {
+            high.copy_from_slice(&[102.0, 104.0]);
+            low.copy_from_slice(&[98.0, 96.0]);
+        }
+        panel.bars_per_year_override = Some(100.0);
+        let mut ctx = full_panel_context(&panel);
+        ctx.benchmark = "US:A".into();
+        ctx.window.in_sample[0] = panel.bar_label(9);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        let factors = HashMap::from([("f".into(), [2.0, 1.0].repeat(12))]);
+        let mut spec = v2_sizing(
+            SizingSpec::AtrRisk { risk_per_trade: 0.08, atr_window: "3".into(), stop_atr: 2.0 },
+            Some(SelectionRule::TopN { n: 2 }),
+        );
+        spec.portfolio.budget = Some(BudgetSpec {
+            gross_max: Some(0.9), max_position_weight: Some(0.45),
+            target_vol: Some(TargetVolSpec {
+                annual: 0.8 * 0.025 * (1000.0_f64 / 9.0).sqrt(),
+                window: "10".into(), max_leverage: 0.9,
+            }),
+            ..BudgetSpec::default()
+        });
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "atr-budget", 0).unwrap();
+        // [1.0, 0.5] -> [0.8, 0.4] -> [0.6, 0.3] -> [0.45, 0.3].
+        for (actual, expected) in out.realized_weights[20..22].iter().zip([0.45, 0.3]) {
+            assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+        }
+        assert!(out.summary.snooping_guard.compliance_warnings.is_empty());
+    }
+
+    #[test]
+    fn sizing_risk_parity_keeps_explicit_rank_sides_mutually_exclusive() {
+        use qb_schema::{CovarianceMethod, ShortSelectionRule, SizingSpec};
+
+        let mut panel = panel_from_prices(&[[100.0; 4]; 16]);
+        for (t, row) in panel.ret.chunks_exact_mut(4).enumerate() {
+            row.copy_from_slice(&[(t % 3) as f64 * 0.01, (t % 5) as f64 * 0.01,
+                (t % 2) as f64 * 0.01, (t % 7) as f64 * 0.01]);
+        }
+        let mut ctx = full_panel_context(&panel);
+        ctx.benchmark = "US:A".into();
+        ctx.window.in_sample[0] = panel.bar_label(11);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        let factors = HashMap::from([("f".into(), [4.0, 3.0, 2.0, 1.0].repeat(16))]);
+        let mut spec = v2_rank(Some(SelectionRule::TopN { n: 3 }), Some(ShortSelectionRule::TopN { n: 3 }));
+        spec.portfolio.sizing = Some(SizingSpec::RiskParity { window: "12".into(), cov: CovarianceMethod::Full });
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "rp-ranked", 0).unwrap();
+        let row = &out.realized_weights[48..52];
+        assert!(row[..3].iter().all(|weight| *weight > 0.0));
+        assert!((row[..3].iter().sum::<f64>() - 0.5).abs() < 1e-12);
+        assert_eq!(row[3], -0.5);
+        assert!(out.summary.snooping_guard.compliance_warnings.is_empty());
+    }
+
+    #[test]
+    fn sizing_dual_and_short_buffers_apply_budget_and_isolate_warnings() {
+        use qb_schema::{CovarianceMethod, ShortSelectionRule, SizingSpec, TargetVolSpec};
+
+        let mut panel = panel_from_prices(&[[100.0; 4]; 20]);
+        panel.high.fill(102.0);
+        panel.low.fill(98.0);
+        for (t, row) in panel.ret.chunks_exact_mut(4).enumerate() {
+            row.copy_from_slice(&[(t % 3) as f64 * 0.01, (t % 5) as f64 * 0.01,
+                (t % 2) as f64 * 0.01, (t % 7) as f64 * 0.01]);
+        }
+        let factors = HashMap::from([("f".into(), [4.0, 3.0, 2.0, 1.0].repeat(20))]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.benchmark = "US:A".into();
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        ctx.cost_sensitivity_bps = vec![0.0, 100.0, 500.0];
+        for two_sided in [true, false] {
+            for (sizing, warning) in [
+                (SizingSpec::RiskParity { window: "12".into(), cov: CovarianceMethod::Full }, "risk_parity full fell back"),
+                (SizingSpec::VolTarget { annual: 0.1, window: "3".into() }, "vol_target left cash"),
+                (SizingSpec::AtrRisk { risk_per_trade: 0.02, atr_window: "3".into(), stop_atr: 2.0 }, "atr_risk left cash"),
+            ] {
+                let mut spec = v2_rank(
+                    two_sided.then_some(SelectionRule::TopNBuffer { entry_n: 2, keep_n: 3 }),
+                    Some(ShortSelectionRule::TopNBuffer { entry_n: 2, keep_n: 3 }),
+                );
+                spec.portfolio.sizing = Some(sizing);
+                spec.portfolio.budget = Some(BudgetSpec {
+                    target_vol: Some(TargetVolSpec { annual: 0.10, window: "12".into(), max_leverage: 2.0 }),
+                    max_turnover: Some(0.08),
+                    max_position_weight: Some(0.12),
+                    ..BudgetSpec::default()
+                });
+                let out = run_backtest(&panel, &factors, &spec, &ctx, "buffered-budget", 0).unwrap();
+                let mut no_grid = ctx.clone();
+                no_grid.cost_sensitivity_bps.clear();
+                let reference = run_backtest(&panel, &factors, &spec, &no_grid, "buffered-budget", 0).unwrap();
+                assert_eq!(out.summary.cost_sensitivity.len(), 3);
+                let warnings = &out.summary.snooping_guard.compliance_warnings;
+                assert_eq!(*warnings, reference.summary.snooping_guard.compliance_warnings);
+                assert_eq!(warnings.iter().filter(|w| w.starts_with(warning)).count(), 1, "{warnings:?}");
+                assert_eq!(warnings.iter().filter(|w| w.starts_with("budget.target_vol skipped")).count(), 1, "{warnings:?}");
+                let last = &out.realized_weights[76..80];
+                assert!(last[2..].iter().all(|w| *w < 0.0));
+                if two_sided {
+                    assert!(last[..2].iter().all(|w| *w > 0.0));
+                } else {
+                    assert_eq!(&last[..2], &[0.0, 0.0]);
+                }
+                assert!(last.iter().all(|w| w.abs() <= 0.12 + 1e-12));
+            }
+        }
     }
 
     #[test]
@@ -2248,7 +2652,7 @@ mod tests {
         spec.portfolio.weighting = Some(WeightingScheme::InvVol20d);
         let resolve = |spec: &StrategySpec, exec| resolve_strategy(spec, exec, "US", Timeframe::D1);
         let legacy = resolve(&spec, ExecutionConfig::preset("US")).unwrap();
-        assert!(legacy.is_from_v1 && matches!(legacy.select.short, Some(resolve::ResolvedShort::MatchLong)));
+        assert!(legacy.is_from_v1 && matches!(legacy.select.as_ref().unwrap().short, Some(resolve::ResolvedShort::MatchLong)));
         assert_eq!(legacy.sizing, Sizing::InvVol { window: 20 });
         assert_eq!(legacy.budget.gross_max, 2.0);
         assert_eq!(legacy.budget.max_position_weight, Some(0.2));
@@ -2271,7 +2675,7 @@ mod tests {
         spec.portfolio.rebalance = None;
         spec.portfolio.allow_leverage = None;
         let modern = resolve(&spec, ExecutionConfig::preset("US")).unwrap();
-        assert!(!modern.is_from_v1 && matches!(modern.select.short, Some(resolve::ResolvedShort::Rule(_))));
+        assert!(!modern.is_from_v1 && matches!(modern.select.as_ref().unwrap().short, Some(resolve::ResolvedShort::Rule(_))));
         assert_eq!(modern.accounting, qb_schema::DEFAULT_V2_ACCOUNTING);
         assert_eq!(modern.execution().account.as_ref().unwrap().initial_capital, qb_schema::DEFAULT_V2_INITIAL_CAPITAL);
 
@@ -3407,7 +3811,9 @@ mod tests {
         let plan = DynamicTargets::Buffered {
             candidates: &[vec![(3, 4.0), (2, 3.0), (1, 2.0), (0, 1.0)]],
             builder: TargetBuilder {
-                strategy: &strategy, panel: &panel, volatility: &[], leg_budget: 1.0, effective_cap: 1.0,
+                strategy: &strategy,
+                sizing: SizingContext { panel: &panel, sizing: &strategy.sizing, volatility: &[], atr: &[], warnings: None },
+                filter_matrices: &[], leg_budget: 1.0, effective_cap: 1.0,
             },
         };
         let (order, _) = plan.order(0, &[0.3, 0.3, 0.3, 0.0]);
@@ -3668,7 +4074,11 @@ mod tests {
     fn cap_renormalizes_spillover_and_respects_no_leverage() {
         let mut target = [0.0_f64; 3];
         let selected = vec![(0, 10.0, 1), (1, 1.0, 2), (2, 1.0, 3)];
-        assign_weights(&selected, 1.0, 1.0, Sizing::Signal, 0.50, &[], 0, 3, &mut target);
+        let panel = panel_from_prices(&[[100.0; 3]]);
+        let sizing = SizingContext {
+            panel: &panel, sizing: &Sizing::Signal, volatility: &[], atr: &[], warnings: None,
+        };
+        assign_weights(&selected, 1.0, 1.0, 0.50, sizing, 0, &mut target, &mut BTreeMap::new());
         // Stock 0 is capped at 0.50; remaining 0.50 redistributes equally to stocks 1 and 2 (0.25 each).
         assert!((target[0] - 0.50).abs() < 1e-12);
         assert!((target[1] - 0.25).abs() < 1e-12);

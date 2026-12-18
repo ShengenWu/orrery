@@ -657,6 +657,14 @@ impl EngineState {
             ))?;
         let execution = ExecutionConfig::preset(&binding.market).with_overrides(&req.strategy.execution_overrides);
         let strategy = resolve_strategy(&req.strategy, execution, &binding.market, timeframe)?;
+        strategy.validate_native_signals()?;
+        let universe = registry.universe(&binding.universe_id)?;
+        if matches!(universe.kind, qb_data::UniverseKind::Static) {
+            strategy.validate_fixed_symbols(
+                |symbol| universe.symbols.iter().any(|member| member == symbol),
+                "the static universe",
+            )?;
+        }
         if strategy.categorical_fields().next().is_some() {
             let desc = self.data.describe(&binding.source_id)?;
             for field in strategy.categorical_fields() {
@@ -763,6 +771,10 @@ impl EngineState {
             Some(timeframe),
             &mut dividend_warning,
         )?;
+        strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
+        for field in strategy.categorical_fields() {
+            ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
+        }
         let mut instrument_warning = None;
         let instruments = if execution.account.is_some() {
             let instruments = match self.data.list_instruments(&b.source_id, None, usize::MAX) {

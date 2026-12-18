@@ -90,7 +90,7 @@
 }
 ```
 
-`spec_version: 2` 使用 `portfolio.select` 与 `portfolio.sizing`，并可指定 `portfolio.budget`。v1 与 v2 的选股、定仓和预算字段互斥。例如：
+`spec_version: 2` 使用 `portfolio.sizing`，并可指定 `portfolio.budget`。选股型定仓需要 `portfolio.select` 和至少一个信号，`fixed` 的配置见下文。v1 与 v2 的选股、定仓和预算字段互斥。以下是波动率倒数定仓的配置。
 
 ```json
 {
@@ -111,20 +111,25 @@
 - `select.type` 当前支持 `rank`。至少指定 `long` 或 `short`。显式规则先从高分端选多头，再从剩余候选的低分端选空头，两侧严格互斥。空头 `threshold` 比较取负后的分数。两侧都支持 `top_n_buffer`。缓冲规则在本侧前 `keep_n` 名中优先保留同向持仓，再按排名补足至 `entry_n`，要求 `1 <= entry_n <= keep_n`。
 - `match_long` 仅用于 `select.short`，须配置多头且两侧均不可用缓冲。候选数 `m >= 2` 时从全体候选的低分端取 `max(1, min(入选多头数, floor(m / 2)))` 只。若两侧重叠，空头权重覆盖多头权重，沿用 v1 `long_short` 的行为。候选少于两只时不开空。
 - 分组选股须同时配置 `group_by` 和正整数 `per_group_n`，且 `group_by` 须为数据源声明的非空分类字段。每组先预留高分端最多 `per_group_n` 名给多头，再从组内剩余候选的低分端为短边预留同样数量。合并各组的候选池后分别应用全局多空规则。分类缺失的候选会被跳过，运行摘要汇总受影响的格数和决策 bar 数。分组与任一侧的 `top_n_buffer` 或 `match_long` 互斥。
-- `sizing.type` 支持 `equal`、`signal` 和 `inv_vol`。`inv_vol.window` 接受正整数字符串（bar 数）、`Nd` 和 `Nw`。`4h` 作为窗口无效，周线只接受 bar 数和 `Nw`。日和周的换算沿用 DSL 的交易日口径。
+- `equal` 按等权，`signal` 按绝对得分（下限 `1e-4`），`inv_vol` 按窗口内样本波动率的倒数分配。三种策略都将权重归一化到本侧预算，并在单票触顶时把超出部分分配给未触顶的标的。
+- `risk_parity` 使用 `window` 和可选的 `cov`。缺省 `diag` 与同窗 `inv_vol` 完全一致。`full` 用决策 bar 及其之前窗口内所有入选标的均有有效收益的 bar 估计样本协方差，对角加上平均方差的 `1e-8` 倍，再用循环坐标下降求等风险贡献并应用同一侧预算。单侧超过 300 个标的、完整行少于 `max(10, floor(window / 2))`、协方差无效或 500 轮内未收敛时退回 `diag`。
+- `vol_target` 对本侧每只入选标的，用目标年化波动率 `annual` 除以 `window` 内样本波动率的年化值，再除以本侧入选数。年化系数为有效每年 bar 数的平方根。无有效正波动率的标的权重归零。
+- `atr_risk` 的单票权重绝对值为 `risk_per_trade / (stop_atr * ATR / close)`。Wilder ATR 以首批 `atr_window` 个有效真实波幅的算术平均为种子，之后按 `(前值 * (窗口 - 1) + 当前真实波幅) / 窗口` 更新。真实波幅取高低价差和高、低价相对前一有效收盘价的绝对差中的最大值。首根有效 bar 取非负高低价差，缺失 OHLC 跳过状态更新。无有效正 ATR 或收盘价的标的权重归零。DSL 的 `atr(n)` 计划在 M6.5 提供。
+- `fixed` 直接使用 `weights` 里的标的及有符号权重，如 `{"US:SPY":0.6,"US:TLT":0.4}`。须省略 `portfolio.select`，`signals` 可省略或传空数组，摘要仍输出 `"signals":[]`。权重须有限，映射须非空。标的须存在于行情面板，绑定静态池时还须列在池内。两个提交端点在递增样本外访问计数前校验标的。决策时已出池、收盘价无效或过滤未通过的标的权重归零，空出的资金留作现金。调仓支持日历与漂移触发，负权重受份额账户的卖空规则约束。
+- 窗口字段 `window` 与 `atr_window` 接受正整数字符串（bar 数）、`Nd` 和 `Nw`，日和周按 DSL 的交易日口径换算。周线只接受 bar 数和 `Nw`，`4h` 属于周期而非窗口写法。`annual`、`risk_per_trade` 和 `stop_atr` 须为有限正数。
 - `strategy.timeframe` 和请求顶层的 `timeframe` 可以任设其一，两处均指定时须相同。均省略时沿用数据源的原生周期规则。
 - 两个提交端点对版本不合法、字段混用和周期冲突返回 HTTP 400。发现 `scale`、`exit`、`overlay` 或 `select.type: "rule"` 时返回 HTTP 400，文案包含「待 M6.4/M6.5 实现」。
 - 引擎在内存中解析 v1 策略。运行摘要的 `spec` 保存原有格式，历史运行可用原策略重放。Swift 应用可展示 v2 运行摘要，实时调参沙盒暂仅支持 v1。
 
 `budget` 在每次调仓决策中按固定顺序执行一遍。
 
-1. `gross_max` 缺省为 `1.0`。同时配置多空时两侧各取 `gross_max / 2`，只配置一侧时取 `min(gross_max, 1)`。定仓阶段按侧分配权重，单票触及 `max_position_weight` 时将可用余量分给该侧尚有容量的标的。
+1. `gross_max` 缺省为 `1.0`。对 `equal`、`signal`、`inv_vol` 和 `risk_parity`，同时配置多空时两侧各取 `gross_max / 2`，只配置一侧时取 `min(gross_max, 1)`。定仓阶段按侧分配权重，单票触及 `max_position_weight` 时将可用余量分给该侧尚有容量的标的。`vol_target`、`atr_risk` 和 `fixed` 以定仓规则给出的原始权重进入第 2 步。
 2. `target_vol` 使用截至决策 bar（含）的 `window` 内，所有当前目标持仓的收益均有效的完整观测行。按样本全协方差估计年化组合波动率，乘以 `min(annual / 波动率, max_leverage)`。窗口单位同 `inv_vol.window`。完整观测少于 `max(10, floor(window / 2))` 或波动率无效时跳过缩放，并在摘要汇总告警。
 3. 总敞口先按 `gross_max` 等比缩减，再减小多头以满足 `net_max`，或减小空头以满足 `net_min`。`net_min`、`net_max` 须有限，且同时给定时下限不大于上限。减到零仍无法达到边界时汇总告警。
 4. 对缩放后的权重再次施加单票上限，然后按字段名顺序施加 `max_group_weight` 中的各分类上限。每组以 `sum(abs(weight))` 计算敞口，超限时组内等比缩减，分类缺失的标的免于该字段约束。截断释放的权重留作现金。
 5. `max_turnover` 使用双边换手 `sum(abs(w_new - w_old))`，其中 `w_old` 是决策时漂移后的实际权重。目标超限时从 `w_old` 向 `w_new` 线性插值。实际持仓已漂移超限时，插值目标仍可能超出第 3、4 步的边界。换手上限约束决策目标，决策到成交之间的价格变动可使实际成交换手不同。强平和穿仓平仓独立执行。
 
-`gross_max`、`max_position_weight`、`max_turnover`、`target_vol.annual`、`target_vol.max_leverage` 和每个分组上限均须为有限正数。`max_group_weight` 的键须为数据源声明的非空分类字段。v1 与只配置基础总敞口和单票上限的 v2 策略沿用第 1 步。各类汇总告警只统计主模拟的决策，写入 `summary.snooping_guard.compliance_warnings`，成本敏感性网格独立计算。
+`gross_max`、`max_position_weight`、`max_turnover`、`target_vol.annual`、`target_vol.max_leverage` 和每个分组上限均须为有限正数。`max_group_weight` 的键须为数据源声明的非空分类字段。v1 与只配置基础总敞口和单票上限的归一化定仓沿用第 1 步。`vol_target`、`atr_risk` 和 `fixed` 始终应用第 3、4 步的默认总敞口和已配置的单票上限，余量留作现金。各类汇总告警只统计主模拟的决策，按类型写入 `summary.snooping_guard.compliance_warnings`，成本敏感性网格独立计算。
 
 设置 `portfolio.rebalance_config` 后，引擎按其中的 `schedule` 调仓，v1 的 `portfolio.rebalance` 仍须提供。v2 缺省使用每日第一根 bar。
 

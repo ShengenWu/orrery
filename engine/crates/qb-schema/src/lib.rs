@@ -360,12 +360,28 @@ pub enum SelectSpec {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CovarianceMethod {
+    #[default]
+    Diag,
+    Full,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SizingSpec {
     Equal,
     Signal,
     InvVol { window: String },
+    RiskParity {
+        window: String,
+        #[serde(default)]
+        cov: CovarianceMethod,
+    },
+    Fixed { weights: BTreeMap<String, f64> },
+    VolTarget { annual: f64, window: String },
+    AtrRisk { risk_per_trade: f64, atr_window: String, stop_atr: f64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -839,6 +855,7 @@ pub struct StrategySpec {
     pub parent_run_id: Option<String>,
     #[serde(default)]
     pub change_note: String,
+    #[serde(default)]
     pub signals: Vec<SignalWeight>,
     pub portfolio: PortfolioConfig,
     /// Changes to the market's execution preset; data, universe and window are given per run.

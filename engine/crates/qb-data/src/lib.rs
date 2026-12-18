@@ -2,6 +2,7 @@
 //! See `docs/06-data-model.md`.
 
 pub mod disk_cache;
+pub mod indicators;
 pub mod panel;
 pub mod registry;
 pub mod resample;
@@ -11,6 +12,7 @@ pub mod sources;
 pub use panel::{CategoricalColumn, MISSING_CATEGORY, MarketPanel, PanelBuilder, field_requirements};
 pub use registry::{FieldAgg, MarketEntry, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
 pub use disk_cache::CacheStats;
+pub use indicators::wilder_atr;
 pub use sources::{DataManager, UniverseSel};
 pub use qb_schema::{Timeframe, bars_per_day};
 
