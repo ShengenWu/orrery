@@ -2902,6 +2902,8 @@ mod tests {
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],
@@ -2952,6 +2954,8 @@ mod tests {
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],
@@ -4229,6 +4233,8 @@ mod tests {
             signals: vec![SignalWeight { factor_id: "f".into(), weight: 1.0 }],
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 2 }),
                 filters: vec![],

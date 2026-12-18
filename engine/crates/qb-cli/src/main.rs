@@ -433,6 +433,8 @@ fn bench(
             }],
             portfolio: PortfolioConfig {
                 overlay: vec![],
+                scale: vec![],
+                exit: vec![],
                 direction: Some(Direction::LongOnly),
                 selection: Some(SelectionRule::TopN { n: 50 }),
                 filters: vec![],

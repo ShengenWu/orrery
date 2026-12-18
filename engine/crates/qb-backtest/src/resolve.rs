@@ -1,8 +1,8 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use qb_schema::{
-    AccountConfig, AccountingMode, BudgetSpec, CalendarPeriod, DEFAULT_V2_ACCOUNTING,
-    DEFAULT_V2_INITIAL_CAPITAL, Direction, ExecutionConfig, PortfolioConfig, RebalanceConfig,
-    RebalanceSchedule, RebalanceTrigger, RuleOrderSpec, SelectSpec, SelectionRule, ShortSelectionRule, SizingSpec,
+    AccountConfig, AccountingMode, BudgetSpec, CalendarPeriod, CooldownSpec, DEFAULT_V2_ACCOUNTING,
+    DEFAULT_V2_INITIAL_CAPITAL, Direction, ExecutionConfig, ExitAction, ExitRule, PortfolioConfig, RebalanceConfig,
+    RebalanceSchedule, RebalanceTrigger, RuleOrderSpec, ScaleAction, SelectSpec, SelectionRule, ShortSelectionRule, SizingSpec,
     StrategySpec, Timeframe, WeightingScheme,
 };
 use std::collections::BTreeMap;
@@ -165,6 +165,68 @@ pub fn validate_rebalance_config(config: Option<&RebalanceConfig>) -> Result<()>
     Ok(())
 }
 
+fn validate_lifecycle(portfolio: &PortfolioConfig) -> Result<()> {
+    let fraction = |path: &str, value: f64| {
+        ensure!(
+            value.is_finite() && value > 0.0 && value <= 1.0,
+            "{path}.fraction must be finite and in (0, 1]"
+        );
+        Ok(())
+    };
+    let expressions = |path: &str, when: Option<&str>, order: Option<&RuleOrderSpec>| {
+        if let Some(when) = when {
+            ensure!(!when.trim().is_empty(), "{path}.when must be nonempty");
+        }
+        if let Some(RuleOrderSpec::Stop { price, .. } | RuleOrderSpec::Limit { price, .. }) = order {
+            ensure!(!price.trim().is_empty(), "{path}.order.price must be nonempty");
+        }
+        Ok(())
+    };
+    for (i, rule) in portfolio.scale.iter().enumerate() {
+        let path = format!("portfolio.scale[{i}]");
+        expressions(&path, Some(&rule.when), rule.order.as_ref())?;
+        match rule.action {
+            ScaleAction::AddUnits { units, max_units } => {
+                ensure!(
+                    units.is_finite() && max_units.is_finite() && units > 0.0 && max_units > 0.0,
+                    "{path}.units and max_units must be finite and greater than 0"
+                );
+                ensure!(units <= max_units, "{path}.units must be at most max_units");
+            }
+            ScaleAction::Reduce { fraction: value } => fraction(&path, value)?,
+        }
+    }
+    for (i, rule) in portfolio.exit.iter().enumerate() {
+        let path = format!("portfolio.exit[{i}]");
+        let (when, order, action, cooldown) = match rule {
+            ExitRule::Signal { when, order, action, cooldown } => {
+                (Some(when.as_str()), order.as_ref(), action, cooldown)
+            }
+            ExitRule::Order { when, order, action, cooldown } => {
+                ensure!(
+                    !matches!(order, RuleOrderSpec::Market),
+                    "{path}.order must be stop or limit"
+                );
+                (when.as_deref(), Some(order), action, cooldown)
+            }
+        };
+        expressions(&path, when, order)?;
+        if let ExitAction::Reduce { fraction: value } = action {
+            fraction(&path, *value)?;
+        }
+        match cooldown {
+            Some(CooldownSpec::Bars { n }) => ensure!(*n >= 1, "{path}.cooldown.n must be at least 1"),
+            Some(CooldownSpec::NextRebalance)
+                if portfolio.rebalance_config.is_none() && matches!(portfolio.select, Some(SelectSpec::Rule { .. })) =>
+            {
+                bail!("select.rule 不支持 cooldown.next_rebalance，请改用 bars");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Resolve either contract against the execution preset/overrides and the effective panel frequency.
 pub fn resolve_strategy(
     spec: &StrategySpec,
@@ -185,6 +247,12 @@ pub fn resolve_strategy(
             "portfolio.overlay[{i}].exposure must be finite and between 0 and 1"
         );
     }
+    let uses_lifecycle = !portfolio.scale.is_empty() || !portfolio.exit.is_empty();
+    ensure!(
+        !uses_lifecycle || spec.spec_version == Some(2),
+        "portfolio.scale and portfolio.exit require strategy.spec_version 2"
+    );
+    validate_lifecycle(portfolio)?;
     validate_rebalance_config(portfolio.rebalance_config.as_ref())?;
     let (parts, is_from_v1) = match spec.spec_version.unwrap_or(1) {
         1 => (upgrade_v1(portfolio)?, true),
@@ -255,6 +323,10 @@ pub fn resolve_strategy(
         }
     };
 
+    ensure!(
+        !uses_lifecycle || execution.accounting.unwrap_or(DEFAULT_V2_ACCOUNTING) == AccountingMode::Shares,
+        "scale 与 exit 须使用 shares 记账模式"
+    );
     let accounting = if is_from_v1 {
         let mode = if execution.account.is_some() {
             AccountingMode::Shares

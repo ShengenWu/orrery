@@ -347,6 +347,44 @@
       ],
       "type": "object"
     },
+    "CooldownSpec": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "bars"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "next_rebalance"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "CostSensitivityPoint": {
       "properties": {
         "full_cagr": {
@@ -704,6 +742,127 @@
       },
       "type": "object"
     },
+    "ExitAction": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "close"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fraction": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "reduce"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "fraction",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExitRule": {
+      "oneOf": [
+        {
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/ExitAction"
+            },
+            "cooldown": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CooldownSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "order": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleOrderSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "signal"
+              ],
+              "type": "string"
+            },
+            "when": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "type",
+            "when"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/ExitAction"
+            },
+            "cooldown": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CooldownSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "order": {
+              "$ref": "#/definitions/RuleOrderSpec"
+            },
+            "type": {
+              "enum": [
+                "order"
+              ],
+              "type": "string"
+            },
+            "when": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "order",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "FactorScope": {
       "description": "Whether a factor needs a universe (`cross_sectional`) or works on any single instrument.",
       "enum": [
@@ -1024,6 +1183,12 @@
             }
           ]
         },
+        "exit": {
+          "items": {
+            "$ref": "#/definitions/ExitRule"
+          },
+          "type": "array"
+        },
         "filters": {
           "description": "DSL filter expressions evaluated on decision bar `t`; a symbol passes iff every filter evaluates to `> 0.0` (`NaN` fails).",
           "items": {
@@ -1062,6 +1227,12 @@
             }
           ],
           "description": "Structured rebalance trigger configuration. When set, overrides and ignores the legacy `rebalance` field."
+        },
+        "scale": {
+          "items": {
+            "$ref": "#/definitions/ScaleRule"
+          },
+          "type": "array"
         },
         "select": {
           "anyOf": [
@@ -1393,6 +1564,82 @@
       },
       "required": [
         "in_sample"
+      ],
+      "type": "object"
+    },
+    "ScaleAction": {
+      "oneOf": [
+        {
+          "properties": {
+            "max_units": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "add_units"
+              ],
+              "type": "string"
+            },
+            "units": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "max_units",
+            "type",
+            "units"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fraction": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "reduce"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "fraction",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ScaleRule": {
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/ScaleAction"
+        },
+        "once": {
+          "default": false,
+          "type": "boolean"
+        },
+        "order": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleOrderSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "when": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "when"
       ],
       "type": "object"
     },
