@@ -108,20 +108,28 @@
 }
 ```
 
-- `select.type` 当前支持 `rank`。至少指定 `long` 或 `short`。显式规则先从高分端选多头，再从剩余候选的低分端选空头，两侧严格互斥。空头 `threshold` 比较取负后的分数。两侧都支持 `top_n_buffer`。缓冲规则在本侧前 `keep_n` 名中优先保留同向持仓，再按排名补足至 `entry_n`，要求 `1 <= entry_n <= keep_n`。
+- `select.type: "rank"` 至少指定 `long` 或 `short`。显式规则先从高分端选多头，再从剩余候选的低分端选空头，两侧严格互斥。空头 `threshold` 比较取负后的分数。两侧都支持 `top_n_buffer`。缓冲规则在本侧前 `keep_n` 名中优先保留同向持仓，再按排名补足至 `entry_n`，要求 `1 <= entry_n <= keep_n`。
 - `match_long` 仅用于 `select.short`，须配置多头且两侧均不可用缓冲。候选数 `m >= 2` 时从全体候选的低分端取 `max(1, min(入选多头数, floor(m / 2)))` 只。若两侧重叠，空头权重覆盖多头权重，沿用 v1 `long_short` 的行为。候选少于两只时不开空。
 - 分组选股须同时配置 `group_by` 和正整数 `per_group_n`，且 `group_by` 须为数据源声明的非空分类字段。每组先预留高分端最多 `per_group_n` 名给多头，再从组内剩余候选的低分端为短边预留同样数量。合并各组的候选池后分别应用全局多空规则。分类缺失的候选会被跳过，运行摘要汇总受影响的格数和决策 bar 数。分组与任一侧的 `top_n_buffer` 或 `match_long` 互斥。
 - `equal` 按等权，`signal` 按绝对得分（下限 `1e-4`），`inv_vol` 按窗口内样本波动率的倒数分配。三种策略都将权重归一化到本侧预算，并在单票触顶时把超出部分分配给未触顶的标的。
 - `risk_parity` 使用 `window` 和可选的 `cov`。缺省 `diag` 与同窗 `inv_vol` 完全一致。`full` 用决策 bar 及其之前窗口内所有入选标的均有有效收益的 bar 估计样本协方差，对角加上平均方差的 `1e-8` 倍，再用循环坐标下降求等风险贡献并应用同一侧预算。单侧超过 300 个标的、完整行少于 `max(10, floor(window / 2))`、协方差无效或 500 轮内未收敛时退回 `diag`。
 - `vol_target` 对本侧每只入选标的，用目标年化波动率 `annual` 除以 `window` 内样本波动率的年化值，再除以本侧入选数。年化系数为有效每年 bar 数的平方根。无有效正波动率的标的权重归零。
 - `atr_risk` 的单票权重绝对值为 `risk_per_trade / (stop_atr * ATR / close)`。Wilder ATR 以首批 `atr_window` 个有效真实波幅的算术平均为种子，之后按 `(前值 * (窗口 - 1) + 当前真实波幅) / 窗口` 更新。真实波幅取高低价差和高、低价相对前一有效收盘价的绝对差中的最大值。首根有效 bar 取非负高低价差，缺失 OHLC 跳过状态更新。无有效正 ATR 或收盘价的标的权重归零。DSL 的 `atr(n)` 计划在 M6.5 提供。
-- `fixed` 直接使用 `weights` 里的标的及有符号权重，如 `{"US:SPY":0.6,"US:TLT":0.4}`。须省略 `portfolio.select`，`signals` 可省略或传空数组，摘要仍输出 `"signals":[]`。权重须有限，映射须非空。标的须存在于行情面板，绑定静态池时还须列在池内。两个提交端点在递增样本外访问计数前校验标的。决策时已出池、收盘价无效或过滤未通过的标的权重归零，空出的资金留作现金。调仓支持日历与漂移触发，负权重受份额账户的卖空规则约束。
+- `fixed` 读取 `weights` 里的标的及权重，如 `{"US:SPY":0.6,"US:TLT":0.4}`。允许省略 `portfolio.select` 或配置 `select.rule`，`signals` 可省略或传空数组，摘要仍输出 `"signals":[]`。权重须有限，映射须非空。标的须存在于行情面板，绑定静态池时还须列在池内。两个提交端点在递增样本外访问计数前校验标的。省略 `select` 时，固定调仓使用有符号权重，支持日历与漂移触发。决策时已出池、收盘价无效或过滤未通过的标的权重归零，空出的资金留作现金。负权重受份额账户的卖空规则约束。
 - 窗口字段 `window` 与 `atr_window` 接受正整数字符串（bar 数）、`Nd` 和 `Nw`，日和周按 DSL 的交易日口径换算。周线只接受 bar 数和 `Nw`，`4h` 属于周期而非窗口写法。`annual`、`risk_per_trade` 和 `stop_atr` 须为有限正数。
 - `strategy.timeframe` 和请求顶层的 `timeframe` 可以任设其一，两处均指定时须相同。均省略时沿用数据源的原生周期规则。
-- 两个提交端点对版本不合法、字段混用和周期冲突返回 HTTP 400。发现 `scale`、`exit`、`overlay` 或 `select.type: "rule"` 时返回 HTTP 400，文案包含「待 M6.4/M6.5 实现」。
+- 两个提交端点对版本不合法、字段混用和周期冲突返回 HTTP 400。发现 `scale`、`exit` 或 `overlay` 时返回 HTTP 400，文案包含「待 M6.4/M6.5 实现」。
 - 引擎在内存中解析 v1 策略。运行摘要的 `spec` 保存原有格式，历史运行可用原策略重放。Swift 应用可展示 v2 运行摘要，实时调参沙盒暂仅支持 v1。
 
-`budget` 在每次调仓决策中按固定顺序执行一遍。
+#### `select.rule`
+
+`entry_long`、`entry_short`、`exit_long` 和 `exit_short` 各接收一条规则，至少提供一条入场规则。规则的 `when` 使用 DSL，有限且大于零时触发。`order` 可省略，默认市价单，也可指定 `{"type":"stop","price":"…"}` 或 `{"type":"limit","price":"…"}`。条件单的 `price` 使用决策 bar 收盘可得的数据，价格须有限且为正。订单从下一根 bar 起撮合。条件单默认 `tif: "next_bar"`，可设 `"gtc"` 持续挂单。同标的同方向有未成交挂单或可重试余单时，跳过新的同向订单。
+
+每根决策 bar 收盘时，按实际成交后的 `qty` 推导持仓状态，`abs(qty) <= 1e-12` 视为空仓。空仓时双向入场条件同时成立则保持空仓并汇总告警。持仓时先判断本侧离场，离场独立于池成员资格和 `filters`。同根决策 bar 上离场与反向入场同时成立时，反手单仅在下一根 bar 的平仓单全额成交且持仓归零后才参与撮合。平仓未触发、被拒、部分成交，或反手价未触及，均使本次反手作废，反手的 `gtc` 也只在该根 bar 有效。入场要求标的在池内、收盘价有效且通过全部过滤。成交原因分别记录为 `entry_rule` 和 `rule_exit`。
+
+规则选股要求 `accounting: "shares"`，禁止同时配置 `rebalance_config`，允许省略 `signals`。`sizing` 仅支持 `atr_risk`、`vol_target` 和 `fixed`。其中 `vol_target` 按逐标的 `n_side = 1` 定仓，`fixed` 取配置权重的绝对值，再按入场方向加符号。用决策收盘价 `ref_price = close[t, s]` 将新仓权重换算为股数或合约数。`budget` 先扣除当根未提交离场单的已有仓位占用，再依次对当根新仓施加 `gross_max`（缺省为 `1.0`）、`net_max`、`net_min`、`max_position_weight` 和 `max_group_weight`。`target_vol` 与 `max_turnover` 禁用。`pos.*`、`portfolio.*` 状态变量及 DSL `atr(n)` 计划在 M6.5 提供。
+
+调仓策略的 `budget` 在每次调仓决策中按固定顺序执行一遍。
 
 1. `gross_max` 缺省为 `1.0`。对 `equal`、`signal`、`inv_vol` 和 `risk_parity`，同时配置多空时两侧各取 `gross_max / 2`，只配置一侧时取 `min(gross_max, 1)`。定仓阶段按侧分配权重，单票触及 `max_position_weight` 时将可用余量分给该侧尚有容量的标的。`vol_target`、`atr_risk` 和 `fixed` 以定仓规则给出的原始权重进入第 2 步。
 2. `target_vol` 使用截至决策 bar（含）的 `window` 内，所有当前目标持仓的收益均有效的完整观测行。按样本全协方差估计年化组合波动率，乘以 `min(annual / 波动率, max_leverage)`。窗口单位同 `inv_vol.window`。完整观测少于 `max(10, floor(window / 2))` 或波动率无效时跳过缩放，并在摘要汇总告警。
