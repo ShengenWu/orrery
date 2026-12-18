@@ -4,8 +4,16 @@ import SwiftUI
 struct StrategiesView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
+    @State private var showSweepRuns = false
 
     private var comparing: Bool { appState.compareRunIds.count >= 2 }
+
+    private var visibleRuns: [BacktestRunSummary] {
+        appState.runs.filter { run in
+            showSweepRuns || run.sweepId == nil || run.runId == appState.selectedRunId
+                || appState.compareRunIds.contains(run.runId)
+        }
+    }
 
     /// One run: its detail. Several (⌘/⇧-click): side by side.
     private var selection: Binding<Set<String>> {
@@ -35,31 +43,40 @@ struct StrategiesView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            List(selection: selection) {
-                ForEach(appState.runs) { run in
-                    RunRow(
-                        run: run,
-                        subtitle: runSubtitle(run),
-                        isComparing: comparing,
-                        isIncludedInCompare: comparing
-                            ? appState.compareRunIds.contains(run.runId)
-                            : appState.selectedRunId == run.runId,
-                        canToggleCompare: comparing || appState.selectedRunId != run.runId
-                    ) {
-                        appState.toggleCompareRun(run.runId)
+            VStack(alignment: .leading, spacing: 0) {
+                if appState.runs.contains(where: { $0.sweepId != nil }) {
+                    Toggle("显示扫描子运行", isOn: $showSweepRuns)
+                        .controlSize(.small)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
+                List(selection: selection) {
+                    ForEach(visibleRuns) { run in
+                        RunRow(
+                            run: run,
+                            subtitle: runSubtitle(run),
+                            isComparing: comparing,
+                            isIncludedInCompare: comparing
+                                ? appState.compareRunIds.contains(run.runId)
+                                : appState.selectedRunId == run.runId,
+                            canToggleCompare: comparing || appState.selectedRunId != run.runId
+                        ) {
+                            appState.toggleCompareRun(run.runId)
+                        }
+                        .tag(run.runId)
                     }
-                    .tag(run.runId)
+                }
+                .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if let id = ids.first {
+                        Button("在 K 线中查看") { openChart(id) }
+                    }
+                } primaryAction: { ids in
+                    if let id = ids.first { openChart(id) }
                 }
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-            .contextMenu(forSelectionType: String.self) { ids in
-                if let id = ids.first {
-                    Button("在 K 线中查看") { openChart(id) }
-                }
-            } primaryAction: { ids in
-                if let id = ids.first { openChart(id) }
-            }
+            .onChange(of: appState.workspaceGeneration) { _, _ in showSweepRuns = false }
             .frame(width: 300)
 
             Divider()

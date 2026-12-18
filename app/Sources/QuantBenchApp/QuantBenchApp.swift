@@ -224,16 +224,22 @@ final class AppState: ObservableObject {
     @Published var compareRunIds: [String] = []
 
     @Published var runs: [BacktestRunSummary] = []
-    @Published var selectedRunId: String?
+    @Published var selectedRunId: String? {
+        didSet { if selectedRunId != oldValue { chartTimeframeOverride = nil } }
+    }
     @Published var equityCurves: [String: [EquityPoint]] = [:]
     @Published private(set) var runSymbols: [String: [RunSymbolSummary]] = [:]
 
     /// Global instrument id shown on the K-line page.
     @Published var selectedSymbol: String = "US:SPY"
     /// nil: the run's source, else the market's primary source.
-    @Published var chartSourceId: String?
+    @Published var chartSourceId: String? {
+        didSet { if chartSourceId != oldValue { chartTimeframeOverride = nil } }
+    }
+    @Published private var chartTimeframeOverride: String?
     @Published private var chartRequiresSource = false
     private var chartLoadGeneration: UInt64 = 0
+    private var loadedChartRequest: ChartRequest?
     @Published var showSymbolSearch = false
     @Published var chartError: String?
     @Published var isLoadingChart = false
@@ -456,6 +462,8 @@ final class AppState: ObservableObject {
         selectedSymbol = "US:SPY"
         chartSourceId = nil
         chartRequiresSource = false
+        chartTimeframeOverride = nil
+        loadedChartRequest = nil
         chartError = nil
         isLoadingChart = false
         chartFactorId = nil
@@ -537,6 +545,62 @@ final class AppState: ObservableObject {
         return chartRequiresSource ? nil : primarySource(forMarket: market)
     }
 
+    struct ChartRequest: Equatable {
+        let symbol: String
+        let sourceId: String
+        let universeId: String?
+        let runId: String?
+        let factorId: String?
+        let timeframe: String
+
+        var apiTimeframe: String? {
+            ["4h", "1d", "1w"].contains(timeframe) ? timeframe : nil
+        }
+    }
+
+    private var effectiveChartSourceId: String? {
+        historicalChartSourceId ?? chartSourceId ?? defaultChartSourceId
+    }
+
+    var chartRunTimeframe: String? { chartRun.map { $0.timeframe ?? "1d" } }
+
+    var chartTimeframes: [String] {
+        guard let sourceId = effectiveChartSourceId,
+              let frequency = latestSources.first(where: { $0.id == sourceId })?.frequency else { return [] }
+        let supported = ["1m", "5m", "1h", "4h", "1d", "1w"]
+        guard let index = supported.firstIndex(of: frequency) else { return [frequency] }
+        return [frequency] + supported.dropFirst(index + 1).filter { ["4h", "1d", "1w"].contains($0) }
+    }
+
+    var chartTimeframe: String {
+        let choices = chartTimeframes
+        if let override = chartTimeframeOverride, choices.contains(override) { return override }
+        if let runTimeframe = chartRunTimeframe, choices.contains(runTimeframe) { return runTimeframe }
+        return choices.first ?? chartRunTimeframe ?? "1d"
+    }
+
+    var chartRequest: ChartRequest? {
+        guard let sourceId = effectiveChartSourceId else { return nil }
+        return ChartRequest(
+            symbol: selectedSymbol, sourceId: sourceId,
+            universeId: chartRun?.universeId.flatMap { $0.isEmpty ? nil : $0 } ?? effectiveEvalUniverse?.id,
+            runId: selectedRunId, factorId: chartFactorId, timeframe: chartTimeframe
+        )
+    }
+
+    var replayBundle: ChartBundle? {
+        chartRequest == loadedChartRequest ? chartBundle : nil
+    }
+
+    func selectChartTimeframe(_ timeframe: String) {
+        guard chartTimeframes.contains(timeframe), timeframe != chartTimeframe else { return }
+        chartTimeframeOverride = timeframe
+        selectedTradeId = nil
+        chartFocusRange = nil
+        brushedRange = nil
+        visibleRange = nil
+    }
+
     func universeName(_ id: String?) -> String {
         guard let id, !id.isEmpty else { return "—" }
         return workspace?.universe(id)?.name ?? id
@@ -552,7 +616,7 @@ final class AppState: ObservableObject {
     }
 
     var selectedRun: BacktestRunSummary? {
-        runs.first(where: { $0.runId == selectedRunId }) ?? runs.first
+        runs.first(where: { $0.runId == selectedRunId }) ?? runs.first(where: { $0.sweepId == nil })
     }
 
     private var canUseWorkspace: Bool { !isShuttingDown && client.isReady && engineStartError == nil }
@@ -734,7 +798,7 @@ final class AppState: ObservableObject {
             }
             self.runs = fetchedRuns
             if selectedRunId == nil {
-                selectedRunId = fetchedRuns.first?.runId
+                selectedRunId = fetchedRuns.first { $0.sweepId == nil }?.runId
             }
 
             // Load only what the active tab immediately shows; other tabs load lazily when visited.
@@ -1105,33 +1169,37 @@ final class AppState: ObservableObject {
         let generation = workspaceGeneration
         chartLoadGeneration &+= 1
         let load = chartLoadGeneration
-        // Cross-sectional sub-chart factors need a universe: the run's, else the evaluation universe.
-        let universe = chartRun?.universeId.flatMap { $0.isEmpty ? nil : $0 } ?? effectiveEvalUniverse?.id
         if let chartSourceId, !chartSources(forMarket: marketOf(selectedSymbol)).contains(where: { $0.id == chartSourceId }) {
             self.chartSourceId = nil
             chartRequiresSource = true
         }
-        guard let sourceId = historicalChartSourceId ?? chartSourceId ?? defaultChartSourceId else {
+        guard let request = chartRequest else {
+            loadedChartRequest = nil
             chartBundle = nil
             chartError = nil
             isLoadingChart = false
             return
         }
+        chartError = nil
         isLoadingChart = true
         defer { if workspaceGeneration == generation, chartLoadGeneration == load { isLoadingChart = false } }
         do {
             let bundle = try await client.fetchChartBundle(
-                instrumentId: selectedSymbol,
-                sourceId: sourceId,
-                universeId: universe,
-                runId: selectedRunId,
-                factorId: chartFactorId
+                instrumentId: request.symbol,
+                sourceId: request.sourceId,
+                universeId: request.universeId,
+                // The API serves native 1m/5m/1h through an omitted timeframe and run_id.
+                runId: request.apiTimeframe == nil ? nil : request.runId,
+                factorId: request.factorId,
+                timeframe: request.apiTimeframe
             )
-            guard isCurrentGeneration(generation), chartLoadGeneration == load else { return }
+            guard isCurrentGeneration(generation), chartLoadGeneration == load, chartRequest == request else { return }
+            loadedChartRequest = request
             chartBundle = bundle
             chartError = nil
         } catch {
-            guard isCurrentGeneration(generation), chartLoadGeneration == load else { return }
+            guard isCurrentGeneration(generation), chartLoadGeneration == load, chartRequest == request else { return }
+            loadedChartRequest = nil
             chartBundle = nil
             chartError = error.localizedDescription
         }
@@ -1181,7 +1249,7 @@ final class AppState: ObservableObject {
             guard let self, self.isCurrentGeneration(generation) else { return }
             let ctx = UiContext(
                 activeTab: self.selectedTab.rawValue,
-                sourceId: self.chartBundle?.sourceId ?? self.chartSourceId,
+                sourceId: self.chartRequest?.sourceId,
                 universeId: self.selectedRun?.universeId ?? self.effectiveEvalUniverse?.id,
                 activeRunId: self.selectedRunId,
                 activeFactorId: self.selectedFactorId,
@@ -1242,7 +1310,7 @@ final class AppState: ObservableObject {
         workspaceTask { generation in
             guard let runs = try? await self.client.fetchRuns(), self.isCurrentGeneration(generation) else { return }
             self.runs = runs
-            guard selectFirst, let first = runs.first else { return }
+            guard selectFirst, let first = runs.first(where: { $0.sweepId == nil }) else { return }
             self.selectedRunId = first.runId
             await self.loadEquity(runId: first.runId)
             guard self.isCurrentGeneration(generation) else { return }
@@ -1282,7 +1350,7 @@ final class AppState: ObservableObject {
             if !rid.isEmpty {
                 recordAgentAction(AgentActionEvent(label: rname, iconName: "chart.line.uptrend.xyaxis", target: .run(rid)))
             }
-            reloadRuns(selectFirst: true)
+            reloadRuns(selectFirst: rObj?["sweep_id"] as? String == nil)
         case "verdict_updated":
             reloadRuns(selectFirst: false)
         case "annotation_added":

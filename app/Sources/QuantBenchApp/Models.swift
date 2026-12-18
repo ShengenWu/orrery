@@ -182,6 +182,73 @@ struct UniverseInfo: Codable, Identifiable, Hashable {
     }
 }
 
+enum JSONValue: Codable, Hashable {
+    case object([String: JSONValue])
+    case array([JSONValue])
+    case string(String)
+    case integer(Int64)
+    case unsignedInteger(UInt64)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if value.decodeNil() { self = .null }
+        else if let item = try? value.decode(Bool.self) { self = .bool(item) }
+        else if let item = try? value.decode(Int64.self) { self = .integer(item) }
+        else if let item = try? value.decode(UInt64.self) { self = .unsignedInteger(item) }
+        else if let item = try? value.decode(Double.self) { self = .number(item) }
+        else if let item = try? value.decode(String.self) { self = .string(item) }
+        else if let item = try? value.decode([JSONValue].self) { self = .array(item) }
+        else { self = .object(try value.decode([String: JSONValue].self)) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        switch self {
+        case .object(let item): try value.encode(item)
+        case .array(let item): try value.encode(item)
+        case .string(let item): try value.encode(item)
+        case .integer(let item): try value.encode(item)
+        case .unsignedInteger(let item): try value.encode(item)
+        case .number(let item): try value.encode(item)
+        case .bool(let item): try value.encode(item)
+        case .null: try value.encodeNil()
+        }
+    }
+
+    var object: [String: JSONValue]? {
+        if case .object(let value) = self { return value }
+        return nil
+    }
+
+    var array: [JSONValue]? {
+        if case .array(let value) = self { return value }
+        return nil
+    }
+
+    var string: String? {
+        if case .string(let value) = self { return value }
+        return nil
+    }
+
+    var positiveInt: Int? {
+        guard case .integer(let value) = self, value > 0 else { return nil }
+        return Int(exactly: value)
+    }
+
+    var isPresent: Bool {
+        switch self {
+        case .null: return false
+        case .array(let values): return !values.isEmpty
+        default: return true
+        }
+    }
+}
+
+typealias ExecutionOverrides = [String: JSONValue]
+
 struct ExecutionConfig: Codable, Hashable {
     let signalLagBars: Int
     let fillPrice: String
@@ -189,6 +256,8 @@ struct ExecutionConfig: Codable, Hashable {
     let slippageBps: Double
     let spreadBps: Double
     let cashRateAnnual: Double?
+    let account: JSONValue?
+    let constraints: JSONValue?
 
     enum CodingKeys: String, CodingKey {
         case signalLagBars = "signal_lag_bars"
@@ -197,6 +266,7 @@ struct ExecutionConfig: Codable, Hashable {
         case slippageBps = "slippage_bps"
         case spreadBps = "spread_bps"
         case cashRateAnnual = "cash_rate_annual"
+        case account, constraints
     }
 
     var totalCostBps: Double { commissionBps + slippageBps + spreadBps }
@@ -252,6 +322,14 @@ struct RebalanceScheduleSpec: Codable, Hashable {
     enum CodingKeys: String, CodingKey {
         case type, n, period
         case nthBar = "nth_bar"
+    }
+
+    var editableBarKey: String? {
+        switch type {
+        case "every_n_bars" where n != nil: return "n"
+        case "calendar" where nthBar != nil: return "nth_bar"
+        default: return nil
+        }
     }
 }
 
@@ -315,10 +393,93 @@ struct StrategySpecSummary: Codable, Hashable {
     let name: String
     let signals: [SignalWeight]
     let portfolio: PortfolioConfigSpec
+    let json: [String: JSONValue]
 
     enum CodingKeys: String, CodingKey {
         case id, name, signals, portfolio, timeframe
         case specVersion = "spec_version"
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        specVersion = try fields.decodeIfPresent(Int.self, forKey: .specVersion)
+        timeframe = try fields.decodeIfPresent(String.self, forKey: .timeframe)
+        id = try fields.decode(String.self, forKey: .id)
+        name = try fields.decode(String.self, forKey: .name)
+        signals = try fields.decodeIfPresent([SignalWeight].self, forKey: .signals) ?? []
+        portfolio = try fields.decode(PortfolioConfigSpec.self, forKey: .portfolio)
+        json = try decoder.singleValueContainer().decode([String: JSONValue].self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(json)
+    }
+
+    var executionOverrides: ExecutionOverrides { json["execution_overrides"]?.object ?? [:] }
+
+    var rankSelection: [String: JSONValue]? {
+        guard let selection = json["portfolio"]?.object?["select"]?.object,
+              selection["type"]?.string == "rank" else { return nil }
+        return selection
+    }
+
+    var readOnlySandboxTags: [String] {
+        let fields = json["portfolio"]?.object ?? [:]
+        var tags: [String] = []
+        if specVersion == 2 { tags.append("V2") }
+        if json["subprocess"]?.isPresent == true { tags.append("子进程 · 只读") }
+        if fields["select"]?.object?["type"]?.string == "rule" { tags.append("规则选股 · 只读") }
+        if fields["sizing"]?.isPresent == true { tags.append("仓位计算 · 只读") }
+        if fields["budget"]?.isPresent == true { tags.append("预算 · 只读") }
+        if fields["scale"]?.isPresent == true { tags.append("加减仓 · 只读") }
+        if fields["exit"]?.isPresent == true { tags.append("离场 · 只读") }
+        if fields["overlay"]?.isPresent == true { tags.append("敞口调节 · 只读") }
+        if executionOverrides["account"]?.isPresent == true { tags.append("账户 · 只读") }
+        if executionOverrides["constraints"]?.isPresent == true { tags.append("市场约束 · 只读") }
+        return tags
+    }
+
+    func sandboxStrategy(
+        name: String, parentRunId: String, changeNote: String, signals: [JSONValue]?,
+        topN: Int, shortTopN: Int, weighting: String, rebalance: String, rebalanceBar: Int, slippage: Double
+    ) -> [String: JSONValue] {
+        var strategy = json
+        var portfolio = json["portfolio"]?.object ?? [:]
+        if var rank = rankSelection {
+            for (side, n) in [("long", topN), ("short", shortTopN)] {
+                if var rule = rank[side]?.object, rule["type"]?.string == "top_n" {
+                    rule["n"] = .integer(Int64(n))
+                    rank[side] = .object(rule)
+                }
+            }
+            portfolio["select"] = .object(rank)
+        } else if specVersion != 2 {
+            if var selection = portfolio["selection"]?.object, selection["type"]?.string == "top_n" {
+                selection["n"] = .integer(Int64(topN))
+                portfolio["selection"] = .object(selection)
+            }
+            if self.portfolio.weighting != nil { portfolio["weighting"] = .string(weighting) }
+        }
+        if var config = portfolio["rebalance_config"]?.object, var schedule = config["schedule"]?.object {
+            if let key = self.portfolio.rebalanceConfig?.schedule.editableBarKey {
+                schedule[key] = .integer(Int64(rebalanceBar))
+                config["schedule"] = .object(schedule)
+                portfolio["rebalance_config"] = .object(config)
+            }
+        } else if specVersion != 2 && self.portfolio.rebalance != nil {
+            portfolio["rebalance"] = .string(rebalance)
+        }
+        var overrides = executionOverrides
+        overrides["slippage_bps"] = .number(slippage)
+        strategy["execution_overrides"] = .object(overrides)
+        strategy["portfolio"] = .object(portfolio)
+        strategy["name"] = .string(name)
+        strategy["parent_run_id"] = .string(parentRunId)
+        strategy["change_note"] = .string(changeNote)
+        strategy["created_by"] = .string("human:sandbox")
+        if let signals { strategy["signals"] = .array(signals) }
+        return strategy
     }
 }
 
@@ -606,6 +767,9 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
     let benchmark: String?
     let execution: ExecutionConfig?
     let parentRunId: String?
+    let sweepId: String?
+    let purpose: String?
+    let hypothesisId: String?
     let changeNote: String
     let createdAt: String
     let createdBy: String
@@ -627,6 +791,9 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
         case sourceId = "source_id"
         case window, benchmark, execution, spec, timeframe
         case parentRunId = "parent_run_id"
+        case sweepId = "sweep_id"
+        case purpose
+        case hypothesisId = "hypothesis_id"
         case changeNote = "change_note"
         case createdAt = "created_at"
         case createdBy = "created_by"
@@ -671,6 +838,9 @@ struct EquityPoint: Codable, Identifiable, Hashable {
     let benchmarkDrawdown: Double
     let dailyReturn: Double
     let grossExposure: Double
+    let cash: Double?
+    let marginUsed: Double?
+    let netExposure: Double?
 
     enum CodingKeys: String, CodingKey {
         case date, equity, drawdown
@@ -678,6 +848,9 @@ struct EquityPoint: Codable, Identifiable, Hashable {
         case benchmarkDrawdown = "benchmark_drawdown"
         case dailyReturn = "daily_return"
         case grossExposure = "gross_exposure"
+        case cash
+        case marginUsed = "margin_used"
+        case netExposure = "net_exposure"
     }
 }
 
@@ -694,9 +867,11 @@ struct TradeRecord: Codable, Identifiable, Hashable {
     let realizedPnlPct: Double?
     let holdingDays: Int?
     let reason: String
+    let quantity: Double?
+    let partial: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, date, symbol, side, price, reason
+        case id, date, symbol, side, price, reason, quantity, partial
         case runId = "run_id"
         case weightBefore = "weight_before"
         case weightAfter = "weight_after"
@@ -760,9 +935,14 @@ struct ChartAnnotation: Codable, Identifiable, Hashable {
 }
 
 struct SubSeries: Codable, Identifiable, Hashable {
+    struct Point: Codable, Hashable {
+        let date: String
+        let value: Double?
+    }
+
     let id: String
     let name: String
-    let points: [DateValuePoint]
+    let points: [Point]
 }
 
 struct ChartBundle: Codable, Hashable {

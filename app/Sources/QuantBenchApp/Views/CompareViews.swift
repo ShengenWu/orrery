@@ -183,7 +183,8 @@ struct RunCompareView: View {
             let tail = eq.filter { $0.date >= start }
             guard let base = tail.first?.equity, base > 0 else { continue }
             let label = "\(i + 1)"
-            for p in tail {
+            for index in QB.equitySampleIndices(tail) {
+                let p = tail[index]
                 if let d = QB.date(p.date) {
                     out.append(Point(id: "\(label)|\(p.date)", run: label, date: d, value: p.equity / base))
                 }
@@ -196,7 +197,7 @@ struct RunCompareView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("\(runs.count) 次运行").font(.largeTitle.weight(.semibold))
+                    Text("\(runs.count) 次运行").font(.largeTitle.weight(.semibold).monospacedDigit())
                     Spacer()
                     if let s = commonStart { FactTag(text: "\(s) 起") }
                 }
@@ -224,6 +225,12 @@ struct RunCompareView: View {
             .chartForegroundStyleScale(domain: domain, range: domain.indices.map(ComparePalette.color))
             .chartLegend(.hidden)
             .chartYScale(domain: .automatic(includesZero: false))
+            .chartYAxis {
+                AxisMarks { _ in
+                    AxisGridLine()
+                    AxisValueLabel().font(.caption.monospacedDigit())
+                }
+            }
             .frame(height: 300)
         }
         .padding(16)
