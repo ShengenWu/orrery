@@ -53,6 +53,8 @@ struct QuantBenchApp: App {
 
 @MainActor
 final class AppState: ObservableObject {
+    private var factorEvalGen: UInt64 = 0
+    private var factorCorrGen: UInt64 = 0
     let client: EngineClient
 
     @Published var isConnected = false
@@ -308,18 +310,23 @@ final class AppState: ObservableObject {
     }
 
     func evaluateSelectedFactor(factorId: String) async {
-        selectedFactorId = factorId
+        if selectedFactorId != factorId { selectedFactorId = factorId }
+        factorEvalGen &+= 1
+        let gen = factorEvalGen
         isEvaluating = true
-        defer { isEvaluating = false }
+        defer { if factorEvalGen == gen { isEvaluating = false } }
         do {
-            factorEval = try await client.evaluateFactor(
+            let result = try await client.evaluateFactor(
                 id: factorId,
                 universeId: evalUniverseId,
                 sourceId: evalSourceId,
                 window: evalWindow.range(endingAt: workspaceDataEnd)
             )
+            guard factorEvalGen == gen && selectedFactorId == factorId else { return }
+            factorEval = result
             factorEvalError = nil
         } catch {
+            guard factorEvalGen == gen && selectedFactorId == factorId else { return }
             factorEval = nil
             factorEvalError = error.localizedDescription
         }
@@ -327,9 +334,11 @@ final class AppState: ObservableObject {
     }
 
     func correlateFactors(_ ids: [String]) async {
-        compareFactorIds = ids
+        if compareFactorIds != ids { compareFactorIds = ids }
+        factorCorrGen &+= 1
+        let gen = factorCorrGen
         isCorrelating = true
-        defer { isCorrelating = false }
+        defer { if factorCorrGen == gen { isCorrelating = false } }
         do {
             let r = try await client.factorCorrelation(
                 ids: ids,
@@ -337,18 +346,18 @@ final class AppState: ObservableObject {
                 sourceId: evalSourceId,
                 window: evalWindow.range(endingAt: workspaceDataEnd)
             )
-            guard compareFactorIds == ids else { return }
+            guard factorCorrGen == gen && compareFactorIds == ids else { return }
             factorCorr = r
             factorCorrError = nil
         } catch {
-            guard compareFactorIds == ids else { return }
+            guard factorCorrGen == gen && compareFactorIds == ids else { return }
             factorCorr = nil
             factorCorrError = error.localizedDescription
         }
     }
 
     func compareRuns(_ ids: [String]) async {
-        compareRunIds = ids
+        if compareRunIds != ids { compareRunIds = ids }
         for id in ids where equityCurves[id] == nil {
             await loadEquity(runId: id)
         }
@@ -365,12 +374,14 @@ final class AppState: ObservableObject {
         }
         let ordered = factors.map(\.id).filter(set.contains)
         if ordered.count >= 2 {
+            if compareFactorIds != ordered { compareFactorIds = ordered }
             Task { await correlateFactors(ordered) }
         } else {
-            compareFactorIds = []
-            factorCorr = nil
-            factorCorrError = nil
+            if !compareFactorIds.isEmpty { compareFactorIds = [] }
+            if factorCorr != nil { factorCorr = nil }
+            if factorCorrError != nil { factorCorrError = nil }
             if let remaining = ordered.first {
+                if selectedFactorId != remaining { selectedFactorId = remaining }
                 Task { await evaluateSelectedFactor(factorId: remaining) }
             }
         }
@@ -387,11 +398,12 @@ final class AppState: ObservableObject {
         }
         let ordered = runs.map(\.runId).filter(set.contains)
         if ordered.count >= 2 {
+            if compareRunIds != ordered { compareRunIds = ordered }
             Task { await compareRuns(ordered) }
         } else {
-            compareRunIds = []
+            if !compareRunIds.isEmpty { compareRunIds = [] }
             if let remaining = ordered.first {
-                selectedRunId = remaining
+                if selectedRunId != remaining { selectedRunId = remaining }
                 Task {
                     await loadEquity(runId: remaining)
                     await loadChart()

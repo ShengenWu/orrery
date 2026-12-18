@@ -95,10 +95,16 @@ struct FactorsView: View {
         // Keep list order so matrices read the same as the list.
         let ordered = appState.factors.map(\.id).filter(ids.contains)
         if ordered.count >= 2 {
+            if ordered == appState.compareFactorIds { return }
+            appState.compareFactorIds = ordered
             Task { await appState.correlateFactors(ordered) }
         } else if let id = ordered.first {
-            appState.compareFactorIds = []
-            appState.factorCorr = nil
+            let wasComparing = !appState.compareFactorIds.isEmpty
+            if !appState.compareFactorIds.isEmpty { appState.compareFactorIds = [] }
+            if appState.factorCorr != nil { appState.factorCorr = nil }
+            if appState.factorCorrError != nil { appState.factorCorrError = nil }
+            if id == appState.selectedFactorId && !wasComparing { return }
+            if appState.selectedFactorId != id { appState.selectedFactorId = id }
             Task { await appState.evaluateSelectedFactor(factorId: id) }
         }
     }
