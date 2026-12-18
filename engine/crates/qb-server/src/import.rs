@@ -53,6 +53,7 @@ impl EngineState {
             portfolio: PortfolioConfig {
                 direction: Direction::LongOnly,
                 selection: SelectionRule::TopN { n: 0 },
+                filters: vec![],
                 weighting: WeightingScheme::Equal,
                 rebalance: RebalanceSchedule::Daily,
                 max_position_weight: 1.0,

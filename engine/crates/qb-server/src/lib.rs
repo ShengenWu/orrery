@@ -287,6 +287,10 @@ impl EngineState {
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<qb_backtest::BacktestOutput> {
         ensure!(!is_cancelled(), BacktestCancelled);
+        if let qb_schema::SelectionRule::TopNBuffer { entry_n, keep_n } = req.strategy.portfolio.selection {
+            ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
+            ensure!(matches!(req.strategy.portfolio.direction, qb_schema::Direction::LongOnly), "top_n_buffer requires long_only direction");
+        }
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let reg = self.data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
@@ -305,6 +309,24 @@ impl EngineState {
         for sig in &req.strategy.signals {
             fields.extend(self.factor(&sig.factor_id)?.requires);
         }
+        let mut filter_specs = Vec::new();
+        for expression in &req.strategy.portfolio.filters {
+            let analysis = qb_dsl::analyze(expression)?;
+            fields.extend(analysis.requires.iter().cloned());
+            filter_specs.push(FactorSpec {
+                id: format!("__filter:{expression}"),
+                name: expression.clone(),
+                version: "1.0.0".into(),
+                category: "filter".into(),
+                source: qb_schema::FactorSource::Dsl { expression: expression.clone() },
+                tags: vec![],
+                description: String::new(),
+                created_by: "engine".into(),
+                requires: analysis.requires,
+                scope: Some(if analysis.cross_sectional { FactorScope::CrossSectional } else { FactorScope::TimeSeries }),
+                coverage: None,
+            });
+        }
         let panel = self.data.factor_panel(
             &b.source_id,
             &UniverseSel::Registered(b.universe_id.clone()),
@@ -314,6 +336,11 @@ impl EngineState {
             &fields,
         )?;
         let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()), is_cancelled)?;
+        let filter_mats = filter_specs.iter().map(|filter| {
+            ensure!(!is_cancelled(), BacktestCancelled);
+            self.compute_factor(&panel, filter)
+        }).collect::<Result<Vec<_>>>()?;
+        let filter_mats: Vec<_> = filter_mats.iter().map(|mat| mat.as_slice()).collect();
         let ctx = qb_backtest::RunContext {
             window: req.window.clone(),
             benchmark,
@@ -327,7 +354,7 @@ impl EngineState {
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         ensure!(!is_cancelled(), BacktestCancelled);
-        qb_backtest::run_backtest_cancellable(&panel, &factor_mats, &req.strategy, &ctx, run_id, oos_count, is_cancelled)
+        qb_backtest::run_backtest_with_filters(&panel, &factor_mats, &filter_mats, &req.strategy, &ctx, run_id, oos_count, is_cancelled)
     }
 
     pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {

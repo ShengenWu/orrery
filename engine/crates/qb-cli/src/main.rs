@@ -344,6 +344,7 @@ fn bench(
             portfolio: PortfolioConfig {
                 direction: Direction::LongOnly,
                 selection: SelectionRule::TopN { n: 50 },
+                filters: vec![],
                 weighting: WeightingScheme::Equal,
                 rebalance: schedule.clone(),
                 max_position_weight: 0.05,
