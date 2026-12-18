@@ -192,28 +192,41 @@ impl ArtifactVersion {
 struct FactorKey {
     source_id: String,
     universe_id: String,
+    timeframe: Timeframe,
     start: Option<String>,
     end: Option<String>,
     dimensions: (usize, usize),
     symbols: u64,
     build: PanelBuild,
+    coarse_builds: Vec<(Timeframe, PanelBuild)>,
     // Hash the serialized FactorSource as part of the key and compare the bytes on collisions.
     source: Vec<u8>,
     artifact: Option<ArtifactVersion>,
 }
 
 impl FactorKey {
-    fn new(panel: &FactorPanel, source: &FactorSource, artifact: Option<ArtifactVersion>) -> Result<Self> {
+    fn new(
+        panel: &FactorPanel,
+        coarse: &[(Timeframe, &FactorPanel)],
+        source: &FactorSource,
+        artifact: Option<ArtifactVersion>,
+    ) -> Result<Self> {
         let mut symbols = DefaultHasher::new();
         panel.symbols.hash(&mut symbols);
+        let mut coarse_builds: Vec<_> = coarse.iter().map(|(timeframe, panel)| {
+            (*timeframe, PanelBuild(Arc::downgrade(&panel.panel)))
+        }).collect();
+        coarse_builds.sort_by_key(|(timeframe, _)| *timeframe);
         Ok(Self {
             source_id: panel.source_id.clone(),
             universe_id: panel.universe_id.clone(),
+            timeframe: panel.timeframe,
             start: panel.bars.first().map(|_| panel.bar_label(0)),
             end: panel.n_dates().checked_sub(1).map(|t| panel.bar_label(t)),
             dimensions: (panel.n_dates(), panel.n_symbols()),
             symbols: symbols.finish(),
             build: PanelBuild(Arc::downgrade(&panel.panel)),
+            coarse_builds,
             source: serde_json::to_vec(source)?,
             artifact,
         })
@@ -293,6 +306,17 @@ impl FactorCache {
         artifact_path: Option<&Path>,
         compute: impl FnOnce() -> Result<Vec<f64>>,
     ) -> Result<Arc<Vec<f64>>> {
+        self.get_or_compute_with_coarse(panel, &[], source, artifact_path, compute)
+    }
+
+    pub fn get_or_compute_with_coarse(
+        &self,
+        panel: &FactorPanel,
+        coarse: &[(Timeframe, &FactorPanel)],
+        source: &FactorSource,
+        artifact_path: Option<&Path>,
+        compute: impl FnOnce() -> Result<Vec<f64>>,
+    ) -> Result<Arc<Vec<f64>>> {
         if self.capacity_bytes == 0 {
             return Ok(Arc::new(compute()?));
         }
@@ -301,10 +325,14 @@ impl FactorCache {
             // Let the normal factor reader report any errors for unstatable artifacts.
             Err(_) => return Ok(Arc::new(compute()?)),
         };
-        let key = FactorKey::new(panel, source, artifact)?;
+        let key = FactorKey::new(panel, coarse, source, artifact)?;
+        let current = |generation: &Arc<()>| {
+            Arc::ptr_eq(&panel.generation, generation)
+                && coarse.iter().all(|(_, p)| Arc::ptr_eq(&p.generation, generation))
+        };
         {
             let mut state = self.state.lock().unwrap();
-            if Arc::ptr_eq(&panel.generation, &state.generation) {
+            if current(&state.generation) {
                 if let Some(matrix) = state.get(&key) {
                     return Ok(matrix);
                 }
@@ -321,7 +349,7 @@ impl FactorCache {
             }
         }
         let mut state = self.state.lock().unwrap();
-        if !Arc::ptr_eq(&panel.generation, &state.generation) {
+        if !current(&state.generation) {
             return Ok(matrix);
         }
         if let Some(existing) = state.get(&key) {
@@ -329,7 +357,8 @@ impl FactorCache {
         }
         let mut released = 0;
         state.entries.retain(|key, entry| {
-            let live = key.build.0.strong_count() != 0;
+            let live = key.build.0.strong_count() != 0
+                && key.coarse_builds.iter().all(|(_, build)| build.0.strong_count() != 0);
             if !live {
                 released += entry.bytes;
             }
@@ -1173,6 +1202,53 @@ mod factor_cache_tests {
     }
 
     #[test]
+    fn factor_cache_reuses_sorted_coarse_builds_and_misses_when_one_is_rebuilt() {
+        let cache = FactorCache::new(1024);
+        let snapshot = |timeframe, close| {
+            let base = panel("u", "2024-01-05", &["US:A"], close);
+            let mut p = (*base).clone();
+            p.timeframe = timeframe;
+            cache.snapshot(Arc::new(p))
+        };
+        let main = snapshot(Timeframe::H4, 1.0);
+        let daily = snapshot(Timeframe::D1, 2.0);
+        let weekly = snapshot(Timeframe::W1, 3.0);
+        let source = dsl("tf('1d', close) + tf('1w', close)");
+        let first = cache
+            .get_or_compute_with_coarse(
+                &main,
+                &[(Timeframe::D1, &daily), (Timeframe::W1, &weekly)],
+                &source,
+                None,
+                || matrix(5.0),
+            )
+            .unwrap();
+        let hit = cache
+            .get_or_compute_with_coarse(
+                &main,
+                &[(Timeframe::W1, &weekly), (Timeframe::D1, &daily)],
+                &source,
+                None,
+                || panic!("same coarse panel builds recomputed the factor"),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+
+        let weekly_rebuilt = snapshot(Timeframe::W1, 30.0);
+        let rebuilt = cache
+            .get_or_compute_with_coarse(
+                &main,
+                &[(Timeframe::D1, &daily), (Timeframe::W1, &weekly_rebuilt)],
+                &source,
+                None,
+                || matrix(32.0),
+            )
+            .unwrap();
+        assert_eq!(rebuilt.as_slice(), &[32.0]);
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
+    }
+
+    #[test]
     fn factor_cache_skips_disabled_and_oversized_allocations() {
         for budget in [0, size_of::<f64>()] {
             let cache = FactorCache::new(budget);
@@ -1209,10 +1285,10 @@ mod factor_cache_tests {
                 .unwrap()
         };
         let first = fill(&base);
-        let base_key = FactorKey::new(&base, &source, None).unwrap();
+        let base_key = FactorKey::new(&base, &[], &source, None).unwrap();
         for (i, (universe, date, symbols, v)) in variants.into_iter().enumerate() {
             let p = cache.snapshot(panel(universe, date, &symbols, v));
-            let mut key = FactorKey::new(&p, &source, None).unwrap();
+            let mut key = FactorKey::new(&p, &[], &source, None).unwrap();
             assert_ne!(&base_key.build.0.as_ptr(), &key.build.0.as_ptr());
             if i > 0 {
                 key.build = base_key.build.clone();

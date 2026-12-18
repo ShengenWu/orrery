@@ -370,8 +370,15 @@ fn ref_analysis_and_cse_follow_expanded_bindings() {
 #[test]
 fn unimplemented_timeline_functions_report_unknown_function_before_literal_errors() {
     let panel = panel("US", Timeframe::D1);
+    let expression = r#"tf("1d", close)"#;
+    assert!(parse(expression).is_ok());
+    assert!(analyze(expression).is_ok());
+    assert!(matches!(
+        eval(&panel, expression),
+        Err(DslError::InvalidArgs { func, msg })
+            if func == "tf" && msg.contains("strictly coarser")
+    ));
     for (expression, name) in [
-        (r#"tf("1d", close)"#, "tf"),
         (r#"intraday("5m", close, "mean")"#, "intraday"),
         ("unregistered('8h', close)", "unregistered"),
     ] {

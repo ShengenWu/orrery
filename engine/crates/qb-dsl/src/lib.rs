@@ -1,6 +1,6 @@
 use qb_data::{CategoricalColumn, MISSING_CATEGORY, MarketPanel, Timeframe, bars_per_day};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use thiserror::Error;
@@ -190,6 +190,11 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    Tf {
+        target: Timeframe,
+        child: Box<Expr>,
+        bindings: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,6 +216,10 @@ impl PartialEq for Expr {
                 op == b && lhs == bl && rhs == br
             }
             (Self::Call { name, args }, Self::Call { name: b, args: ba }) => name == b && args == ba,
+            (
+                Self::Tf { target, child, bindings },
+                Self::Tf { target: other_target, child: other_child, bindings: other_bindings },
+            ) => target == other_target && child == other_child && bindings == other_bindings,
             _ => false,
         }
     }
@@ -237,6 +246,11 @@ impl Hash for Expr {
             Self::Call { name, args } => {
                 name.hash(state);
                 args.hash(state);
+            }
+            Self::Tf { target, child, bindings } => {
+                target.hash(state);
+                child.hash(state);
+                bindings.hash(state);
             }
         }
     }
@@ -317,7 +331,7 @@ struct Parser<'a> {
     pos: usize,
     bindings: HashMap<String, (Expr, usize)>,
     unbound_fields: HashSet<String>,
-    panel: Option<&'a MarketPanel>,
+    categorical_fields: HashSet<&'a str>,
     // The budget includes every expanded binding RHS and the expanded body.
     expanded_nodes: Option<usize>,
 }
@@ -347,14 +361,14 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn parse_binding(&mut self) -> Result<(), DslError> {
+    fn parse_binding(&mut self) -> Result<String, DslError> {
         self.bump(); // let
         let name = match self.bump() {
             Token::Ident(name) => name,
             Token::Let => return Err(DslError::Parse("'let' is a reserved binding name".into())),
             _ => return Err(DslError::Parse("expected a binding name after 'let'".into())),
         };
-        if Function::from_name(&name).is_some() || qb_data::field_requirements(&name).is_some() {
+        if name == "tf" || Function::from_name(&name).is_some() || qb_data::field_requirements(&name).is_some() {
             return Err(DslError::Parse(format!("reserved binding name '{name}'")));
         }
         if self.bindings.contains_key(&name) {
@@ -374,10 +388,47 @@ impl Parser<'_> {
                 "let binding '{name}' is referenced before its definition"
             )));
         }
-        validate_no_lookahead(&expr, false)?;
+        validate_no_lookahead(&expr, false, None)?;
         let size = self.expanded_nodes.unwrap_or_default() - before;
-        self.bindings.insert(name, (expr, size));
-        Ok(())
+        self.bindings.insert(name.clone(), (expr, size));
+        Ok(name)
+    }
+
+    fn parse_tf(&mut self) -> Result<Expr, DslError> {
+        let invalid = |msg: &str| DslError::InvalidArgs {
+            func: "tf".into(),
+            msg: msg.into(),
+        };
+        let Token::Str(literal) = self.bump() else {
+            return Err(invalid("first argument must be a timeframe string literal"));
+        };
+        let target = literal.parse().map_err(|msg: String| invalid(&msg))?;
+        if !matches!(self.bump(), Token::Comma) || matches!(self.peek(), Token::RParen) {
+            return Err(invalid("expected 2 arguments"));
+        }
+        self.add_nodes(1)?; // target literal
+
+        // A tf body can start with local bindings. Outer bindings expand where used,
+        // so each expansion reads the fields of the panel on which it is evaluated.
+        let outer_unbound = std::mem::take(&mut self.unbound_fields);
+        let mut bindings = Vec::new();
+        while matches!(self.peek(), Token::Let) {
+            bindings.push(self.parse_binding()?);
+        }
+        let child = Box::new(self.parse_expr()?);
+        if !matches!(self.bump(), Token::RParen) {
+            return Err(invalid("expected ')' after the second argument"));
+        }
+        for name in &bindings {
+            self.bindings.remove(name);
+        }
+        self.unbound_fields.extend(outer_unbound);
+        bindings.sort_unstable();
+        Ok(Expr::Tf {
+            target,
+            child,
+            bindings,
+        })
     }
 
     fn parse_expr(&mut self) -> Result<Expr, DslError> {
@@ -449,13 +500,12 @@ impl Parser<'_> {
         }
 
         let mut expr = self.parse_postfix()?;
-        // Keep unary plus normalized for numeric inputs. Retain it on strings and
-        // categorical fields so it cannot turn those operands into literal arguments.
+        // Retain unary plus on strings and fields that are categorical on any
+        // evaluation panel. Bindings can expand onto a different panel.
         if has_plus
             && negations == 0
             && (matches!(&expr, Expr::Str(_))
-                || matches!(&expr, Expr::Field(name) if self.panel.is_some_and(|panel|
-                    panel.field(name).is_none() && panel.categorical_field(name).is_some())))
+                || matches!(&expr, Expr::Field(name) if self.categorical_fields.contains(name.as_str())))
         {
             self.add_nodes(1)?;
             expr = Expr::Call {
@@ -505,6 +555,9 @@ impl Parser<'_> {
                 if matches!(self.peek(), Token::LParen) {
                     self.add_nodes(1)?;
                     self.bump();
+                    if name == "tf" {
+                        return self.parse_tf();
+                    }
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Token::RParen) {
                         loop {
@@ -551,21 +604,21 @@ impl Parser<'_> {
 }
 
 pub fn parse(expression: &str) -> Result<Expr, DslError> {
-    parse_with_bindings(expression, None).map(|(expr, _)| expr)
+    parse_with_bindings(expression, HashSet::new()).map(|(expr, _)| expr)
 }
 
 fn parse_with_bindings(
     expression: &str,
-    panel: Option<&MarketPanel>,
+    categorical_fields: HashSet<&str>,
 ) -> Result<(Expr, Vec<String>), DslError> {
     let tokens = tokenize(expression)?;
     let mut parser = Parser {
-        expanded_nodes: matches!(tokens.first(), Some(Token::Let)).then_some(0),
+        expanded_nodes: tokens.contains(&Token::Let).then_some(0),
         tokens,
         pos: 0,
         bindings: HashMap::new(),
         unbound_fields: HashSet::new(),
-        panel,
+        categorical_fields,
     };
     while matches!(parser.peek(), Token::Let) {
         parser.parse_binding()?;
@@ -574,7 +627,7 @@ fn parse_with_bindings(
     if !matches!(parser.peek(), Token::Eof) {
         return Err(DslError::Parse(format!("trailing token {:?}", parser.peek())));
     }
-    validate_no_lookahead(&expr, false)?;
+    validate_no_lookahead(&expr, false, None)?;
     let mut names: Vec<_> = parser.bindings.into_keys().collect();
     names.sort_unstable();
     Ok((expr, names))
@@ -672,16 +725,39 @@ fn ref_arguments(args: &[Expr]) -> Result<(&str, &Expr), DslError> {
     }
 }
 
-fn validate_no_lookahead(expr: &Expr, inside_ref: bool) -> Result<(), DslError> {
+/// A `tf` target must be strictly coarser than the panel timeframe (4h < 1d < 1w).
+pub fn validate_tf_target(current: Timeframe, target: Timeframe) -> Result<(), DslError> {
+    if target <= current {
+        return Err(DslError::InvalidArgs {
+            func: "tf".into(),
+            msg: format!(
+                "target timeframe {target} must be strictly coarser than panel timeframe {current}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_no_lookahead(
+    expr: &Expr,
+    inside_ref: bool,
+    timeframe: Option<Timeframe>,
+) -> Result<(), DslError> {
     match expr {
         Expr::Number(_) | Expr::Field(_) => Ok(()),
         Expr::Duration { .. } | Expr::Str(_) => Err(DslError::Parse(
-            "string literals are allowed only as durations in windows and lag indices or as the first argument to ref".into(),
+            "string literals are allowed only as durations in windows and lag indices or as the first argument to ref or tf".into(),
         )),
-        Expr::UnaryNeg(inner) => validate_no_lookahead(inner, inside_ref),
+        Expr::UnaryNeg(inner) => validate_no_lookahead(inner, inside_ref, timeframe),
         Expr::Binary { lhs, rhs, .. } => {
-            validate_no_lookahead(lhs, inside_ref)?;
-            validate_no_lookahead(rhs, inside_ref)
+            validate_no_lookahead(lhs, inside_ref, timeframe)?;
+            validate_no_lookahead(rhs, inside_ref, timeframe)
+        }
+        Expr::Tf { target, child, .. } => {
+            if let Some(current) = timeframe {
+                validate_tf_target(current, *target)?;
+            }
+            validate_no_lookahead(child, inside_ref, Some(*target))
         }
         Expr::Call { name, args } => {
             if inside_ref && (name.starts_with("cs_") || name.starts_with("group_")) {
@@ -693,13 +769,13 @@ fn validate_no_lookahead(expr: &Expr, inside_ref: bool) -> Result<(), DslError> 
             let Some(function) = Function::from_name(name) else {
                 // Keep the generic call AST, but report unknown calls before literal-position errors.
                 return args.iter().try_for_each(|arg| {
-                    validate_no_lookahead(arg, inside_ref)
+                    validate_no_lookahead(arg, inside_ref, timeframe)
                         .map_err(|_| DslError::UnknownSymbol(name.clone()))
                 });
             };
             if matches!(function, Function::Ref) {
                 let (_, child) = ref_arguments(args)?;
-                return validate_no_lookahead(child, true);
+                return validate_no_lookahead(child, true, timeframe);
             }
             let series = if let Some(arity) = function.window_arity() {
                 check_arity(name, args, arity)?;
@@ -708,7 +784,7 @@ fn validate_no_lookahead(expr: &Expr, inside_ref: bool) -> Result<(), DslError> 
             } else {
                 args.as_slice()
             };
-            series.iter().try_for_each(|arg| validate_no_lookahead(arg, inside_ref))
+            series.iter().try_for_each(|arg| validate_no_lookahead(arg, inside_ref, timeframe))
         }
     }
 }
@@ -724,94 +800,182 @@ pub struct Analysis {
     pub cross_sectional: bool,
     /// Symbols referenced by `ref`, sorted and deduplicated.
     pub extra_symbols: Vec<String>,
+    /// Dependencies of `tf` bodies, sorted by timeframe from finer to coarser.
+    pub coarse_refs: Vec<CoarseRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoarseRef {
+    pub timeframe: Timeframe,
+    pub fields: Vec<String>,
+    pub requires: Vec<String>,
+    pub extra_symbols: Vec<String>,
 }
 
 /// Parse an expression and derive its data requirements, scope and reference symbols.
 pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
     let ast = parse(expression)?;
-    let mut analysis = Analysis {
-        fields: Vec::new(),
-        requires: Vec::new(),
-        cross_sectional: false,
-        extra_symbols: Vec::new(),
-    };
-    walk(&ast, &mut analysis)?;
-    analysis.fields.sort();
-    analysis.fields.dedup();
-    analysis.extra_symbols.sort();
-    analysis.extra_symbols.dedup();
-    analysis.requires = analysis.fields
-        .iter()
-        .flat_map(|f| match qb_data::field_requirements(f) {
-            Some(raw) => raw.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            // A source field (fundamentals, …): the source must declare it.
-            None => vec![f.clone()],
-        })
-        .collect();
-    analysis.requires.sort();
-    analysis.requires.dedup();
-    Ok(analysis)
+    let mut walk = AnalysisWalk::default();
+    walk.visit(&ast, None, &mut Vec::new())?;
+    let main = walk.panels.remove(&None).unwrap_or_default();
+    Ok(Analysis {
+        requires: main.requirements(),
+        fields: main.fields.into_iter().collect(),
+        cross_sectional: walk.cross_sectional,
+        extra_symbols: main.extra_symbols.into_iter().collect(),
+        coarse_refs: walk
+            .panels
+            .into_iter()
+            .map(|(timeframe, reads)| CoarseRef {
+                timeframe: timeframe.unwrap(),
+                requires: reads.requirements(),
+                fields: reads.fields.into_iter().collect(),
+                extra_symbols: reads.extra_symbols.into_iter().collect(),
+            })
+            .collect(),
+    })
 }
 
-fn walk(e: &Expr, analysis: &mut Analysis) -> Result<(), DslError> {
-    match e {
-        Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) => Ok(()),
-        Expr::Field(name) => {
-            let ident = name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
-                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-            if qb_data::field_requirements(name).is_none() && !ident {
-                return Err(DslError::UnknownSymbol(format!(
-                    "{} (bar fields: open, high, low, close, volume, vwap, dividend, ret, adv20; or a field the source declares)",
-                    name
-                )));
-            }
-            analysis.fields.push(name.clone());
-            Ok(())
+#[derive(Default)]
+struct PanelReads {
+    fields: BTreeSet<String>,
+    extra_symbols: BTreeSet<String>,
+}
+
+impl PanelReads {
+    fn requirements(&self) -> Vec<String> {
+        let mut requires = BTreeSet::new();
+        for field in &self.fields {
+            let name = field.as_str();
+            requires.extend(
+                qb_data::field_requirements(name)
+                    .unwrap_or(&[name])
+                    .iter()
+                    .copied(),
+            );
         }
-        Expr::UnaryNeg(inner) => walk(inner, analysis),
-        Expr::Binary { lhs, rhs, .. } => {
-            walk(lhs, analysis)?;
-            walk(rhs, analysis)
-        }
-        Expr::Call { name, args } => {
-            match Function::from_name(name) {
-                Some(Function::Ref) => {
-                    let (symbol, child) = ref_arguments(args)?;
-                    analysis.extra_symbols.push(symbol.into());
-                    return walk(child, analysis);
+        requires.into_iter().map(str::to_string).collect()
+    }
+}
+
+#[derive(Default)]
+struct AnalysisWalk {
+    panels: BTreeMap<Option<Timeframe>, PanelReads>,
+    cross_sectional: bool,
+}
+
+impl AnalysisWalk {
+    fn visit<'e>(
+        &mut self,
+        e: &'e Expr,
+        timeframe: Option<Timeframe>,
+        refs: &mut Vec<&'e str>,
+    ) -> Result<(), DslError> {
+        match e {
+            Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) => Ok(()),
+            Expr::Field(name) => {
+                let ident = name
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_lowercase())
+                    .unwrap_or(false)
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                if qb_data::field_requirements(name).is_none() && !ident {
+                    return Err(DslError::UnknownSymbol(format!(
+                        "{} (bar fields: open, high, low, close, volume, vwap, dividend, ret, adv20; or a field the source declares)",
+                        name
+                    )));
                 }
-                Some(Function::CrossSection(_) | Function::Group(_) | Function::Neutralize) => {
-                    analysis.cross_sectional = true;
+                self.panels
+                    .entry(timeframe)
+                    .or_default()
+                    .fields
+                    .insert(name.clone());
+                Ok(())
+            }
+            Expr::UnaryNeg(inner) => self.visit(inner, timeframe, refs),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.visit(lhs, timeframe, refs)?;
+                self.visit(rhs, timeframe, refs)
+            }
+            Expr::Tf { target, child, .. } => {
+                let timeframe = Some(*target);
+                // A ref around tf still needs its symbol in the panel that supplies its values.
+                self.panels
+                    .entry(timeframe)
+                    .or_default()
+                    .extra_symbols
+                    .extend(refs.iter().map(|s| s.to_string()));
+                self.visit(child, timeframe, refs)
+            }
+            Expr::Call { name, args } => {
+                match Function::from_name(name) {
+                    Some(Function::Ref) => {
+                        let (symbol, child) = ref_arguments(args)?;
+                        self.panels
+                            .entry(timeframe)
+                            .or_default()
+                            .extra_symbols
+                            .insert(symbol.into());
+                        refs.push(symbol);
+                        self.visit(child, timeframe, refs)?;
+                        refs.pop();
+                        return Ok(());
+                    }
+                    Some(Function::CrossSection(_) | Function::Group(_) | Function::Neutralize) => {
+                        self.cross_sectional = true;
+                    }
+                    Some(_) => {}
+                    None => return Err(DslError::UnknownSymbol(name.clone())),
                 }
-                Some(_) => {}
-                None => return Err(DslError::UnknownSymbol(name.clone())),
+                for a in args {
+                    self.visit(a, timeframe, refs)?;
+                }
+                Ok(())
             }
-            for a in args {
-                walk(a, analysis)?;
-            }
-            Ok(())
         }
     }
 }
 
+#[derive(Default)]
+pub struct EvalContext<'a> {
+    pub coarse_panels: BTreeMap<Timeframe, &'a MarketPanel>,
+}
+
 /// Evaluate a DSL expression against a MarketPanel, producing a [T x N] row-major Vec<f64>.
 pub fn eval(panel: &MarketPanel, expression: &str) -> Result<Vec<f64>, DslError> {
-    let (ast, bindings) = parse_with_bindings(expression, Some(panel))?;
+    eval_with_context(panel, expression, &EvalContext::default())
+}
+
+/// Evaluate with the panels needed by `tf`, aligning completed bars to the current panel.
+pub fn eval_with_context(
+    panel: &MarketPanel,
+    expression: &str,
+    ctx: &EvalContext<'_>,
+) -> Result<Vec<f64>, DslError> {
+    let categorical_fields = std::iter::once(panel)
+        .chain(ctx.coarse_panels.values().copied())
+        .flat_map(|p| p.categorical.keys().filter(|name| p.field(name).is_none()))
+        .map(String::as_str)
+        .collect();
+    let (ast, bindings) = parse_with_bindings(expression, categorical_fields)?;
+    check_bindings(panel, &bindings)?;
+    Ok(Evaluator::new(panel, ctx, &ast)
+        .eval_numeric(&ast, "formula result")?
+        .into_vec(panel.n_dates() * panel.n_symbols()))
+}
+
+fn check_bindings(panel: &MarketPanel, bindings: &[String]) -> Result<(), DslError> {
     for name in bindings {
-        if panel.field(&name).is_some() || panel.categorical_field(&name).is_some() {
+        if panel.field(name).is_some() || panel.categorical_field(name).is_some() {
             return Err(DslError::Parse(format!(
                 "let binding '{name}' conflicts with a panel field"
             )));
         }
     }
-    let mut evaluator = Evaluator {
-        panel,
-        nodes: HashMap::new(),
-    };
-    evaluator.visit(&ast);
-    Ok(evaluator
-        .eval_numeric(&ast, "formula result")?
-        .into_vec(panel.n_dates() * panel.n_symbols()))
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -929,12 +1093,19 @@ struct Node<'a> {
     value: Option<Value<'a>>,
 }
 
-struct Evaluator<'a, 'e> {
+struct Evaluator<'a, 'e, 'c> {
     panel: &'a MarketPanel,
+    ctx: &'c EvalContext<'a>,
     nodes: HashMap<&'e Expr, Node<'a>>,
 }
 
-impl<'a, 'e> Evaluator<'a, 'e> {
+impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
+    fn new(panel: &'a MarketPanel, ctx: &'c EvalContext<'a>, expr: &'e Expr) -> Self {
+        let mut evaluator = Self { panel, ctx, nodes: HashMap::new() };
+        evaluator.visit(expr);
+        evaluator
+    }
+
     // Parsing already normalizes grouping, unary plus, identifier case and literal spelling.
     // Structural keys preserve evaluation order and the exact bits of numeric literals.
     fn visit(&mut self, expr: &'e Expr) {
@@ -950,7 +1121,8 @@ impl<'a, 'e> Evaluator<'a, 'e> {
             },
         );
         match expr {
-            Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) | Expr::Field(_) => {}
+            // Each tf body gets its own evaluator and expression cache.
+            Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) | Expr::Field(_) | Expr::Tf { .. } => {}
             Expr::UnaryNeg(inner) => self.visit(inner),
             Expr::Binary { lhs, rhs, .. } => {
                 self.visit(lhs);
@@ -1007,6 +1179,7 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                 result.into()
             }
             Expr::Call { name, args } => self.call(name, args)?,
+            Expr::Tf { target, child, bindings } => self.eval_tf(*target, child, bindings)?.into(),
         };
         if reused {
             self.nodes.get_mut(expr).unwrap().value = Some(value.clone());
@@ -1022,6 +1195,73 @@ impl<'a, 'e> Evaluator<'a, 'e> {
                 msg: "expected a numeric value; found a categorical field".into(),
             }),
         }
+    }
+
+    fn eval_tf(
+        &self,
+        target: Timeframe,
+        child: &'e Expr,
+        bindings: &[String],
+    ) -> Result<Vec<f64>, DslError> {
+        let panel = self.panel;
+        validate_tf_target(panel.timeframe, target)?;
+        let invalid = |msg| DslError::InvalidArgs {
+            func: "tf".into(),
+            msg,
+        };
+        let coarse = self
+            .ctx
+            .coarse_panels
+            .get(&target)
+            .copied()
+            .ok_or_else(|| {
+                invalid(format!(
+                    "evaluation context did not provide a {target} panel"
+                ))
+            })?;
+        if coarse.timeframe != target {
+            return Err(invalid(format!(
+                "evaluation context supplied a {} panel for target {target}",
+                coarse.timeframe
+            )));
+        }
+        for p in [panel, coarse] {
+            if p.bar_ends.len() != p.n_dates() {
+                return Err(invalid(format!(
+                    "{} panel bar_ends length must match its bar count",
+                    p.timeframe
+                )));
+            }
+        }
+        check_bindings(coarse, bindings)?;
+        let values = Evaluator::new(coarse, self.ctx, child).eval_numeric(child, "tf")?;
+        let mut out = vec![f64::NAN; panel.n_dates() * panel.n_symbols()];
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let coarse_symbols: Vec<_> = panel
+            .symbols
+            .iter()
+            .map(|symbol| coarse.resolve_symbol(symbol))
+            .collect();
+        for (&end, row) in panel
+            .bar_ends
+            .iter()
+            .zip(out.chunks_exact_mut(panel.n_symbols()))
+        {
+            let index = coarse
+                .bar_ends
+                .partition_point(|&coarse_end| coarse_end <= end);
+            if let Some(c) = index.checked_sub(1) {
+                let offset = c * coarse.n_symbols();
+                for (cell, &symbol) in row.iter_mut().zip(&coarse_symbols) {
+                    if let Some(s) = symbol {
+                        *cell = values.at(offset + s);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn call(&mut self, name: &str, args: &'e [Expr]) -> Result<Value<'a>, DslError> {
@@ -1703,6 +1943,223 @@ fn check_arity(func: &str, args: &[Expr], expected: usize) -> Result<(), DslErro
 mod tests {
     use super::*;
 
+    fn tf_panel(
+        timeframe: Timeframe,
+        ends: &[i64],
+        symbols: &[&str],
+        close: &[f64],
+    ) -> MarketPanel {
+        let mut panel = MarketPanel::from_prices(
+            (0..ends.len()).map(|t| format!("day-{t}")).collect(),
+            symbols.iter().map(|s| s.to_string()).collect(),
+            close.to_vec(),
+            close.to_vec(),
+            vec![0.0; close.len()],
+            vec![true; close.len()],
+        );
+        panel.timeframe = timeframe;
+        panel.bar_ends = ends.to_vec();
+        panel
+    }
+
+    #[test]
+    fn tf_validates_literal_arity_and_strictly_coarser_targets() {
+        use Timeframe::{D1, H4, W1};
+
+        let h = tf_panel(H4, &[4], &["US:A"], &[1.0]);
+        let d = tf_panel(D1, &[4], &["US:A"], &[2.0]);
+        let w = tf_panel(W1, &[4], &["US:A"], &[3.0]);
+        let ctx = EvalContext {
+            coarse_panels: BTreeMap::from([(H4, &h), (D1, &d), (W1, &w)]),
+        };
+        for (panel, target, expected) in [(&h, D1, 2.0), (&h, W1, 3.0), (&d, W1, 3.0)] {
+            let expression = format!("tf('{target}', close)");
+            assert_eq!(
+                eval_with_context(panel, &expression, &ctx).unwrap(),
+                [expected]
+            );
+        }
+        for (panel, target) in [(&h, H4), (&d, D1), (&d, H4), (&w, W1), (&w, D1), (&w, H4)] {
+            let expression = format!("tf('{target}', close)");
+            assert!(matches!(eval_with_context(panel, &expression, &ctx),
+                Err(DslError::InvalidArgs { func, msg }) if func == "tf" && msg.contains("strictly coarser")));
+        }
+        for expression in [
+            "tf('1d', tf('4h', close))",
+            "tf('1w', tf('1w', close))",
+            "tf('2h', close)",
+            "tf(close, close)",
+            "tf('1d')",
+            "tf('1d', close, open)",
+        ] {
+            assert!(
+                matches!(analyze(expression), Err(DslError::InvalidArgs { func, .. }) if func == "tf"),
+                "{expression}"
+            );
+        }
+        assert!(matches!(analyze(r#"intraday("5m", close, "mean")"#),
+            Err(DslError::UnknownSymbol(name)) if name == "intraday"));
+    }
+
+    #[test]
+    fn tf_analysis_separates_panel_dependencies_and_merges_same_targets() {
+        use Timeframe::{D1, W1};
+
+        let analysis = analyze(
+            "open + ref('US:QQQ', low) + tf('1d', tf('1w', high)) + \
+             tf('1w', cs_rank(ref('US:SPY', adv20) + ret)) + tf('1w', ref('US:SPY', high)) + \
+             ref('US:DIA', tf('1d', close))",
+        )
+        .unwrap();
+        assert_eq!(analysis.fields, ["low", "open"]);
+        assert_eq!(analysis.requires, ["low", "open"]);
+        assert_eq!(analysis.extra_symbols, ["US:DIA", "US:QQQ"]);
+        assert!(analysis.cross_sectional);
+        assert_eq!(
+            analysis.coarse_refs,
+            [
+                CoarseRef {
+                    timeframe: D1,
+                    fields: vec!["close".into()],
+                    requires: vec!["close".into()],
+                    extra_symbols: vec!["US:DIA".into()],
+                },
+                CoarseRef {
+                    timeframe: W1,
+                    fields: vec!["adv20".into(), "high".into(), "ret".into()],
+                    requires: vec!["close".into(), "high".into(), "volume".into()],
+                    extra_symbols: vec!["US:SPY".into()],
+                },
+            ]
+        );
+        let nested = analyze("tf('1d', tf('1w', close))").unwrap();
+        assert!(nested.requires.is_empty());
+        assert!(nested.coarse_refs[0].requires.is_empty());
+        assert_eq!(nested.coarse_refs[1].requires, ["close"]);
+    }
+
+    #[test]
+    fn tf_aligns_last_completed_bar_and_matches_symbols() {
+        use Timeframe::{D1, W1};
+
+        let mut daily = tf_panel(
+            D1,
+            &[9, 10, 19, 20, 25],
+            &["US:A", "US:B", "US:C"],
+            &[0.0; 15],
+        );
+        let mut weekly = tf_panel(W1, &[10, 20], &["US:B", "US:A"], &[2.0, 1.0, 4.0, 3.0]);
+        let expression = "tf('1w', close)";
+        assert!(
+            matches!(eval(&daily, expression), Err(DslError::InvalidArgs { func, msg })
+            if func == "tf" && msg.contains("did not provide a 1w panel"))
+        );
+        let ctx = EvalContext {
+            coarse_panels: BTreeMap::from([(W1, &weekly)]),
+        };
+        let nan = f64::NAN;
+        assert_cells(
+            &eval_with_context(&daily, expression, &ctx).unwrap(),
+            &[
+                nan, nan, nan, 1.0, 2.0, nan, 1.0, 2.0, nan, 3.0, 4.0, nan, 3.0, 4.0, nan,
+            ],
+            expression,
+        );
+
+        let empty = tf_panel(W1, &[], &["US:A"], &[]);
+        let empty_ctx = EvalContext {
+            coarse_panels: BTreeMap::from([(W1, &empty)]),
+        };
+        assert_cells(
+            &eval_with_context(&daily, expression, &empty_ctx).unwrap(),
+            &[nan; 15],
+            "empty coarse panel",
+        );
+
+        daily.bar_ends.pop();
+        assert!(matches!(eval_with_context(&daily, expression, &ctx),
+            Err(DslError::InvalidArgs { msg, .. }) if msg.contains("1d panel bar_ends")));
+        daily.bar_ends.push(25);
+        weekly.bar_ends.pop();
+        let ctx = EvalContext {
+            coarse_panels: BTreeMap::from([(W1, &weekly)]),
+        };
+        assert!(matches!(eval_with_context(&daily, expression, &ctx),
+            Err(DslError::InvalidArgs { msg, .. }) if msg.contains("1w panel bar_ends")));
+    }
+
+    #[test]
+    fn tf_evaluates_nested_bodies_bindings_and_durations_on_their_own_panels() {
+        use Timeframe::{D1, H4, W1};
+
+        let h = tf_panel(
+            H4,
+            &[9, 10, 11, 20, 30],
+            &["US:A"],
+            &[100.0, 200.0, 300.0, 400.0, 500.0],
+        );
+        let d = tf_panel(D1, &[9, 11, 20, 30], &["US:A"], &[12.0, 14.0, 16.0, 18.0]);
+        let w = tf_panel(W1, &[10, 30], &["US:A"], &[4.0, 8.0]);
+        let ctx = EvalContext {
+            coarse_panels: BTreeMap::from([(D1, &d), (W1, &w)]),
+        };
+        let nan = f64::NAN;
+        for (expression, expected) in [
+            ("tf('1d', tf('1w', close))", [nan, nan, 4.0, 4.0, 8.0]),
+            (
+                "let x = close + 1; x + tf('1d', let y = x + 1; y) + tf('1w', x)",
+                [nan, 220.0, 322.0, 424.0, 530.0],
+            ),
+            (
+                "tf('1d', close['1d'] + ts_mean(close, '2d'))",
+                [nan, nan, 25.0, 29.0, 33.0],
+            ),
+            ("tf('1w', close['1w'])", [nan, nan, nan, nan, 4.0]),
+        ] {
+            assert_cells(
+                &eval_with_context(&h, expression, &ctx).unwrap(),
+                &expected,
+                expression,
+            );
+        }
+    }
+
+    #[test]
+    fn tf_cross_section_and_group_operators_use_coarse_membership() {
+        let symbols = ["US:A", "US:B", "US:C"];
+        let mut daily = tf_panel(Timeframe::D1, &[10], &symbols, &[9.0, 8.0, 7.0]);
+        daily.member = vec![false, true, true];
+        let mut weekly = tf_panel(Timeframe::W1, &[10], &symbols, &[2.0, 6.0, 100.0]);
+        weekly.member = vec![true, true, false];
+        weekly.categorical.insert(
+            "group_id".into(),
+            CategoricalColumn {
+                dict: vec!["same".into()],
+                codes: vec![0, 0, 0],
+            },
+        );
+        let ctx = EvalContext {
+            coarse_panels: BTreeMap::from([(Timeframe::W1, &weekly)]),
+        };
+        for (expression, expected) in [
+            ("tf('1w', cs_rank(close))", [0.25, 0.75, f64::NAN]),
+            (
+                "tf('1w', group_demean(close, group_id))",
+                [-2.0, 2.0, f64::NAN],
+            ),
+        ] {
+            assert!(analyze(expression).unwrap().cross_sectional);
+            assert_cells(
+                &eval_with_context(&daily, expression, &ctx).unwrap(),
+                &expected,
+                expression,
+            );
+        }
+        let expression = "let g = +group_id; tf('1w', group_demean(close, g))";
+        assert!(matches!(eval_with_context(&daily, expression, &ctx),
+            Err(DslError::InvalidArgs { func, msg }) if func == "unary '+'" && msg.contains("categorical")));
+    }
+
     #[test]
     fn rejects_negative_lookahead() {
         assert!(matches!(
@@ -1962,11 +2419,8 @@ mod tests {
         let Expr::Binary { lhs, rhs, .. } = &ast else {
             unreachable!()
         };
-        let mut evaluator = Evaluator {
-            panel: &p,
-            nodes: HashMap::new(),
-        };
-        evaluator.visit(&ast);
+        let ctx = EvalContext::default();
+        let mut evaluator = Evaluator::new(&p, &ctx, &ast);
         let (Value::Numeric(NumericValue::Computed(a)), Value::Numeric(NumericValue::Computed(b))) =
             (evaluator.eval(lhs).unwrap(), evaluator.eval(rhs).unwrap())
         else {
