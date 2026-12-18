@@ -1,0 +1,82 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "SweepAxis": {
+      "properties": {
+        "pointer": {
+          "description": "RFC 6901 pointer into the serialized strategy.",
+          "type": "string"
+        },
+        "values": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "pointer",
+        "values"
+      ],
+      "type": "object"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "axes": {
+          "items": {
+            "$ref": "#/definitions/SweepAxis"
+          },
+          "type": "array"
+        },
+        "type": {
+          "enum": [
+            "grid"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "axes",
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "anchored": {
+          "default": false,
+          "type": "boolean"
+        },
+        "step_bars": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "test_bars": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "train_bars": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "type": {
+          "enum": [
+            "walk_forward"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "step_bars",
+        "test_bars",
+        "train_bars",
+        "type"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "SweepKind"
+}

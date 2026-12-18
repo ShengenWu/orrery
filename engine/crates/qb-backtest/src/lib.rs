@@ -794,6 +794,8 @@ fn simulate_targets(
         purpose: None,
         execution_assumptions: None,
         evidence_sha256: None,
+        sweep_id: None,
+        combo_index: None,
     };
 
     Ok(BacktestOutput {
@@ -929,6 +931,8 @@ pub fn run_from_equity(
         purpose: None,
         execution_assumptions: None,
         evidence_sha256: None,
+        sweep_id: None,
+        combo_index: None,
     };
     Ok(BacktestOutput {
         summary,

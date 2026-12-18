@@ -1,0 +1,410 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Actor": {
+      "enum": [
+        "agent",
+        "human"
+      ],
+      "type": "string"
+    },
+    "MetricDistribution": {
+      "properties": {
+        "count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max": {
+          "format": "double",
+          "type": "number"
+        },
+        "median": {
+          "format": "double",
+          "type": "number"
+        },
+        "min": {
+          "format": "double",
+          "type": "number"
+        },
+        "q25": {
+          "format": "double",
+          "type": "number"
+        },
+        "q75": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "count",
+        "max",
+        "median",
+        "min",
+        "q25",
+        "q75"
+      ],
+      "type": "object"
+    },
+    "RunWindow": {
+      "description": "In-sample and optional out-of-sample date ranges, inclusive.",
+      "properties": {
+        "in_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "out_of_sample": {
+          "default": [
+            "",
+            ""
+          ],
+          "description": "Optional out-of-sample range. Omit (or pass `[\"\", \"\"]`) for a single-window run.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "in_sample"
+      ],
+      "type": "object"
+    },
+    "SweepAggregateStats": {
+      "properties": {
+        "cagr": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MetricDistribution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_drawdown": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MetricDistribution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sharpe": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MetricDistribution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "total_return": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MetricDistribution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SweepComboRow": {
+      "properties": {
+        "cagr": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "combo_index": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "max_drawdown": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "params": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sharpe": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/SweepRowStatus"
+        },
+        "total_return": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "combo_index",
+        "label",
+        "params",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SweepHeatmap": {
+      "properties": {
+        "cagr": {
+          "items": {
+            "items": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "sharpe": {
+          "items": {
+            "items": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "total_return": {
+          "items": {
+            "items": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "x_pointer": {
+          "type": "string"
+        },
+        "x_values": {
+          "items": true,
+          "type": "array"
+        },
+        "y_pointer": {
+          "type": "string"
+        },
+        "y_values": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "cagr",
+        "sharpe",
+        "total_return",
+        "x_pointer",
+        "x_values",
+        "y_pointer",
+        "y_values"
+      ],
+      "type": "object"
+    },
+    "SweepRowStatus": {
+      "enum": [
+        "pending",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "SweepStatus": {
+      "enum": [
+        "running",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "SweepSummary": {
+      "properties": {
+        "actor": {
+          "$ref": "#/definitions/Actor"
+        },
+        "cancelled_combos": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "completed_combos": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "concurrency": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_combos": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "finished_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hypothesis_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind_type": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source_id": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/SweepStatus"
+        },
+        "sweep_id": {
+          "type": "string"
+        },
+        "timeframe": {
+          "$ref": "#/definitions/Timeframe"
+        },
+        "total_combos": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "universe_id": {
+          "type": "string"
+        },
+        "window": {
+          "$ref": "#/definitions/RunWindow"
+        }
+      },
+      "required": [
+        "actor",
+        "cancelled_combos",
+        "completed_combos",
+        "concurrency",
+        "created_at",
+        "failed_combos",
+        "kind_type",
+        "name",
+        "source_id",
+        "status",
+        "sweep_id",
+        "timeframe",
+        "total_combos",
+        "universe_id",
+        "window"
+      ],
+      "type": "object"
+    },
+    "Timeframe": {
+      "enum": [
+        "4h",
+        "1d",
+        "1w"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "heatmap": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SweepHeatmap"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rows": {
+      "items": {
+        "$ref": "#/definitions/SweepComboRow"
+      },
+      "type": "array"
+    },
+    "stats": {
+      "$ref": "#/definitions/SweepAggregateStats"
+    },
+    "summary": {
+      "$ref": "#/definitions/SweepSummary"
+    }
+  },
+  "required": [
+    "rows",
+    "stats",
+    "summary"
+  ],
+  "title": "SweepDetail",
+  "type": "object"
+}

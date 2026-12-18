@@ -3,7 +3,8 @@ use anyhow::{Result, anyhow, bail, ensure};
 use qb_schema::{
     Actor, CreateFindingRequest, CreateHypothesisRequest, DEFAULT_AGENT_OOS_BUDGET,
     FactorEvalRecord, FactorSpec, Finding, FindingVerdict, Hypothesis, HypothesisDetail,
-    HypothesisStatus, OosGrant, OosGrantRequest, TrialCounts,
+    BacktestRunSummary, CreateSweepRequest, HypothesisStatus, OosGrant, OosGrantRequest,
+    SweepComboRow, SweepKind, SweepRowStatus, SweepStatus, SweepSummary, TrialCounts,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -55,6 +56,14 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS oos_accesses (
             hypothesis_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('preview', 'run')),
             run_id TEXT, window TEXT NOT NULL, origin TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sweeps (
+            sweep_id TEXT PRIMARY KEY, summary_json TEXT NOT NULL,
+            request_json TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sweep_rows (
+            sweep_id TEXT NOT NULL, combo_index INTEGER NOT NULL, row_json TEXT NOT NULL,
+            PRIMARY KEY (sweep_id, combo_index)
         );",
     )?;
     let columns: HashSet<String> = tx
@@ -69,17 +78,28 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         "subprocess_deps_hash",
         "subprocess_params_json",
         "evidence_sha256",
+        "sweep_id",
     ] {
         if !columns.contains(name) {
             tx.execute(&format!("ALTER TABLE runs ADD COLUMN {name} TEXT"), [])?;
         }
     }
+    if !columns.contains("combo_index") {
+        tx.execute("ALTER TABLE runs ADD COLUMN combo_index INTEGER", [])?;
+    }
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_runs_hypothesis ON runs(hypothesis_id);
+        "CREATE INDEX IF NOT EXISTS idx_runs_sweep_id ON runs(sweep_id);
+         CREATE INDEX IF NOT EXISTS idx_runs_hypothesis ON runs(hypothesis_id);
          CREATE INDEX IF NOT EXISTS idx_evals_hypothesis ON factor_evals(hypothesis_id);
          CREATE INDEX IF NOT EXISTS idx_evals_factor ON factor_evals(factor_id);
          CREATE INDEX IF NOT EXISTS idx_findings_hypothesis ON findings(hypothesis_id);",
     )?;
+    let sweeps = read_sweeps(&tx)?;
+    for summary in sweeps.into_iter().filter(|sweep| sweep.status == SweepStatus::Running) {
+        finish_sweep(
+            &tx, summary, false, Some("engine restarted before sweep finished"),
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -634,5 +654,197 @@ impl Store {
         };
         tx.commit()?;
         Ok((global, family))
+    }
+}
+
+fn read_sweeps(conn: &Connection) -> Result<Vec<SweepSummary>> {
+    Ok(conn
+        .prepare("SELECT summary_json FROM sweeps ORDER BY created_at DESC, sweep_id")?
+        .query_map([], |row| decode(0, &row.get::<_, String>(0)?))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_sweep(conn: &Connection, id: &str) -> Result<Option<SweepSummary>> {
+    Ok(conn
+        .query_row("SELECT summary_json FROM sweeps WHERE sweep_id = ?1", [id], |row| {
+            decode(0, &row.get::<_, String>(0)?)
+        })
+        .optional()?)
+}
+
+fn read_sweep_rows(conn: &Connection, id: &str) -> Result<Vec<SweepComboRow>> {
+    Ok(conn
+        .prepare("SELECT row_json FROM sweep_rows WHERE sweep_id = ?1 ORDER BY combo_index")?
+        .query_map([id], |row| decode(0, &row.get::<_, String>(0)?))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn update_sweep_summary(conn: &Connection, summary: &SweepSummary) -> Result<()> {
+    conn.execute(
+        "UPDATE sweeps SET summary_json = ?2 WHERE sweep_id = ?1",
+        params![summary.sweep_id, serde_json::to_string(summary)?],
+    )?;
+    Ok(())
+}
+
+fn write_sweep_row(conn: &Connection, id: &str, row: &SweepComboRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sweep_rows (sweep_id, combo_index, row_json) VALUES (?1, ?2, ?3)
+         ON CONFLICT (sweep_id, combo_index) DO UPDATE SET row_json = excluded.row_json",
+        params![id, row.combo_index, serde_json::to_string(row)?],
+    )?;
+    Ok(())
+}
+
+fn account_sweep_row(summary: &mut SweepSummary, status: SweepRowStatus) {
+    match status {
+        SweepRowStatus::Completed => summary.completed_combos += 1,
+        SweepRowStatus::Failed => summary.failed_combos += 1,
+        SweepRowStatus::Cancelled => summary.cancelled_combos += 1,
+        SweepRowStatus::Pending => {}
+    }
+}
+
+fn settle_sweep_row(
+    conn: &Connection,
+    id: &str,
+    index: u32,
+    update: impl FnOnce(&mut SweepComboRow),
+) -> Result<()> {
+    let mut summary = read_sweep(conn, id)?.ok_or_else(|| anyhow!("sweep '{id}' not found"))?;
+    ensure!(summary.status == SweepStatus::Running, "sweep '{id}' already finished");
+    let mut row: SweepComboRow = conn.query_row(
+        "SELECT row_json FROM sweep_rows WHERE sweep_id = ?1 AND combo_index = ?2",
+        params![id, index],
+        |row| decode(0, &row.get::<_, String>(0)?),
+    )?;
+    ensure!(row.status == SweepRowStatus::Pending, "sweep '{id}' row {index} already finished");
+    update(&mut row);
+    account_sweep_row(&mut summary, row.status);
+    write_sweep_row(conn, id, &row)?;
+    update_sweep_summary(conn, &summary)
+}
+
+pub(crate) fn complete_sweep_row(
+    conn: &Connection,
+    id: &str,
+    index: u32,
+    run: &BacktestRunSummary,
+) -> Result<()> {
+    settle_sweep_row(conn, id, index, |row| {
+        let metrics = &run.metrics.full;
+        row.status = SweepRowStatus::Completed;
+        row.run_id = Some(run.run_id.clone());
+        row.sharpe = metrics.sharpe.is_finite().then_some(metrics.sharpe);
+        row.cagr = metrics.cagr.is_finite().then_some(metrics.cagr);
+        row.max_drawdown = metrics.max_dd.is_finite().then_some(metrics.max_dd);
+        row.total_return = metrics.total_return.is_finite().then_some(metrics.total_return);
+    })
+}
+
+fn finish_sweep(
+    conn: &Connection,
+    mut summary: SweepSummary,
+    cancelled: bool,
+    error: Option<&str>,
+) -> Result<()> {
+    let remaining = summary.total_combos
+        - summary.completed_combos - summary.failed_combos - summary.cancelled_combos;
+    let error = error.or((remaining > 0 && !cancelled).then_some("sweep worker exited before completing all rows"));
+    if remaining > 0 {
+        for mut row in read_sweep_rows(conn, &summary.sweep_id)? {
+            if row.status == SweepRowStatus::Pending {
+                row.status = if cancelled { SweepRowStatus::Cancelled } else { SweepRowStatus::Failed };
+                row.error = error.map(str::to_owned);
+                account_sweep_row(&mut summary, row.status);
+                write_sweep_row(conn, &summary.sweep_id, &row)?;
+            }
+        }
+    }
+    summary.status = if cancelled {
+        SweepStatus::Cancelled
+    } else if error.is_some() || summary.completed_combos == 0 {
+        SweepStatus::Failed
+    } else {
+        SweepStatus::Completed
+    };
+    summary.finished_at = Some(chrono::Utc::now().to_rfc3339());
+    summary.error = error.map(str::to_owned);
+    if summary.status == SweepStatus::Failed && summary.error.is_none() {
+        summary.error = Some("all sweep rows failed".into());
+    }
+    update_sweep_summary(conn, &summary)
+}
+
+impl Store {
+    pub fn insert_sweep(
+        &self,
+        summary: &SweepSummary,
+        request: &CreateSweepRequest,
+        rows: &[SweepComboRow],
+    ) -> Result<()> {
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(id) = &summary.hypothesis_id {
+            attach_trial(&tx, id)?;
+        }
+        tx.execute(
+            "INSERT INTO sweeps (sweep_id, summary_json, request_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![summary.sweep_id, serde_json::to_string(summary)?, serde_json::to_string(request)?, summary.created_at],
+        )?;
+        for row in rows {
+            write_sweep_row(&tx, &summary.sweep_id, row)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_sweep_row(
+        &self, id: &str, index: u32, status: SweepRowStatus, error: Option<String>,
+    ) -> Result<()> {
+        ensure!(matches!(status, SweepRowStatus::Failed | SweepRowStatus::Cancelled),
+            "a completed sweep row must be saved with its run");
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        settle_sweep_row(&tx, id, index, |row| {
+            row.status = status;
+            row.error = error;
+        })?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn finish_sweep(&self, id: &str, cancelled: bool, error: Option<&str>) -> Result<()> {
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        let summary = read_sweep(&tx, id)?.ok_or_else(|| anyhow!("sweep '{id}' not found"))?;
+        if summary.status == SweepStatus::Running {
+            finish_sweep(&tx, summary, cancelled, error)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_sweep_summary(&self, id: &str) -> Result<Option<SweepSummary>> {
+        read_sweep(&self.readers.borrow(), id)
+    }
+
+    pub fn get_sweep(&self, id: &str) -> Result<Option<(SweepSummary, Vec<SweepComboRow>, SweepKind)>> {
+        let conn = self.readers.borrow();
+        let tx = conn.unchecked_transaction()?;
+        let Some(summary) = read_sweep(&tx, id)? else {
+            return Ok(None);
+        };
+        let rows = read_sweep_rows(&tx, id)?;
+        let request: CreateSweepRequest = tx.query_row(
+            "SELECT request_json FROM sweeps WHERE sweep_id = ?1", [id],
+            |row| decode(0, &row.get::<_, String>(0)?),
+        )?;
+        Ok(Some((summary, rows, request.kind)))
+    }
+
+    pub fn list_sweeps(&self) -> Result<Vec<SweepSummary>> {
+        read_sweeps(&self.readers.borrow())
     }
 }
