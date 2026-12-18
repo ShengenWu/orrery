@@ -94,6 +94,7 @@
 ## M7：策略子进程与 Python SDK
 详见 [13](13-strategy-spec-v2-blueprint.md) §6（原 M7 中的子进程协议提前至 v1）。
 - [x] **M7.1** 逐决策 bar 回调协议与 Rust 宿主：握手、Arrow IPC、超时、代码哈希。
+  - [x] **M7.1c** 策略子进程接入 M9.1c 撤销控制句柄，回测中撤销授信会终止对应进程组。
 - [x] **M7.2** Python `Strategy` 基类、`qb strategy scaffold` 与三个模板（配对交易、滚动训练、均值方差优化），含原生字段（如 vwap）逐格缺失掩码。
   - [x] Python 桥通过 HTTP 接口与 `bars()` 分块流式读取原始 `1m / 5m / 1h` bar：复用 M5.3b-intraday 引擎侧绕开磁盘缓存的分块读取器，以长表 Arrow 批次返回，不物化 `MarketPanel`。
   - [x] 分类型 `Dataset` 使用用户提供的分类标签字段，直接并入面板并以 `CategoricalColumn` 字典编码，供 `group_*`、`cs_neutralize` 与 `filters` 使用；不纳入 `FactorSpec` / `FactorCache`，`PanelKey` 纳入 Dataset 字段。
@@ -120,7 +121,7 @@
 - [x] 提供含公开样本数据与演示策略的 `examples/demo-workspace`，做到 `clone` 后 1 分钟开箱体验。
   - [x] 支持工作区可选的本地 `registry.toml` 覆盖全局注册表，保障 `demo-workspace` clone 即跑。
     - [x] 工作区信任模型与本地自定义适配器人工授信。工作区 `strategies/` 子进程执行与 M7.1b 衔接。
-- [ ] 补全中英文文档与自定义适配器 / 自定义策略子进程示例。
+- [x] 补全中英文文档与自定义适配器 / 自定义策略子进程示例。
 
 ---
 
@@ -132,3 +133,7 @@
 - [ ] 风险模型与风格归因。
 - [ ] 引擎内置二次规划优化器（v1 由子进程模板提供）。
 - [ ] 模拟盘与实盘对照回测、因子衰减监控。
+- [ ] 带凭据数据源在转发或保存 `stderr_tail` 前将已知秘密值替换为 `<redacted>`（替代丢弃 stderr），并移除非 Unix 直接 `bail`。
+- [ ] 适配器凭据参数从命令行 `--key value` 改为环境变量或 stdin 初始化消息，避免本机进程列表（`ps`）泄漏。
+- [ ] 凭据键匹配 `secret_key` 从子串 `"key"` 收窄为单词边界或后缀匹配，避免误伤 `primary_key`、`keyword` 等字段。
+- [ ] Python 适配器 SDK（`sdk/python/`）补充 `SourceDescription.kind = "events"` 与事件流输出支持（v1 仅支持 `bars`）。
