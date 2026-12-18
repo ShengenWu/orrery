@@ -208,6 +208,23 @@ fn trial_counts(conn: &Connection, family: Option<&str>) -> Result<TrialCounts> 
     })
 }
 
+fn family_run_ids(conn: &Connection, family: &str) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT runs.run_id FROM runs JOIN hypotheses ON hypotheses.id = runs.hypothesis_id
+         WHERE hypotheses.family = ?1 AND COALESCE(runs.purpose, 'research') = 'research'
+         ORDER BY runs.run_id",
+    )?;
+    Ok(statement
+        .query_map([family], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub struct DsrTrialFamily {
+    pub name: String,
+    pub trials: u64,
+    pub run_ids: Vec<String>,
+}
+
 fn factor_evals(
     conn: &Connection,
     hypothesis_id: Option<&str>,
@@ -580,5 +597,29 @@ impl Store {
 
     pub fn trial_counts(&self) -> Result<TrialCounts> {
         trial_counts(&self.readers.borrow(), None)
+    }
+
+    pub fn list_family_run_ids(&self, family: &str) -> Result<Vec<String>> {
+        family_run_ids(&self.readers.borrow(), family)
+    }
+
+    /// Read all DSR trial counts and the family variance cohort in one SQLite snapshot.
+    pub fn dsr_trial_scope(
+        &self,
+        hypothesis_id: Option<&str>,
+    ) -> Result<(u64, Option<DsrTrialFamily>)> {
+        let conn = self.readers.borrow();
+        let tx = conn.unchecked_transaction()?;
+        let global = trial_counts(&tx, None)?.total_trials;
+        let family = if let Some(id) = hypothesis_id {
+            let name = hypothesis(&tx, id)?.family;
+            let trials = trial_counts(&tx, Some(&name))?.total_trials;
+            let run_ids = family_run_ids(&tx, &name)?;
+            Some(DsrTrialFamily { name, trials, run_ids })
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok((global, family))
     }
 }

@@ -395,7 +395,14 @@ impl EngineState {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
-        let extra_symbols = self.factor_extra_symbols(&factor, &b.source_id)?;
+        let (extra_symbols, param_count) = match &factor.source {
+            qb_schema::FactorSource::Dsl { expression } => {
+                let analysis = qb_dsl::analyze(expression)?;
+                self.validate_intraday_source(&b.source_id, &analysis.intraday_refs)?;
+                (analysis.extra_symbols, Some(analysis.literal_count))
+            }
+            qb_schema::FactorSource::Artifact { .. } => (Vec::new(), None),
+        };
         let mut dividend_warning = DividendWarning::default();
         let panel = self.data.factor_panel_at_with_dividend_warning(
             &b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols,
@@ -421,7 +428,7 @@ impl EngineState {
             factor_id: factor_id.to_owned(),
             hypothesis_id: req.hypothesis_id.clone(),
             expr_hash,
-            param_count: None,
+            param_count,
             source_id: evaluation.source_id.clone(),
             universe_id: evaluation.universe_id.clone(),
             timeframe: panel.timeframe.to_string(),

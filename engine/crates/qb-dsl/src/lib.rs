@@ -2252,13 +2252,14 @@ mod tests {
             ("close", 0),
             ("ts_mean(close, 20)", 1),
             ("let w = 20; ts_mean(close, w) + ts_std(close, w)", 1),
-            ("ts_mean(close, 60d) + close[5] * 0.5", 3),
+            ("ts_mean(close, '60d') + close[5] * 0.5", 3),
             ("ref('US:SPY', ts_mean(close, 10))", 1),
             ("tf('1w', let w = 2; ts_mean(close, w) + ts_std(close, w))", 1),
             ("intraday('5m', close[0] * 2, 'mean')", 2),
-            ("let unused = ts_mean(close, 60d); close[1w]", 2),
+            ("let unused = ts_mean(close, '60d'); close['1w']", 2),
         ] {
-            assert_eq!(analyze(expression).unwrap().literal_count, expected, "{expression}");
+            let analysis = analyze(expression).unwrap_or_else(|err| panic!("{expression}: {err}"));
+            assert_eq!(analysis.literal_count, expected, "{expression}");
         }
     }
 

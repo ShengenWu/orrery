@@ -6,6 +6,7 @@ use std::{
 };
 
 const MIN_BARS: usize = 30;
+const INSUFFICIENT_BARS: &str = "样本 bar 数不足 30";
 const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 
@@ -171,7 +172,7 @@ pub fn return_stats(
 ) -> Result<ReturnStats, &'static str> {
     let bars = returns.len();
     if bars < MIN_BARS {
-        return Err("样本 bar 数不足 30");
+        return Err(INSUFFICIENT_BARS);
     }
     let n = bars as f64;
     let mean = returns.iter().sum::<f64>() / n;
@@ -257,6 +258,9 @@ pub fn estimate(
 ) -> DsrEstimate {
     let sr_zero = expected_max_sharpe(n_trials, variance);
     let result = stats.and_then(|stats| {
+        if stats.bars < MIN_BARS {
+            return Err(INSUFFICIENT_BARS);
+        }
         let sr = stats.bar_sharpe;
         let denom_sq = 1.0 - stats.skewness * sr + ((stats.kurtosis - 1.0) / 4.0) * sr * sr;
         if !denom_sq.is_finite() || denom_sq <= 0.0 {
@@ -419,7 +423,7 @@ mod tests {
         };
         let family = estimate(Ok(&stats), 1, 0.02);
         let global = estimate(Ok(&stats), 100, 0.02);
-        // z_1 = 2.326347874..., z_2 = 2.680575..., denom² = 1 + 0.25²/2.
+        // z_1 = 2.326347874..., z_2 = 2.680210445..., denom² = 1 + 0.25²/2.
         assert_eq!(family.sr_zero, 0.0);
         assert!((family.dsr.unwrap() - 0.996_379_356_847_580_9).abs() < 1e-14);
         assert!((global.sr_zero - 0.357_881_293_254_564_4).abs() < 1e-14);
@@ -464,10 +468,9 @@ mod tests {
 
     #[test]
     fn family_uses_a_positive_sample_variance_or_falls_back() {
-        assert_eq!(
-            sharpe_variance(&[0.1, 0.5], 30),
-            (0.080_000_000_000_000_02, DsrVarianceSource::FamilyRuns)
-        );
+        let (variance, source) = sharpe_variance(&[0.1, 0.5], 30);
+        assert!((variance - 0.08).abs() < 1e-15);
+        assert_eq!(source, DsrVarianceSource::FamilyRuns);
         for sharpes in [&[][..], &[0.1], &[0.1, 0.1, 0.1]] {
             assert_eq!(
                 sharpe_variance(sharpes, 30),
@@ -493,7 +496,7 @@ mod tests {
             "name": "Test",
             "signals": [{"factor_id":"dsl","weight": 0.8}],
             "portfolio": {
-                "filters": ["let t = 0.25; close > t + t", "close > ts_mean(close, 10d)"],
+                "filters": ["let t = 0.25; close > t + t", "close > ts_mean(close, '10d')"],
                 "select": {"type":"rank","long":{"type":"top_n_buffer","entry_n":2,"keep_n":4}},
                 "sizing": {"type":"atr_risk","atr_window":"10d","risk_per_trade":0.02,"stop_atr":2.0},
                 "budget": {"target_vol":{"annual":0.1,"window":"20","max_leverage":1.5}},

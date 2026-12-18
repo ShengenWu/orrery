@@ -405,7 +405,7 @@ async fn hypothesis_lifecycle_lineage_and_research_counts() {
     assert_eq!(eval["timeframe"], "1d");
     assert_eq!(eval["universe_id"], "test");
     assert_eq!(eval["source_id"], "test");
-    assert!(eval.get("param_count").is_none());
+    assert_eq!(eval["param_count"], 0);
     assert!(eval["metrics"].get("mean_ic").is_some());
     let unattached = f.get(&format!("{EVALS}?factor_id=b")).await;
     assert_eq!(unattached[0]["origin"], "human");
