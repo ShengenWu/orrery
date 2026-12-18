@@ -105,6 +105,13 @@
       ],
       "type": "string"
     },
+    "CovarianceMethod": {
+      "enum": [
+        "diag",
+        "full"
+      ],
+      "type": "string"
+    },
     "Direction": {
       "enum": [
         "long_only",
@@ -786,6 +793,105 @@
             "window"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "cov": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CovarianceMethod"
+                }
+              ],
+              "default": "diag"
+            },
+            "type": {
+              "enum": [
+                "risk_parity"
+              ],
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "window"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "fixed"
+              ],
+              "type": "string"
+            },
+            "weights": {
+              "additionalProperties": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "type",
+            "weights"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "annual": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "vol_target"
+              ],
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "annual",
+            "type",
+            "window"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "atr_window": {
+              "type": "string"
+            },
+            "risk_per_trade": {
+              "format": "double",
+              "type": "number"
+            },
+            "stop_atr": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "atr_risk"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "atr_window",
+            "risk_per_trade",
+            "stop_atr",
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -863,6 +969,7 @@
       "$ref": "#/definitions/PortfolioConfig"
     },
     "signals": {
+      "default": [],
       "items": {
         "$ref": "#/definitions/SignalWeight"
       },
@@ -891,8 +998,7 @@
   "required": [
     "id",
     "name",
-    "portfolio",
-    "signals"
+    "portfolio"
   ],
   "title": "StrategySpec",
   "type": "object"
