@@ -154,3 +154,44 @@ adapter = "/path/to/run-sample-adapter"
 ```
 
 用 `qb source test sample_us` 验证注册后的数据源。
+
+## 编写 Python 子进程策略（`Strategy`）
+
+继承 `quant_bench.strategy.Strategy`，实现 `on_bar(ctx)`。可通过 `on_start(ctx)`
+读取参数和随机种子，通过 `on_end(ctx)` 返回写入运行证据的诊断字典。
+`run_strategy(MyStrategy)` 接受策略类、无参工厂或策略实例。传入类或工厂可在
+stdout 保护启用后构造策略。
+
+默认能力 `target_weights` 返回 `Targets(weights, reasons={})`，标的键对应目标权重和
+决策原因。设置 `capability = "orders"` 时返回 `Orders([Order(...)])`。订单支持
+`OrderKind.market()`、`OrderKind.stop(price)`、`OrderKind.limit(price)`，
+方向为 `buy` 或 `sell`，有效期为 `next_bar`（默认）或 `gtc`，可设置
+`oco_group`。两类结果均可提供 `next_wakeup_bars`。
+
+宿主在同一 stdin 上依次发送 JSON 握手、bar 头和结束消息。有数据的 bar 头之后紧跟
+一段 Arrow IPC 流，只增量推送此前未发送的 bar。`BarContext.window()` 返回按时间升序的
+长表，最多保留最近 `lookback_bars + 1` 个不同时间戳的所有标的行。
+`BarContext.latest()` 只返回最新时间戳的行。空缓冲返回带握手所声明 schema 的空表。
+`stream=false` 的步骤沿用缓冲，仍更新 `ctx.members`（当前成分集合）、持仓和状态。
+`ts` 在日线和周线上为 `Date32`，在 4 小时线上为 `Timestamp(ms, UTC)`。
+
+协议响应独占 stdout。默认 stdio 模式将策略回调、工厂中的 `print()` 和写到 fd 1 的
+扩展输出重定向到 stderr。协议或策略异常会发送 error 响应，堆栈写入 stderr，
+子进程以状态码 1 退出。
+
+仓内 [top_n_strategy.py](examples/top_n_strategy.py) 使用 `close` 字段和 `score` 因子
+对当前成分股排序，筛除非有限值，同分按标的代码排序，为前 `n` 只标的分配等权。
+
+```sh
+qb strategy scaffold --lang python --template pairs --name my-pairs
+qb strategy scaffold --lang python --template rolling-ml --name my-model
+qb strategy scaffold --lang python --template mvo --name my-optimizer
+```
+
+三个模板均生成 `strategy.py`、`strategy.toml` 和 `README.md`。默认写到
+`strategies/<name>`，可用 `--out` 指定目录。`--force` 允许更新非空目录内的模板文件。
+`pairs` 使用滚动 OLS 和价差 z-score，SDK 之外只需 Python 标准库。
+`rolling-ml` 使用已成熟的历史收益标签，运行时需要 `pip install lightgbm numpy`。
+`mvo` 以行业和 Beta 中性为约束，并在目标函数中惩罚换手，运行时需要
+`pip install cvxpy numpy`。由策略宿主启动脚本，配置命令需指向安装了 SDK 及所需
+可选包的解释器，工作目录需能解析脚本路径。`strategy.toml` 预留给 M7.1b 工作区注册。
