@@ -16,6 +16,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use qb_backtest::BacktestCancelled;
 use qb_data::{DataManager, Registry, SourceEntry, UniverseEntry, UniverseSel, WorkspaceConfig, sources::FactorPanel};
+use qb_data::panel::{bar_window_bounds, bar_window_start_date};
 use qb_schema::{
     AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
@@ -109,7 +110,7 @@ pub struct Binding {
 }
 
 fn shift_date(date: &str, days: i64) -> Result<String> {
-    let d = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| anyhow!("'{}' is not a YYYY-MM-DD date", date))?;
+    let d = bar_window_start_date(date)?;
     Ok((d - chrono::Duration::days(days)).format("%Y-%m-%d").to_string())
 }
 
@@ -317,11 +318,10 @@ impl EngineState {
             bail!("benchmark '{}' must be a global id in market {} (e.g. {})", benchmark, b.market, reg.benchmark(&b.market));
         }
         let w = &req.window;
-        if w.in_sample[0].is_empty() || w.in_sample[1].is_empty() || w.in_sample[0] > w.in_sample[1] {
-            bail!("window must satisfy in_sample start <= end");
-        }
-        if w.has_oos() && !(w.in_sample[1] < w.out_of_sample[0] && w.out_of_sample[0] <= w.out_of_sample[1]) {
-            bail!("window must satisfy in_sample end < out_of_sample start <= end");
+        let in_sample = bar_window_bounds(&w.in_sample[0], &w.in_sample[1])?;
+        if w.has_oos() {
+            let out_of_sample = bar_window_bounds(&w.out_of_sample[0], &w.out_of_sample[1])?;
+            ensure!(in_sample.end <= out_of_sample.start, "window must satisfy in_sample end < out_of_sample start in UTC");
         }
         let start = shift_date(w.start(), WARMUP_DAYS)?;
         let mut fields: Vec<String> = Vec::new();
@@ -435,8 +435,8 @@ impl EngineState {
         let src_entry = reg.source(&source_id)?;
         let frequency = src_entry.frequency.clone();
         let timezone = src_entry.timezone.clone();
-        let intraday = frequency != "1d";
-        // Intraday sources: the latest bars only (runs, trades and factors are daily).
+        let intraday = !matches!(frequency.as_str(), "1d" | "4h");
+        // Finer intraday sources return the latest candles only.
         let (panel, candles) = if intraday {
             (None, self.data.intraday_candles(&source_id, &sym)?)
         } else {

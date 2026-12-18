@@ -36,6 +36,7 @@ fn summary(id: &str) -> BacktestRunSummary {
     });
     serde_json::from_value(json!({
         "run_id": id, "strategy_id": "toy", "strategy_name": "toy",
+        "timeframe": null,
         "change_note": "", "created_at": "2024-01-01T00:00:00Z", "created_by": "fixture",
         "verdict": "unreviewed", "verdict_reason": "",
         "snooping_guard": {"oos_window": ["", ""], "oos_access_count": 0,

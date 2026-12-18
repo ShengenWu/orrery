@@ -229,21 +229,25 @@
 
 #### 面板导出 HTTP 接口
 
-`POST /api/v1/panel` 接收 [`PanelRequest`](../spec/PanelRequest.schema.json) JSON 请求体。省略 `universe_id` 时使用工作区默认标的池，省略 `source_id` 时使用该标的池所在市场的主数据源。可用 `start` 和 `end`（含边界，`YYYY-MM-DD`）限制时间窗，并通过 `extra_symbols` 补充标的。省略 `fields` 或传入空数组时导出 `open`、`high`、`low`、`close`、`volume`。字段按首次出现的顺序去重。未知字段、保留列名 `symbol`、`ts`、`member` 以及无效的数据源或标的池返回 HTTP 400。
+`POST /api/v1/panel` 接收 [`PanelRequest`](../spec/PanelRequest.schema.json) JSON 请求体。省略 `universe_id` 时使用工作区默认标的池，省略 `source_id` 时使用该标的池所在市场的主数据源。可用 `start` 和 `end` 限制时间窗，并通过 `extra_symbols` 补充标的。`YYYY-MM-DD` 按 UTC 日期计算，起始日和结束日均包含全天的 bar。RFC3339 按精确时刻计算，包含落在边界上的 bar。省略 `fields` 或传入空数组时导出 `open`、`high`、`low`、`close`、`volume`。字段按首次出现的顺序去重。未知字段、保留列名 `symbol`、`ts`、`member` 以及无效的数据源或标的池返回 HTTP 400。
 
 成功响应的 `Content-Type` 为 `application/vnd.apache.arrow.stream`。Arrow IPC 长表先输出三个非空列，再按请求顺序输出字段列。
 
 | 列 | Arrow 类型 | 可空 |
 |---|---|---|
 | `symbol` | `Utf8`，全局标的 ID | 否 |
-| `ts` | `Date32`，距 1970-01-01 的天数 | 否 |
-| `member` | `Boolean`，该日 PIT 成分标记 | 否 |
+| `ts` | `1d` / `1w` 为 `Date32`，`4h` 为 `Timestamp(ms, UTC)`，记录 bar 开始时刻 | 否 |
+| `member` | `Boolean`，该 bar 所在 UTC 日期的 PIT 成分标记 | 否 |
 | 数值字段 | `Float64`，非有限值写为 `null` | 是 |
 | 分类字段 | `Utf8`，缺失值写为 `null`，保留空字符串 | 是 |
 
-Schema metadata 包含 `source_id`、`universe_id` 和 `timezone`（来自数据源，回退到 `UTC`）。行按 `(ts, symbol)` 升序排列，仅输出满足 `member || close.is_finite()` 的格子。响应按最多 64 个交易日一批输出，零行的 IPC 流同样包含 schema 和结束标记。
+Schema metadata 包含 `source_id`、`universe_id`、`timezone`（来自数据源，回退到 `UTC`）和 `timeframe`（`1d`、`4h` 或 `1w`）。当前支持原生 `1d` 和 `4h` 数据源。行按 `(ts, symbol)` 升序排列，仅输出满足 `member || close.is_finite()` 的格子。响应每批最多覆盖 64 根 bar，零行的 IPC 流同样包含 schema 和结束标记。
 
-流开始前，引擎检查 `交易日数 × 标的数 × (3 + 字段数)`。超过 5000 万格时返回 HTTP 413 和 JSON `{"error": "..."}`，错误体给出格子数并提示缩小时间窗或减少字段。面板导出通过 HTTP 流式提供，大体积表格不进入 MCP 工具响应。
+流开始前，引擎检查 `bar 数 × 标的数 × (3 + 字段数)`。超过 5000 万格时返回 HTTP 413 和 JSON `{"error": "..."}`，错误体给出格子数并提示缩小时间窗或减少字段。面板导出通过 HTTP 流式提供，大体积表格不进入 MCP 工具响应。
+
+因子评估、引擎回测创建和预览使用相同的 UTC 时间窗规则。时间戳必须含时区偏移或 `Z`，换算后倒置的窗口返回 HTTP 400。
+
+回测摘要的 `timeframe` 记录运行周期。旧摘要缺省时按 `1d` 解读。`4h` 运行的净值点和交易日期为 UTC RFC3339（如 `2024-01-02T04:00:00Z`）。交易记录的 `holding_days` 按 bar 计数，字段名保留至 M6.1。App 的 4h 图表计划在 M5.9 支持。
 
 ### 2.3 双向联动典型场景
 

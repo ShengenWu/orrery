@@ -1,8 +1,10 @@
 use crate::{ApiError, EngineState, blocking, err_resp};
 use anyhow::Result;
-use arrow_array::{ArrayRef, BooleanArray, Date32Array, Float64Array, RecordBatch, StringArray};
+use arrow_array::{
+    ArrayRef, BooleanArray, Date32Array, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray,
+};
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use axum::{
     Json,
     body::{Body, Bytes},
@@ -12,7 +14,7 @@ use axum::{
 };
 use futures_util::stream;
 use qb_data::{MarketPanel, UniverseSel};
-use qb_schema::PanelRequest;
+use qb_schema::{PanelRequest, Timeframe};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -75,9 +77,13 @@ fn panel_response(
     timezone: String,
     max_cells: u128,
 ) -> Result<Response, ApiError> {
+    let ts_type = match panel.timeframe {
+        Timeframe::D1 | Timeframe::W1 => DataType::Date32,
+        Timeframe::H4 => DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+    };
     let mut columns = vec![
         Field::new(KEY_COLUMNS[0], DataType::Utf8, false),
-        Field::new(KEY_COLUMNS[1], DataType::Date32, false),
+        Field::new(KEY_COLUMNS[1], ts_type, false),
         Field::new(KEY_COLUMNS[2], DataType::Boolean, false),
     ];
     for name in fields {
@@ -111,6 +117,7 @@ fn panel_response(
             ("source_id".into(), panel.source_id.clone()),
             ("universe_id".into(), panel.universe_id.clone()),
             ("timezone".into(), timezone),
+            ("timeframe".into(), panel.timeframe.to_string()),
         ]),
     ));
     let (tx, rx) = mpsc::channel::<Bytes>(QUEUED_CHUNKS);
@@ -155,15 +162,19 @@ fn write_panel(panel: &MarketPanel, schema: SchemaRef, tx: mpsc::Sender<Bytes>) 
             continue;
         }
 
-        let days: Vec<_> = bars.iter().map(|&bar| (bar / 86_400_000) as i32).collect();
         let n = panel.n_symbols();
+        let row_bars = rows.iter().map(|&idx| bars[idx / n - start]);
+        let ts: ArrayRef = match panel.timeframe {
+            Timeframe::D1 | Timeframe::W1 => Arc::new(Date32Array::from_iter_values(
+                row_bars.map(|bar| (bar / 86_400_000) as i32),
+            )),
+            Timeframe::H4 => Arc::new(TimestampMillisecondArray::from_iter_values(row_bars).with_timezone("UTC")),
+        };
         let mut arrays: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from_iter_values(
                 rows.iter().map(|&idx| &panel.symbols[idx % n]),
             )),
-            Arc::new(Date32Array::from_iter_values(
-                rows.iter().map(|&idx| days[idx / n - start]),
-            )),
+            ts,
             Arc::new(
                 rows.iter()
                     .map(|&idx| Some(panel.member[idx]))
@@ -207,7 +218,7 @@ mod tests {
     use super::*;
     use arrow_array::Array;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Date32Type, Float64Type};
+    use arrow_array::types::{Date32Type, Float64Type, TimestampMillisecondType};
     use arrow_ipc::reader::StreamReader;
     use axum::body::to_bytes;
     use chrono::NaiveDate;
@@ -278,6 +289,7 @@ mod tests {
                 ("source_id".into(), "bars".into()),
                 ("universe_id".into(), "pit".into()),
                 ("timezone".into(), "America/New_York".into()),
+                ("timeframe".into(), "1d".into()),
             ])
         );
 
@@ -358,6 +370,24 @@ mod tests {
         for hint in ["32 cells", "start/end", "fewer fields"] {
             assert!(error.contains(hint));
         }
+    }
+
+    #[tokio::test]
+    async fn four_hour_stream_keeps_utc_milliseconds_and_source_metadata() {
+        let mut panel = fixture(2);
+        panel.timeframe = Timeframe::H4;
+        panel.bars = vec![-1, 14_399_999];
+        panel.bar_to_idx = panel.bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect();
+        let response = panel_response(Arc::new(panel), &[], "America/New_York".into(), MAX_PANEL_CELLS).unwrap();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert_eq!(reader.schema().metadata()["timeframe"], "4h");
+        assert_eq!(reader.schema().metadata()["timezone"], "America/New_York");
+        let batch = reader.next().unwrap().unwrap();
+        let ts = batch.column_by_name("ts").unwrap();
+        assert_eq!(ts.data_type(), &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())));
+        assert_eq!(ts.as_primitive::<TimestampMillisecondType>().values().as_ref(), [-1, -1, -1, 14_399_999, 14_399_999, 14_399_999]);
+        assert!(reader.next().is_none());
     }
 
     #[tokio::test]

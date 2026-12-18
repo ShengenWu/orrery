@@ -3,14 +3,14 @@
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Float32Type, Float64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
+    ArrowTimestampType, Date32Type, Float32Type, Float64Type, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
-use chrono::{DateTime, NaiveDate, SecondsFormat};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use qb_adapter_sdk::{date_from_days, is_reserved_field};
+use qb_adapter_sdk::is_reserved_field;
 use qb_schema::{Coverage, OhlcvBar, Timeframe};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -259,7 +259,8 @@ impl MarketPanel {
             let d = rec.get(d_idx).unwrap_or("").trim();
             let s = rec.get(s_idx).unwrap_or("").trim();
             let v: f64 = rec.get(v_idx).unwrap_or("").trim().parse().unwrap_or(f64::NAN);
-            match (self.bar_index_for_label(d), self.resolve_symbol(s)) {
+            let bar = self.artifact_bar_index(artifact_text_bar(d, self.timeframe), path)?;
+            match (bar, self.resolve_symbol(s)) {
                 (Some(ti), Some(si)) => mat[ti * n + si] = v,
                 _ => outside += 1,
             }
@@ -283,17 +284,33 @@ impl MarketPanel {
         let mut outside = 0usize;
         for batch in reader {
             let b = batch?;
-            let dates = extract_date_strings(b.column_by_name(date_col).unwrap().as_ref(), path)?;
+            let bars = extract_artifact_bars(b.column_by_name(date_col).unwrap().as_ref(), self.timeframe, path)?;
             let syms = extract_utf8_strings(b.column_by_name(symbol_col).unwrap().as_ref(), symbol_col, path)?;
             let vals = extract_f64_values(b.column_by_name(value_col).unwrap().as_ref(), value_col, path)?;
             for i in 0..b.num_rows() {
-                match (self.bar_index_for_label(&dates[i]), self.resolve_symbol(&syms[i])) {
+                let bar = self.artifact_bar_index(bars[i], path)?;
+                match (bar, self.resolve_symbol(&syms[i])) {
                     (Some(ti), Some(si)) => mat[ti * n + si] = vals[i],
                     _ => outside += 1,
                 }
             }
         }
         Ok((mat, outside))
+    }
+
+    fn artifact_bar_index(&self, bar: Option<i64>, path: &Path) -> Result<Option<usize>> {
+        if self.timeframe != Timeframe::H4 {
+            return Ok(bar.and_then(|bar| self.bar_to_idx.get(&bar).copied()));
+        }
+        let bar = bar.with_context(|| format!("{}: {H4_ARTIFACT_TIME}", path.display()))?;
+        let bounds = self.bars.first().zip(self.bars.last());
+        if bounds.is_none_or(|(&first, &last)| bar < first || bar > last) {
+            return Ok(None);
+        }
+        let index = self.bar_to_idx.get(&bar).copied().with_context(|| {
+            format!("{}: 4h artifact timestamp {bar} (UTC ms) is not aligned to a panel bar start", path.display())
+        })?;
+        Ok(Some(index))
     }
 }
 
@@ -334,10 +351,14 @@ pub fn scan_artifact_coverage(path: &Path, date_col: &str, symbol_col: &str) -> 
         }
         for batch in builder.build()? {
             let b = batch?;
-            let dates = extract_date_strings(b.column_by_name(date_col).unwrap().as_ref(), path)?;
+            let bars = extract_artifact_bars(b.column_by_name(date_col).unwrap().as_ref(), Timeframe::D1, path)?;
             let syms = extract_utf8_strings(b.column_by_name(symbol_col).unwrap().as_ref(), symbol_col, path)?;
             for i in 0..b.num_rows() {
-                observe(&dates[i], &syms[i]);
+                let date = bars[i]
+                    .and_then(DateTime::from_timestamp_millis)
+                    .map(|time| time.date_naive().to_string())
+                    .unwrap_or_default();
+                observe(&date, &syms[i]);
             }
         }
     } else {
@@ -355,58 +376,73 @@ pub fn scan_artifact_coverage(path: &Path, date_col: &str, symbol_col: &str) -> 
     Ok(Coverage { symbols: symbols.len(), date_range: [lo, hi] })
 }
 
-fn extract_date_strings(col: &dyn Array, path: &Path) -> Result<Vec<String>> {
-    let n = col.len();
-    let mut out = Vec::with_capacity(n);
-    match col.data_type() {
-        DataType::Date32 => {
-            let a = col.as_primitive::<Date32Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { String::new() } else { date_from_days(a.value(i)).format("%Y-%m-%d").to_string() });
-            }
+const H4_ARTIFACT_TIME: &str =
+    "4h panel requires a Timestamp or RFC3339 with a time representable in whole milliseconds";
+
+fn artifact_text_bar(text: &str, timeframe: Timeframe) -> Option<i64> {
+    let text = text.trim();
+    if timeframe == Timeframe::H4 {
+        // Chrono discards fractional digits beyond nanoseconds.
+        if text.split_once('.').is_some_and(|(_, fraction)| {
+            fraction.bytes().take_while(u8::is_ascii_digit).skip(3).any(|digit| digit != b'0')
+        }) {
+            return None;
         }
-        DataType::Utf8 => {
-            let a = col.as_string::<i32>();
-            for i in 0..n {
-                let s = if a.is_null(i) { "" } else { a.value(i).trim() };
-                out.push(s.get(..10).unwrap_or(s).to_string());
-            }
-        }
-        DataType::LargeUtf8 => {
-            let a = col.as_string::<i64>();
-            for i in 0..n {
-                let s = if a.is_null(i) { "" } else { a.value(i).trim() };
-                out.push(s.get(..10).unwrap_or(s).to_string());
-            }
-        }
-        DataType::Timestamp(unit, _) => {
-            let to_date = |ms: i64| {
-                chrono::DateTime::from_timestamp_millis(ms)
-                    .map(|dt| dt.format("%Y-%m-%d").to_string())
-                    .unwrap_or_default()
-            };
-            match unit {
-                TimeUnit::Second => {
-                    let a = col.as_primitive::<TimestampSecondType>();
-                    for i in 0..n { out.push(if a.is_null(i) { String::new() } else { to_date(a.value(i) * 1000) }); }
-                }
-                TimeUnit::Millisecond => {
-                    let a = col.as_primitive::<TimestampMillisecondType>();
-                    for i in 0..n { out.push(if a.is_null(i) { String::new() } else { to_date(a.value(i)) }); }
-                }
-                TimeUnit::Microsecond => {
-                    let a = col.as_primitive::<TimestampMicrosecondType>();
-                    for i in 0..n { out.push(if a.is_null(i) { String::new() } else { to_date(a.value(i) / 1000) }); }
-                }
-                TimeUnit::Nanosecond => {
-                    let a = col.as_primitive::<TimestampNanosecondType>();
-                    for i in 0..n { out.push(if a.is_null(i) { String::new() } else { to_date(a.value(i) / 1_000_000) }); }
-                }
-            }
-        }
-        other => bail!("{}: unsupported date column type {:?}", path.display(), other),
+    } else if let Some(bar) = daily_bar_millis(text) {
+        return Some(bar);
     }
-    Ok(out)
+    let ts = DateTime::parse_from_rfc3339(text).ok()?.to_utc();
+    artifact_timestamp_bar(ts, timeframe)
+}
+
+fn parquet_artifact_text_bar(text: &str, timeframe: Timeframe) -> Option<i64> {
+    let text = text.trim();
+    if timeframe != Timeframe::H4 && text.is_char_boundary(10) {
+        if let Some(bar) = daily_bar_millis(&text[..10]) {
+            return Some(bar);
+        }
+    }
+    artifact_text_bar(text, timeframe)
+}
+
+fn artifact_timestamp_bar(ts: DateTime<Utc>, timeframe: Timeframe) -> Option<i64> {
+    match timeframe {
+        Timeframe::D1 | Timeframe::W1 => Some(i64::from(ts.date_naive().to_epoch_days()) * MILLIS_PER_DAY),
+        Timeframe::H4 => {
+            let nanos = ts.timestamp_subsec_nanos();
+            (nanos < 1_000_000_000 && nanos % 1_000_000 == 0).then(|| ts.timestamp_millis())
+        }
+    }
+}
+
+fn extract_artifact_bars(col: &dyn Array, timeframe: Timeframe, path: &Path) -> Result<Vec<Option<i64>>> {
+    fn timestamps<T: ArrowTimestampType>(col: &dyn Array, timeframe: Timeframe) -> Vec<Option<i64>> {
+        let array = col.as_primitive::<T>();
+        (0..array.len())
+            .map(|i| if array.is_null(i) { None } else { array.value_as_datetime(i) })
+            .map(|time| artifact_timestamp_bar(time?.and_utc(), timeframe))
+            .collect()
+    }
+
+    Ok(match col.data_type() {
+        DataType::Date32 if timeframe != Timeframe::H4 => col.as_primitive::<Date32Type>().iter()
+            .map(|days| days.map(|days| i64::from(days) * MILLIS_PER_DAY))
+            .collect(),
+        DataType::Utf8 => col.as_string::<i32>().iter()
+            .map(|text| parquet_artifact_text_bar(text?, timeframe))
+            .collect(),
+        DataType::LargeUtf8 => col.as_string::<i64>().iter()
+            .map(|text| parquet_artifact_text_bar(text?, timeframe))
+            .collect(),
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => timestamps::<TimestampSecondType>(col, timeframe),
+            TimeUnit::Millisecond => timestamps::<TimestampMillisecondType>(col, timeframe),
+            TimeUnit::Microsecond => timestamps::<TimestampMicrosecondType>(col, timeframe),
+            TimeUnit::Nanosecond => timestamps::<TimestampNanosecondType>(col, timeframe),
+        },
+        other if timeframe == Timeframe::H4 => bail!("{}: {H4_ARTIFACT_TIME}, got {other:?}", path.display()),
+        other => bail!("{}: unsupported date column type {:?}", path.display(), other),
+    })
 }
 
 fn extract_utf8_strings(col: &dyn Array, name: &str, path: &Path) -> Result<Vec<String>> {
@@ -466,6 +502,41 @@ fn daily_bar_millis(label: &str) -> Option<i64> {
     }
     let date = NaiveDate::parse_from_str(label, "%Y-%m-%d").ok()?;
     Some(i64::from(date.to_epoch_days()) * MILLIS_PER_DAY)
+}
+
+/// Convert a window endpoint to an inclusive start or exclusive end on the millisecond timeline.
+pub fn bar_window_bound(label: &str, end: bool) -> Result<i64> {
+    let (time, date_only) = parse_bar_window_time(label)?;
+    if date_only && end {
+        return Ok(time.timestamp_millis() + MILLIS_PER_DAY);
+    }
+    // An exact instant includes a bar at that millisecond on either endpoint. A
+    // fractional start between bar timestamps rounds up to the next millisecond.
+    Ok(time.timestamp_millis() + i64::from(end || time.timestamp_subsec_nanos() % 1_000_000 != 0))
+}
+
+/// The UTC date of a window start, used for calendar-day warm-up.
+pub fn bar_window_start_date(label: &str) -> Result<NaiveDate> {
+    Ok(parse_bar_window_time(label)?.0.date_naive())
+}
+
+fn parse_bar_window_time(label: &str) -> Result<(DateTime<Utc>, bool)> {
+    if let Some(midnight) = daily_bar_millis(label) {
+        return Ok((DateTime::from_timestamp_millis(midnight).unwrap(), true));
+    }
+    let time = DateTime::parse_from_rfc3339(label)
+        .with_context(|| format!("expected a YYYY-MM-DD date or RFC3339 timestamp with a timezone, got '{label}'"))?;
+    Ok((time.to_utc(), false))
+}
+
+/// A bounded window in UTC milliseconds. Starts are inclusive and ends are exclusive.
+pub fn bar_window_bounds(start: &str, end: &str) -> Result<std::ops::Range<i64>> {
+    let first = bar_window_bound(start, false)?;
+    let after_last = bar_window_bound(end, true)?;
+    if first >= after_last {
+        bail!("window start must be on or before end in UTC ({start}..{end})");
+    }
+    Ok(first..after_last)
 }
 
 impl MarketPanel {
@@ -568,9 +639,10 @@ impl CategoricalBuilder {
     }
 }
 
-/// Accumulates standard daily bar batches into a panel.
+/// Accumulates standard bar batches into a panel.
 #[derive(Default)]
 pub struct PanelBuilder {
+    timeframe: Timeframe,
     rows: BTreeMap<String, Vec<(i64, Row)>>,
     /// Source fields beyond bars, in first-seen order; `extra_rows` holds their values per row.
     extra_names: Vec<String>,
@@ -585,14 +657,33 @@ impl PanelBuilder {
         Self::default()
     }
 
+    pub fn for_timeframe(timeframe: Timeframe) -> Self {
+        Self { timeframe, ..Self::default() }
+    }
+
     pub fn add_batch(&mut self, b: &RecordBatch) -> Result<()> {
+        self.add_batch_in_range(b, None, None)
+    }
+
+    pub(crate) fn add_batch_in_range(
+        &mut self, b: &RecordBatch, start: Option<i64>, end_exclusive: Option<i64>,
+    ) -> Result<()> {
+        use std::borrow::Cow;
+
         let sym = b.column_by_name("symbol").ok_or_else(|| anyhow!("batch has no 'symbol' column"))?;
         let ts = b.column_by_name("ts").ok_or_else(|| anyhow!("batch has no 'ts' column"))?;
-        if ts.data_type() != &DataType::Date32 {
-            bail!("daily panel needs Date32 'ts', got {:?}", ts.data_type());
-        }
+        let bars: Cow<'_, [i64]> = match (self.timeframe, ts.data_type()) {
+            (Timeframe::D1 | Timeframe::W1, DataType::Date32) => {
+                ts.as_primitive::<Date32Type>().values().iter()
+                    .map(|&days| i64::from(days) * MILLIS_PER_DAY).collect::<Vec<_>>().into()
+            }
+            (Timeframe::H4, DataType::Timestamp(TimeUnit::Millisecond, _)) => {
+                Cow::Borrowed(ts.as_primitive::<TimestampMillisecondType>().values())
+            }
+            (Timeframe::D1 | Timeframe::W1, actual) => bail!("{} panel needs Date32 'ts', got {actual:?}", self.timeframe),
+            (Timeframe::H4, actual) => bail!("4h panel needs Timestamp(ms, UTC) 'ts', got {actual:?}"),
+        };
         let sym = sym.as_string::<i32>();
-        let ts = ts.as_primitive::<Date32Type>();
         let col = |n: &str| b.column_by_name(n).map(|c| c.as_primitive::<Float64Type>().clone());
         let (o, h, l, c, v, vw, dv) = (col("open"), col("high"), col("low"), col("close"), col("volume"), col("vwap"), col("dividend"));
         // Any other numeric column is a source field.
@@ -627,7 +718,10 @@ impl PanelBuilder {
                 _ => f64::NAN,
             }
         };
-        for i in 0..b.num_rows() {
+        for (i, &bar) in bars.iter().enumerate() {
+            if start.is_some_and(|start| bar < start) || end_exclusive.is_some_and(|end| bar >= end) {
+                continue;
+            }
             let symbol = sym.value(i);
             let row = Row {
                 open: get(&o, i),
@@ -640,7 +734,7 @@ impl PanelBuilder {
             };
             let rows = self.rows.entry(symbol.to_string()).or_default();
             let row_idx = rows.len();
-            rows.push((i64::from(ts.value(i)) * MILLIS_PER_DAY, row));
+            rows.push((bar, row));
             if !extras.is_empty() {
                 let mut vals = vec![f64::NAN; n_extra];
                 for (slot, a) in &extras {
@@ -761,7 +855,7 @@ impl PanelBuilder {
             bar_to_idx,
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
             bars,
-            timeframe: Timeframe::D1,
+            timeframe: self.timeframe,
             timezone: "UTC".into(),
             symbols,
             member: vec![false; total],
@@ -780,9 +874,9 @@ impl PanelBuilder {
             categorical,
         };
         for t in 0..t_len {
-            let label = panel.bar_label(t);
+            let date = panel.bar_date(t).to_string();
             for (s, symbol) in panel.symbols.iter().enumerate() {
-                panel.member[t * n_len + s] = is_member(symbol, &label);
+                panel.member[t * n_len + s] = is_member(symbol, &date);
             }
         }
         Ok(panel)
@@ -1159,6 +1253,177 @@ mod tests {
         panel.categorical.clear();
         assert!(category_bytes > 0);
         assert_eq!(total_bytes, panel.approx_bytes() + category_bytes);
+    }
+
+    fn artifact_fixture_panel(timeframe: Timeframe, bars: Vec<i64>) -> MarketPanel {
+        let n = bars.len();
+        let mut panel = MarketPanel::from_prices(
+            (0..n).map(|i| format!("day-{i}")).collect(),
+            vec!["US:AAA".into()],
+            vec![1.0; n],
+            vec![1.0; n],
+            vec![0.0; n],
+            vec![true; n],
+        );
+        panel.timeframe = timeframe;
+        panel.bar_to_idx = bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect();
+        panel.bars = bars;
+        panel
+    }
+
+    fn write_artifact_times(path: &Path, times: arrow_array::ArrayRef) {
+        use arrow_array::{Float64Array, StringArray};
+        use arrow_schema::{Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("date", times.data_type().clone(), false),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("score", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            times,
+            Arc::new(StringArray::from(vec!["US:AAA"; 2])),
+            Arc::new(Float64Array::from(vec![1.0, 2.0])),
+        ]).unwrap();
+        let mut writer = ArrowWriter::try_new(fs::File::create(path).unwrap(), schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    #[test]
+    fn daily_and_weekly_arrow_timestamps_floor_to_utc_dates() {
+        use arrow_array::{
+            ArrayRef, Date32Array, TimestampMicrosecondArray,
+            TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        };
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!("qb-artifact-daily-{}.parquet", std::process::id()));
+        let arrays: [ArrayRef; 5] = [
+            Arc::new(Date32Array::from(vec![-1, 0])),
+            Arc::new(TimestampSecondArray::from(vec![-1, 1])),
+            Arc::new(TimestampMillisecondArray::from(vec![-1, 1]).with_timezone("UTC")),
+            Arc::new(TimestampMicrosecondArray::from(vec![-1, 1])),
+            Arc::new(TimestampNanosecondArray::from(vec![-1, 1])),
+        ];
+        for times in arrays {
+            write_artifact_times(&path, times);
+            for timeframe in [Timeframe::D1, Timeframe::W1] {
+                let panel = artifact_fixture_panel(timeframe, vec![-MILLIS_PER_DAY, 0]);
+                assert_eq!(panel.load_artifact(&path, "date", "symbol", "score").unwrap(), (vec![1.0, 2.0], 0));
+            }
+            let coverage = scan_artifact_coverage(&path, "date", "symbol").unwrap();
+            assert_eq!(coverage.date_range, ["1969-12-31", "1970-01-01"]);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn daily_and_weekly_parquet_text_retains_legacy_date_prefixes() {
+        use arrow_array::{ArrayRef, LargeStringArray, StringArray};
+        use std::sync::Arc;
+
+        let jan2 = daily_bar_millis("2024-01-02").unwrap();
+        let path = std::env::temp_dir().join(format!("qb-artifact-text-dates-{}.parquet", std::process::id()));
+        let csv = path.with_extension("csv");
+        let texts = ["2024-01-02 00:00:00", "2024-01-02T20:00:00-05:00"];
+        for times in [
+            Arc::new(StringArray::from(texts.to_vec())) as ArrayRef,
+            Arc::new(LargeStringArray::from(texts.to_vec())),
+        ] {
+            write_artifact_times(&path, times);
+            let coverage = scan_artifact_coverage(&path, "date", "symbol").unwrap();
+            assert_eq!(coverage.symbols, 1);
+            assert_eq!(coverage.date_range, ["2024-01-02", "2024-01-02"]);
+            for timeframe in [Timeframe::D1, Timeframe::W1] {
+                let panel = artifact_fixture_panel(timeframe, vec![jan2, jan2 + MILLIS_PER_DAY]);
+                let (matrix, outside) = panel.load_artifact(&path, "date", "symbol", "score").unwrap();
+                // Both rows match January 2, so the second row overwrites the first.
+                assert_eq!((matrix[0], outside), (2.0, 0));
+                assert!(matrix[1].is_nan());
+            }
+        }
+        for times in [
+            Arc::new(StringArray::from(vec!["2024-01-02", "123456789é"])) as ArrayRef,
+            Arc::new(LargeStringArray::from(vec!["2024-01-02", "短"])),
+        ] {
+            write_artifact_times(&path, times);
+            let panel = artifact_fixture_panel(Timeframe::D1, vec![jan2, jan2 + MILLIS_PER_DAY]);
+            let (matrix, outside) = panel.load_artifact(&path, "date", "symbol", "score").unwrap();
+            assert_eq!((matrix[0], outside), (1.0, 1));
+            assert!(matrix[1].is_nan());
+            assert_eq!(scan_artifact_coverage(&path, "date", "symbol").unwrap().date_range, ["2024-01-02", "2024-01-02"]);
+        }
+        fs::write(&csv, format!("date,symbol,score\n{},US:AAA,1\n{},US:AAA,2\n", texts[0], texts[1])).unwrap();
+        let panel = artifact_fixture_panel(Timeframe::D1, vec![jan2, jan2 + MILLIS_PER_DAY]);
+        let (matrix, outside) = panel.load_artifact(&csv, "date", "symbol", "score").unwrap();
+        assert!(matrix[0].is_nan());
+        assert_eq!((matrix[1], outside), (2.0, 1));
+        fs::remove_file(path).unwrap();
+        fs::remove_file(csv).unwrap();
+    }
+
+    #[test]
+    fn four_hour_artifact_ignores_outside_times_and_rejects_misaligned_or_invalid_times() {
+        use arrow_array::{ArrayRef, Date32Array, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray};
+        use std::sync::Arc;
+
+        let panel = artifact_fixture_panel(Timeframe::H4, vec![-14_400_000, 0]);
+        let empty = artifact_fixture_panel(Timeframe::H4, vec![]);
+        let parquet = std::env::temp_dir().join(format!("qb-artifact-four-hour-{}.parquet", std::process::id()));
+        let csv = parquet.with_extension("csv");
+        write_artifact_times(&parquet, Arc::new(TimestampMillisecondArray::from(vec![-14_400_000, 0]).with_timezone("UTC")));
+        fs::write(&csv, "date,symbol,score\n1970-01-01T01:00:00+05:00,US:AAA,1\n1970-01-01T00:00:00.0000000000Z,US:AAA,2\n").unwrap();
+        for path in [&parquet, &csv] {
+            assert_eq!(panel.load_artifact(path, "date", "symbol", "score").unwrap(), (vec![1.0, 2.0], 0));
+            assert_eq!(empty.load_artifact(path, "date", "symbol", "score").unwrap(), (vec![], 2));
+        }
+
+        // A valid instant one millisecond beyond either edge is outside the panel.
+        write_artifact_times(&parquet, Arc::new(TimestampMillisecondArray::from(vec![-14_400_001, 1])));
+        fs::write(&csv, "date,symbol,score\n1969-12-31T19:59:59.999Z,US:AAA,1\n1970-01-01T00:00:00.001Z,US:AAA,2\n").unwrap();
+        for path in [&parquet, &csv] {
+            let (matrix, outside) = panel.load_artifact(path, "date", "symbol", "score").unwrap();
+            assert_eq!(outside, 2);
+            assert!(matrix.iter().all(|value| value.is_nan()));
+        }
+
+        write_artifact_times(&parquet, Arc::new(TimestampMillisecondArray::from(vec![-14_400_000, -1])));
+        fs::write(&csv, "date,symbol,score\n1969-12-31T20:01:00Z,US:AAA,1\n").unwrap();
+        for path in [&parquet, &csv] {
+            let err = panel.load_artifact(path, "date", "symbol", "score").unwrap_err();
+            assert!(err.to_string().contains("is not aligned to a panel bar start"), "{err}");
+        }
+
+        for text in [
+            "1969-12-31",
+            "1969-12-31T20:00:00",
+            "1969-12-31T20:00:00.000001Z",
+            "1969-12-31T20:00:00.0000000001Z",
+            "1970-01-01T00:00:00.001001Z",
+            "2016-12-31T23:59:60Z",
+        ] {
+            fs::write(&csv, format!("date,symbol,score\n{text},US:AAA,1\n")).unwrap();
+            for panel in [&panel, &empty] {
+                let err = panel.load_artifact(&csv, "date", "symbol", "score").unwrap_err();
+                assert!(err.to_string().contains(H4_ARTIFACT_TIME), "{text}: {err}");
+            }
+        }
+        for times in [
+            Arc::new(Date32Array::from(vec![-1, 0])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["1969-12-31", "1970-01-01T00:00:00Z"])),
+            Arc::new(TimestampMicrosecondArray::from(vec![-14_400_000_000, 1])),
+        ] {
+            write_artifact_times(&parquet, times);
+            for panel in [&panel, &empty] {
+                let err = panel.load_artifact(&parquet, "date", "symbol", "score").unwrap_err();
+                assert!(err.to_string().contains(H4_ARTIFACT_TIME), "{err}");
+            }
+        }
+        fs::remove_file(parquet).unwrap();
+        fs::remove_file(csv).unwrap();
     }
 
     #[test]

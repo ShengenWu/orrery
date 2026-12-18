@@ -1,7 +1,7 @@
 //! Adapter processes, source metadata caches, and the panel cache.
 
 use crate::disk_cache::{CacheStats, ReadCache};
-use crate::panel::{MarketPanel, PanelBuilder};
+use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
 use crate::registry::{Registry, SourceEntry, UniverseKind};
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::RecordBatch;
@@ -741,7 +741,7 @@ impl DataManager {
         Ok(out)
     }
 
-    /// Build (or fetch from cache) the daily panel for source x universe x [start, end].
+    /// Build (or fetch from cache) a native panel for source x universe x [start, end].
     /// `extra_symbols` (e.g. the benchmark) are loaded but are never members of the universe.
     pub fn panel(&self, source_id: &str, universe: &UniverseSel, start: Option<&str>, end: Option<&str>, extra_symbols: &[String]) -> Result<Arc<MarketPanel>> {
         self.panel_with(source_id, universe, start, end, extra_symbols, &[])
@@ -776,35 +776,51 @@ impl DataManager {
         let mut extras: Vec<String> = extra_symbols.to_vec();
         extras.sort();
         extras.dedup();
-        let key = PanelKey {
-            source_id: source_id.to_string(),
-            timeframe: Timeframe::D1,
-            universe: match universe {
-                UniverseSel::Registered(id) => id.clone(),
-                UniverseSel::Symbols(list) => format!("[{}]", list.join(",")),
-            },
-            start: start.map(str::to_string),
-            end: end.map(str::to_string),
-            extra_symbols: extras.clone(),
-            fields: source_fields.clone(),
-        };
-        let (reg, entry, generation) = {
+        let (reg, entry, generation, key) = {
             let reg = self.registry.read().unwrap();
             let entry = reg.source(source_id)?;
-            if entry.frequency != "1d" {
+            if !matches!(entry.frequency.as_str(), "1d" | "4h") {
                 bail!(
-                    "source '{}' is {} data; factor evaluation and backtests currently run on daily (1d) sources only",
+                    "source '{}' is {} data: v1 的因子和回测只支持 4h / 1d 面板；1h 及更细的数据要等重采样（M5.2）",
                     source_id,
                     entry.frequency
                 );
             }
+            let timeframe = entry.frequency.parse::<Timeframe>().map_err(anyhow::Error::msg)?;
+            let key = PanelKey {
+                source_id: source_id.to_string(),
+                timeframe,
+                universe: match universe {
+                    UniverseSel::Registered(id) => id.clone(),
+                    UniverseSel::Symbols(list) => format!("[{}]", list.join(",")),
+                },
+                start: start.map(str::to_string),
+                end: end.map(str::to_string),
+                extra_symbols: extras.clone(),
+                fields: source_fields.clone(),
+            };
             let mut cache = self.cache.lock().unwrap();
             let generation = self.factors.generation();
             if let Some(panel) = cache.get(&key) {
                 return Ok(FactorPanel { panel, generation });
             }
-            (reg.clone(), entry.clone(), generation)
+            (reg.clone(), entry.clone(), generation, key)
         };
+        let (start_ms, end_exclusive) = match (start, end) {
+            (Some(start), Some(end)) => {
+                let range = bar_window_bounds(start, end)?;
+                (Some(range.start), Some(range.end))
+            }
+            (start, end) => (
+                start.map(|start| bar_window_bound(start, false)).transpose()?,
+                end.map(|end| bar_window_bound(end, true)).transpose()?,
+            ),
+        };
+        // The read protocol takes inclusive date bounds. Use the UTC dates that
+        // overlap the requested instants and enforce the exact window in the builder.
+        let date = |millis| chrono::DateTime::from_timestamp_millis(millis).unwrap().date_naive().to_string();
+        let start_date = start_ms.map(date);
+        let end_date = end_exclusive.map(|end| date(end - 1));
         let desc = self.describe(source_id)?;
         let t0 = std::time::Instant::now();
 
@@ -836,8 +852,8 @@ impl DataManager {
                         let rows = self.membership(&msrc, &name)?;
                         let mut map: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
                         for r in rows.iter() {
-                            let overlaps = end.map(|e| r.start.as_str() <= e).unwrap_or(true)
-                                && start.map(|s| r.end.as_deref().map(|re| re >= s).unwrap_or(true)).unwrap_or(true);
+                            let overlaps = end_date.as_deref().is_none_or(|end| r.start.as_str() <= end)
+                                && start_date.as_deref().is_none_or(|start| r.end.as_deref().is_none_or(|end| end >= start));
                             if overlaps {
                                 map.entry(r.symbol.clone()).or_default().push((r.start.clone(), r.end.clone()));
                             }
@@ -855,7 +871,8 @@ impl DataManager {
                             let list = self.instruments(&src)?;
                             let syms: Vec<String> = list
                                 .iter()
-                                .filter(|e| end.map(|x| e.start.as_str() <= x).unwrap_or(true) && start.map(|x| e.end.as_str() >= x).unwrap_or(true))
+                                .filter(|e| end_date.as_deref().is_none_or(|end| e.start.as_str() <= end)
+                                    && start_date.as_deref().is_none_or(|start| e.end.as_str() >= start))
                                 .map(|e| e.symbol.clone())
                                 .collect();
                             members = Some(syms.iter().cloned().collect());
@@ -894,12 +911,12 @@ impl DataManager {
             );
         }
         fields.extend(source_fields.iter().cloned());
-        let req = ReadRequest { symbols: read_symbols, start: start.map(str::to_string), end: end.map(str::to_string), fields };
+        let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
         let (batches, warning_count) = self.read_cached(source_id, &entry, &req, &generation)?;
 
-        let mut builder = PanelBuilder::new();
+        let mut builder = PanelBuilder::for_timeframe(key.timeframe);
         for b in &batches {
-            builder.add_batch(b)?;
+            builder.add_batch_in_range(b, start_ms, end_exclusive)?;
         }
         let extra_set: BTreeSet<String> = extras.iter().cloned().collect();
         let mut panel = builder.finish(

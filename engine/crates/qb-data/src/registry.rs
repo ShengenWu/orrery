@@ -178,8 +178,8 @@ impl Registry {
             if !MARKETS.contains(&s.market.as_str()) {
                 bail!("source '{}': market must be one of {:?}, got '{}'", id, MARKETS, s.market);
             }
-            if !["1d", "1h", "5m", "1m"].contains(&s.frequency.as_str()) {
-                bail!("source '{}': frequency must be 1d / 1h / 5m / 1m, got '{}'", id, s.frequency);
+            if !["1d", "4h", "1h", "5m", "1m"].contains(&s.frequency.as_str()) {
+                bail!("source '{}': frequency must be 1d / 4h / 1h / 5m / 1m, got '{}'", id, s.frequency);
             }
             if !["raw", "split", "total_return"].contains(&s.adjustment.as_str()) {
                 bail!("source '{}': adjustment must be raw / split / total_return, got '{}'", id, s.adjustment);
@@ -418,10 +418,19 @@ symbols = ["US:AAA", "US:BBB"]
     }
 
     #[test]
+    fn registry_accepts_native_four_hour_sources() {
+        let path = temp_path("native-four-hour");
+        fs::write(&path, ONE_SOURCE.replace("frequency = \"1d\"", "frequency = \"4h\"")).unwrap();
+        let registry = Registry::load(&path).unwrap();
+        assert_eq!(registry.source("test_us").unwrap().frequency, "4h");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn validation_rejects_bad_entries() {
         let path = temp_path("invalid");
         for (bad, why) in [
-            (ONE_SOURCE.replace("frequency = \"1d\"", "frequency = \"2d\""), "frequency"),
+            (ONE_SOURCE.replace("frequency = \"1d\"", "frequency = \"1w\""), "frequency must be 1d / 4h / 1h / 5m / 1m"),
             (ONE_SOURCE.replace("path = \"/tmp/qb-test-data\"", "path = \"relative/dir\""), "absolute"),
             (ONE_SOURCE.replace("\"US:AAA\"", "\"AAA\""), "global id"),
         ] {
