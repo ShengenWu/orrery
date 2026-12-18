@@ -657,6 +657,16 @@ impl EngineState {
             ))?;
         let execution = ExecutionConfig::preset(&binding.market).with_overrides(&req.strategy.execution_overrides);
         let strategy = resolve_strategy(&req.strategy, execution, &binding.market, timeframe)?;
+        if strategy.categorical_fields().next().is_some() {
+            let desc = self.data.describe(&binding.source_id)?;
+            for field in strategy.categorical_fields() {
+                ensure!(
+                    desc.categorical_fields.iter().any(|name| name == field),
+                    "'{field}' must be a categorical field in source '{}'",
+                    binding.source_id,
+                );
+            }
+        }
         let execution = strategy.execution();
         validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
         validate_execution_costs(execution)?;
@@ -735,6 +745,11 @@ impl EngineState {
                 if desc.fields.iter().any(|name| name == field) && !fields.iter().any(|name| name == field) {
                     fields.push(field.into());
                 }
+            }
+        }
+        for field in strategy.categorical_fields() {
+            if !fields.iter().any(|name| name == field) {
+                fields.push(field.to_owned());
             }
         }
         let mut dividend_warning = DividendWarning::default();
@@ -1283,6 +1298,10 @@ fn validate_raw_strategy(raw: &Value) -> Result<()> {
     ensure!(
         portfolio["select"]["type"] != "rule",
         "strategy.portfolio.select.type=rule 待 M6.4/M6.5 实现",
+    );
+    ensure!(
+        portfolio["select"]["long"]["type"] != "match_long" && portfolio["selection"]["type"] != "match_long",
+        "match_long is only valid for select.short",
     );
     let version = &strategy["spec_version"];
     ensure!(
