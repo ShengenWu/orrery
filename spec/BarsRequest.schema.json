@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Export raw bars as a long-form Arrow IPC stream.",
+  "properties": {
+    "end": {
+      "description": "Inclusive end, as a YYYY-MM-DD date or an RFC3339 timestamp.",
+      "type": "string"
+    },
+    "fields": {
+      "default": [],
+      "description": "Defaults to open, high, low, close and volume when omitted or empty.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "max_rows": {
+      "description": "Maximum rows allowed, defaulting to 5,000,000.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "source_id": {
+      "type": "string"
+    },
+    "start": {
+      "description": "Inclusive start, as a YYYY-MM-DD date or an RFC3339 timestamp.",
+      "type": "string"
+    },
+    "symbols": {
+      "description": "At least one symbol and at most 500 distinct symbols.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "end",
+    "source_id",
+    "start",
+    "symbols"
+  ],
+  "title": "BarsRequest",
+  "type": "object"
+}

@@ -1228,6 +1228,10 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
         "PanelRequest".into(),
         serde_json::to_value(schema_for!(PanelRequest)).unwrap(),
     );
+    map.insert(
+        "BarsRequest".into(),
+        serde_json::to_value(schema_for!(BarsRequest)).unwrap(),
+    );
     map
 }
 
@@ -1249,4 +1253,22 @@ pub struct PanelRequest {
     pub fields: Vec<String>,
     #[serde(default)]
     pub extra_symbols: Vec<String>,
+}
+
+/// Export raw bars as a long-form Arrow IPC stream.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BarsRequest {
+    pub source_id: String,
+    /// At least one symbol and at most 500 distinct symbols.
+    pub symbols: Vec<String>,
+    /// Inclusive start, as a YYYY-MM-DD date or an RFC3339 timestamp.
+    pub start: String,
+    /// Inclusive end, as a YYYY-MM-DD date or an RFC3339 timestamp.
+    pub end: String,
+    /// Defaults to open, high, low, close and volume when omitted or empty.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Maximum rows allowed, defaulting to 5,000,000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u64>,
 }
