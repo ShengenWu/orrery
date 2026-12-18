@@ -25,6 +25,7 @@ const TEST_ROOT: &str = "QB_DEMO_WORKSPACE_TEST_ROOT";
 const DATASET: &str = "demo_sector";
 const RUNS: &str = "/api/v1/runs";
 const HYPOTHESES: &str = "/api/v1/hypotheses";
+const PYTHON_SPEC: &str = "04_subprocess_momentum.json";
 
 struct TempDir(PathBuf);
 
@@ -54,6 +55,52 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut entries = BTreeMap::new();
     scan(root, root, &mut entries);
     entries
+}
+
+fn demo_source() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/demo-workspace")
+}
+
+fn copy_workspace(entries: &BTreeMap<PathBuf, Option<Vec<u8>>>, dest: &Path) {
+    fs::create_dir(dest).unwrap();
+    for (path, bytes) in entries {
+        let path = dest.join(path);
+        match bytes {
+            Some(bytes) => fs::write(path, bytes).unwrap(),
+            None => fs::create_dir(path).unwrap(),
+        }
+    }
+}
+
+fn isolated_test(root: &Path, name: &str) -> Command {
+    let tmp = root.join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    // Set isolation only in the child test process and its descendants.
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.args(["--exact", name, "--nocapture"])
+        .env(TEST_ROOT, root)
+        .env("QB_BIN", qb_binary())
+        .env("QB_REGISTRY", root.join("global.toml"))
+        .env("QB_READ_CACHE_DIR", root.join("read-cache"))
+        .env(
+            "QB_TRUSTED_WORKSPACES",
+            root.join("trusted-workspaces.json"),
+        )
+        .env("TMPDIR", tmp);
+    cmd
+}
+
+fn check_child(cmd: &mut Command) {
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for line in stdout.lines().filter(|line| line.starts_with("demo: ")) {
+        println!("{line}");
+    }
 }
 
 #[test]
@@ -121,7 +168,7 @@ fn demo_workspace_end_to_end() {
         return;
     }
 
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/demo-workspace");
+    let source = demo_source();
     let before = snapshot(&source);
     let bytes: usize = before.values().flatten().map(Vec::len).sum();
     assert!(bytes <= 512_000, "demo workspace has {bytes} bytes");
@@ -131,49 +178,167 @@ fn demo_workspace_end_to_end() {
     let root = TempDir(env::temp_dir().join(format!("qb-demo-{}", uuid::Uuid::new_v4())));
     fs::create_dir(&root.0).unwrap();
     for name in ["http", "parquet"] {
-        let copy = root.0.join(name);
-        fs::create_dir(&copy).unwrap();
-        for (path, bytes) in &before {
-            let dest = copy.join(path);
-            match bytes {
-                Some(bytes) => fs::write(dest, bytes).unwrap(),
-                None => fs::create_dir(dest).unwrap(),
-            }
-        }
+        copy_workspace(&before, &root.0.join(name));
     }
-    let tmp = root.0.join("tmp");
-    fs::create_dir(&tmp).unwrap();
-
-    // Set isolation only in the child test process and its adapter/CLI descendants.
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "demo_workspace_end_to_end", "--nocapture"])
-        .env(TEST_ROOT, &root.0)
-        .env("QB_BIN", qb_binary())
-        .env("QB_REGISTRY", root.0.join("global.toml"))
-        .env("QB_READ_CACHE_DIR", root.0.join("read-cache"))
-        .env(
-            "QB_TRUSTED_WORKSPACES",
-            root.0.join("trusted-workspaces.json"),
-        )
-        .env("TMPDIR", tmp)
-        .env_remove("QB_PYTHON")
-        .output()
-        .unwrap();
+    check_child(isolated_test(&root.0, "demo_workspace_end_to_end").env_remove("QB_PYTHON"));
 
     let after = snapshot(&source);
     assert!(
         before == after,
         "the demo source tree changed during the test"
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+}
+
+// Match the Python SDK integration's interpreter selection and skip conditions.
+fn probe_python() -> Option<PathBuf> {
+    let python = env::var_os("QB_PYTHON")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let stock =
+                PathBuf::from(env::var_os("HOME")?).join("miniconda3/envs/stock/bin/python");
+            stock.is_file().then_some(stock)
+        })
+        .unwrap_or_else(|| PathBuf::from("python3"));
+    let output = match Command::new(&python)
+        .args([
+            "-E",
+            "-B",
+            "-c",
+            "import pyarrow, sys; print(sys.executable)",
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error)
+            if python == Path::new("python3") && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            eprintln!("skipping demo Python subprocess: python3 not found");
+            return None;
+        }
+        Err(error) => panic!("could not run {}: {error}", python.display()),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.lines().last() == Some("ModuleNotFoundError: No module named 'pyarrow'")
+    {
+        eprintln!(
+            "skipping demo Python subprocess: {} has no PyArrow",
+            python.display()
+        );
+        return None;
+    }
+    assert!(output.status.success(), "{}: {stderr}", python.display());
+    // Preserve the selected interpreter's venv identity rather than resolving symlinks.
+    let interpreter = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    assert!(
+        interpreter.is_absolute(),
+        "invalid executable path: {interpreter:?}"
+    );
+    Some(interpreter)
+}
+
+fn python_with_sdk(python: PathBuf, root: &Path) -> PathBuf {
+    let output = Command::new(&python)
+        .args(["-E", "-B", "-c", "import quant_bench.strategy"])
+        .output()
+        .unwrap();
+    if output.status.success() {
+        return python;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.lines().last(),
+        Some("ModuleNotFoundError: No module named 'quant_bench'"),
+        "{}: {stderr}",
+        python.display()
+    );
+    let venv = root.join("venv");
+    let output = Command::new(&python)
+        .args([
+            "-E",
+            "-B",
+            "-m",
+            "venv",
+            "--system-site-packages",
+            "--without-pip",
+        ])
+        .arg(&venv)
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
-        "{stdout}\n{}",
+        "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    for line in stdout.lines().filter(|line| line.starts_with("demo: ")) {
-        println!("{line}");
+    let interpreter = venv.join("bin/python");
+    let output = Command::new(&interpreter)
+        .args([
+            "-E",
+            "-B",
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let library = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    assert!(
+        library
+            .canonicalize()
+            .unwrap()
+            .starts_with(venv.canonicalize().unwrap())
+    );
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../sdk/python/src")
+        .canonicalize()
+        .unwrap();
+    // The subprocess clears Python environment flags, so disable bytecode in this venv.
+    fs::write(
+        library.join("quant_bench.pth"),
+        format!(
+            "{}\nimport sys; sys.dont_write_bytecode = True\n",
+            sdk.display()
+        ),
+    )
+    .unwrap();
+    interpreter
+}
+
+#[test]
+fn demo_workspace_python_subprocess_example() {
+    if let Some(root) = env::var_os(TEST_ROOT) {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(exercise_python(Path::new(&root)));
+        return;
     }
+
+    let Some(python) = probe_python() else { return };
+    let root = TempDir(env::temp_dir().join(format!("qb-demo-python-{}", uuid::Uuid::new_v4())));
+    fs::create_dir(&root.0).unwrap();
+    copy_workspace(&snapshot(&demo_source()), &root.0.join("workspace"));
+    let python = python_with_sdk(python, &root.0);
+    println!("demo: Python subprocess interpreter {}", python.display());
+    check_child(
+        isolated_test(&root.0, "demo_workspace_python_subprocess_example")
+            .env("QB_PYTHON", python)
+            .env_remove("PYTHONPATH"),
+    );
+}
+
+async fn exercise_python(root: &Path) {
+    let workspace = root.join("workspace").canonicalize().unwrap();
+    let registry = qb_data::registry::default_registry_path();
+    let digest = qb_schema::sha256_hex(&fs::read(workspace.join("registry.toml")).unwrap());
+    qb_data::trust::trust_workspace(&workspace, &registry, Some(&digest)).unwrap();
+    let router = build_router(EngineState::load(&workspace).unwrap());
+    let (summary, trades) = run(&router, &workspace, PYTHON_SPEC, Actor::Human).await;
+    assert!(trades.iter().all(|trade| trade.reason == "subprocess"));
+    replay(&router, &summary.run_id).await;
 }
 
 async fn exercise(root: &Path) {
@@ -187,6 +352,22 @@ async fn exercise(root: &Path) {
         assert!(Path::new(&source.path).starts_with(workspace.join("data")));
     }
     let router = build_router(state);
+    let denied: Value = post(
+        &router,
+        RUNS,
+        &spec(&workspace, PYTHON_SPEC),
+        Actor::Human,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(
+        denied["error"],
+        "workspace is untrusted; review and run qb workspace trust"
+    );
+    assert!(!workspace.join(".quant-bench/runs/failed").exists());
+    assert!(!root.join("trusted-workspaces.json").exists());
+    println!("demo: untrusted Python subprocess request rejected before launch (HTTP 409)");
+
     let upload = Request::post(format!("/api/v1/datasets?id={DATASET}&source=demo"))
         .header("content-type", "application/vnd.apache.arrow.stream")
         .body(Body::from(
