@@ -579,7 +579,7 @@ fn tool_definitions() -> Value {
     tools.as_array_mut().unwrap().extend([
         json!({
             "name": "create_sweep",
-            "description": "Start an asynchronous in-sample grid or walk-forward sweep. Pass base.hypothesis_id and poll get_sweep for rows, statistics and a two-axis grid heatmap. Both variants are limited to 256 combinations or folds for agents.",
+            "description": "Start an asynchronous in-sample grid, walk_forward, or stability sweep. Pass base.hypothesis_id and poll get_sweep for rows, statistics, and a grid heatmap or stability report when available. Agents can request up to 256 combinations or folds.",
             "inputSchema": sweep_input_schema
         }),
         json!({
@@ -1442,7 +1442,7 @@ mod tests {
         let sweep = arr.iter().find(|t| t["name"] == "create_sweep").unwrap();
         let props = &sweep["inputSchema"]["properties"];
         assert!(props["base"]["required"].as_array().unwrap().contains(&json!("hypothesis_id")));
-        assert_eq!(props["kind"]["properties"]["type"]["enum"], json!(["grid", "walk_forward"]));
+        assert_eq!(props["kind"]["properties"]["type"]["enum"], json!(["grid", "walk_forward", "stability"]));
         assert_eq!(props["max_combinations"]["maximum"], 256);
 
         let rf = arr.iter().find(|t| t["name"] == "register_factor").unwrap();

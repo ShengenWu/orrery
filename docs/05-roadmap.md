@@ -110,7 +110,7 @@
 - [x] **冻结证据**：每个正式回测记录引擎版本、策略与参数哈希、逐标数据哈希和 Artifact 文件哈希，可按证据重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
   - [x] 冻结脱敏后的源条目、展开后的标的池与 PIT 成员区间，支持按原配置重建，并报告数据漂移。
 - [x] **执行假设显式披露**：运行结果列出 `execution_assumptions` 与已知局限（[13](13-strategy-spec-v2-blueprint.md) §5.6）。
-- [ ] **结论稳定性检验**：同一规则在不同信号时点、价格口径、成本假设下重跑并比较持仓重合度与绩效区间；以 QuantDinger 对照为首个案例（[12](12-quantdinger-hands-on-comparison.md) §4、[11](11-agent-native-criteria-and-research-gaps.md) §3.6）。
+- [x] **结论稳定性检验**：同一规则在不同信号时点、价格口径、成本假设下重跑并比较持仓重合度与绩效区间；以 QuantDinger 对照为首个案例（[12](12-quantdinger-hands-on-comparison.md) §4、[11](11-agent-native-criteria-and-research-gaps.md) §3.6）。
 
 ## M9：开源打磨与上线
 - [x] macOS Release App 内嵌 arm64 引擎，自动拉起并托管引擎子进程，支持打开工作区并在重启后切换。
