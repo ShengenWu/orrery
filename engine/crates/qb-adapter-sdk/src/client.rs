@@ -52,6 +52,10 @@ struct ControlledChild {
 }
 
 impl AdapterProcessControl {
+    fn new(child: Child) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(ControlledChild { child: Some(child), signalled: false }) })
+    }
+
     /// Signal the owned process group on Unix. Returns false if reaped or already signalled.
     pub fn terminate(&self) -> io::Result<bool> {
         let mut state = self.state.lock().unwrap();
@@ -84,6 +88,86 @@ impl AdapterProcessControl {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn stop_and_reap(self: &Arc<Self>) {
+        let _ = self.terminate();
+        if matches!(self.try_reap(), Ok(false)) {
+            let control = self.clone();
+            // Keep the PID protected until the child can be reaped without blocking its controller.
+            std::thread::spawn(move || {
+                while matches!(control.try_reap(), Ok(false)) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
+    }
+}
+
+/// Prepare the files and command before entering the workspace's spawn lock.
+pub struct PreparedDescriptionProbe {
+    output: ProbeOutput,
+    reader: File,
+    command: Command,
+}
+
+impl PreparedDescriptionProbe {
+    pub fn new(exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)]) -> Result<Self> {
+        // A descendant may inherit stdout. A regular file can be read up to the
+        // current end without waiting for every writer to close.
+        let (output, reader, writer) = ProbeOutput::open()?;
+        let mut command = adapter_command(exe, leading_args, raw_path, extra);
+        command.stdin(Stdio::piped()).stdout(writer).stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        Ok(Self { output, reader, command })
+    }
+
+    /// Start a probe and return its control before sending or waiting for a description.
+    pub fn spawn(mut self) -> Result<(DescriptionProbe, Arc<AdapterProcessControl>)> {
+        let mut child = self.command.spawn()
+            .with_context(|| format!("failed to start adapter {}", self.command.get_program().to_string_lossy()))?;
+        let stdin = child.stdin.take().expect("adapter probe uses piped stdin");
+        let control = AdapterProcessControl::new(child);
+        let probe = DescriptionProbe { _output: self.output, reader: self.reader, stdin, control: control.clone() };
+        Ok((probe, control))
+    }
+}
+
+pub struct DescriptionProbe {
+    _output: ProbeOutput,
+    reader: File,
+    stdin: ChildStdin,
+    control: Arc<AdapterProcessControl>,
+}
+
+impl DescriptionProbe {
+    pub fn describe(&mut self, timeout: Duration) -> Result<SourceDescription> {
+        read_description(&mut self.reader, &mut self.stdin, timeout, |inspect| {
+            let state = self.control.state.lock().unwrap();
+            let child = state.child.as_ref().filter(|_| !state.signalled)
+                .context("adapter description probe was stopped")?;
+            // Status inspection does not reap the PID. Close out the process
+            // group before reaping, including on a normal describe response.
+            let pid = child.id();
+            drop(state);
+            #[cfg(unix)]
+            return Ok(inspect && probe_has_exited(pid));
+            #[cfg(not(unix))]
+            {
+                let _ = (inspect, pid);
+                self.control.try_reap().map_err(Into::into)
+            }
+        })
+    }
+}
+
+impl Drop for DescriptionProbe {
+    fn drop(&mut self) {
+        self.control.stop_and_reap();
     }
 }
 
@@ -131,9 +215,7 @@ impl AdapterProcess {
             }
         });
         let child = if revocable {
-            AdapterChild::Revocable(Arc::new(AdapterProcessControl {
-                state: Mutex::new(ControlledChild { child: Some(child), signalled: false }),
-            }))
+            AdapterChild::Revocable(AdapterProcessControl::new(child))
         } else {
             AdapterChild::Direct(child)
         };
@@ -175,58 +257,20 @@ impl AdapterProcess {
         extra: &[(String, String)],
         timeout: Duration,
     ) -> Result<SourceDescription> {
-        // A regular file lets us read the bytes already written without waiting for
-        // EOF, even when a descendant of the adapter inherits stdout.
-        let (_output, mut reader, writer) = ProbeOutput::open()?;
-        let mut command = adapter_command(exe, leading_args, raw_path, extra);
-        command.stdin(Stdio::piped()).stdout(writer).stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
+        let PreparedDescriptionProbe { output: _output, mut reader, mut command } =
+            PreparedDescriptionProbe::new(exe, leading_args, raw_path, extra)?;
         let mut child = command.spawn()
             .with_context(|| format!("failed to start adapter {}", exe.display()))?;
-        let result = (|| {
-            let deadline = Instant::now().checked_add(timeout).context("adapter describe timeout is too large")?;
-            let mut stdin = child.stdin.take().context("adapter stdin unavailable")?;
-            writeln!(stdin, "{}", serde_json::to_string(&Request::Describe)?)?;
-            stdin.flush()?;
-            let mut line = Vec::new();
-            let mut chunk = [0; 4096];
-            #[cfg(unix)]
-            let mut inspect_at = Instant::now() + Duration::from_millis(100);
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    bail!(DescribeTimeout(timeout));
-                }
-                // Unix must retain the group leader's PID until after group cleanup.
-                // Platforms without Unix process groups keep the direct-child check.
+        let result = child.stdin.take().context("adapter stdin unavailable")
+            .and_then(|mut stdin| read_description(&mut reader, &mut stdin, timeout, |inspect| {
                 #[cfg(unix)]
-                let exited = if Instant::now() >= inspect_at {
-                    inspect_at = Instant::now() + Duration::from_millis(100);
-                    probe_has_exited(child.id())
-                } else {
-                    false
-                };
+                return Ok(inspect && probe_has_exited(child.id()));
                 #[cfg(not(unix))]
-                let exited = child.try_wait()?.is_some();
-                let count = reader.read(&mut chunk)?;
-                if let Some(end) = chunk[..count].iter().position(|&byte| byte == b'\n') {
-                    line.extend_from_slice(&chunk[..end]);
-                    let message = response(std::str::from_utf8(&line)?)?;
-                    return Ok(serde_json::from_value(message.get("result").cloned().unwrap_or_default())?);
+                {
+                    let _ = inspect;
+                    Ok(child.try_wait()?.is_some())
                 }
-                if count != 0 {
-                    line.extend_from_slice(&chunk[..count]);
-                } else if exited {
-                    bail!("adapter exited without a complete describe response");
-                } else {
-                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
-                }
-            }
-        })();
+            }));
         stop_probe(&mut child);
         let waited = child.wait();
         let description = result?;
@@ -259,6 +303,42 @@ impl AdapterProcess {
         match &mut self.child {
             AdapterChild::Direct(child) => matches!(child.try_wait(), Ok(None)),
             AdapterChild::Revocable(control) => matches!(control.try_reap(), Ok(false)),
+        }
+    }
+}
+
+fn read_description(
+    reader: &mut File, stdin: &mut ChildStdin, timeout: Duration, mut exited: impl FnMut(bool) -> Result<bool>,
+) -> Result<SourceDescription> {
+    let deadline = Instant::now().checked_add(timeout).context("adapter describe timeout is too large")?;
+    writeln!(stdin, "{}", serde_json::to_string(&Request::Describe)?)?;
+    stdin.flush()?;
+    let mut line = Vec::new();
+    let mut chunk = [0; 4096];
+    let mut inspect_at = Instant::now() + Duration::from_millis(100);
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            bail!(DescribeTimeout(timeout));
+        }
+        let inspect = now >= inspect_at;
+        if inspect {
+            inspect_at = now + Duration::from_millis(100);
+        }
+        let exited = exited(inspect)?;
+        let count = reader.read(&mut chunk)?;
+        if let Some(end) = chunk[..count].iter().position(|&byte| byte == b'\n') {
+            line.extend_from_slice(&chunk[..end]);
+            let message = response(std::str::from_utf8(&line)?)?;
+            return Ok(serde_json::from_value(message.get("result").cloned().unwrap_or_default())?);
+        }
+        if count != 0 {
+            line.extend_from_slice(&chunk[..count]);
+        } else if exited {
+            bail!("adapter exited without a complete describe response");
+        } else {
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
     }
 }
@@ -361,19 +441,7 @@ impl Drop for AdapterProcess {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            AdapterChild::Revocable(control) => {
-                let _ = control.terminate();
-                if matches!(control.try_reap(), Ok(false)) {
-                    let control = control.clone();
-                    // Keep the PID protected until reaped, without waiting in Drop
-                    // or holding the control lock while the kernel stops the group.
-                    std::thread::spawn(move || {
-                        while matches!(control.try_reap(), Ok(false)) {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                    });
-                }
-            }
+            AdapterChild::Revocable(control) => control.stop_and_reap(),
         }
     }
 }

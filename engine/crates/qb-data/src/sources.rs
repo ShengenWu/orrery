@@ -10,7 +10,7 @@ use crate::sessions::Exchange;
 use crate::trust::{ExecutionOrigin, canonical_workspace_path, ensure_adapter_execution_allowed, workspace_trust_info};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::RecordBatch;
-use qb_adapter_sdk::client::{AdapterProcess, AdapterProcessControl, DescribeTimeout};
+use qb_adapter_sdk::client::{AdapterProcess, AdapterProcessControl, DescribeTimeout, PreparedDescriptionProbe};
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
 use qb_schema::{
@@ -22,7 +22,7 @@ use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -77,70 +77,84 @@ struct SourceHandle {
     last_error: Mutex<Option<String>>,
 }
 
-/// Shared by installed local sources and request-local frozen sources.
+/// Shared by installed sources, frozen sources, and registry candidates undergoing probes.
 #[derive(Default)]
+struct WorkspaceExecution {
+    observation: u64,
+    generation: u64,
+    // Some(None) is a trusted workspace without a local registry.
+    digest: Option<Option<String>>,
+    processes: Vec<Weak<AdapterProcessControl>>,
+}
+
+#[derive(Clone)]
 struct WorkspaceGrant {
-    revoked: RwLock<bool>,
-    processes: Mutex<Vec<Weak<AdapterProcessControl>>>,
+    workspace: Arc<Mutex<WorkspaceExecution>>,
+    generation: u64,
 }
 
 impl WorkspaceGrant {
     fn is_active(&self) -> bool {
-        !*self.revoked.read().unwrap()
+        self.generation == self.workspace.lock().unwrap().generation
     }
+}
 
-    fn track(&self, process: &Arc<AdapterProcessControl>) {
-        let mut processes = self.processes.lock().unwrap();
-        processes.retain(|control| control.strong_count() > 0);
-        processes.push(Arc::downgrade(process));
+fn stop_revoked_processes(processes: Vec<Weak<AdapterProcessControl>>) {
+    let mut processes: Vec<_> = processes.into_iter().filter_map(|control| control.upgrade()).collect();
+    for control in &processes {
+        if let Err(error) = control.terminate() {
+            tracing::warn!(%error, "could not signal a revoked workspace adapter");
+        }
     }
-
-    fn revoke(&self) {
-        // Spawn and registration both finish under the grant's read lock.
-        *self.revoked.write().unwrap() = true;
-        let mut processes: Vec<_> = std::mem::take(&mut *self.processes.lock().unwrap())
-            .into_iter().filter_map(|control| control.upgrade()).collect();
-        for control in &processes {
-            if let Err(error) = control.terminate() {
-                tracing::warn!(%error, "could not signal a revoked workspace adapter");
-            }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        processes.retain(|control| !matches!(control.try_reap(), Ok(true)));
+        if processes.is_empty() {
+            break;
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            processes.retain(|control| !matches!(control.try_reap(), Ok(true)));
-            if processes.is_empty() {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                tracing::warn!(count = processes.len(), "timed out waiting for revoked workspace adapters to exit");
-                break;
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(count = processes.len(), "timed out waiting for revoked workspace adapters to exit");
+            break;
         }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
 #[derive(Clone)]
 struct AdapterExecution {
     origin: ExecutionOrigin,
-    grant: Option<Arc<WorkspaceGrant>>,
+    grant: Option<WorkspaceGrant>,
 }
 
 impl AdapterExecution {
     const GLOBAL: Self = Self { origin: ExecutionOrigin::Global, grant: None };
 
-    fn authorize(&self, id: &str, entry: &SourceEntry) -> Result<Option<RwLockReadGuard<'_, bool>>> {
-        let grant = self.grant.as_ref().filter(|_| entry.adapter != "standard")
-            .map(|grant| grant.revoked.read().unwrap());
-        ensure_adapter_execution_allowed(id, entry, self.origin, grant.as_ref().is_some_and(|revoked| !**revoked))?;
-        Ok(grant)
+    fn authorize(&self, id: &str, entry: &SourceEntry) -> Result<()> {
+        let trusted = entry.adapter != "standard" && self.grant.as_ref().is_some_and(WorkspaceGrant::is_active);
+        ensure_adapter_execution_allowed(id, entry, self.origin, trusted)
     }
 
-    fn revocable_grant(&self, entry: &SourceEntry) -> Option<&Arc<WorkspaceGrant>> {
+    fn revocable_grant(&self, entry: &SourceEntry) -> Option<&WorkspaceGrant> {
         self.grant.as_ref().filter(|_| {
             entry.adapter != "standard" && matches!(self.origin, ExecutionOrigin::Local { .. } | ExecutionOrigin::Frozen)
         })
+    }
+
+    fn spawn_revocable<T>(
+        &self, id: &str, entry: &SourceEntry, grant: &WorkspaceGrant,
+        spawn: impl FnOnce() -> Result<(T, Arc<AdapterProcessControl>)>,
+    ) -> Result<T> {
+        let mut workspace = grant.workspace.lock().unwrap();
+        if workspace.generation != grant.generation {
+            drop(workspace);
+            self.authorize(id, entry)?;
+            unreachable!("a revoked generation cannot become active again");
+        }
+        let (process, control) = spawn()?;
+        workspace.processes.retain(|control| control.strong_count() > 0);
+        workspace.processes.push(Arc::downgrade(&control));
+        Ok(process)
     }
 }
 
@@ -165,13 +179,10 @@ impl SourceHandle {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let authorization = match self.execution.authorize(id, &self.entry) {
-                Ok(authorization) => authorization,
-                Err(error) => {
-                    *guard = None;
-                    return Err(error);
-                }
-            };
+            if let Err(error) = self.execution.authorize(id, &self.entry) {
+                *guard = None;
+                return Err(error);
+            }
             let alive = guard.as_mut().map(|p| p.is_alive()).unwrap_or(false);
             if !alive {
                 let (exe, lead) = self.entry.adapter_command().with_context(|| format!("source '{}'", id))?;
@@ -192,23 +203,20 @@ impl SourceHandle {
                     (exe, lead)
                 };
                 let process = if let Some(grant) = self.execution.revocable_grant(&self.entry) {
-                    let (process, control) = AdapterProcess::spawn_revocable(&exe, &lead, &self.entry.path, &args)?;
-                    grant.track(&control);
-                    process
+                    self.execution.spawn_revocable(id, &self.entry, grant, || {
+                        AdapterProcess::spawn_revocable(&exe, &lead, &self.entry.path, &args)
+                    })?
                 } else {
+                    self.execution.authorize(id, &self.entry)?;
                     AdapterProcess::spawn(&exe, &lead, &self.entry.path, &args)?
                 };
                 *guard = Some(process);
             }
-            drop(authorization);
             let res = f(guard.as_mut().unwrap());
-            let _authorization = match self.execution.authorize(id, &self.entry) {
-                Ok(authorization) => authorization,
-                Err(error) => {
-                    *guard = None;
-                    return Err(error);
-                }
-            };
+            if let Err(error) = self.execution.authorize(id, &self.entry) {
+                *guard = None;
+                return Err(error);
+            }
             match res {
                 Ok(v) => {
                     *self.last_error.lock().unwrap() = None;
@@ -602,6 +610,7 @@ pub struct DataManager {
     registry_path: PathBuf,
     workspace_root: Option<PathBuf>,
     local_registry_path: Option<PathBuf>,
+    workspace_execution: Arc<Mutex<WorkspaceExecution>>,
     reload_lock: Mutex<()>,
     datasets_dir: Option<PathBuf>,
     registry: RwLock<RegistryLayers>,
@@ -625,7 +634,7 @@ struct RegistryLayers {
     global: Registry,
     local: Option<Registry>,
     trust: Option<WorkspaceTrustInfo>,
-    grant: Option<Arc<WorkspaceGrant>>,
+    grant: Option<WorkspaceGrant>,
     frozen_execution: BTreeMap<String, AdapterExecution>,
     effective: Registry,
     dataset_fields: Arc<DatasetFields>,
@@ -666,10 +675,11 @@ impl RegistryLayers {
 
     fn check_source(&self, id: &str) -> Result<()> {
         let entry = self.effective.source(id)?;
+        self.execution(id).authorize(id, entry)?;
         if let Some(health) = self.health.get(id) {
             health.check(id)?;
         }
-        self.execution(id).authorize(id, entry).map(drop)
+        Ok(())
     }
 
     fn check_panel_sources(&self, id: &str, entry: &SourceEntry, universe: Option<&str>) -> Result<()> {
@@ -693,10 +703,21 @@ impl RegistryLayers {
             && (!self.source_is_local(id) || self.effective.sources[id].adapter == "standard"
                 || (self.global.sources.contains_key(id) == other.global.sources.contains_key(id)
                     && match (&self.grant, &other.grant) {
-                        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                        (Some(left), Some(right)) => left.generation == right.generation && Arc::ptr_eq(&left.workspace, &right.workspace),
                         (None, None) => true,
                         _ => false,
                     }))
+    }
+
+    /// A reload whose authorized custom probe was interrupted cannot retry it with a new grant.
+    fn check_reload_grant(&self) -> Result<()> {
+        if self.grant.as_ref().is_some_and(|grant| !grant.is_active())
+            && let Some((id, entry)) = self.local.iter().flat_map(|local| &local.sources)
+                .find(|(_, entry)| entry.adapter != "standard")
+        {
+            self.execution(id).authorize(id, entry)?;
+        }
+        Ok(())
     }
 }
 
@@ -784,15 +805,23 @@ impl std::fmt::Display for SourceDisabledError {
 impl std::error::Error for SourceDisabledError {}
 
 fn probe_description(id: &str, entry: &SourceEntry, execution: &AdapterExecution) -> Result<SourceDescription> {
-    let _authorization = execution.authorize(id, entry)?;
+    execution.authorize(id, entry)?;
     let (exe, args) = entry.adapter_command().with_context(|| format!("source '{id}'"))?;
     let timeout = std::env::var("QB_ADAPTER_PROBE_TIMEOUT_MS").ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|&millis| millis > 0)
         .unwrap_or(5_000);
-    let description = AdapterProcess::probe_description(
-        &exe, &args, &entry.path, &entry.process_args(), Duration::from_millis(timeout),
-    ).map_err(|error| {
+    let timeout = Duration::from_millis(timeout);
+    let extra = entry.process_args();
+    let result = if let Some(grant) = execution.revocable_grant(entry) {
+        let probe = PreparedDescriptionProbe::new(&exe, &args, &entry.path, &extra)?;
+        let mut probe = execution.spawn_revocable(id, entry, grant, || probe.spawn())?;
+        probe.describe(timeout)
+    } else {
+        AdapterProcess::probe_description(&exe, &args, &entry.path, &extra, timeout)
+    };
+    execution.authorize(id, entry)?;
+    let description = result.map_err(|error| {
         if error.is::<DescribeTimeout>() || redact_source_entry(entry).1.is_empty() {
             error
         } else {
@@ -992,6 +1021,7 @@ impl DataManager {
             registry_path,
             workspace_root: None,
             local_registry_path: None,
+            workspace_execution: Arc::new(Mutex::new(WorkspaceExecution::default())),
             reload_lock: Mutex::new(()),
             datasets_dir: None,
             registry: RwLock::new(registry),
@@ -1200,9 +1230,6 @@ impl DataManager {
                 continue;
             }
             let next = candidate?;
-            let _authorization = registration.as_deref().map(|source| {
-                source.execution.authorize(source.id, source.entry)
-            }).transpose()?;
             let warnings: Vec<_> = match &layers.local {
                 Some(local) => shadowed_changes("source", &disk.sources, &next.global.sources, &local.sources)
                     .chain(shadowed_changes("universe", &disk.universes, &next.global.universes, &local.universes))
@@ -1215,8 +1242,10 @@ impl DataManager {
             }) {
                 return Ok((layers.effective.clone(), warnings));
             }
+            if let Some(source) = registration.as_deref() {
+                source.execution.authorize(source.id, source.entry)?;
+            }
             next.global.write_layer(&self.registry_path)?;
-            drop(_authorization);
             let forced_health = registration.as_deref().filter(|source| source.force && !next.source_is_local(source.id))
                 .and_then(|source| next.health.get(source.id)).cloned();
             let retired = self.install_registry(&mut layers, next, false);
@@ -1303,45 +1332,65 @@ impl DataManager {
         Ok((local.map(|(registry, _)| registry), Some(trust)))
     }
 
-    fn revoke_changed_grant(&self, trust: Option<&WorkspaceTrustInfo>) {
-        let grant = {
-            let layers = self.registry.read().unwrap();
-            let still_trusted = trust.zip(layers.trust.as_ref()).is_some_and(|(new, old)| {
-                new.trusted && new.registry_sha256 == old.registry_sha256
+    /// Publish the trust observation before probing or waiting for another reload.
+    fn observe_workspace(&self) -> Result<(Option<Registry>, Option<WorkspaceTrustInfo>, Option<WorkspaceGrant>)> {
+        loop {
+            let observation = self.workspace_execution.lock().unwrap().observation;
+            let layer = self.read_workspace_layer();
+            let digest = layer.as_ref().ok().and_then(|(_, trust)| trust.as_ref())
+                .filter(|trust| trust.trusted).map(|trust| trust.registry_sha256.clone());
+            let mut state = self.workspace_execution.lock().unwrap();
+            if observation != state.observation {
+                // A read of the trust store that overlapped a newer observation can never publish a grant.
+                continue;
+            }
+            state.observation += 1;
+            let revoked = if state.digest != digest {
+                let previous = state.generation;
+                state.generation += 1;
+                let was_trusted = state.digest.is_some();
+                state.digest = digest;
+                was_trusted.then(|| (previous, std::mem::take(&mut state.processes)))
+            } else {
+                None
+            };
+            let grant = state.digest.as_ref().map(|_| WorkspaceGrant {
+                workspace: self.workspace_execution.clone(),
+                generation: state.generation,
             });
-            layers.grant.as_ref().filter(|grant| !still_trusted && grant.is_active()).cloned()
-        };
-        if let Some(grant) = grant {
-            grant.revoke();
-            self.handles.lock().unwrap().retain(|_, handle| {
-                !handle.execution.revocable_grant(&handle.entry).is_some_and(|current| Arc::ptr_eq(current, &grant))
-            });
-            self.cache.lock().unwrap().clear();
-            self.factors.clear();
+            drop(state);
+            if let Some((generation, processes)) = revoked {
+                // No registry, reload, or protocol lock is held while sending signals and reaping.
+                stop_revoked_processes(processes);
+                self.handles.lock().unwrap().retain(|_, handle| {
+                    !handle.execution.revocable_grant(&handle.entry).is_some_and(|grant| grant.generation == generation)
+                });
+                self.cache.lock().unwrap().clear();
+                self.factors.clear();
+            }
+            return layer.map(|(local, trust)| (local, trust, grant));
         }
     }
 
     /// Keep the last valid declarations on error, revoking execution if their trust no longer holds.
     pub fn reload(&self) -> Result<()> {
+        self.observe_workspace()?;
         let _reload = self.reload_lock.lock().unwrap();
         for _ in 0..REGISTRY_ATTEMPTS {
-            let (local, trust) = self.read_workspace_layer().inspect_err(|_| self.revoke_changed_grant(None))?;
-            self.revoke_changed_grant(trust.as_ref());
-            let (generation, grant) = {
-                let layers = self.registry.read().unwrap();
-                (layers.generation, layers.grant.clone().filter(|grant| grant.is_active()))
-            };
+            let (local, trust, grant) = self.observe_workspace()?;
+            let generation = self.registry.read().unwrap().generation;
             let mut next = RegistryLayers::new(self.read_global_registry()?, local)?;
-            next.grant = trust.as_ref().filter(|trust| trust.trusted)
-                .map(|_| grant.unwrap_or_else(|| Arc::new(WorkspaceGrant::default())));
+            next.grant = grant;
             next.trust = trust;
             self.probe_registry(&mut next, None, None)?;
-            let (_, disk_trust) = self.read_workspace_layer().inspect_err(|_| self.revoke_changed_grant(None))?;
-            self.revoke_changed_grant(disk_trust.as_ref());
+            let observed = self.observe_workspace();
+            next.check_reload_grant()?;
+            let (_, disk_trust, _) = observed?;
             if next.trust != disk_trust || !same_declared_registry(&next.global, &self.read_global_registry()?) {
                 continue;
             }
             let mut layers = self.registry.write().unwrap();
+            next.check_reload_grant()?;
             if layers.generation == generation {
                 let retired = self.install_registry(&mut layers, next, true);
                 drop(layers);
@@ -1356,7 +1405,7 @@ impl DataManager {
         &self, next: &mut RegistryLayers, previous: Option<&RegistryLayers>, registration: Option<&PendingSourceRegistration<'_>>,
     ) -> Result<()> {
         next.dataset_fields = Arc::new(self.dataset_fields_by_owner()?);
-        next.health = describe_sources(
+        let health = describe_sources(
             next.effective.sources.iter().filter(|(id, _)| {
                 previous.is_none_or(|old| old.dataset_fields != next.dataset_fields || !next.same_source(old, id))
             }).filter_map(|(id, entry)| {
@@ -1367,10 +1416,16 @@ impl DataManager {
                 });
                 (disabled.is_some() || !next.dataset_fields.is_empty()).then_some((id.clone(), (entry, execution, disabled)))
             }),
-            |id, (entry, execution, disabled)| disabled.unwrap_or_else(|| {
-                SourceHealth::probe(id, entry, &execution, &next.dataset_fields, true)
-            }),
+            |id, (entry, execution, disabled)| -> Result<SourceHealth> {
+                if let Some(disabled) = disabled {
+                    return Ok(disabled);
+                }
+                let health = SourceHealth::probe(id, entry, &execution, &next.dataset_fields, true);
+                execution.authorize(id, entry)?;
+                Ok(health)
+            },
         );
+        next.health = health.into_iter().map(|(id, health)| Ok((id, health?))).collect::<Result<_>>()?;
         Ok(())
     }
 
@@ -1450,10 +1505,12 @@ impl DataManager {
                 };
                 (retry.clone(), entry.clone(), layers.execution(id))
             };
+            execution.authorize(id, &entry)?;
             let probed = retry.get_or_init(|| match self.dataset_fields_by_owner() {
                 Ok(fields) => SourceHealth::probe(id, &entry, &execution, &fields, false),
                 Err(error) => SourceHealth::unavailable(id, error.context("读取 Dataset 字段失败"), false),
             });
+            execution.authorize(id, &entry)?;
             let mut layers = self.registry.write().unwrap();
             if layers.health.get(id).and_then(|health| health.retry.as_ref()).is_some_and(|current| Arc::ptr_eq(current, &retry)) {
                 layers.health.insert(id.into(), probed.clone());
@@ -1502,6 +1559,7 @@ impl DataManager {
         describe_sources(sources.into_iter(), |id, (entry, execution, cached, handle)| {
             execution.authorize(id, &entry)?;
             let cached = cached.or_else(|| handle.and_then(|handle| handle.desc.lock().unwrap().clone().map(Arc::new)));
+            execution.authorize(id, &entry)?;
             cached.map_or_else(|| probe_description(id, &entry, &execution).map(Arc::new), Ok)
         })
     }
@@ -1666,15 +1724,13 @@ impl DataManager {
 
     /// `read`, through the on-disk cache. The key covers the source entry, the adapter binary, the
     /// instrument list (new data changes it), the request and the categorical field declarations.
-    fn read_cached(&self, id: &str, entry: &SourceEntry, req: &ReadRequest, generation: &Arc<()>) -> Result<(Vec<RecordBatch>, usize)> {
-        self.require_active_source(id)?;
-        let execution = {
-            let layers = self.registry.read().unwrap();
-            layers.check_panel_sources(id, entry, None)?;
-            layers.execution(id)
-        };
+    fn read_cached(&self, id: &str, handle: &SourceHandle, req: &ReadRequest, generation: &Arc<()>) -> Result<(Vec<RecordBatch>, usize)> {
+        let entry = &handle.entry;
+        let execution = &handle.execution;
+        self.registry.read().unwrap().check_panel_sources(id, entry, None)?;
+        execution.authorize(id, entry)?;
         if self.fresh_reads {
-            let (batches, warnings) = self.read(id, req)?;
+            let (batches, warnings) = handle.read(id, req)?;
             return Ok((batches, warnings.len()));
         }
         let key = (|| -> Result<String> {
@@ -1683,7 +1739,7 @@ impl DataManager {
             let exe_stamp = ReadCache::file_stamp(&exe);
             let lead_bytes = lead.join("\u{1f}").into_bytes();
             let mut inst = Vec::new();
-            for e in self.instruments(id)?.iter() {
+            for e in handle.instruments(id)?.iter() {
                 inst.extend_from_slice(e.symbol.as_bytes());
                 inst.push(0);
                 inst.extend_from_slice(e.start.as_bytes());
@@ -1691,7 +1747,7 @@ impl DataManager {
                 inst.push(1);
             }
             let req_bytes = serde_json::to_vec(req)?;
-            let categorical_fields = serde_json::to_vec(&self.describe(id)?.categorical_fields)?;
+            let categorical_fields = serde_json::to_vec(&handle.describe(id)?.categorical_fields)?;
             Ok(ReadCache::key(&[b"read-v2", id.as_bytes(), &entry_bytes, &exe_stamp, &lead_bytes, &inst, &req_bytes, &categorical_fields]))
         })();
         let key = match key {
@@ -1704,21 +1760,24 @@ impl DataManager {
         if let Some(k) = &key {
             let layers = self.registry.read().unwrap();
             layers.check_panel_sources(id, entry, None)?;
-            let _authorization = execution.authorize(id, entry)?;
+            execution.authorize(id, entry)?;
             if let Some(hit) = self.reads.get(k) {
+                execution.authorize(id, entry)?;
                 tracing::info!("source '{}': read from disk cache", id);
                 return Ok(hit);
             }
         }
-        let (batches, warnings) = self.read(id, req)?;
+        self.registry.read().unwrap().check_panel_sources(id, entry, None)?;
+        let (batches, warnings) = handle.read(id, req)?;
         if let Some(k) = &key {
             let layers = self.registry.read().unwrap();
             layers.check_panel_sources(id, entry, None)?;
-            let _authorization = execution.authorize(id, entry)?;
+            execution.authorize(id, entry)?;
             if let Err(e) = self.publish_read(k, &batches, warnings.len(), generation) {
                 tracing::warn!("source '{}': could not write read cache: {:#}", id, e);
             }
         }
+        execution.authorize(id, entry)?;
         Ok((batches, warnings.len()))
     }
 
@@ -1747,14 +1806,15 @@ impl DataManager {
         use arrow_array::Array;
         use arrow_array::cast::AsArray;
         use arrow_array::types::{Float64Type, TimestampMillisecondType};
-        let entry = self.registry().source(source_id)?.clone();
+        let handle = self.handle(source_id)?;
+        let entry = &handle.entry;
         check_market(symbol, &entry.market)?;
         let span_days = match entry.frequency.as_str() {
             "1m" => 30,
             "5m" => 120,
             _ => 365,
         };
-        let inst = self.instruments(source_id)?;
+        let inst = handle.instruments(source_id)?;
         let last = inst
             .iter()
             .find(|e| e.symbol == symbol)
@@ -1765,7 +1825,7 @@ impl DataManager {
         let start = (end - chrono::Duration::days(span_days)).format("%Y-%m-%d").to_string();
         let fields = ["open", "high", "low", "close", "volume"].iter().map(|s| s.to_string()).collect();
         let req = ReadRequest { symbols: Some(vec![symbol.to_string()]), start: Some(start), end: Some(last), fields };
-        let (batches, _) = self.read(source_id, &req)?;
+        let (batches, _) = handle.read(source_id, &req)?;
         let mut out = Vec::new();
         for b in &batches {
             let ts = b.column_by_name("ts").ok_or_else(|| anyhow!("no ts column"))?.as_primitive::<TimestampMillisecondType>();
@@ -2038,7 +2098,7 @@ impl DataManager {
         let mut extras: Vec<String> = extra_symbols.to_vec();
         extras.sort();
         extras.dedup();
-        let (reg, entry, generation, mut key, native, needs_resample) = {
+        let (reg, handle, dependency, generation, mut key, native, needs_resample) = {
             let layers = self.registry.read().unwrap();
             let reg = &layers.effective;
             let entry = reg.source(source_id)?;
@@ -2070,14 +2130,30 @@ impl DataManager {
                 datasets: Vec::new(),
             };
             let generation = self.factors.generation();
-            (reg.clone(), entry.clone(), generation, key, native, needs_resample)
+            let handle = self.active_handle(source_id, &layers)?;
+            let dependency = if let Some(id) = registered_universe {
+                let universe = reg.universe(id)?;
+                universe.source.as_deref().filter(|id| *id != source_id && universe.kind != UniverseKind::Static)
+                    .map(|id| self.active_handle(id, &layers).map(|handle| (id.to_owned(), handle))).transpose()?
+            } else {
+                None
+            };
+            (reg.clone(), handle, dependency, generation, key, native, needs_resample)
+        };
+        let entry = &handle.entry;
+        let check_grants = || -> Result<()> {
+            handle.execution.authorize(source_id, entry)?;
+            if let Some((id, dependency)) = &dependency {
+                dependency.execution.authorize(id, &dependency.entry)?;
+            }
+            Ok(())
         };
         // Resolve requested fields and pin their Parquet files before checking the cache.
         // Describing an adapter and taking the catalog lock can both block.
         let mut desc = None;
         let mut datasets = Vec::new();
         if let Some(dir) = self.datasets_dir().filter(|_| !source_fields.is_empty()) {
-            let description = self.describe(source_id)?;
+            let description = handle.describe(source_id)?;
             let unknown: Vec<_> = source_fields.iter()
                 .filter(|field| !description.fields.contains(field) && !description.categorical_fields.contains(field))
                 .collect();
@@ -2091,7 +2167,8 @@ impl DataManager {
         }
         {
             let layers = self.registry.read().unwrap();
-            layers.check_panel_sources(source_id, &entry, registered_universe)?;
+            layers.check_panel_sources(source_id, entry, registered_universe)?;
+            check_grants()?;
             let mut cache = self.cache.lock().unwrap();
             if Arc::ptr_eq(&generation, &self.factors.generation()) {
                 if let Some(cached) = cache.get(&key) {
@@ -2121,7 +2198,7 @@ impl DataManager {
         let end_date = end_exclusive.map(|end| date(end - 1));
         let desc = match desc {
             Some(desc) => desc,
-            None => self.describe(source_id)?,
+            None => handle.describe(source_id)?,
         };
         let t0 = std::time::Instant::now();
 
@@ -2152,6 +2229,7 @@ impl DataManager {
                 universe_kind = u.kind;
                 universe_name = u.name.clone();
                 let member_source = u.source.as_deref().unwrap_or(source_id);
+                let member_handle = dependency.as_ref().map_or(&handle, |(_, dependency)| dependency);
                 match (u.kind, universe) {
                     (UniverseKind::Membership, _) => {
                         let name = u.membership.as_deref().unwrap_or(universe_id);
@@ -2161,7 +2239,7 @@ impl DataManager {
                                 .iter().filter(|row| overlaps(&row.start, row.end.as_deref())).cloned().collect()
                         } else {
                             membership_source = Some(MembershipSource { source_id: member_source.into(), name: name.into() });
-                            self.membership(member_source, name)?.iter()
+                            member_handle.membership(member_source, name)?.iter()
                                 .filter(|row| overlaps(&row.start, row.end.as_deref()))
                                 .map(|row| MembershipRange { symbol: row.symbol.clone(), start: row.start.clone(), end: row.end.clone() })
                                 .collect::<Vec<_>>()
@@ -2178,7 +2256,7 @@ impl DataManager {
                         Some(auxiliary_symbols.get(&key.timeframe).unwrap_or(&snapshot.symbols).clone())
                     }
                     (UniverseKind::Static, _) => Some(u.symbols.clone()),
-                    (UniverseKind::All, _) => Some(self.instruments(member_source)?.iter()
+                    (UniverseKind::All, _) => Some(member_handle.instruments(member_source)?.iter()
                         .filter(|row| overlaps(&row.start, Some(&row.end)))
                         .map(|row| row.symbol.clone()).collect()),
                 }
@@ -2220,7 +2298,8 @@ impl DataManager {
         }
         fields.extend(source_fields.iter().cloned());
         let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
-        let (batches, warning_count) = self.read_cached(source_id, &entry, &req, &generation)?;
+        check_grants()?;
+        let (batches, warning_count) = self.read_cached(source_id, &handle, &req, &generation)?;
 
         // Fine intraday sources share the H4 Arrow layout, preserving the original UTC millis.
         let (mut builder, dividend_warnings) = builder_for_source(
@@ -2290,7 +2369,8 @@ impl DataManager {
             panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions, incomplete,
         });
         let layers = self.registry.read().unwrap();
-        layers.check_panel_sources(source_id, &entry, registered_universe)?;
+        layers.check_panel_sources(source_id, entry, registered_universe)?;
+        check_grants()?;
         let mut cache = self.cache.lock().unwrap();
         if Arc::ptr_eq(&generation, &self.factors.generation()) {
             if let Some(existing) = cache.get(&key) {
@@ -2371,7 +2451,8 @@ impl DataManager {
             handle
         };
         self.cache.lock().unwrap().clear_source(id);
-        let report = validate_source_handle(id, Ok(handle), symbols);
+        let report = validate_source_handle(id, Ok(handle.clone()), symbols);
+        handle.execution.authorize(id, &handle.entry)?;
         self.require_active_source(id)?;
         Ok(report)
     }

@@ -19,6 +19,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 const ROOT_VAR: &str = "QB_M91C_SERVER_FIXTURE";
 
@@ -55,6 +56,26 @@ fn inflight_revocation_terminates_owned_process_groups() {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 exercise_inflight_revocation(&root.join("local"), false).await;
                 exercise_inflight_revocation(&root.join("frozen"), true).await;
+            });
+        },
+    );
+}
+
+#[test]
+fn cli_revocation_interrupts_concurrent_workspace_probes() {
+    isolated_case(
+        "cli_revocation_interrupts_concurrent_workspace_probes",
+        |root| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                for (name, dataset, reload, candidate_only) in [
+                    ("dataset", true, false, false),
+                    ("reload", false, true, false),
+                    ("dataset-and-reload", true, true, false),
+                    ("uninstalled-candidate", false, true, true),
+                ] {
+                    exercise_concurrent_probes(&root.join(name), dataset, reload, candidate_only)
+                        .await;
+                }
             });
         },
     );
@@ -189,13 +210,17 @@ async fn blocked(router: &Router, path: &str, body: Value, marker: &Path) {
 }
 
 fn dataset() -> Vec<u8> {
+    dataset_with_field("industry")
+}
+
+fn dataset_with_field(field: &str) -> Vec<u8> {
     let batch = RecordBatch::try_from_iter([
         (
             "symbol",
             Arc::new(StringArray::from(vec!["US:A"])) as ArrayRef,
         ),
         ("ts", Arc::new(Date32Array::from(vec![19_724]))),
-        ("industry", Arc::new(StringArray::from(vec!["Energy"]))),
+        (field, Arc::new(StringArray::from(vec!["Energy"]))),
     ])
     .unwrap();
     let mut output = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
@@ -284,6 +309,481 @@ async fn wait_for<T>(timeout: Duration, reason: &str, mut ready: impl FnMut() ->
         assert!(Instant::now() < deadline, "{reason}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+struct DaemonReply {
+    status: u16,
+    headers: String,
+    body: Vec<u8>,
+    finished: Instant,
+}
+
+async fn daemon_request(port: u16, path: &str, body: Option<(&str, Vec<u8>)>) -> DaemonReply {
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (method, media, body) = match body {
+        Some((media, body)) => ("POST", media, body),
+        None => ("GET", "application/json", Vec::new()),
+    };
+    let headers = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
+        body.len(),
+    );
+    let mut request = headers.into_bytes();
+    request.extend_from_slice(&body);
+    socket.write_all(&request).await.unwrap();
+    let mut socket = tokio::io::BufReader::new(socket);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            socket.read_line(&mut line).await.unwrap(),
+            0,
+            "{path}: {headers}"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    let length = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim().parse::<usize>().unwrap());
+    let mut body = Vec::new();
+    if let Some(length) = length {
+        body.resize(length, 0);
+        socket.read_exact(&mut body).await.unwrap();
+    } else {
+        // The successful panel replies are chunked Arrow streams.
+        socket.read_to_end(&mut body).await.unwrap();
+        assert!(
+            body.ends_with(b"0\r\n\r\n"),
+            "{path}: incomplete chunked reply"
+        );
+    }
+    let finished = Instant::now();
+    let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+    DaemonReply {
+        status,
+        headers,
+        body,
+        finished,
+    }
+}
+
+fn request_panel(port: u16, source: &'static str) -> tokio::task::JoinHandle<DaemonReply> {
+    tokio::spawn(async move {
+        let body =
+            json!({"source_id":source, "universe_id":"pool", "fields":["close"]}).to_string();
+        daemon_request(
+            port,
+            "/api/v1/panel",
+            Some(("application/json", body.into_bytes())),
+        )
+        .await
+    })
+}
+
+fn upload_dataset(port: u16, id: &'static str) -> tokio::task::JoinHandle<DaemonReply> {
+    tokio::spawn(async move {
+        let path = format!("/api/v1/datasets?id={id}&source=test");
+        daemon_request(
+            port,
+            &path,
+            Some((
+                "application/vnd.apache.arrow.stream",
+                dataset_with_field(id),
+            )),
+        )
+        .await
+    })
+}
+
+async fn timed_reply(
+    request: tokio::task::JoinHandle<DaemonReply>,
+    start: Instant,
+    limit: Duration,
+) -> DaemonReply {
+    let reply = tokio::time::timeout_at((start + limit).into(), request)
+        .await
+        .expect("HTTP request missed the deadline measured from CLI invocation")
+        .unwrap();
+    assert!(reply.finished.duration_since(start) <= limit);
+    reply
+}
+
+fn assert_untrusted_reply(reply: &DaemonReply) {
+    let body = String::from_utf8_lossy(&reply.body);
+    assert_eq!(reply.status, 409, "{body}");
+    assert!(
+        body.contains("untrusted") && body.contains("qb workspace trust"),
+        "{body}"
+    );
+}
+
+fn concurrent_adapter(executable: &Path) {
+    fs::write(
+        executable,
+        r#"#!/bin/sh
+data=$3
+printf '%s\n' "$$" >> "$data/starts"
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"describe"'*) operation=describe ;;
+        *'"op":"read"'*) operation=read ;;
+        *) operation=other ;;
+    esac
+    if [ -f "$data/hold-$operation" ]; then
+        (
+            /bin/sleep 3
+            printf 'finished\n' > "$data/child.delayed.$$"
+        ) &
+        child=$!
+        printf '%s %s\n' "$$" "$child" >> "$data/pending"
+        /bin/sleep 3
+        printf 'finished\n' > "$data/leader.delayed.$$"
+    fi
+    if [ "$operation" = read ] && [ -f "$data/hold-global" ]; then
+        printf '%s\n' "$$" > "$data/global.pending"
+        tries=0
+        while [ ! -f "$data/release-global" ] && [ "$tries" -lt 750 ]; do
+            /bin/sleep 0.02
+            tries=$((tries + 1))
+        done
+    fi
+    printf '%s\n' "$request" | "$QB_BIN" adapter-standard "$@" || exit $?
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn pending_groups(dir: &Path) -> Vec<(u32, u32)> {
+    fs::read_to_string(dir.join("pending"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (leader, child) = line.split_once(' ')?;
+            Some((leader.parse().ok()?, child.parse().ok()?))
+        })
+        .collect()
+}
+
+fn start_count(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("starts"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn groups_are_gone(groups: &[(u32, u32)]) -> bool {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid="])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .all(|line| {
+            let mut columns = line
+                .split_whitespace()
+                .map(|part| part.parse::<u32>().unwrap());
+            let pid = columns.next().unwrap();
+            let pgid = columns.next().unwrap();
+            groups
+                .iter()
+                .all(|&(leader, child)| pid != leader && pid != child && pgid != leader)
+        })
+}
+
+async fn exercise_concurrent_probes(
+    root: &Path,
+    concurrent_dataset: bool,
+    concurrent_reload: bool,
+    candidate_only: bool,
+) {
+    let workspace = root.join("workspace");
+    let resident = workspace.join("resident-prices");
+    let probe = workspace.join("probe-prices");
+    let global = root.join("global-prices");
+    for dir in [&resident, &probe, &global] {
+        write_prices(dir);
+    }
+    let local_adapter = workspace.join("local-adapter");
+    let global_adapter = root.join("global-adapter");
+    concurrent_adapter(&local_adapter);
+    concurrent_adapter(&global_adapter);
+    fs::write(
+        workspace.join("quant-bench.toml"),
+        "[workspace]\nname = 'Concurrent trust test'\n",
+    )
+    .unwrap();
+    let registry = root.join("global.toml");
+    fs::write(&registry, source("global", &global_adapter, &global)).unwrap();
+    let local = format!(
+        "{}api_key = 'fixture-only'\n{}{}\n[universes.pool]\nmarket = 'US'\ntype = 'static'\nsymbols = ['US:A', 'US:B']\n",
+        source("resident", &local_adapter, &resident),
+        source("probe", &local_adapter, &probe),
+        source("builtin", Path::new("standard"), &resident),
+    );
+    fs::write(workspace.join("registry.toml"), &local).unwrap();
+    let digest = sha256_hex(local.as_bytes());
+    if !candidate_only {
+        qb_data::trust::trust_workspace(&workspace, &registry, Some(&digest)).unwrap();
+    }
+    let mut daemon = tokio::process::Command::new(qb_binary())
+        .args(["serve", "--workspace"])
+        .arg(&workspace)
+        .args(["--port", "0", "--exit-on-stdin-eof"])
+        .env("QB_REGISTRY", &registry)
+        .env_remove("QB_ADAPTER_PROBE_TIMEOUT_MS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(root.join("daemon.log")).unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut ready),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let listening: Value = serde_json::from_str(&ready).unwrap();
+    let port = u16::try_from(listening["port"].as_u64().unwrap()).unwrap();
+    // Register metadata after startup so that the next reload probes, while the
+    // running manager still has no cached health description for the probe source.
+    if concurrent_reload {
+        assert_eq!(
+            upload_dataset(port, "seed_field").await.unwrap().status,
+            201
+        );
+    }
+    fs::write(resident.join("hold-read"), "").unwrap();
+    fs::write(probe.join("hold-describe"), "").unwrap();
+    fs::write(global.join("hold-global"), "").unwrap();
+    let global_request = request_panel(port, "global");
+    let global_pid = wait_for(
+        Duration::from_secs(10),
+        "global request did not start",
+        || {
+            fs::read_to_string(global.join("global.pending"))
+                .ok()?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        },
+    )
+    .await;
+    let mut groups = Vec::new();
+    let local_request = if candidate_only {
+        // Change the disk record without installing layers, then interrupt the first
+        // reload after it launches a probe using the candidate's new grant.
+        qb_data::trust::trust_workspace(&workspace, &registry, Some(&digest)).unwrap();
+        None
+    } else {
+        let request = request_panel(port, "resident");
+        groups = wait_for(
+            Duration::from_secs(10),
+            "resident request did not reach the read gate",
+            || {
+                let groups = pending_groups(&resident);
+                (!groups.is_empty()).then_some(groups)
+            },
+        )
+        .await;
+        Some(request)
+    };
+    let upload = concurrent_dataset.then(|| upload_dataset(port, "during_field"));
+    if concurrent_dataset {
+        wait_for(
+            Duration::from_secs(2),
+            "Dataset probe did not reach its gate",
+            || (!pending_groups(&probe).is_empty()).then_some(()),
+        )
+        .await;
+    }
+    let reload = concurrent_reload.then(|| {
+        tokio::spawn(async move {
+            daemon_request(
+                port,
+                "/api/v1/registry/reload",
+                Some(("application/json", Vec::new())),
+            )
+            .await
+        })
+    });
+    let probes = usize::from(concurrent_dataset) + usize::from(concurrent_reload);
+    let probe_groups = wait_for(
+        Duration::from_secs(2),
+        "reload did not enter its probe while holding reload_lock",
+        || {
+            let actual = pending_groups(&probe);
+            (actual.len() == probes).then_some(actual)
+        },
+    )
+    .await;
+    groups.extend(probe_groups);
+    assert_eq!(groups.len(), probes + usize::from(!candidate_only));
+    if candidate_only {
+        let reply = daemon_request(port, "/api/v1/workspace", None).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap()["trust"]["trusted"],
+            false
+        );
+    }
+    let starts = (start_count(&resident), start_count(&probe));
+    assert!(
+        local_request
+            .as_ref()
+            .is_none_or(|request| !request.is_finished())
+            && !global_request.is_finished()
+    );
+    assert!(upload.as_ref().is_none_or(|request| !request.is_finished()));
+    assert!(reload.as_ref().is_none_or(|request| !request.is_finished()));
+    for &(leader, child) in &groups {
+        assert_eq!(process_group(leader), Some(leader));
+        assert_eq!(process_group(child), Some(leader));
+    }
+    let standard_request = request_panel(port, "builtin");
+    let start = Instant::now();
+    let cli = tokio::process::Command::new(qb_binary())
+        .args(["workspace", "untrust", "--workspace"])
+        .arg(&workspace)
+        .env("QB_REGISTRY", &registry)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let cli = tokio::spawn(async move { (cli.wait_with_output().await.unwrap(), Instant::now()) });
+    let signal_limit = Duration::from_millis(500);
+    let signal_observed = wait_for(
+        signal_limit,
+        "adapter group survived the CLI signal deadline",
+        || groups_are_gone(&groups).then(Instant::now),
+    )
+    .await
+    .duration_since(start);
+    assert!(
+        signal_observed <= signal_limit,
+        "groups gone after {signal_observed:?}"
+    );
+    // Try a fresh description via Dataset registration as soon as revocation is observed.
+    let after = upload_dataset(port, "after_field");
+    let one_second = Duration::from_secs(1);
+    let local_elapsed = if let Some(local_request) = local_request {
+        let reply = timed_reply(local_request, start, one_second).await;
+        assert_untrusted_reply(&reply);
+        Some(reply.finished.duration_since(start))
+    } else {
+        None
+    };
+    let upload_elapsed = if let Some(upload) = upload {
+        let reply = timed_reply(upload, start, one_second).await;
+        assert_eq!(
+            reply.status,
+            201,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert!(reply.headers.to_ascii_lowercase().contains("x-qb-warning:"));
+        assert!(
+            reply
+                .headers
+                .contains("source 'probe' could not be described and was skipped")
+        );
+        Some(reply.finished.duration_since(start))
+    } else {
+        None
+    };
+    let reload_elapsed = if let Some(reload) = reload {
+        let reply = timed_reply(reload, start, one_second).await;
+        assert_untrusted_reply(&reply);
+        Some(reply.finished.duration_since(start))
+    } else {
+        None
+    };
+    let (cli, cli_finished) =
+        tokio::time::timeout_at((start + Duration::from_millis(2500)).into(), cli)
+            .await
+            .expect("CLI revocation did not complete within 2.5 seconds")
+            .unwrap();
+    assert!(cli_finished.duration_since(start) <= Duration::from_millis(2500));
+    assert!(cli.status.success(), "{cli:?}");
+    assert!(
+        String::from_utf8_lossy(&cli.stderr).contains("the running engine reloaded the registry"),
+        "{cli:?}"
+    );
+    assert_eq!(process_group(global_pid), process_group(std::process::id()));
+    assert!(!global_request.is_finished());
+    fs::write(global.join("release-global"), "").unwrap();
+    for response in [global_request, standard_request] {
+        let reply = tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(
+            reply
+                .headers
+                .contains("application/vnd.apache.arrow.stream")
+        );
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(3), after)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reply.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert!(
+        reply
+            .headers
+            .contains("source 'probe' could not be described and was skipped")
+    );
+    assert_untrusted_reply(&daemon_request(port, "/api/v1/sources/probe/instruments", None).await);
+    tokio::time::sleep_until((start + Duration::from_millis(3200)).into()).await;
+    for dir in [&resident, &probe] {
+        assert!(fs::read_dir(dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".delayed.")
+        }));
+    }
+    assert_eq!(
+        (start_count(&resident), start_count(&probe)),
+        starts,
+        "adapter restarted or a post-revoke probe started"
+    );
+    assert!(groups_are_gone(&groups));
+    println!(
+        "{}: groups {groups:?} gone {signal_observed:?}, request 409 {local_elapsed:?}, Dataset 201+warning {upload_elapsed:?}, old reload 409 {reload_elapsed:?}, CLI reload OK {:?}; no markers or restarts",
+        root.file_name().unwrap().to_string_lossy(),
+        cli_finished.duration_since(start),
+    );
+    drop(daemon.stdin.take());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 
 async fn exercise_inflight_revocation(root: &Path, frozen: bool) {
