@@ -150,6 +150,13 @@
         "id": {
           "type": "string"
         },
+        "partial": {
+          "description": "True if the fill leaves an executable remainder.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "price": {
           "format": "double",
           "type": "number"

@@ -721,6 +721,7 @@ fn record_fill(
             holding_days,
             reason,
             quantity: Some(quantity),
+            partial: None,
         });
     }
     fee

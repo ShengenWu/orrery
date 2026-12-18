@@ -86,6 +86,7 @@ fn trade(run_id: &str, id: &str, date: &str, symbol: &str, pnl: Option<f64>) -> 
         holding_days: pnl.map(|_| 2),
         reason: "策略".into(),
         quantity: None,
+        partial: None,
     }
 }
 
@@ -150,6 +151,7 @@ fn parquet_round_trips_all_fields_and_writes_empty_schema() {
         trade("round", "a", "2024-02-01", "US:A", Some(-0.0)),
     ];
     samples[1].quantity = Some(-17.25);
+    samples[1].partial = Some(true);
     store
         .save_run(&summary("round"), &points, &samples)
         .unwrap();
@@ -181,7 +183,7 @@ fn parquet_round_trips_all_fields_and_writes_empty_schema() {
     );
 
     store.save_run(&summary("empty"), &[], &[]).unwrap();
-    for (name, columns) in [(columnar::EQUITY, 10), (columnar::TRADES, 12)] {
+    for (name, columns) in [(columnar::EQUITY, 10), (columnar::TRADES, 13)] {
         let open = |id| {
             ParquetRecordBatchReaderBuilder::try_new(
                 File::open(store.runs.join(id).join(name)).unwrap(),
@@ -242,6 +244,37 @@ fn reads_baseline_parquet_without_account_columns() {
             string(&sample.reason)],
     );
     let (rows, _) = columnar::read_trades(file, "legacy").unwrap();
+    assert_eq!(encode(rows), encode([sample]));
+}
+
+#[test]
+fn reads_account_parquet_without_partial_column() {
+    use arrow_array::RecordBatch;
+    use arrow_schema::Schema;
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+
+    let dir = TempDir::new();
+    let mut sample = trade("legacy", "t1", "2024-01-02", "US:A", None);
+    sample.quantity = Some(2.5);
+    columnar::write(dir.path(), "test", &[], std::slice::from_ref(&sample)).unwrap();
+    let current = File::open(dir.path().join(columnar::TRADES)).unwrap();
+    let batch = ParquetRecordBatchReaderBuilder::try_new(current)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let fields = batch.schema().fields()[..12].to_vec();
+    let schema = Arc::new(Schema::new(fields));
+    let legacy = RecordBatch::try_new(schema.clone(), batch.columns()[..12].to_vec()).unwrap();
+    let path = dir.path().join("legacy.parquet");
+    let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
+    writer.write(&legacy).unwrap();
+    writer.close().unwrap();
+
+    let (rows, _) = columnar::read_trades(File::open(path).unwrap(), "legacy").unwrap();
     assert_eq!(encode(rows), encode([sample]));
 }
 

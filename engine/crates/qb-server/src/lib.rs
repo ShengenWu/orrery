@@ -2130,6 +2130,7 @@ done
             holding_days: Some(1),
             reason: String::new(),
             quantity: None,
+            partial: None,
         }).collect();
         state.store.save_run(&run, &[], &trades).unwrap();
 

@@ -375,6 +375,12 @@ pub struct AccountConfig {
     pub maintenance_margin_rate: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImpactModel {
+    Sqrt { k: f64 },
+}
+
 /// Resolved execution rules: the market preset with the strategy's overrides applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionConfig {
@@ -396,6 +402,14 @@ pub struct ExecutionConfig {
     pub borrow_rate_annual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
+    /// Minimum commission per fill, in account currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_commission: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ImpactModel>,
+    /// Maximum share of a symbol’s traded amount per fill bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_participation: Option<f64>,
 }
 
 fn default_signal_lag() -> usize {
@@ -429,6 +443,9 @@ impl ExecutionConfig {
             cash_rate_annual: 0.0,
             borrow_rate_annual: None,
             account: None,
+            min_commission: None,
+            impact: None,
+            max_participation: None,
         }
     }
 
@@ -456,6 +473,15 @@ impl ExecutionConfig {
         }
         if let Some(v) = &o.account {
             self.account = Some(v.clone());
+        }
+        if let Some(v) = o.min_commission {
+            self.min_commission = Some(v);
+        }
+        if let Some(v) = &o.impact {
+            self.impact = Some(v.clone());
+        }
+        if let Some(v) = o.max_participation {
+            self.max_participation = Some(v);
         }
         self
     }
@@ -588,6 +614,14 @@ pub struct ExecutionOverrides {
     pub borrow_rate_annual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
+    /// Minimum commission per fill, in account currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_commission: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ImpactModel>,
+    /// Maximum share of a symbol’s traded amount per fill bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_participation: Option<f64>,
 }
 
 /// In-sample and optional out-of-sample date ranges, inclusive.
@@ -898,6 +932,9 @@ pub struct TradeRecord {
     /// Signed shares or contracts: positive for buys and negative for sells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantity: Option<f64>,
+    /// True if the fill leaves an executable remainder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

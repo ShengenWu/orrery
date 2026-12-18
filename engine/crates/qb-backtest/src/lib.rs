@@ -1245,6 +1245,7 @@ fn simulate_with_cost(
                     holding_days,
                     reason,
                     quantity: None,
+                    partial: None,
                 });
             }
             cur_w[s] = w_new;
