@@ -1372,6 +1372,7 @@ dependencies = [
  "parquet",
  "qb-adapter-sdk",
  "qb-schema",
+ "rayon",
  "serde",
  "serde_json",
  "toml",

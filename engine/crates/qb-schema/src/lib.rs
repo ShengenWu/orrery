@@ -1014,6 +1014,10 @@ pub struct BacktestRunSummary {
     pub actor: Option<Actor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<RunPurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_assumptions: Option<ExecutionAssumptionsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_sha256: Option<String>,
 }
 
 /// Ephemeral backtest result returned by `/api/v1/runs/preview` for UI Live Sandbox sliders (never saved to SQLite).
@@ -1347,6 +1351,16 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("TrialCounts".into(), serde_json::to_value(schema_for!(TrialCounts)).unwrap());
     map.insert("DsrEstimate".into(), serde_json::to_value(schema_for!(DsrEstimate)).unwrap());
     map.insert("DsrReport".into(), serde_json::to_value(schema_for!(DsrReport)).unwrap());
+    map.insert("ExecutionAssumptionsSummary".into(), serde_json::to_value(schema_for!(ExecutionAssumptionsSummary)).unwrap());
+    map.insert("ExecutionAssumptionsFull".into(), serde_json::to_value(schema_for!(ExecutionAssumptionsFull)).unwrap());
+    map.insert("PanelSnapshotHash".into(), serde_json::to_value(schema_for!(PanelSnapshotHash)).unwrap());
+    map.insert("UniverseSnapshot".into(), serde_json::to_value(schema_for!(UniverseSnapshot)).unwrap());
+    map.insert("MembershipRange".into(), serde_json::to_value(schema_for!(MembershipRange)).unwrap());
+    map.insert("MembershipSource".into(), serde_json::to_value(schema_for!(MembershipSource)).unwrap());
+    map.insert("ArtifactSnapshot".into(), serde_json::to_value(schema_for!(ArtifactSnapshot)).unwrap());
+    map.insert("RunEvidence".into(), serde_json::to_value(schema_for!(RunEvidence)).unwrap());
+    map.insert("ReplayRequest".into(), serde_json::to_value(schema_for!(ReplayRequest)).unwrap());
+    map.insert("ReplayResult".into(), serde_json::to_value(schema_for!(ReplayResult)).unwrap());
     map
 }
 
@@ -1590,4 +1604,107 @@ pub struct DsrReport {
     pub param_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionAssumptionsSummary {
+    pub timeframe: Timeframe,
+    pub accounting: AccountingMode,
+    pub fill_price: FillPrice,
+    pub signal_lag_bars: usize,
+    pub commission_bps: f64,
+    pub slippage_bps: f64,
+    pub spread_bps: f64,
+    pub has_min_commission: bool,
+    pub has_impact: bool,
+    pub has_max_participation: bool,
+    pub has_constraints: bool,
+    pub has_financing: bool,
+    pub known_limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionAssumptionsFull {
+    pub timeframe: Timeframe,
+    pub accounting: AccountingMode,
+    pub execution: ExecutionConfig,
+    pub known_limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PanelSnapshotHash {
+    pub total_sha256: String,
+    pub symbol_sha256: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UniverseSnapshot {
+    pub id: String,
+    pub kind: String,
+    pub market: String,
+    pub name: Option<String>,
+    pub symbols: Vec<String>,
+    pub membership_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_ranges: Option<Vec<MembershipRange>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_source: Option<MembershipSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub struct MembershipRange {
+    pub symbol: String,
+    pub start: String,
+    pub end: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MembershipSource {
+    pub source_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactSnapshot {
+    pub factor_id: String,
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RunEvidence {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub engine_version: String,
+    pub created_at: String,
+    pub strategy_sha256: String,
+    pub params_sha256: String,
+    pub source_id: String,
+    pub source_snapshot: serde_json::Value,
+    pub redacted_keys: Vec<String>,
+    pub universe_snapshot: UniverseSnapshot,
+    pub data_hash: PanelSnapshotHash,
+    pub artifacts: Vec<ArtifactSnapshot>,
+    pub execution_assumptions: ExecutionAssumptionsFull,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subprocess: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ReplayRequest {
+    #[serde(default)]
+    pub allow_artifact_drift: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ReplayResult {
+    pub original_run_id: String,
+    pub replay_run_id: String,
+    pub reproduced: bool,
+    pub evidence_verified: bool,
+    pub mismatched_symbols: Vec<String>,
+    pub artifact_drifts: Vec<String>,
+    pub restored_redacted_keys: Vec<String>,
+    pub warnings: Vec<String>,
+    pub summary: BacktestRunSummary,
 }

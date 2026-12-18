@@ -729,6 +729,8 @@ fn simulate_targets(
         hypothesis_id: None,
         actor: None,
         purpose: None,
+        execution_assumptions: None,
+        evidence_sha256: None,
     };
 
     Ok(BacktestOutput {
@@ -862,6 +864,8 @@ pub fn run_from_equity(
         hypothesis_id: None,
         actor: None,
         purpose: None,
+        execution_assumptions: None,
+        evidence_sha256: None,
     };
     Ok(BacktestOutput {
         summary,

@@ -107,9 +107,9 @@
   - [x] 因子评估（`evaluate`）作为试验对象落库，记录 `hypothesis_id`、表达式哈希与参数个数；课题试验次数为 `Run` 数与因子评估数之和，同时保留工作区全局累计数，防止拆分课题稀释。
 - [x] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
   - [x] `Factor.parent_factor_id` 派生链显式写入，不自动推断；`Run.hypothesis_id` 可选，agent 模式强制填写；不建 `Hypothesis` ↔ `Factor` 显式多对多表，由课题下的 `Run` 与因子评估反推。
-- [ ] **冻结证据**：每个 `Run` 记录引擎版本、策略与参数哈希，以及逐标的数据快照内容哈希；可按证据原样重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
-  - [ ] 同时冻结注册表条目（adapter、path、参数、frequency、复权口径）与标的池展开快照，配合逐标的数据快照内容哈希，确保全局注册表变化后仍可原样重放。
-- [ ] **执行假设显式披露**：运行结果列出 `execution_assumptions` 与已知局限（[13](13-strategy-spec-v2-blueprint.md) §5.6）。
+- [x] **冻结证据**：每个正式回测记录引擎版本、策略与参数哈希、逐标数据哈希和 Artifact 文件哈希，可按证据重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
+  - [x] 冻结脱敏后的源条目、展开后的标的池与 PIT 成员区间，支持按原配置重建，并报告数据漂移。
+- [x] **执行假设显式披露**：运行结果列出 `execution_assumptions` 与已知局限（[13](13-strategy-spec-v2-blueprint.md) §5.6）。
 - [ ] **结论稳定性检验**：同一规则在不同信号时点、价格口径、成本假设下重跑并比较持仓重合度与绩效区间；以 QuantDinger 对照为首个案例（[12](12-quantdinger-hands-on-comparison.md) §4、[11](11-agent-native-criteria-and-research-gaps.md) §3.6）。
 
 ## M9：开源打磨与上线

@@ -1,0 +1,20 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "symbol_sha256": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "total_sha256": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "symbol_sha256",
+    "total_sha256"
+  ],
+  "title": "PanelSnapshotHash",
+  "type": "object"
+}

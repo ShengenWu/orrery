@@ -11,9 +11,11 @@ mod tests;
 use anyhow::{Context, Result, bail, ensure};
 use qb_schema::{
     BacktestRunSummary, ChartAnnotation, EquityPoint, FactorSource, FactorSpec, RunSymbolSummary,
-    TradeRecord, Verdict,
+    TradeRecord, Verdict, sha256_hex,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -119,6 +121,17 @@ impl fmt::Display for InvalidRunId {
 
 impl std::error::Error for InvalidRunId {}
 
+#[derive(Debug)]
+pub struct InvalidRunEvidence;
+
+impl fmt::Display for InvalidRunEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("证据文件校验失败")
+    }
+}
+
+impl std::error::Error for InvalidRunEvidence {}
+
 fn validate_run_id(id: &str) -> Result<()> {
     if !id.is_empty()
         && id.len() <= 128
@@ -141,15 +154,24 @@ fn descending_pnl(a: Option<f64>, b: Option<f64>) -> Ordering {
     }
 }
 
+#[derive(Serialize)]
+struct StoredRun<'a> {
+    #[serde(flatten)]
+    summary: &'a BacktestRunSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_inputs: Option<&'a Value>,
+}
+
+fn summary_json(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT summary_json FROM runs WHERE run_id = ?1",
+        [run_id],
+        |row| row.get(0),
+    ).optional()?)
+}
+
 fn run_json(conn: &Connection, run_id: &str) -> Result<Option<BacktestRunSummary>> {
-    let json: Option<String> = conn
-        .query_row(
-            "SELECT summary_json FROM runs WHERE run_id = ?1",
-            [run_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
+    Ok(summary_json(conn, run_id)?.map(|json| serde_json::from_str(&json)).transpose()?)
 }
 
 impl Store {
@@ -411,17 +433,57 @@ impl Store {
         trades: &[TradeRecord],
         oos_access: Option<i64>,
     ) -> Result<()> {
+        // Imports and callers that copy a summary publish a new generation without
+        // evidence. An evidence digest from the input summary belongs to its old generation.
+        let mut summary = summary.clone();
+        summary.evidence_sha256 = None;
+        summary.execution_assumptions = None;
+        self.save_published_run(&summary, equity, trades, oos_access, None)
+    }
+
+    /// Publish evidence and both Parquet files as one run directory generation. The
+    /// private replay inputs live with the stored summary and are bound by the evidence.
+    pub fn save_run_with_evidence(
+        &self,
+        summary: &mut BacktestRunSummary,
+        equity: &[EquityPoint],
+        trades: &[TradeRecord],
+        oos_access: Option<i64>,
+        evidence: &[u8],
+        replay_inputs: &Value,
+    ) -> Result<()> {
+        let mut stored = summary.clone();
+        stored.evidence_sha256 = Some(sha256_hex(evidence));
+        self.save_published_run(&stored, equity, trades, oos_access, Some((evidence, replay_inputs)))?;
+        summary.evidence_sha256 = stored.evidence_sha256;
+        Ok(())
+    }
+
+    fn save_published_run(
+        &self,
+        summary: &BacktestRunSummary,
+        equity: &[EquityPoint],
+        trades: &[TradeRecord],
+        oos_access: Option<i64>,
+        evidence: Option<(&[u8], &Value)>,
+    ) -> Result<()> {
         validate_run_id(&summary.run_id)?;
+        ensure!(summary.evidence_sha256.is_some() == evidence.is_some(), "run evidence and its digest must be saved together");
         let mut ids = HashSet::with_capacity(trades.len());
         ensure!(
             trades.iter().all(|trade| ids.insert(trade.id.as_str())),
             "duplicate trade ID for run {}",
             summary.run_id,
         );
-        let summary_json = serde_json::to_string(summary)?;
+        let summary_json = serde_json::to_string(&StoredRun {
+            summary,
+            replay_inputs: evidence.map(|(_, inputs)| inputs),
+        })?;
         let actor = summary.actor.map(research::enum_text).transpose()?;
         let purpose = summary.purpose.map(research::enum_text).transpose()?;
-        let mut run = run_files::Publication::stage(&self.runs, &summary.run_id, equity, trades)?;
+        let mut run = run_files::Publication::stage_with_evidence(
+            &self.runs, &summary.run_id, equity, trades, evidence.map(|(bytes, _)| bytes),
+        )?;
         let _publication = self.publication.write().unwrap();
         let mut conn = self.writer.lock().unwrap();
         let result = (|| -> Result<()> {
@@ -446,8 +508,8 @@ impl Store {
             tx.execute(
                 "INSERT OR REPLACE INTO runs
                     (run_id, strategy_id, parent_run_id, created_at, summary_json, storage,
-                     publication, hypothesis_id, actor, purpose)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'parquet', ?6, ?7, ?8, ?9)",
+                     publication, hypothesis_id, actor, purpose, evidence_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'parquet', ?6, ?7, ?8, ?9, ?10)",
                 params![
                     summary.run_id,
                     summary.strategy_id,
@@ -458,6 +520,7 @@ impl Store {
                     summary.hypothesis_id,
                     actor,
                     purpose,
+                    summary.evidence_sha256,
                 ],
             )?;
             tx.commit()?;
@@ -508,6 +571,37 @@ impl Store {
         run_json(&self.readers.borrow(), run_id)
     }
 
+    pub fn get_run_replay_json(&self, run_id: &str) -> Result<Option<String>> {
+        summary_json(&self.readers.borrow(), run_id)
+    }
+
+    pub fn load_run_evidence(&self, run_id: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        validate_run_id(run_id)?;
+        let _publication = self.publication.read().unwrap();
+        let digest: Option<Option<String>> = self.readers.borrow().query_row(
+            "SELECT evidence_sha256 FROM runs WHERE run_id = ?1",
+            [run_id], |row| row.get(0),
+        ).optional()?;
+        let Some(digest) = digest else {
+            return Ok(None);
+        };
+        let directory = self.runs.join(run_id);
+        let Some(metadata) = run_files::metadata(&directory)? else {
+            return if digest.is_some() { Err(InvalidRunEvidence.into()) } else { Ok(None) };
+        };
+        if !metadata.is_dir() {
+            return Err(InvalidRunEvidence.into());
+        }
+        let path = directory.join(run_files::EVIDENCE);
+        let Some(metadata) = run_files::metadata(&path)? else {
+            return if digest.is_some() { Err(InvalidRunEvidence.into()) } else { Ok(None) };
+        };
+        if !metadata.is_file() {
+            return Err(InvalidRunEvidence.into());
+        }
+        Ok(Some((fs::read(&path)?, digest)))
+    }
+
     pub fn update_verdict(
         &self,
         run_id: &str,
@@ -518,12 +612,14 @@ impl Store {
         let Some(mut run) = run_json(&conn, run_id)? else {
             return Ok(None);
         };
-        run.verdict = verdict;
-        run.verdict_reason = reason.to_string();
+        // Updating a verdict must preserve the numeric tokens bound by the run evidence.
         conn.execute(
-            "UPDATE runs SET summary_json = ?1 WHERE run_id = ?2",
-            params![serde_json::to_string(&run)?, run_id],
+            "UPDATE runs SET summary_json = json_set(summary_json, '$.verdict', ?1, '$.verdict_reason', ?2)
+             WHERE run_id = ?3",
+            params![research::enum_text(verdict)?, reason, run_id],
         )?;
+        run.verdict = verdict;
+        run.verdict_reason = reason.to_owned();
         Ok(Some(run))
     }
 
@@ -533,6 +629,21 @@ impl Store {
                 Ok(columnar::read_equity(file)?.0)
             })?
             .unwrap_or_default())
+    }
+
+    /// Open the curve only while the original evidence generation is current.
+    pub fn get_verified_run_equity(&self, run_id: &str, digest: &str) -> Result<Vec<EquityPoint>> {
+        validate_run_id(run_id)?;
+        let file = {
+            let _publication = self.publication.read().unwrap();
+            let matches: bool = self.readers.borrow().query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1 AND evidence_sha256 = ?2 AND storage = 'parquet')",
+                params![run_id, digest], |row| row.get(0),
+            )?;
+            ensure!(matches, InvalidRunEvidence);
+            run_files::open_column(&self.runs.join(run_id), columnar::EQUITY)?
+        };
+        Ok(columnar::read_equity(file)?.0)
     }
 
     pub fn query_trades(

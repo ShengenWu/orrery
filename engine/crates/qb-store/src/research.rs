@@ -68,6 +68,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         "subprocess_code_hash",
         "subprocess_deps_hash",
         "subprocess_params_json",
+        "evidence_sha256",
     ] {
         if !columns.contains(name) {
             tx.execute(&format!("ALTER TABLE runs ADD COLUMN {name} TEXT"), [])?;
@@ -425,6 +426,18 @@ impl Store {
         let mut conn = self.writer.lock().unwrap();
         let tx = conn.transaction()?;
         let hypothesis = open_hypothesis(&tx, id)?;
+        for (ids, sql, kind) in [
+            (&req.run_ids, "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1 AND hypothesis_id = ?2)", "run"),
+            (&req.eval_ids, "SELECT EXISTS(SELECT 1 FROM factor_evals WHERE eval_id = ?1 AND hypothesis_id = ?2)", "evaluation"),
+        ] {
+            let mut belongs = tx.prepare_cached(sql)?;
+            for evidence_id in ids {
+                ensure!(
+                    belongs.query_row(params![evidence_id, id], |row| row.get::<_, bool>(0))?,
+                    "{kind} '{evidence_id}' does not belong to hypothesis '{id}'",
+                );
+            }
+        }
         if let Some(old_id) = &req.supersedes {
             let belongs: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM findings WHERE id = ?1 AND hypothesis_id = ?2)",

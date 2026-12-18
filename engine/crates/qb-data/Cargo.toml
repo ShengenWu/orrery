@@ -17,5 +17,6 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 arrow-ipc.workspace = true
 parquet.workspace = true
+rayon.workspace = true
 qb-schema.workspace = true
 qb-adapter-sdk.workspace = true

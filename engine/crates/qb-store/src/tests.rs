@@ -1128,6 +1128,8 @@ fn research_migration_preserves_pre_m81_sqlite_and_parquet() {
             factor
         );
         assert_eq!(scalar(&conn, "SELECT access_count FROM oos_access_v2"), 7);
+        assert_eq!(scalar(&conn, "SELECT count(*) FROM runs WHERE evidence_sha256 IS NULL"), 1);
+        assert!(store.load_run_evidence("old_run").unwrap().is_none());
         assert_eq!(scalar(&conn, "SELECT count(*) FROM oos_accesses"), 0);
         assert_eq!(scalar(&conn,
             "SELECT count(*) FROM runs WHERE hypothesis_id IS NULL AND actor IS NULL AND purpose IS NULL
@@ -1302,4 +1304,130 @@ fn research_counts_exclude_other_purposes_and_budget_cannot_overflow() {
     let detail = store.hypothesis_detail("a").unwrap();
     assert_eq!(detail.hypothesis.oos_budget, i64::MAX as u64);
     assert_eq!(detail.oos_grants.len(), 1);
+}
+
+#[test]
+fn evidence_is_republished_and_rolled_back_with_the_run_generation() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    let root = store.runs.clone();
+    let mut run = summary("same");
+    let inputs = json!({"frozen": true});
+    for (value, evidence) in [(1.0, b"first".as_slice()), (2.0, b"second".as_slice())] {
+        store.save_run_with_evidence(&mut run, &[equity(value)], &[], None, evidence, &inputs).unwrap();
+        assert_eq!(store.load_run_evidence("same").unwrap(), Some((evidence.to_vec(), Some(sha256_hex(evidence)))));
+        assert_eq!(store.get_run("same").unwrap().unwrap().evidence_sha256, Some(sha256_hex(evidence)));
+        assert_eq!(store.get_equity_curve("same").unwrap()[0].equity, value);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+    store.update_verdict("same", Verdict::Supported, "verified").unwrap();
+    let stored: Value = serde_json::from_str(&store.get_run_replay_json("same").unwrap().unwrap()).unwrap();
+    assert_eq!(stored["replay_inputs"], inputs);
+    let mut copy = run.clone();
+    copy.run_id = "copied-summary".into();
+    store.save_run(&copy, &[equity(9.0)], &[]).unwrap();
+    assert!(store.get_run("copied-summary").unwrap().unwrap().evidence_sha256.is_none());
+    assert!(store.load_run_evidence("copied-summary").unwrap().is_none());
+
+    store.writer.lock().unwrap().execute_batch(
+        "CREATE TRIGGER reject_run BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'injected transaction failure'); END;",
+    ).unwrap();
+    assert!(store.save_run_with_evidence(&mut run, &[equity(3.0)], &[], None, b"third", &inputs).is_err());
+    assert_eq!(store.load_run_evidence("same").unwrap(), Some((b"second".to_vec(), Some(sha256_hex(b"second")))));
+    assert_eq!(store.get_equity_curve("same").unwrap()[0].equity, 2.0);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert!(store.load_run_evidence("../same").unwrap_err().is::<InvalidRunId>());
+}
+
+#[test]
+fn startup_recovers_evidence_with_its_parquet_generation() {
+    for (promoted, committed) in [(false, false), (true, false), (true, true)] {
+        let dir = TempDir::new();
+        let store = Store::open(dir.path()).unwrap();
+        let mut run = summary("same");
+        store.save_run_with_evidence(&mut run, &[equity(1.0)], &[], None, b"first", &json!({})).unwrap();
+        let root = store.runs.clone();
+        let mut pending = Publication::stage_with_evidence(&root, "same", &[equity(2.0)], &[], Some(b"second")).unwrap();
+        if promoted {
+            pending.publish(|| Ok(())).unwrap();
+        }
+        if committed {
+            store.writer.lock().unwrap().execute(
+                "UPDATE runs SET publication = ?1, evidence_sha256 = ?2 WHERE run_id = 'same'",
+                params![pending.generation, sha256_hex(b"second")],
+            ).unwrap();
+        }
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        let evidence = if committed { b"second".as_slice() } else { b"first".as_slice() };
+        assert_eq!(store.load_run_evidence("same").unwrap(), Some((evidence.to_vec(), Some(sha256_hex(evidence)))));
+        assert_eq!(store.get_equity_curve("same").unwrap()[0].equity, if committed { 2.0 } else { 1.0 });
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn unknown_files_and_evidence_symlinks_keep_directories_protected() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    let mut run = summary("same");
+    store.save_run_with_evidence(&mut run, &[equity(1.0)], &[], None, b"first", &json!({})).unwrap();
+    let current = store.runs.join("same");
+    let unknown = current.join("user-data");
+    fs::write(&unknown, b"owned by user").unwrap();
+    assert!(store.save_run_with_evidence(&mut run, &[equity(2.0)], &[], None, b"second", &json!({})).is_err());
+    assert_eq!(fs::read(&unknown).unwrap(), b"owned by user");
+    fs::remove_file(&unknown).unwrap();
+
+    let evidence = current.join(run_files::EVIDENCE);
+    fs::remove_file(&evidence).unwrap();
+    let external = dir.path().join("external");
+    fs::write(&external, b"keep").unwrap();
+    std::os::unix::fs::symlink(&external, &evidence).unwrap();
+    assert!(store.load_run_evidence("same").unwrap_err().is::<InvalidRunEvidence>());
+    assert!(store.save_run_with_evidence(&mut run, &[equity(2.0)], &[], None, b"second", &json!({})).is_err());
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(fs::read_link(&evidence).unwrap(), external);
+    assert_eq!(fs::read(external).unwrap(), b"keep");
+    assert_eq!(store.get_equity_curve("same").unwrap()[0].equity, 1.0);
+}
+
+#[test]
+fn findings_validate_every_reference_before_changing_the_hypothesis() {
+    use qb_schema::{Actor, CreateFindingRequest, FactorEvalRecord, FindingVerdict, HypothesisStatus, RunPurpose};
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    research_hypothesis(&store, "a");
+    research_hypothesis(&store, "b");
+    for id in ["a", "b"] {
+        let mut run = summary(id);
+        run.hypothesis_id = Some(id.into());
+        store.save_run(&run, &[], &[]).unwrap();
+        store.save_factor_eval(&FactorEvalRecord {
+            eval_id: id.into(), factor_id: "factor".into(), hypothesis_id: Some(id.into()),
+            expr_hash: "digest".into(), param_count: None, source_id: "source".into(),
+            universe_id: "universe".into(), timeframe: "1d".into(), window: None,
+            metrics: json!({}), origin: Actor::Human, purpose: RunPurpose::Research,
+            created_at: "2024-01-01".into(),
+        }).unwrap();
+    }
+    let finding = |runs: &[&str], evals: &[&str]| CreateFindingRequest {
+        verdict: FindingVerdict::Supported, summary: "reviewed".into(),
+        run_ids: runs.iter().map(|id| (*id).into()).collect(),
+        eval_ids: evals.iter().map(|id| (*id).into()).collect(),
+        supersedes: None, created_by: None,
+    };
+    for invalid in ["b", "missing"] {
+        assert!(store.create_finding("a", finding(&["a", invalid], &["a"]), Actor::Human).is_err());
+        assert!(store.create_finding("a", finding(&["a"], &["a", invalid]), Actor::Human).is_err());
+    }
+    let detail = store.hypothesis_detail("a").unwrap();
+    assert_eq!(detail.hypothesis.status, HypothesisStatus::Active);
+    assert!(detail.findings.is_empty());
+    let saved = store.create_finding("a", finding(&["a"], &["a"]), Actor::Human).unwrap();
+    assert_eq!(saved.run_ids, ["a"]);
+    assert_eq!(saved.eval_ids, ["a"]);
+    assert_eq!(store.hypothesis_detail("a").unwrap().hypothesis.status, HypothesisStatus::Supported);
 }

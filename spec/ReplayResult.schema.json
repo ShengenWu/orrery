@@ -1,0 +1,1850 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AccountConfig": {
+      "description": "Enable a share-based account with capital in account currency.",
+      "properties": {
+        "initial_capital": {
+          "format": "double",
+          "type": "number"
+        },
+        "initial_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "maintenance_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "initial_capital"
+      ],
+      "type": "object"
+    },
+    "AccountingMode": {
+      "enum": [
+        "weights",
+        "shares"
+      ],
+      "type": "string"
+    },
+    "Actor": {
+      "enum": [
+        "agent",
+        "human"
+      ],
+      "type": "string"
+    },
+    "BacktestRunSummary": {
+      "description": "Immutable record of one backtest execution.",
+      "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Actor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "benchmark": {
+          "default": "",
+          "type": "string"
+        },
+        "change_note": {
+          "type": "string"
+        },
+        "cost_sensitivity": {
+          "items": {
+            "$ref": "#/definitions/CostSensitivityPoint"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "evidence_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "execution": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionConfig"
+            }
+          ],
+          "default": {
+            "cash_rate_annual": 0.0,
+            "commission_bps": 0.0,
+            "fill_price": "next_open",
+            "signal_lag_bars": 1,
+            "slippage_bps": 5.0,
+            "spread_bps": 2.0
+          },
+          "description": "Execution rules actually used (preset + overrides)."
+        },
+        "execution_assumptions": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExecutionAssumptionsSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hypothesis_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metrics": {
+          "$ref": "#/definitions/RunMetricsBundle"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set for runs brought in from outside the engine (`qb import-run`); absent for engine backtests."
+        },
+        "parent_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "purpose": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunPurpose"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "snooping_guard": {
+          "$ref": "#/definitions/SnoopingGuard"
+        },
+        "source_id": {
+          "default": "",
+          "type": "string"
+        },
+        "spec": {
+          "$ref": "#/definitions/StrategySpec"
+        },
+        "strategy_id": {
+          "type": "string"
+        },
+        "strategy_name": {
+          "type": "string"
+        },
+        "timeframe": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Timeframe"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bar timeframe of this run. Absent in runs saved before M5.1b (treated as `1d`)."
+        },
+        "universe_id": {
+          "default": "",
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/definitions/Verdict"
+        },
+        "verdict_reason": {
+          "type": "string"
+        },
+        "window": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RunWindow"
+            }
+          ],
+          "default": {
+            "in_sample": [
+              "",
+              ""
+            ],
+            "out_of_sample": [
+              "",
+              ""
+            ]
+          }
+        },
+        "yearly_returns": {
+          "items": {
+            "$ref": "#/definitions/YearlyReturnRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "change_note",
+        "cost_sensitivity",
+        "created_at",
+        "created_by",
+        "metrics",
+        "run_id",
+        "snooping_guard",
+        "spec",
+        "strategy_id",
+        "strategy_name",
+        "verdict",
+        "verdict_reason",
+        "yearly_returns"
+      ],
+      "type": "object"
+    },
+    "BudgetSpec": {
+      "properties": {
+        "gross_max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_group_weight": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "max_position_weight": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_turnover": {
+          "description": "Two-sided turnover: the sum of absolute changes from drifted weights to target weights.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "net_max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "net_min": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "target_vol": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TargetVolSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CalendarPeriod": {
+      "enum": [
+        "day",
+        "week",
+        "month",
+        "quarter"
+      ],
+      "type": "string"
+    },
+    "CostSensitivityPoint": {
+      "properties": {
+        "full_cagr": {
+          "format": "double",
+          "type": "number"
+        },
+        "full_sharpe": {
+          "format": "double",
+          "type": "number"
+        },
+        "oos_cagr": {
+          "format": "double",
+          "type": "number"
+        },
+        "oos_sharpe": {
+          "format": "double",
+          "type": "number"
+        },
+        "total_bps": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "full_cagr",
+        "full_sharpe",
+        "oos_cagr",
+        "oos_sharpe",
+        "total_bps"
+      ],
+      "type": "object"
+    },
+    "CovarianceMethod": {
+      "enum": [
+        "diag",
+        "full"
+      ],
+      "type": "string"
+    },
+    "Direction": {
+      "enum": [
+        "long_only",
+        "long_short"
+      ],
+      "type": "string"
+    },
+    "ExecutionAssumptionsSummary": {
+      "properties": {
+        "accounting": {
+          "$ref": "#/definitions/AccountingMode"
+        },
+        "commission_bps": {
+          "format": "double",
+          "type": "number"
+        },
+        "fill_price": {
+          "$ref": "#/definitions/FillPrice"
+        },
+        "has_constraints": {
+          "type": "boolean"
+        },
+        "has_financing": {
+          "type": "boolean"
+        },
+        "has_impact": {
+          "type": "boolean"
+        },
+        "has_max_participation": {
+          "type": "boolean"
+        },
+        "has_min_commission": {
+          "type": "boolean"
+        },
+        "known_limitations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "signal_lag_bars": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "slippage_bps": {
+          "format": "double",
+          "type": "number"
+        },
+        "spread_bps": {
+          "format": "double",
+          "type": "number"
+        },
+        "timeframe": {
+          "$ref": "#/definitions/Timeframe"
+        }
+      },
+      "required": [
+        "accounting",
+        "commission_bps",
+        "fill_price",
+        "has_constraints",
+        "has_financing",
+        "has_impact",
+        "has_max_participation",
+        "has_min_commission",
+        "known_limitations",
+        "signal_lag_bars",
+        "slippage_bps",
+        "spread_bps",
+        "timeframe"
+      ],
+      "type": "object"
+    },
+    "ExecutionConfig": {
+      "description": "Resolved execution rules: the market preset with the strategy's overrides applied.",
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountingMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "borrow_rate_annual": {
+          "description": "Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cash_rate_annual": {
+          "default": 0.0,
+          "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",
+          "format": "double",
+          "type": "number"
+        },
+        "commission_bps": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "constraints": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MarketConstraints"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fill_price": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            }
+          ],
+          "default": "next_open"
+        },
+        "impact": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ImpactModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_participation": {
+          "description": "Maximum share of a symbol’s traded amount per fill bar.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_commission": {
+          "description": "Minimum commission per fill, in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "signal_lag_bars": {
+          "default": 1,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "slippage_bps": {
+          "default": 5.0,
+          "format": "double",
+          "type": "number"
+        },
+        "spread_bps": {
+          "default": 2.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ExecutionOverrides": {
+      "description": "Strategy-level changes to the market's execution preset. Unset fields keep the preset.",
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountingMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "borrow_rate_annual": {
+          "description": "Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cash_rate_annual": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "commission_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "constraints": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MarketConstraints"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fill_price": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillPrice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "impact": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ImpactModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_participation": {
+          "description": "Maximum share of a symbol’s traded amount per fill bar.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_commission": {
+          "description": "Minimum commission per fill, in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "signal_lag_bars": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "slippage_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spread_bps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FillPrice": {
+      "enum": [
+        "next_open",
+        "next_close",
+        "vwap_next"
+      ],
+      "type": "string"
+    },
+    "ImpactModel": {
+      "oneOf": [
+        {
+          "properties": {
+            "k": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "sqrt"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "k",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MarketConstraints": {
+      "description": "Optional market rules for the share-based account.",
+      "properties": {
+        "limit_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lot_size": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "min_notional": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "preset": {
+          "default": true,
+          "description": "When true (default), unset fields inherit the market preset.",
+          "type": "boolean"
+        },
+        "t_plus_one": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PerformanceMetrics": {
+      "properties": {
+        "annual_vol": {
+          "format": "double",
+          "type": "number"
+        },
+        "cagr": {
+          "format": "double",
+          "type": "number"
+        },
+        "calmar": {
+          "format": "double",
+          "type": "number"
+        },
+        "max_dd": {
+          "format": "double",
+          "type": "number"
+        },
+        "sharpe": {
+          "format": "double",
+          "type": "number"
+        },
+        "sortino": {
+          "format": "double",
+          "type": "number"
+        },
+        "total_return": {
+          "format": "double",
+          "type": "number"
+        },
+        "trade_count": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "turnover_annual": {
+          "format": "double",
+          "type": "number"
+        },
+        "win_rate": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "annual_vol",
+        "cagr",
+        "calmar",
+        "max_dd",
+        "sharpe",
+        "sortino",
+        "total_return",
+        "trade_count",
+        "turnover_annual",
+        "win_rate"
+      ],
+      "type": "object"
+    },
+    "PortfolioConfig": {
+      "properties": {
+        "allow_leverage": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BudgetSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "direction": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Direction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "filters": {
+          "description": "DSL filter expressions evaluated on decision bar `t`; a symbol passes iff every filter evaluates to `> 0.0` (`NaN` fails).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_position_weight": {
+          "default": 1.0,
+          "format": "double",
+          "type": "number"
+        },
+        "rebalance": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RebalanceSchedule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rebalance_config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RebalanceConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Structured rebalance trigger configuration. When set, overrides and ignores the legacy `rebalance` field."
+        },
+        "select": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SelectSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SelectionRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sizing": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SizingSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "weighting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WeightingScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RebalanceConfig": {
+      "properties": {
+        "drift_trigger": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_trade_weight": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "schedule": {
+          "$ref": "#/definitions/RebalanceTrigger"
+        }
+      },
+      "required": [
+        "schedule"
+      ],
+      "type": "object"
+    },
+    "RebalanceSchedule": {
+      "enum": [
+        "daily",
+        "weekly_mon",
+        "monthly_first"
+      ],
+      "type": "string"
+    },
+    "RebalanceTrigger": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "every_n_bars"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "nth_bar": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "period": {
+              "$ref": "#/definitions/CalendarPeriod"
+            },
+            "type": {
+              "enum": [
+                "calendar"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "nth_bar",
+            "period",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RuleClause": {
+      "properties": {
+        "order": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleOrderSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "when": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "when"
+      ],
+      "type": "object"
+    },
+    "RuleOrderSpec": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "market"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "price": {
+              "type": "string"
+            },
+            "tif": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleTimeInForce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "stop"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "price",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "price": {
+              "type": "string"
+            },
+            "tif": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleTimeInForce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "limit"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "price",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RuleTimeInForce": {
+      "enum": [
+        "next_bar",
+        "gtc"
+      ],
+      "type": "string"
+    },
+    "RunMetricsBundle": {
+      "properties": {
+        "benchmark_full": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        },
+        "benchmark_oos": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        },
+        "full": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        },
+        "in_sample": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        },
+        "out_of_sample": {
+          "$ref": "#/definitions/PerformanceMetrics"
+        }
+      },
+      "required": [
+        "benchmark_full",
+        "benchmark_oos",
+        "full",
+        "in_sample",
+        "out_of_sample"
+      ],
+      "type": "object"
+    },
+    "RunOrigin": {
+      "description": "Where an imported run came from and how much of it the engine recomputed.",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/RunOriginKind"
+        },
+        "path": {
+          "description": "File the run was imported from (absolute path).",
+          "type": "string"
+        },
+        "report": {
+          "default": null,
+          "description": "Research folder or report the file belongs to, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "path"
+      ],
+      "type": "object"
+    },
+    "RunOriginKind": {
+      "oneOf": [
+        {
+          "description": "Daily target weights replayed by the engine on a registered source: curve, trades and costs are the engine's.",
+          "enum": [
+            "weights"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Only an equity (or return) series: the engine recomputes metrics; there are no trades.",
+          "enum": [
+            "equity"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "RunPurpose": {
+      "enum": [
+        "research",
+        "robustness",
+        "replay"
+      ],
+      "type": "string"
+    },
+    "RunWindow": {
+      "description": "In-sample and optional out-of-sample date ranges, inclusive.",
+      "properties": {
+        "in_sample": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "out_of_sample": {
+          "default": [
+            "",
+            ""
+          ],
+          "description": "Optional out-of-sample range. Omit (or pass `[\"\", \"\"]`) for a single-window run.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "in_sample"
+      ],
+      "type": "object"
+    },
+    "SelectSpec": {
+      "oneOf": [
+        {
+          "properties": {
+            "group_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "long": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SelectionRule"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "per_group_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "short": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ShortSelectionRule"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "rank"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry_long": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleClause"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "entry_short": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleClause"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "exit_long": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleClause"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "exit_short": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleClause"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "rule"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SelectionRule": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "pct": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "top_pct"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pct",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "min_score": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "threshold"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "min_score",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "keep_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n_buffer"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "entry_n",
+            "keep_n",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ShortSelectionRule": {
+      "oneOf": [
+        {
+          "properties": {
+            "n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "pct": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "top_pct"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pct",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "min_score": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "threshold"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "min_score",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "keep_n": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "top_n_buffer"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "entry_n",
+            "keep_n",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "match_long"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SignalWeight": {
+      "description": "Weighted factor input inside a strategy.",
+      "properties": {
+        "factor_id": {
+          "type": "string"
+        },
+        "weight": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "factor_id",
+        "weight"
+      ],
+      "type": "object"
+    },
+    "SizingSpec": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "equal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "signal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "inv_vol"
+              ],
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "window"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cov": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CovarianceMethod"
+                }
+              ],
+              "default": "diag"
+            },
+            "type": {
+              "enum": [
+                "risk_parity"
+              ],
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "window"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "fixed"
+              ],
+              "type": "string"
+            },
+            "weights": {
+              "additionalProperties": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "type",
+            "weights"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "annual": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "vol_target"
+              ],
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "annual",
+            "type",
+            "window"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "atr_window": {
+              "type": "string"
+            },
+            "risk_per_trade": {
+              "format": "double",
+              "type": "number"
+            },
+            "stop_atr": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "atr_risk"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "atr_window",
+            "risk_per_trade",
+            "stop_atr",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SnoopingGuard": {
+      "description": "Tracks out-of-sample data snooping exposure.",
+      "properties": {
+        "compliance_warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "is_truly_unseen": {
+          "type": "boolean"
+        },
+        "oos_access_count": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "oos_window": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "compliance_warnings",
+        "is_truly_unseen",
+        "oos_access_count",
+        "oos_window"
+      ],
+      "type": "object"
+    },
+    "StrategySpec": {
+      "description": "Complete declarative specification of a factor-combination strategy.",
+      "properties": {
+        "change_note": {
+          "default": "",
+          "type": "string"
+        },
+        "created_by": {
+          "default": "user",
+          "type": "string"
+        },
+        "execution_overrides": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionOverrides"
+            }
+          ],
+          "default": {},
+          "description": "Changes to the market's execution preset; data, universe and window are given per run."
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent_run_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "portfolio": {
+          "$ref": "#/definitions/PortfolioConfig"
+        },
+        "signals": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/SignalWeight"
+          },
+          "type": "array"
+        },
+        "spec_version": {
+          "description": "Omitted for v1 strategies.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timeframe": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Timeframe"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "portfolio"
+      ],
+      "type": "object"
+    },
+    "TargetVolSpec": {
+      "properties": {
+        "annual": {
+          "format": "double",
+          "type": "number"
+        },
+        "max_leverage": {
+          "format": "double",
+          "type": "number"
+        },
+        "window": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "annual",
+        "max_leverage",
+        "window"
+      ],
+      "type": "object"
+    },
+    "Timeframe": {
+      "enum": [
+        "4h",
+        "1d",
+        "1w"
+      ],
+      "type": "string"
+    },
+    "Verdict": {
+      "description": "Research evidence verdict matching strict scientific discipline.",
+      "enum": [
+        "supported",
+        "unsupported",
+        "insufficient_evidence",
+        "unreviewed"
+      ],
+      "type": "string"
+    },
+    "WeightingScheme": {
+      "enum": [
+        "equal",
+        "inv_vol20d",
+        "signal_proportional"
+      ],
+      "type": "string"
+    },
+    "YearlyReturnRow": {
+      "properties": {
+        "benchmark_return": {
+          "format": "double",
+          "type": "number"
+        },
+        "excess_return": {
+          "format": "double",
+          "type": "number"
+        },
+        "max_dd": {
+          "format": "double",
+          "type": "number"
+        },
+        "strategy_return": {
+          "format": "double",
+          "type": "number"
+        },
+        "year": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "benchmark_return",
+        "excess_return",
+        "max_dd",
+        "strategy_return",
+        "year"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "artifact_drifts": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "evidence_verified": {
+      "type": "boolean"
+    },
+    "mismatched_symbols": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "original_run_id": {
+      "type": "string"
+    },
+    "replay_run_id": {
+      "type": "string"
+    },
+    "reproduced": {
+      "type": "boolean"
+    },
+    "restored_redacted_keys": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "summary": {
+      "$ref": "#/definitions/BacktestRunSummary"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "artifact_drifts",
+    "evidence_verified",
+    "mismatched_symbols",
+    "original_run_id",
+    "replay_run_id",
+    "reproduced",
+    "restored_redacted_keys",
+    "summary",
+    "warnings"
+  ],
+  "title": "ReplayResult",
+  "type": "object"
+}

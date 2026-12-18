@@ -74,6 +74,12 @@
         "created_by": {
           "type": "string"
         },
+        "evidence_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "execution": {
           "allOf": [
             {
@@ -89,6 +95,16 @@
             "spread_bps": 2.0
           },
           "description": "Execution rules actually used (preset + overrides)."
+        },
+        "execution_assumptions": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExecutionAssumptionsSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "hypothesis_id": {
           "type": [
@@ -386,6 +402,73 @@
         "drawdown",
         "equity",
         "gross_exposure"
+      ],
+      "type": "object"
+    },
+    "ExecutionAssumptionsSummary": {
+      "properties": {
+        "accounting": {
+          "$ref": "#/definitions/AccountingMode"
+        },
+        "commission_bps": {
+          "format": "double",
+          "type": "number"
+        },
+        "fill_price": {
+          "$ref": "#/definitions/FillPrice"
+        },
+        "has_constraints": {
+          "type": "boolean"
+        },
+        "has_financing": {
+          "type": "boolean"
+        },
+        "has_impact": {
+          "type": "boolean"
+        },
+        "has_max_participation": {
+          "type": "boolean"
+        },
+        "has_min_commission": {
+          "type": "boolean"
+        },
+        "known_limitations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "signal_lag_bars": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "slippage_bps": {
+          "format": "double",
+          "type": "number"
+        },
+        "spread_bps": {
+          "format": "double",
+          "type": "number"
+        },
+        "timeframe": {
+          "$ref": "#/definitions/Timeframe"
+        }
+      },
+      "required": [
+        "accounting",
+        "commission_bps",
+        "fill_price",
+        "has_constraints",
+        "has_financing",
+        "has_impact",
+        "has_max_participation",
+        "has_min_commission",
+        "known_limitations",
+        "signal_lag_bars",
+        "slippage_bps",
+        "spread_bps",
+        "timeframe"
       ],
       "type": "object"
     },

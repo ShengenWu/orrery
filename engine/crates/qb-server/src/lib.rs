@@ -1,4 +1,5 @@
 mod bars;
+mod evidence;
 mod import;
 mod panel;
 mod research;
@@ -24,8 +25,8 @@ use qb_data::sources::{DividendWarning, FactorPanel, builder_for_source};
 use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
-    EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
-    FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec,
+    EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo, StrategySpec,
+    FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec, UniverseSnapshot,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
 };
 use qb_store::{OosAccessKind, OosBudgetExceeded, Store};
@@ -122,6 +123,7 @@ struct PreparedBacktest {
     timeframe: Timeframe,
     strategy: ResolvedStrategy,
     actor: Option<Actor>,
+    generation: Arc<()>,
     rules: BTreeMap<String, InlineExpression>,
 }
 
@@ -157,6 +159,14 @@ impl InlineExpression {
             auxiliary_fields,
         }
     }
+}
+
+fn new_run_id() -> String {
+    format!(
+        "run_{}_{}",
+        chrono::Utc::now().format("%Y%m%d_%H%M%S"),
+        &uuid::Uuid::new_v4().simple().to_string()[..6],
+    )
 }
 
 fn shift_date(date: &str, days: i64) -> Result<String> {
@@ -433,7 +443,7 @@ impl EngineState {
         let (extra_symbols, param_count) = match &factor.source {
             qb_schema::FactorSource::Dsl { expression } => {
                 let analysis = qb_dsl::analyze(expression)?;
-                self.validate_intraday_source(&b.source_id, &analysis.intraday_refs)?;
+                Self::validate_intraday_source(&self.data, &b.source_id, &analysis.intraday_refs)?;
                 (analysis.extra_symbols, Some(analysis.literal_count))
             }
             qb_schema::FactorSource::Artifact { .. } => (Vec::new(), None),
@@ -514,7 +524,7 @@ impl EngineState {
         match &factor.source {
             qb_schema::FactorSource::Dsl { expression } => {
                 let analysis = qb_dsl::analyze(expression)?;
-                self.validate_intraday_source(source_id, &analysis.intraday_refs)?;
+                Self::validate_intraday_source(&self.data, source_id, &analysis.intraday_refs)?;
                 Ok(analysis.extra_symbols)
             }
             qb_schema::FactorSource::Artifact { .. } => Ok(Vec::new()),
@@ -529,12 +539,25 @@ impl EngineState {
         window: Option<[&str; 2]>,
         dividend_warning: &mut DividendWarning,
     ) -> Result<Arc<Vec<f64>>> {
-        let cache = self.data.factor_cache();
+        self.compute_factor_in(&self.data, panel, factor, universe, window, dividend_warning, None)
+    }
+
+    fn compute_factor_in(
+        &self,
+        data: &DataManager,
+        panel: &FactorPanel,
+        factor: &FactorSpec,
+        universe: &UniverseSel,
+        window: Option<[&str; 2]>,
+        dividend_warning: &mut DividendWarning,
+        mut auxiliary_panels: Option<&mut BTreeMap<Timeframe, UniverseSnapshot>>,
+    ) -> Result<Arc<Vec<f64>>> {
+        let cache = data.factor_cache();
         let qb_schema::FactorSource::Dsl { expression } = &factor.source else {
             return qb_factor::compute_factor_cached(cache, panel, factor, &self.workspace_root);
         };
         let analysis = qb_dsl::analyze(expression)?;
-        self.validate_factor_analysis(&panel.source_id, panel.timeframe, &analysis)?;
+        Self::validate_factor_analysis(data, &panel.source_id, panel.timeframe, &analysis)?;
         let coarse_refs = analysis.coarse_refs;
         let mut coarse = Vec::with_capacity(coarse_refs.len());
         for coarse_ref in coarse_refs {
@@ -547,7 +570,7 @@ impl EngineState {
             } else {
                 (None, None)
             };
-            let coarse_panel = self.data.factor_panel_at_with_dividend_warning(
+            let coarse_panel = data.factor_panel_at_with_dividend_warning(
                 &panel.source_id,
                 universe,
                 start.as_deref(),
@@ -557,6 +580,11 @@ impl EngineState {
                 Some(timeframe),
                 dividend_warning,
             )?;
+            if let Some(panels) = auxiliary_panels.as_deref_mut()
+                && let Some(snapshot) = coarse_panel.universe_snapshot()
+            {
+                panels.entry(timeframe).or_insert_with(|| snapshot.clone());
+            }
             coarse.push((timeframe, coarse_panel));
         }
         let coarse: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
@@ -566,21 +594,21 @@ impl EngineState {
             &coarse,
             factor,
             &self.workspace_root,
-            || self.compute_intraday(panel, &analysis.intraday_refs, dividend_warning),
+            || Self::compute_intraday(data, panel, &analysis.intraday_refs, dividend_warning),
         )
     }
 
-    fn validate_factor_analysis(&self, source_id: &str, timeframe: Timeframe, analysis: &qb_dsl::Analysis) -> Result<()> {
-        self.validate_intraday_source(source_id, &analysis.intraday_refs)?;
+    fn validate_factor_analysis(data: &DataManager, source_id: &str, timeframe: Timeframe, analysis: &qb_dsl::Analysis) -> Result<()> {
+        Self::validate_intraday_source(data, source_id, &analysis.intraday_refs)?;
         for coarse in &analysis.coarse_refs {
             qb_dsl::validate_tf_target(timeframe, coarse.timeframe)?;
         }
         Ok(())
     }
 
-    fn validate_intraday_source(&self, source_id: &str, references: &[IntradayRef]) -> Result<()> {
+    fn validate_intraday_source(data: &DataManager, source_id: &str, references: &[IntradayRef]) -> Result<()> {
         if !references.is_empty() {
-            let actual = self.data.source_frequency(source_id)?;
+            let actual = data.source_frequency(source_id)?;
             for reference in references {
                 let fine = &reference.fine;
                 ensure!(
@@ -593,7 +621,7 @@ impl EngineState {
     }
 
     fn compute_intraday(
-        &self,
+        data: &DataManager,
         panel: &MarketPanel,
         references: &[IntradayRef],
         dividend_warning: &mut DividendWarning,
@@ -601,18 +629,17 @@ impl EngineState {
         if references.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let chunks = intraday_chunks(panel, self.data.intraday_chunk_trading_days());
+        let chunks = intraday_chunks(panel, data.intraday_chunk_trading_days());
         if chunks.is_empty() || panel.n_symbols() == 0 {
             return Ok(references.iter().map(|r| {
                 (r.key.clone(), vec![f64::NAN; panel.n_dates() * panel.n_symbols()])
             }).collect());
         }
-        let registry = self.data.registry();
-        let entry = registry.source(&panel.source_id)?;
-        let description = self.data.describe(&panel.source_id)?;
-        let instruments = self.data.instruments(&panel.source_id)?;
+        let entry = data.source_entry(&panel.source_id)?;
+        let description = data.describe(&panel.source_id)?;
+        let instruments = data.instruments(&panel.source_id)?;
         let mut plans = Vec::with_capacity(references.len());
-        let max_bytes = self.data.intraday_chunk_max_bytes();
+        let max_bytes = data.intraday_chunk_max_bytes();
         let fine_bars_per_day = intraday_bars_per_day(&panel.market, &references[0].fine);
         for reference in references {
             let mut symbols: BTreeSet<_> = panel.symbols.iter().cloned().collect();
@@ -671,13 +698,13 @@ impl EngineState {
                 let mut retries = 0;
                 loop {
                     plan.check_memory(panel, chunk, start)?;
-                    let (batches, warnings) = self.data.read_raw_chunk(
+                    let (batches, warnings) = data.read_raw_chunk(
                         &panel.source_id, Some(plan.symbols.clone()),
                         Some(start.to_string()), Some(chunk.end_date.to_string()), plan.fields.clone(),
                     )?;
                     let start_ms = start.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
                     let (builder, dividend_warnings) = builder_for_source(
-                        &panel.source_id, entry, Timeframe::H4, dividend_warning, |builder| {
+                        &panel.source_id, &entry, Timeframe::H4, dividend_warning, |builder| {
                             DataManager::add_raw_chunk_to_panel(builder, batches, &plan.symbols, start_ms, chunk.end_ms)
                         },
                     )?;
@@ -706,6 +733,7 @@ impl EngineState {
         Ok(results)
     }
 
+    #[cfg(test)]
     fn factor_matrices<'a>(
         &self,
         panel: &FactorPanel,
@@ -726,7 +754,33 @@ impl EngineState {
         Ok(out)
     }
 
+    fn prepare_rule_expressions(
+        data: &DataManager,
+        source_id: &str,
+        timeframe: Timeframe,
+        spec: &StrategySpec,
+    ) -> Result<BTreeMap<String, InlineExpression>> {
+        let mut rules = BTreeMap::new();
+        if let Some(SelectSpec::Rule { entry_long, entry_short, exit_long, exit_short }) = &spec.portfolio.select {
+            for clause in [entry_long, entry_short, exit_long, exit_short].into_iter().flatten() {
+                let price = match &clause.order {
+                    Some(RuleOrderSpec::Stop { price, .. } | RuleOrderSpec::Limit { price, .. }) => Some(price),
+                    _ => None,
+                };
+                for expression in std::iter::once(&clause.when).chain(price) {
+                    if !rules.contains_key(expression) {
+                        let analysis = qb_dsl::analyze(expression)?;
+                        Self::validate_factor_analysis(data, source_id, timeframe, &analysis)?;
+                        rules.insert(expression.clone(), InlineExpression::new(expression, "rule", analysis));
+                    }
+                }
+            }
+        }
+        Ok(rules)
+    }
+
     fn prepare_backtest(&self, req: &BacktestRequest) -> Result<PreparedBacktest> {
+        let generation = self.data.factor_cache().generation();
         qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())?;
         let requested_timeframe = resolve_timeframe(req.strategy.timeframe, req.timeframe)?;
         let binding = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
@@ -740,22 +794,7 @@ impl EngineState {
         let execution = ExecutionConfig::preset(&binding.market).with_overrides(&req.strategy.execution_overrides);
         let strategy = resolve_strategy(&req.strategy, execution, &binding.market, timeframe)?;
         strategy.validate_native_signals()?;
-        let mut rules = BTreeMap::new();
-        if let Some(SelectSpec::Rule { entry_long, entry_short, exit_long, exit_short }) = &req.strategy.portfolio.select {
-            for clause in [entry_long, entry_short, exit_long, exit_short].into_iter().flatten() {
-                let price = match &clause.order {
-                    Some(RuleOrderSpec::Stop { price, .. } | RuleOrderSpec::Limit { price, .. }) => Some(price),
-                    _ => None,
-                };
-                for expression in std::iter::once(&clause.when).chain(price) {
-                    if !rules.contains_key(expression) {
-                        let analysis = qb_dsl::analyze(expression)?;
-                        self.validate_factor_analysis(&binding.source_id, timeframe, &analysis)?;
-                        rules.insert(expression.clone(), InlineExpression::new(expression, "rule", analysis));
-                    }
-                }
-            }
-        }
+        let rules = Self::prepare_rule_expressions(&self.data, &binding.source_id, timeframe, &req.strategy)?;
         let universe = registry.universe(&binding.universe_id)?;
         if matches!(universe.kind, qb_data::UniverseKind::Static) {
             strategy.validate_fixed_symbols(
@@ -777,7 +816,7 @@ impl EngineState {
         validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
         validate_execution_costs(execution)?;
         qb_backtest::validate_account_config(execution.account.as_ref(), &binding.market)?;
-        Ok(PreparedBacktest { binding, timeframe, strategy, actor: None, rules })
+        Ok(PreparedBacktest { binding, timeframe, strategy, actor: None, generation, rules })
     }
 
     fn simulate_request(
@@ -788,10 +827,26 @@ impl EngineState {
         persist_oos_count: bool,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(qb_backtest::BacktestOutput, Option<i64>)> {
+        let (output, access, _) = self.simulate_frozen_request(req, prepared, run_id, persist_oos_count, is_cancelled, None)?;
+        Ok((output, access))
+    }
+
+    fn simulate_frozen_request(
+        &self,
+        req: &BacktestRequest,
+        prepared: PreparedBacktest,
+        run_id: &str,
+        persist_oos_count: bool,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+        replay: Option<&evidence::ReplayPlan>,
+    ) -> Result<(qb_backtest::BacktestOutput, Option<i64>, Option<evidence::RunCapture>)> {
         ensure!(!is_cancelled(), BacktestCancelled);
-        let PreparedBacktest { binding: b, timeframe, strategy, actor, rules } = prepared;
+        let PreparedBacktest { binding: b, timeframe, strategy, actor, generation, rules } = prepared;
+        let data = replay.map_or(&self.data, |plan| &plan.data);
+        let unchanged = || Arc::ptr_eq(&generation, &data.factor_cache().generation());
+        ensure!(!persist_oos_count || unchanged(), "data registry or cache changed while preparing this run");
         let execution = strategy.execution();
-        let reg = self.data.registry();
+        let reg = data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
         if !benchmark.starts_with(&format!("{}:", b.market)) {
             bail!("benchmark '{}' must be a global id in market {} (e.g. {})", benchmark, b.market, reg.benchmark(&b.market));
@@ -807,7 +862,7 @@ impl EngineState {
         let agent_oos = actor == Some(Actor::Agent) && w.has_oos();
         let mut auxiliary_fields = BTreeSet::new();
         if execution.max_participation.is_some() {
-            let desc = self.data.describe(&b.source_id)?;
+            let desc = data.describe(&b.source_id)?;
             ensure!(
                 desc.fields.iter().any(|field| field == "volume"),
                 "max_participation 需要数据源提供 volume"
@@ -818,13 +873,18 @@ impl EngineState {
         }
         let mut extra_symbols = vec![benchmark.clone()];
         let mut signal_factors = Vec::new();
-        for sig in &req.strategy.signals {
-            // An artifact can itself contain OOS values. Resolve the stored
-            // definition here and leave opening its file to computation.
-            let factor = self.registered_factor(&sig.factor_id)?;
+        for (index, sig) in req.strategy.signals.iter().enumerate() {
+            // Artifact bytes can contain OOS values. The definitions can be
+            // resolved before the budget debit, while their files must wait.
+            let factor = if let Some(plan) = replay {
+                plan.inputs.signal_factors.get(index).filter(|factor| factor.id == sig.factor_id)
+                    .cloned().ok_or(qb_store::InvalidRunEvidence)?
+            } else {
+                self.registered_factor(&sig.factor_id)?
+            };
             if let qb_schema::FactorSource::Dsl { expression } = &factor.source {
                 let analysis = qb_dsl::analyze(expression)?;
-                self.validate_factor_analysis(&b.source_id, timeframe, &analysis)?;
+                Self::validate_factor_analysis(data, &b.source_id, timeframe, &analysis)?;
                 if agent_oos {
                     auxiliary_fields.extend(analysis.coarse_refs.into_iter().flat_map(|coarse| coarse.requires));
                     auxiliary_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
@@ -839,7 +899,7 @@ impl EngineState {
         let mut filter_specs = Vec::new();
         for expression in strategy.filters() {
             let analysis = qb_dsl::analyze(expression)?;
-            self.validate_factor_analysis(&b.source_id, timeframe, &analysis)?;
+            Self::validate_factor_analysis(data, &b.source_id, timeframe, &analysis)?;
             let inline = InlineExpression::new(expression, "filter", analysis);
             if agent_oos {
                 auxiliary_fields.extend(inline.auxiliary_fields);
@@ -857,9 +917,12 @@ impl EngineState {
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
-        let universe = UniverseSel::Registered(b.universe_id.clone());
+        let universe = replay.map_or_else(
+            || UniverseSel::Registered(b.universe_id.clone()),
+            |plan| plan.universe.clone(),
+        );
         if execution.account.is_some() {
-            let desc = self.data.describe(&b.source_id)?;
+            let desc = data.describe(&b.source_id)?;
             let market_fields = ["limit_up", "limit_down"];
             let market_fields = if execution.constraints.is_some() { market_fields.as_slice() } else { &[] };
             for &field in ["funding_rate", "borrow_rate"].iter().chain(market_fields) {
@@ -875,7 +938,7 @@ impl EngineState {
         }
         let mut dividend_warning = DividendWarning::default();
         let oos_access = if agent_oos {
-            research::check_oos_source(self, &b.source_id, timeframe, fields.iter().chain(&auxiliary_fields))?;
+            research::check_oos_source(data, &b.source_id, timeframe, fields.iter().chain(&auxiliary_fields))?;
             ensure!(!is_cancelled(), BacktestCancelled);
             let hypothesis = req.hypothesis_id.as_deref().ok_or_else(|| anyhow!("缺少 hypothesis_id"))?;
             let kind = if persist_oos_count { OosAccessKind::Run } else { OosAccessKind::Preview };
@@ -883,23 +946,27 @@ impl EngineState {
         } else {
             None
         };
-        let panel = self.data.factor_panel_at_with_dividend_warning(
-            &b.source_id,
-            &universe,
-            Some(&start),
-            Some(w.end()),
-            &extra_symbols,
-            &fields,
-            Some(timeframe),
-            &mut dividend_warning,
-        )?;
+        let evidence::RunArtifacts { snapshots: artifacts, files: artifacts_read, drifts: artifact_drifts } = if persist_oos_count {
+            evidence::snapshot_artifacts(self, &signal_factors, replay)?
+        } else {
+            Default::default()
+        };
+        let panel = if replay.is_some() {
+            data.factor_panel_from_snapshot(
+                &b.source_id, &universe, &start, w.end(), &extra_symbols, &fields, timeframe, &mut dividend_warning,
+            )?
+        } else {
+            data.factor_panel_at_with_dividend_warning(
+                &b.source_id, &universe, Some(&start), Some(w.end()), &extra_symbols, &fields, Some(timeframe), &mut dividend_warning,
+            )?
+        };
         strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
         for field in strategy.categorical_fields() {
             ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
         }
         let mut instrument_warning = None;
         let instruments = if execution.account.is_some() {
-            let instruments = match self.data.list_instruments(&b.source_id, None, usize::MAX) {
+            let instruments = match data.list_instruments(&b.source_id, None, usize::MAX) {
                 Ok(list) => {
                     let mut instruments = HashMap::new();
                     let use_lots = execution.constraints.as_ref().is_some_and(|rules| rules.lot_size == Some(true));
@@ -925,27 +992,39 @@ impl EngineState {
             HashMap::new()
         };
         let window = Some([w.start(), w.end()]);
-        let factor_mats = self.factor_matrices(
-            &panel, &universe, window, signal_factors.iter(),
-            is_cancelled, &mut dividend_warning,
-        )?;
-        let filter_mats = filter_specs.iter().map(|filter| {
+        let mut auxiliary_panels = BTreeMap::new();
+        let mut compute = |factor: &FactorSpec| {
             ensure!(!is_cancelled(), BacktestCancelled);
-            self.compute_factor(&panel, filter, &universe, window, &mut dividend_warning)
-        }).collect::<Result<Vec<_>>>()?;
+            self.compute_factor_in(
+                data, &panel, factor, &universe, window, &mut dividend_warning,
+                persist_oos_count.then_some(&mut auxiliary_panels),
+            )
+        };
+        let mut factor_mats = HashMap::new();
+        for factor in &signal_factors {
+            if !factor_mats.contains_key(&factor.id) {
+                let values = if let Some(file) = artifacts_read.get(&factor.id) {
+                    ensure!(!is_cancelled(), BacktestCancelled);
+                    file.compute(self, &panel, factor.clone())?
+                } else {
+                    compute(factor)?
+                };
+                factor_mats.insert(factor.id.clone(), values);
+            }
+        }
+        let filter_mats = filter_specs.iter().map(&mut compute).collect::<Result<Vec<_>>>()?;
         let filter_mats: Vec<_> = filter_mats.iter().map(|mat| mat.as_slice()).collect();
-        let rule_mats = rules.into_iter().map(|(expression, inline)| {
-            ensure!(!is_cancelled(), BacktestCancelled);
-            let values = self.compute_factor(&panel, &inline.factor, &universe, window, &mut dividend_warning)?;
-            Ok((expression, values))
+        let rule_mats = rules.iter().map(|(expression, inline)| {
+            Ok((expression, compute(&inline.factor)?))
         }).collect::<Result<Vec<_>>>()?;
-        let rule_mats = rule_mats.iter().map(|(expr, values)| (expr.clone(), values.as_slice())).collect();
+        let rule_mats = rule_mats.iter().map(|(expr, values)| ((*expr).clone(), values.as_slice())).collect();
         let ctx = qb_backtest::RunContext {
             window: req.window.clone(),
             benchmark,
             execution: execution.clone(),
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
         };
+        ensure!(!persist_oos_count || unchanged(), "data registry or cache changed during this run");
         let oos_count = if persist_oos_count && w.has_oos() {
             self.store.increment_oos_access(&b.universe_id, &b.source_id, &w.out_of_sample[0], &w.out_of_sample[1])?
         } else {
@@ -957,7 +1036,16 @@ impl EngineState {
             &panel, &factor_mats, &filter_mats, &rule_mats, &strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
         )?;
         output.summary.snooping_guard.compliance_warnings.extend(instrument_warning);
-        Ok((output, oos_access))
+        let capture = if persist_oos_count {
+            Some(evidence::RunCapture::new(
+                req, &output.summary, &panel, reg.source(&b.source_id)?,
+                reg.universe(&b.universe_id)?.clone(), signal_factors, &filter_specs, &rules,
+                auxiliary_panels, artifacts, artifact_drifts,
+            )?)
+        } else {
+            None
+        };
+        Ok((output, oos_access, capture))
     }
 
     pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
@@ -967,19 +1055,21 @@ impl EngineState {
     }
 
     fn execute_prepared_backtest(&self, req: BacktestRequest, prepared: PreparedBacktest) -> Result<BacktestRunSummary> {
-        let run_id = format!(
-            "run_{}_{}",
-            chrono::Utc::now().format("%Y%m%d_%H%M%S"),
-            &uuid::Uuid::new_v4().simple().to_string()[..6]
-        );
         let actor = prepared.actor;
-        let (mut output, oos_access) = self.simulate_request(&req, prepared, &run_id, true, &|| false)?;
+        let (mut output, oos_access, capture) = self.simulate_frozen_request(
+            &req, prepared, &new_run_id(), true, &|| false, None,
+        )?;
         output.summary.hypothesis_id = req.hypothesis_id;
         output.summary.actor = actor;
         output.summary.purpose = actor.map(|_| RunPurpose::Research);
-        self.store.save_run_with_oos_access(&output.summary, &output.equity_curve, &output.trades, oos_access)?;
-        let _ = self.events_tx.send(EngineEvent::RunCompleted { run: output.summary.clone() });
+        self.publish_backtest(&mut output, oos_access, capture.expect("formal simulation captures evidence"))?;
         Ok(output.summary)
+    }
+
+    fn publish_backtest(&self, output: &mut qb_backtest::BacktestOutput, access: Option<i64>, capture: evidence::RunCapture) -> Result<()> {
+        capture.save(&self.store, output, access)?;
+        let _ = self.events_tx.send(EngineEvent::RunCompleted { run: output.summary.clone() });
+        Ok(())
     }
 
     /// Run an in-memory human preview for UI Live Sandbox.
@@ -1032,7 +1122,7 @@ impl EngineState {
             && let Ok(analysis) = qb_dsl::analyze(expression)
             && !analysis.intraday_refs.is_empty()
         {
-            self.validate_intraday_source(&source_id, &analysis.intraday_refs)?;
+            Self::validate_intraday_source(&self.data, &source_id, &analysis.intraday_refs)?;
             bail!("盘中聚合因子暂不支持在图表副图中展示（待 M5.9b 按目标周期出图）");
         }
         let intraday = !matches!(frequency.as_str(), "1d" | "4h");
@@ -1148,6 +1238,10 @@ fn operation_error(error: anyhow::Error) -> ApiError {
         preview_superseded()
     } else if error.is::<OosBudgetExceeded>() {
         err_resp(StatusCode::FORBIDDEN, error)
+    } else if error.is::<qb_store::InvalidRunEvidence>() || error.is::<evidence::ArtifactDrift>() {
+        err_resp(StatusCode::CONFLICT, error)
+    } else if error.is::<evidence::EvidenceNotFound>() {
+        err_resp(StatusCode::NOT_FOUND, error)
     } else {
         err_resp(StatusCode::BAD_REQUEST, format!("{error:#}"))
     }
@@ -3063,6 +3157,8 @@ done
             let assert_summary = |mut summary: BacktestRunSummary| {
                 summary.run_id.clone_from(&old.run_id);
                 summary.created_at.clone_from(&old.created_at);
+                summary.execution_assumptions = None;
+                summary.evidence_sha256 = None;
                 assert_eq!(serde_json::to_string(&summary).unwrap(), LEGACY_SUMMARY);
             };
             let preview = state.preview_backtest(req.clone()).unwrap();
@@ -3072,6 +3168,8 @@ done
 
             let replay = state.execute_backtest(req).unwrap();
             let run_id = replay.run_id.clone();
+            assert!(replay.execution_assumptions.is_some());
+            assert!(replay.evidence_sha256.is_some());
             assert_summary(replay);
             let saved = state.store.get_run(&run_id).unwrap().unwrap();
             assert_eq!(serde_json::to_string(&saved.spec).unwrap(), LEGACY_SPEC);

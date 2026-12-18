@@ -435,7 +435,7 @@ async fn hypothesis_lifecycle_lineage_and_research_counts() {
             StatusCode::CREATED,
         )
         .await;
-    f.post(
+    let foreign_run = f.post(
         RUNS,
         None,
         run("b", Some("second"), false),
@@ -453,6 +453,27 @@ async fn hypothesis_lifecycle_lineage_and_research_counts() {
         f.get(TRIALS).await,
         json!({"total_trials":4,"total_runs":2,"total_evals":2})
     );
+
+    f.post(
+        &evaluate("b"),
+        None,
+        json!({"source_id":"test", "hypothesis_id":"second", "forward_days":1, "quantiles":2}),
+        StatusCode::OK,
+    ).await;
+    let foreign_eval = f.get(&format!("{EVALS}?hypothesis_id=second")).await;
+    for (key, id) in [
+        ("run_ids", json!("missing-run")),
+        ("run_ids", foreign_run["run_id"].clone()),
+        ("eval_ids", json!("missing-eval")),
+        ("eval_ids", foreign_eval[0]["eval_id"].clone()),
+        ("eval_ids", unattached[0]["eval_id"].clone()),
+    ] {
+        let mut invalid = conclusion.clone();
+        invalid[key] = json!([id]);
+        let error = f.post(&finding, Some("agent"), invalid, StatusCode::BAD_REQUEST).await;
+        assert!(error["error"].as_str().unwrap().contains("does not belong"));
+    }
+    assert_eq!(f.get(&detail_path).await["hypothesis"]["status"], "active");
 
     let mut conclusion = conclusion;
     conclusion["run_ids"] = json!([own["run_id"]]);

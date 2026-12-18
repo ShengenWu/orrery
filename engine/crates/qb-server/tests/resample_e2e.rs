@@ -380,9 +380,22 @@ async fn native_daily_and_five_minute_daily_match_bit_for_bit() {
             .replace(&summary.run_id, "run_fixture")
             .replace(&summary.created_at, "fixture-time")
     };
+    let evidence_hashes: Vec<&str> = summaries
+        .iter()
+        .map(|summary| summary.evidence_sha256.as_deref().expect("formal run evidence digest"))
+        .collect();
+    assert!(evidence_hashes.iter().all(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }));
+    assert_ne!(evidence_hashes[0], evidence_hashes[1]);
+    let normalize_evidence = |normalized: String, digest: &str| {
+        let field = format!(r#""evidence_sha256":"{digest}""#);
+        assert!(normalized.contains(&field));
+        normalized.replacen(&field, r#""evidence_sha256":"fixture-digest""#, 1)
+    };
     assert_eq!(
-        normalize(&summaries[0], &native),
-        normalize(&summaries[1], &fine)
+        normalize_evidence(normalize(&summaries[0], &native), evidence_hashes[0]),
+        normalize_evidence(normalize(&summaries[1], &fine), evidence_hashes[1])
     );
     for suffix in ["equity", "trades"] {
         let native = fixture
