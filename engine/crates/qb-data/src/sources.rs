@@ -1,5 +1,6 @@
 //! Adapter processes, source metadata caches, and the panel cache.
 
+use crate::dataset;
 use crate::disk_cache::{CacheStats, ReadCache};
 use crate::hash::panel_snapshot_hash;
 use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
@@ -12,7 +13,7 @@ use qb_adapter_sdk::client::AdapterProcess;
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
 use qb_schema::{
-    Coverage, FactorSource, InstrumentInfo, MembershipRange, MembershipSource, PanelSnapshotHash,
+    Coverage, DatasetInfo, FactorSource, InstrumentInfo, MembershipRange, MembershipSource, PanelSnapshotHash,
     SourceInfo, Timeframe, UniverseSnapshot, sha256_hex,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -155,6 +156,7 @@ pub struct PanelKey {
     pub end: Option<String>,
     pub extra_symbols: Vec<String>,
     pub fields: Vec<String>,
+    pub datasets: Vec<(String, String)>,
 }
 
 struct PanelCache {
@@ -478,6 +480,7 @@ pub enum UniverseSel {
 /// Entry point for all data access in the engine.
 pub struct DataManager {
     registry_path: PathBuf,
+    datasets_dir: Option<PathBuf>,
     registry: RwLock<Registry>,
     handles: Mutex<HashMap<String, Arc<SourceHandle>>>,
     read_publish: RwLock<()>,
@@ -524,6 +527,7 @@ impl DataManager {
         let cap_mb: usize = std::env::var("QB_PANEL_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
         Self {
             registry_path,
+            datasets_dir: None,
             registry: RwLock::new(registry),
             handles: Mutex::new(HashMap::new()),
             read_publish: RwLock::new(()),
@@ -537,6 +541,46 @@ impl DataManager {
             #[cfg(test)]
             read_io_hook: None,
         }
+    }
+
+    pub fn with_datasets_dir(mut self, dir: PathBuf) -> Self {
+        self.datasets_dir = Some(dir);
+        self
+    }
+
+    pub(crate) fn datasets_dir(&self) -> Option<&Path> {
+        self.datasets_dir.as_deref()
+    }
+
+    pub fn list_datasets(&self) -> Result<Vec<DatasetInfo>> {
+        match self.datasets_dir() {
+            Some(dir) => dataset::list(dir),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn get_dataset(&self, id: &str) -> Result<Option<DatasetInfo>> {
+        dataset::get(self.datasets_dir(), id)
+    }
+
+    pub fn dataset_field_owner(&self, field: &str) -> Option<DatasetInfo> {
+        match self.list_datasets() {
+            Ok(datasets) => datasets.into_iter().find(|info| info.fields.iter().any(|name| name == field)),
+            Err(error) => {
+                tracing::warn!(field, %error, "could not look up dataset field owner");
+                None
+            }
+        }
+    }
+
+    pub fn dataset_field_names(&self) -> Result<BTreeSet<String>> {
+        Ok(self.list_datasets()?.into_iter().flat_map(|info| info.fields).collect())
+    }
+
+    pub fn is_known_categorical_field(&self, source_id: &str, field: &str) -> Result<bool> {
+        let desc = self.describe(source_id)?;
+        Ok(desc.categorical_fields.iter().any(|name| name == field)
+            || (!desc.fields.iter().any(|name| name == field) && self.dataset_field_names()?.contains(field)))
     }
 
     pub fn registry_path(&self) -> &Path {
@@ -1056,7 +1100,7 @@ impl DataManager {
         let mut extras: Vec<String> = extra_symbols.to_vec();
         extras.sort();
         extras.dedup();
-        let (reg, entry, generation, key, native, needs_resample) = {
+        let (reg, entry, generation, mut key, native, needs_resample) = {
             let reg = self.registry.read().unwrap();
             let entry = reg.source(source_id)?;
             let native = NativeFrequency::parse(&entry.frequency)?;
@@ -1084,14 +1128,33 @@ impl DataManager {
                 end: end.map(str::to_string),
                 extra_symbols: extras.clone(),
                 fields: source_fields.clone(),
+                datasets: Vec::new(),
             };
-            let mut cache = self.cache.lock().unwrap();
             let generation = self.factors.generation();
-            if let Some(cached) = cache.get(&key) {
-                return Ok(FactorPanel { cached, generation });
-            }
             (reg.clone(), entry.clone(), generation, key, native, needs_resample)
         };
+        // Resolve requested fields and pin their Parquet files before checking the cache.
+        // Describing an adapter and taking the catalog lock can both block.
+        let mut desc = None;
+        let mut datasets = Vec::new();
+        if let Some(dir) = self.datasets_dir().filter(|_| !source_fields.is_empty()) {
+            let description = self.describe(source_id)?;
+            let unknown: Vec<_> = source_fields.iter()
+                .filter(|field| !description.fields.contains(field) && !description.categorical_fields.contains(field))
+                .collect();
+            datasets = dataset::resolve(dir, &unknown)?;
+            key.datasets = datasets.iter().map(|dataset| (dataset.info.id.clone(), dataset.info.sha256.clone())).collect();
+            source_fields.retain(|field| !datasets.iter().any(|dataset| dataset.fields.contains(field)));
+            desc = Some(description);
+        }
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if Arc::ptr_eq(&generation, &self.factors.generation()) {
+                if let Some(cached) = cache.get(&key) {
+                    return Ok(FactorPanel { cached, generation });
+                }
+            }
+        }
         let (start_ms, end_exclusive) = match (start, end) {
             (Some(start), Some(end)) => {
                 let range = bar_window_bounds(start, end)?;
@@ -1112,7 +1175,10 @@ impl DataManager {
         };
         let start_date = input_start.map(date);
         let end_date = end_exclusive.map(|end| date(end - 1));
-        let desc = self.describe(source_id)?;
+        let desc = match desc {
+            Some(desc) => desc,
+            None => self.describe(source_id)?,
+        };
         let t0 = std::time::Instant::now();
 
         // Which symbols to read, and who is a member when.
@@ -1246,6 +1312,9 @@ impl DataManager {
         panel.bars_per_year_override = entry.bars_per_year.get(&key.timeframe).copied();
         if panel.n_symbols() == 0 || panel.n_dates() == 0 {
             bail!("source '{}' returned no bars for universe '{}' in {:?}..{:?}", source_id, universe_id, start, end);
+        }
+        for dataset in datasets {
+            dataset.add_to_panel(&mut panel)?;
         }
         tracing::info!(
             "built panel {}/{}: {} dates x {} symbols in {:.0} ms",
@@ -1743,6 +1812,7 @@ mod factor_cache_tests {
                 end: None,
                 extra_symbols: vec![],
                 fields: vec![],
+                datasets: vec![],
             },
             Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None }),
         );

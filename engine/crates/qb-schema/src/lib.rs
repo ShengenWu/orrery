@@ -1313,6 +1313,7 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     let mut map = BTreeMap::new();
     map.insert("WorkspaceInfo".into(), serde_json::to_value(schema_for!(WorkspaceInfo)).unwrap());
     map.insert("SourceInfo".into(), serde_json::to_value(schema_for!(SourceInfo)).unwrap());
+    map.insert("DatasetInfo".into(), serde_json::to_value(schema_for!(DatasetInfo)).unwrap());
     map.insert("UniverseInfo".into(), serde_json::to_value(schema_for!(UniverseInfo)).unwrap());
     map.insert("InstrumentInfo".into(), serde_json::to_value(schema_for!(InstrumentInfo)).unwrap());
     map.insert("FactorEvalRequest".into(), serde_json::to_value(schema_for!(FactorEvalRequest)).unwrap());
@@ -1707,4 +1708,17 @@ pub struct ReplayResult {
     pub restored_redacted_keys: Vec<String>,
     pub warnings: Vec<String>,
     pub summary: BacktestRunSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DatasetInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub fields: Vec<String>,
+    pub sha256: String,
+    pub source: String,
+    pub row_count: u64,
+    pub created_at: String,
+    pub updated_at: String,
 }
