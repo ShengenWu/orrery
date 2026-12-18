@@ -1446,6 +1446,9 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("SweepAggregateStats".into(), serde_json::to_value(schema_for!(SweepAggregateStats)).unwrap());
     map.insert("SweepHeatmap".into(), serde_json::to_value(schema_for!(SweepHeatmap)).unwrap());
     map.insert("SweepDetail".into(), serde_json::to_value(schema_for!(SweepDetail)).unwrap());
+    map.insert("StabilityReport".into(), serde_json::to_value(schema_for!(StabilityReport)).unwrap());
+    map.insert("StabilityMetricRange".into(), serde_json::to_value(schema_for!(StabilityMetricRange)).unwrap());
+    map.insert("StabilityPerturbationRow".into(), serde_json::to_value(schema_for!(StabilityPerturbationRow)).unwrap());
     map
 }
 
@@ -1844,7 +1847,11 @@ pub enum SweepKind {
         #[serde(default)]
         anchored: bool,
     },
-    // M8.5 extends this tag with stability.
+    Stability {
+        /// Optional alternate source IDs, tested one at a time.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        alternate_sources: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1942,10 +1949,53 @@ pub struct SweepHeatmap {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StabilityMetricRange {
+    pub baseline: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    /// Largest absolute difference from the finite baseline, including the baseline itself.
+    pub max_abs_delta: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StabilityPerturbationRow {
+    pub combo_index: u32,
+    pub key: String,
+    pub label: String,
+    pub status: SweepRowStatus,
+    pub run_id: Option<String>,
+    /// Mean long/short holdings overlap in [0, 1], when both runs completed.
+    pub holding_overlap: Option<f64>,
+    /// Number of bars in the union of both runs' trade bars.
+    pub overlap_bars: u32,
+    pub sharpe: Option<f64>,
+    pub sharpe_delta: Option<f64>,
+    pub cagr: Option<f64>,
+    pub cagr_delta: Option<f64>,
+    pub max_drawdown: Option<f64>,
+    pub max_drawdown_delta: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StabilityReport {
+    pub baseline_run_id: Option<String>,
+    pub perturbations: Vec<StabilityPerturbationRow>,
+    pub sharpe_range: StabilityMetricRange,
+    pub cagr_range: StabilityMetricRange,
+    pub max_drawdown_range: StabilityMetricRange,
+    /// Minimum overlap among completed non-baseline perturbations.
+    pub min_holding_overlap: Option<f64>,
+    /// Mean overlap among completed non-baseline perturbations.
+    pub mean_holding_overlap: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SweepDetail {
     pub summary: SweepSummary,
     pub rows: Vec<SweepComboRow>,
     pub stats: SweepAggregateStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heatmap: Option<SweepHeatmap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<StabilityReport>,
 }

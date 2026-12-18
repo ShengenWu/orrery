@@ -1312,21 +1312,22 @@ impl EngineState {
         &self,
         req: BacktestRequest,
         prepared: PreparedBacktest,
-        sweep: Option<(&str, u32)>,
+        sweep: Option<(&str, u32, RunPurpose)>,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<BacktestRunSummary> {
         let actor = prepared.actor;
         let (mut output, oos_access, capture) = self.simulate_frozen_request(
             &req, prepared, &new_run_id(), true, is_cancelled, None,
         )?;
-        if let Some((id, index)) = sweep {
+        if let Some((id, index, _)) = sweep {
             ensure!(!is_cancelled(), BacktestCancelled);
             output.summary.sweep_id = Some(id.into());
             output.summary.combo_index = Some(index);
         }
         output.summary.hypothesis_id = req.hypothesis_id;
         output.summary.actor = actor;
-        output.summary.purpose = actor.map(|_| RunPurpose::Research);
+        output.summary.purpose = sweep.map(|(_, _, purpose)| purpose)
+            .or_else(|| actor.map(|_| RunPurpose::Research));
         self.publish_backtest(&mut output, oos_access, capture.expect("formal simulation captures evidence"))?;
         Ok(output.summary)
     }

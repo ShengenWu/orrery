@@ -1,0 +1,183 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "StabilityMetricRange": {
+      "properties": {
+        "baseline": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_abs_delta": {
+          "description": "Largest absolute difference from the finite baseline, including the baseline itself.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StabilityPerturbationRow": {
+      "properties": {
+        "cagr": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cagr_delta": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "combo_index": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "holding_overlap": {
+          "description": "Mean long/short holdings overlap in [0, 1], when both runs completed.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "max_drawdown": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_drawdown_delta": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "overlap_bars": {
+          "description": "Number of bars in the union of both runs' trade bars.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sharpe": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "sharpe_delta": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/SweepRowStatus"
+        }
+      },
+      "required": [
+        "combo_index",
+        "key",
+        "label",
+        "overlap_bars",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SweepRowStatus": {
+      "enum": [
+        "pending",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "baseline_run_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "cagr_range": {
+      "$ref": "#/definitions/StabilityMetricRange"
+    },
+    "max_drawdown_range": {
+      "$ref": "#/definitions/StabilityMetricRange"
+    },
+    "mean_holding_overlap": {
+      "description": "Mean overlap among completed non-baseline perturbations.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "min_holding_overlap": {
+      "description": "Minimum overlap among completed non-baseline perturbations.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "perturbations": {
+      "items": {
+        "$ref": "#/definitions/StabilityPerturbationRow"
+      },
+      "type": "array"
+    },
+    "sharpe_range": {
+      "$ref": "#/definitions/StabilityMetricRange"
+    }
+  },
+  "required": [
+    "cagr_range",
+    "max_drawdown_range",
+    "perturbations",
+    "sharpe_range"
+  ],
+  "title": "StabilityReport",
+  "type": "object"
+}
