@@ -158,17 +158,43 @@ struct SelectionRuleSpec: Codable, Hashable {
     }
 }
 
+struct RebalanceScheduleSpec: Codable, Hashable {
+    let type: String
+    let n: Int?
+    let period: String?
+    let nthBar: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case type, n, period
+        case nthBar = "nth_bar"
+    }
+}
+
+struct RebalanceConfigSpec: Codable, Hashable {
+    let schedule: RebalanceScheduleSpec
+    let driftTrigger: Double?
+    let minTradeWeight: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case schedule
+        case driftTrigger = "drift_trigger"
+        case minTradeWeight = "min_trade_weight"
+    }
+}
+
 struct PortfolioConfigSpec: Codable, Hashable {
     let direction: String
     let selection: SelectionRuleSpec
     let filters: [String]?
     let weighting: String
     let rebalance: String
+    let rebalanceConfig: RebalanceConfigSpec?
     let maxPositionWeight: Double?
     let allowLeverage: Bool?
 
     enum CodingKeys: String, CodingKey {
         case direction, selection, filters, weighting, rebalance
+        case rebalanceConfig = "rebalance_config"
         case maxPositionWeight = "max_position_weight"
         case allowLeverage = "allow_leverage"
     }
