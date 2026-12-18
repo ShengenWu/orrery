@@ -2,7 +2,10 @@ use super::constraints::{self, LotSize, MinNotional, PriceLimits, TPlusOne};
 use super::costs::{
     Costs, ExecutionCap, FeeQuote, FillCap, FillCapContext, ParticipationCap, unfilled_qty,
 };
-use super::orders::{IntrabarMode, OrderBook, OrderFill, OrderSchedule, OrderSettlement, POSITION_TOLERANCE};
+use super::orders::{
+    IntrabarMode, OrderBook, OrderFill, OrderSchedule, OrderSettlement, POSITION_TOLERANCE,
+    make_fill,
+};
 use super::rule::{RuleAccount, RuleOrders, RuleWarnings};
 use super::{
     BacktestCancelled, PendingRebalance, RebalancePlan, SignalTargets, SimResult, benchmark_return,
@@ -727,7 +730,7 @@ pub(super) fn simulate(
         let liquidating = liquidation.is_some();
         if liquidating || order.is_some() {
             remainders.fill_with(|| None);
-            if let Some(order_book) = &mut order_book {
+            if !liquidating && let Some(order_book) = &mut order_book {
                 order_book.clear_remainders();
             }
         }
@@ -777,6 +780,11 @@ pub(super) fn simulate(
             }
             if retry {
                 liquidation = Some(target);
+            }
+            if let Some(order_book) = &mut order_book {
+                order_book.clear_after_liquidation(|s| {
+                    book.positions.get(s).map(|position| position.quantity)
+                });
             }
         } else if !bankrupt
             && fill_equity > 0.0
@@ -958,9 +966,13 @@ pub(super) fn simulate(
         }
 
         if let Some(order_book) = &mut order_book {
-            order_book.process_bar_with(panel, t, fill_price, |fill| {
+            order_book.process_bar_with(panel, t, fill_price, |order, price| {
                 if bankrupt || liquidating {
-                    return OrderSettlement::default();
+                    return Some(OrderSettlement::default());
+                }
+                if order.reduce_only {
+                    let held = book.positions[order.symbol_idx].quantity;
+                    order.quantity = order.reducible_quantity(held)?;
                 }
                 let (settlement, fee) = settle_order(
                     &mut book,
@@ -968,12 +980,12 @@ pub(super) fn simulate(
                     panel,
                     run_id,
                     t,
-                    fill,
+                    &make_fill(order, price),
                     &mut marks,
                     &mut quantities,
                 );
                 fees += fee;
-                settlement
+                Some(settlement)
             })?;
         }
 
@@ -1668,6 +1680,7 @@ mod tests {
             symbol_idx: 0,
             side: TradeSide::Sell,
             quantity: 3.0,
+            reduce_only: false,
             kind: OrderKind::Stop { stop_price: 100.0 },
             tif: TimeInForce::Gtc,
             oco_group: None,
@@ -1682,6 +1695,7 @@ mod tests {
                 symbol_idx: 0,
                 side: TradeSide::Buy,
                 quantity: 5.0,
+                reduce_only: false,
                 kind: OrderKind::Limit { limit_price: 100.0 },
                 tif: TimeInForce::Gtc,
                 oco_group: None,

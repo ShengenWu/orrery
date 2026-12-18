@@ -149,6 +149,7 @@ fn order(
         symbol_idx: s,
         side,
         quantity,
+        reduce_only: false,
         kind,
         tif,
         oco_group: None,
@@ -268,7 +269,10 @@ impl<'a> RuleOrders<'a> {
                     continue;
                 };
                 let index = exits.len();
-                exits.push(order(t, s, side, qty.abs(), kind, "rule_exit"));
+                exits.push(OrderSpec {
+                    reduce_only: true,
+                    ..order(t, s, side, qty.abs(), kind, "rule_exit")
+                });
                 account.weights[s] = 0.0;
                 Some(index)
             } else {
@@ -488,6 +492,159 @@ mod tests {
             (trade.price - price).abs() < 1e-9,
             "{trade:?}, expected price {price}"
         );
+    }
+
+    #[test]
+    fn rule_reduce_only_limits_follow_actual_positions_after_margin_liquidation() {
+        for (entry_side, capital, adverse, limit) in [
+            (TradeSide::Buy, 6500.0, 50.0, 110.0_f64),
+            (TradeSide::Sell, 6250.0, 125.0, 90.0),
+        ] {
+            let panel = panel(&[
+                [QUIET],
+                [QUIET],
+                [[adverse; 4]],
+                [[adverse; 4]],
+                [[adverse, limit.max(adverse), limit.min(adverse), limit]],
+                [[limit; 4]],
+            ]);
+            let mut ctx = account_context(&panel);
+            let account = ctx.execution.account.as_mut().unwrap();
+            account.initial_capital = capital;
+            account.initial_margin_rate = Some(0.5);
+            account.maintenance_margin_rate = Some(0.4);
+
+            let entry = clause("enter", None);
+            let exit = clause(
+                "exit",
+                Some(RuleOrderSpec::Limit {
+                    price: "limit".into(),
+                    tif: Some(RuleTimeInForce::Gtc),
+                }),
+            );
+            let (clauses, exit_side, sign) = match entry_side {
+                TradeSide::Buy => ([entry, None, exit, None], TradeSide::Sell, 1.0),
+                TradeSide::Sell => ([None, entry, None, exit], TradeSide::Buy, -1.0),
+            };
+            let mut spec = spec(fixed(&[("US:A", 10_000.0 / capital)]), clauses);
+            spec.portfolio.budget = Some(BudgetSpec {
+                gross_max: Some(2.0),
+                ..BudgetSpec::default()
+            });
+            let out = run(
+                &panel,
+                &spec,
+                &ctx,
+                &[
+                    ("enter", &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    ("exit", &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                    ("limit", &[limit; 6]),
+                ],
+                &[],
+                &HashMap::new(),
+            );
+
+            // After the adverse move, equity / initial margin is exactly 0.6
+            // on either side. The liquidation settles before the GTC limit touches.
+            let [entry, liquidation, exit] = out.trades.as_slice() else {
+                panic!("{:?}", out.trades)
+            };
+            assert_fill(
+                entry,
+                "2024-01-02",
+                "US:A",
+                entry_side,
+                100.0 * sign,
+                100.0,
+                "entry_rule",
+            );
+            assert_fill(
+                liquidation,
+                "2024-01-04",
+                "US:A",
+                exit_side,
+                -40.0 * sign,
+                adverse,
+                "liquidation",
+            );
+            assert_fill(
+                exit,
+                "2024-01-05",
+                "US:A",
+                exit_side,
+                -60.0 * sign,
+                limit,
+                "rule_exit",
+            );
+            assert_eq!(exit.weight_after, 0.0);
+            assert_eq!(&out.realized_weights[4..], &[0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn rule_reduce_only_gtc_expires_after_bankruptcy_liquidates_entire_position() {
+        let panel = panel(&[
+            [QUIET],
+            [QUIET],
+            [[35.0; 4]],
+            [[35.0; 4]],
+            [[35.0, 110.0, 35.0, 110.0]],
+        ]);
+        let mut ctx = account_context(&panel);
+        ctx.execution.account.as_mut().unwrap().initial_capital = 6500.0;
+        let mut spec = spec(
+            fixed(&[("US:A", 10_000.0 / 6500.0)]),
+            [
+                clause("enter", None),
+                None,
+                clause(
+                    "exit",
+                    Some(RuleOrderSpec::Limit {
+                        price: "limit".into(),
+                        tif: Some(RuleTimeInForce::Gtc),
+                    }),
+                ),
+                None,
+            ],
+        );
+        spec.portfolio.budget = Some(BudgetSpec {
+            gross_max: Some(2.0),
+            ..BudgetSpec::default()
+        });
+        let out = run(
+            &panel,
+            &spec,
+            &ctx,
+            &[
+                ("enter", &[1.0, 0.0, 0.0, 0.0, 0.0]),
+                ("exit", &[0.0, 1.0, 0.0, 0.0, 0.0]),
+                ("limit", &[110.0; 5]),
+            ],
+            &[],
+            &HashMap::new(),
+        );
+        let [entry, liquidation] = out.trades.as_slice() else {
+            panic!("{:?}", out.trades)
+        };
+        assert_fill(
+            entry,
+            "2024-01-02",
+            "US:A",
+            TradeSide::Buy,
+            100.0,
+            100.0,
+            "entry_rule",
+        );
+        assert_fill(
+            liquidation,
+            "2024-01-04",
+            "US:A",
+            TradeSide::Sell,
+            -100.0,
+            35.0,
+            "liquidation",
+        );
+        assert_eq!(&out.realized_weights[3..], &[0.0, 0.0]);
     }
 
     #[test]
