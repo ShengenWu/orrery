@@ -9,3 +9,4 @@ anyhow.workspace = true
 chrono.workspace = true
 qb-schema.workspace = true
 qb-data.workspace = true
+qb-dsl.workspace = true

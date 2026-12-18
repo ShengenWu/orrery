@@ -98,6 +98,7 @@ mod tests {
             change_note: String::new(),
             signals: vec![],
             portfolio: PortfolioConfig {
+                overlay: vec![],
                 direction: Some(Direction::LongShort),
                 selection: Some(SelectionRule::TopN { n: 1 }),
                 filters: vec![],

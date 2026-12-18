@@ -6,11 +6,13 @@ use super::orders::{
     IntrabarMode, OrderBook, OrderFill, OrderSchedule, OrderSettlement, POSITION_TOLERANCE,
     make_fill,
 };
-use super::rule::{RuleAccount, RuleOrders, RuleWarnings};
+use super::rule::{RuleAccount, RuleWarnings};
 use super::{
-    BacktestCancelled, PendingRebalance, RebalancePlan, SignalTargets, SimResult, benchmark_return,
-    financing, open_price, trade_reason, update_basis_on_trade, vwap_next_return, vwap_price,
+    BacktestCancelled, OverlayRebalance, PendingRebalance, RebalancePlan, SettlementExpressions,
+    SignalTargets, SimResult, benchmark_return, financing, open_price, trade_reason,
+    update_basis_on_trade, vwap_next_return, vwap_price,
 };
+use super::state::{PortfolioTracker, PositionTracker, SettledState};
 use anyhow::{Result, ensure};
 use qb_data::MarketPanel;
 use qb_schema::{
@@ -200,6 +202,8 @@ struct Ledger<'a> {
     market_rules: Option<MarketRules<'a>>,
     used_notional: Vec<f64>,
     missing_impact_inputs_count: usize,
+    position_state: Vec<PositionTracker>,
+    entry_atr: &'a [f64],
 }
 
 struct MarketRules<'a> {
@@ -570,6 +574,10 @@ impl Ledger<'_> {
             0.0,
         );
         position.quantity = target;
+        if let Some(tracker) = self.position_state.get_mut(s) {
+            let average = position.basis.map_or(f64::NAN, |(_, avg)| avg);
+            tracker.fill(target, price, average, self.entry_atr[panel.idx(t, s)]);
+        }
         (fee, pnl, days)
     }
 }
@@ -599,9 +607,11 @@ pub(super) fn simulate(
     range: (usize, usize),
     is_cancelled: &(dyn Fn() -> bool + Sync),
     orders: Option<OrderSchedule<'_>>,
-    rules: Option<&RuleOrders<'_>>,
+    settlement: SettlementExpressions<'_>,
+    turnover_cap: Option<f64>,
 ) -> Result<SimResult> {
     let n = panel.n_symbols();
+    let SettlementExpressions { rules, overlay, entry_atr, track_portfolio } = settlement;
     let mut book = Ledger {
         cash: settings.initial_capital,
         positions: vec![Position::default(); n],
@@ -618,6 +628,8 @@ pub(super) fn simulate(
             }),
         used_notional: vec![0.0; n],
         missing_impact_inputs_count: 0,
+        position_state: if entry_atr.is_empty() { Vec::new() } else { vec![PositionTracker::default(); n] },
+        entry_atr,
     };
     let mut out = SimResult {
         equity_curve: Vec::with_capacity(range.1 - range.0 + 1),
@@ -630,6 +642,9 @@ pub(super) fn simulate(
         warnings: Vec::new(),
     };
     let mut pending = VecDeque::new();
+    let mut portfolio = (track_portfolio || overlay.is_some()).then(|| PortfolioTracker::new(range.1 - range.0 + 1));
+    let mut rule_exposure = 1.0;
+    let mut overlay_rebalance = OverlayRebalance::default();
     let mut order_book = if orders.is_some() || rules.is_some() {
         Some(OrderBook::new(orders.map_or(IntrabarMode::WorstCase, |schedule| schedule.intrabar))?)
     } else {
@@ -705,7 +720,7 @@ pub(super) fn simulate(
             *weight = book.weight(s, marks[s], fill_equity);
         }
 
-        if !bankrupt
+        if overlay.is_none() && !bankrupt
             && rebalance.drift_trigger.is_none()
             && let Some(decision_bar) = t.checked_sub(usize::from(rebalance.lag > 0))
             && decision_bar >= range.0
@@ -973,6 +988,11 @@ pub(super) fn simulate(
                 if order.reduce_only {
                     let held = book.positions[order.symbol_idx].quantity;
                     order.quantity = order.reducible_quantity(held)?;
+                } else if order.reason == "overlay" && rules.is_some() {
+                    let held = book.positions[order.symbol_idx].quantity;
+                    if held.abs() <= POSITION_TOLERANCE || (held > 0.0) != (order.side == TradeSide::Buy) {
+                        return None;
+                    }
                 }
                 let (settlement, fee) = settle_order(
                     &mut book,
@@ -987,6 +1007,7 @@ pub(super) fn simulate(
                 fees += fee;
                 Some(settlement)
             })?;
+            order_book.retire_unreducible(|s| book.positions.get(s).map(|position| position.quantity));
         }
 
         // Margin and drift decisions only use information available at this bar's close.
@@ -1009,6 +1030,9 @@ pub(super) fn simulate(
                 .or(fill_prices[s])
                 .or(position.last_close);
             close_marks[s] = position.close_mark();
+            if let Some(tracker) = book.position_state.get_mut(s) {
+                tracker.mark(panel.high[i], panel.low[i], close);
+            }
         }
         let close_equity = book.equity(&close_marks);
         let (mut init_margin, maint_margin) = book.close_margins();
@@ -1050,9 +1074,7 @@ pub(super) fn simulate(
             }
         }
 
-        if t < range.1 && !bankrupt && !liquidating && liquidation.is_none()
-            && let (Some(rules), Some(order_book)) = (rules, &mut order_book)
-        {
+        if portfolio.is_some() || rules.is_some() {
             for (s, position) in book.positions.iter().enumerate() {
                 quantities[s] = position.quantity;
                 pending_weights[s] = if position.quantity.abs() > POSITION_TOLERANCE {
@@ -1061,15 +1083,36 @@ pub(super) fn simulate(
                     0.0
                 };
             }
+            if let Some(portfolio) = &mut portfolio {
+                portfolio.mark(close_equity / settings.initial_capital, &pending_weights);
+            }
+        }
+        let state = SettledState { positions: &book.position_state, portfolio: portfolio.as_ref() };
+        if t < range.1 && !bankrupt && !liquidating && liquidation.is_none()
+            && let (Some(rules), Some(order_book)) = (rules, &mut order_book)
+        {
             rules.submit(t, RuleAccount {
                 quantities: &quantities,
                 weights: &mut pending_weights,
                 multipliers: &multipliers,
                 equity: close_equity,
-            }, order_book, rule_warnings.as_mut())?;
+                state: &state,
+            }, order_book, overlay, &mut rule_exposure, rule_warnings.as_mut())?;
         }
 
-        if !bankrupt
+        if let Some(overlay) = overlay {
+            if !bankrupt && !liquidating && liquidation.is_none() {
+                if rules.is_none() {
+                    let exposure = overlay.exposure(t, n, &state, overlay_rebalance.exposure);
+                    overlay_rebalance.decide(
+                        t, range.1, exposure, rebalance, signal_targets, &pending_weights,
+                        last_target.as_deref(), turnover_cap, &mut pending,
+                    );
+                } else if t == range.1 {
+                    overlay.exposure(t, n, &state, rule_exposure);
+                }
+            }
+        } else if !bankrupt
             && let (Some(threshold), Some(last)) = (rebalance.drift_trigger, &last_target)
             && let Some(fill_bar) = t.checked_add(rebalance.lag)
             && fill_bar <= range.1
@@ -1384,6 +1427,7 @@ mod tests {
             (0, panel.n_dates() - 1),
             &|| false,
             None,
+            SettlementExpressions::default(),
             None,
         )
         .unwrap()
@@ -1456,6 +1500,7 @@ mod tests {
             (0, panel.n_dates() - 1),
             &|| false,
             orders,
+            SettlementExpressions::default(),
             None,
         )
         .unwrap()
@@ -1891,6 +1936,8 @@ mod tests {
             }),
             used_notional: vec![0.0],
             missing_impact_inputs_count: 0,
+            position_state: Vec::new(),
+            entry_atr: &[],
         };
         for (t, (expected_target, expected_remaining)) in
             [(150.0, -150.0), (50.0, -50.0), (0.0, 0.0)]
@@ -2395,6 +2442,8 @@ mod tests {
                 true,
                 (0, panel.n_dates() - 1),
                 &|| false,
+                None,
+                None,
             )
             .unwrap();
 

@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, anyhow, ensure};
+use qb_dsl::StateVars;
 use qb_schema::{RuleClause, RuleOrderSpec, RuleTimeInForce, SelectSpec, TradeSide};
 
 use crate::budget::apply_new_entry_limits;
 use crate::orders::{OrderBook, OrderKind, OrderSpec, POSITION_TOLERANCE, TimeInForce};
 use crate::resolve::ResolvedBudget;
 use crate::sizing::{Sizing, SizingContext, SizingWarnings, assign_weights};
+use crate::state::{Overlay, StateExpression, StateExpressions};
 
 /// Precomputed [T × N] matrices keyed by each rule's `when` or `price` expression.
 pub type RuleMatrices<'a> = HashMap<String, &'a [f64]>;
@@ -16,42 +18,58 @@ pub type RuleMatrices<'a> = HashMap<String, &'a [f64]>;
 #[derive(Clone, Copy)]
 enum RuleOrder<'a> {
     Market,
-    Stop(&'a [f64], TimeInForce),
-    Limit(&'a [f64], TimeInForce),
+    Stop(RuleValue<'a>, TimeInForce),
+    Limit(RuleValue<'a>, TimeInForce),
+}
+
+#[derive(Clone, Copy)]
+enum RuleValue<'a> {
+    Matrix(&'a [f64]),
+    State(&'a StateExpression<'a>),
+}
+
+struct RulePoint<'a> {
+    t: usize,
+    s: usize,
+    n: usize,
+    state: &'a dyn StateVars,
+}
+
+impl RuleValue<'_> {
+    fn at(self, point: &RulePoint<'_>) -> f64 {
+        match self {
+            Self::Matrix(values) => values[point.t * point.n + point.s],
+            Self::State(expr) => expr.eval(point.t, Some(point.s), point.n, point.state),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Clause<'a> {
-    when: &'a [f64],
+    when: RuleValue<'a>,
     order: RuleOrder<'a>,
 }
 
 impl Clause<'_> {
-    fn matches(self, i: usize) -> bool {
-        positive(self.when[i])
+    fn matches(self, point: &RulePoint<'_>) -> bool {
+        positive(self.when.at(point))
     }
 
     fn order_at(
         self,
-        i: usize,
+        point: &RulePoint<'_>,
         warnings: Option<&mut RuleWarnings>,
     ) -> Option<(OrderKind, TimeInForce)> {
         let (kind, tif, price) = match self.order {
             RuleOrder::Market => return Some((OrderKind::Market, TimeInForce::NextBar)),
-            RuleOrder::Stop(values, tif) => (
-                OrderKind::Stop {
-                    stop_price: values[i],
-                },
-                tif,
-                values[i],
-            ),
-            RuleOrder::Limit(values, tif) => (
-                OrderKind::Limit {
-                    limit_price: values[i],
-                },
-                tif,
-                values[i],
-            ),
+            RuleOrder::Stop(value, tif) => {
+                let price = value.at(point);
+                (OrderKind::Stop { stop_price: price }, tif, price)
+            }
+            RuleOrder::Limit(value, tif) => {
+                let price = value.at(point);
+                (OrderKind::Limit { limit_price: price }, tif, price)
+            }
         };
         if positive(price) {
             Some((kind, tif))
@@ -79,6 +97,7 @@ pub(super) struct RuleAccount<'a> {
     pub weights: &'a mut [f64],
     pub multipliers: &'a [f64],
     pub equity: f64,
+    pub state: &'a dyn StateVars,
 }
 
 #[derive(Default)]
@@ -88,11 +107,15 @@ pub(super) struct RuleWarnings {
     missing_fixed_weight: bool,
     unreachable_budget: bool,
     sizing_flags: u8,
+    scaled_orders: usize,
 }
 
 impl RuleWarnings {
     pub fn append_to(self, warnings: &mut Vec<String>) {
         warnings.extend(SizingWarnings::from_flags(self.sizing_flags).messages());
+        if self.scaled_orders > 0 {
+            warnings.push(format!("overlay 缩减或取消 {} 笔入场挂单", self.scaled_orders));
+        }
         for (occurred, message) in [
             (
                 self.dual_entry,
@@ -163,6 +186,7 @@ impl<'a> RuleOrders<'a> {
     pub fn new(
         select: Option<&SelectSpec>,
         matrices: &RuleMatrices<'a>,
+        states: &'a StateExpressions<'a>,
         filters: &'a [&'a [f64]],
         sizing: SizingContext<'a>,
         budget: &'a ResolvedBudget,
@@ -181,7 +205,12 @@ impl<'a> RuleOrders<'a> {
             return Ok(None);
         };
         let total = sizing.panel.n_dates() * sizing.panel.n_symbols();
-        let matrix = |expr: &str| {
+        let value = |expr: &str, allow_state: bool| {
+            if allow_state && let Some(state) = states.get(expr)
+                && (state.expression.uses_pos || state.expression.uses_portfolio)
+            {
+                return Ok(RuleValue::State(state));
+            }
             let values = matrices
                 .get(expr)
                 .copied()
@@ -191,30 +220,30 @@ impl<'a> RuleOrders<'a> {
                 "select.rule matrix for '{expr}' has length {}; expected {total}",
                 values.len()
             );
-            Ok(values)
+            Ok(RuleValue::Matrix(values))
         };
-        let compile = |clause: &Option<RuleClause>| -> Result<Option<Clause<'a>>> {
+        let compile = |clause: &Option<RuleClause>, allow_state| -> Result<Option<Clause<'a>>> {
             let Some(clause) = clause else {
                 return Ok(None);
             };
             Ok(Some(Clause {
-                when: matrix(&clause.when)?,
+                when: value(&clause.when, allow_state)?,
                 order: match &clause.order {
                     None | Some(RuleOrderSpec::Market) => RuleOrder::Market,
                     Some(RuleOrderSpec::Stop { price, tif }) => {
-                        RuleOrder::Stop(matrix(price)?, time_in_force(*tif))
+                        RuleOrder::Stop(value(price, allow_state)?, time_in_force(*tif))
                     }
                     Some(RuleOrderSpec::Limit { price, tif }) => {
-                        RuleOrder::Limit(matrix(price)?, time_in_force(*tif))
+                        RuleOrder::Limit(value(price, allow_state)?, time_in_force(*tif))
                     }
                 },
             }))
         };
         Ok(Some(Self {
-            entry_long: compile(entry_long)?,
-            entry_short: compile(entry_short)?,
-            exit_long: compile(exit_long)?,
-            exit_short: compile(exit_short)?,
+            entry_long: compile(entry_long, false)?,
+            entry_short: compile(entry_short, false)?,
+            exit_long: compile(exit_long, true)?,
+            exit_short: compile(exit_short, true)?,
             filters,
             sizing,
             budget,
@@ -226,6 +255,8 @@ impl<'a> RuleOrders<'a> {
         t: usize,
         account: RuleAccount<'_>,
         book: &mut OrderBook,
+        overlay: Option<&Overlay<'_>>,
+        exposure: &mut f64,
         mut warnings: Option<&mut RuleWarnings>,
     ) -> Result<()> {
         let panel = self.sizing.panel;
@@ -233,11 +264,12 @@ impl<'a> RuleOrders<'a> {
         let mut entries = Vec::new();
         for (s, &qty) in account.quantities.iter().enumerate() {
             let i = panel.idx(t, s);
+            let point = RulePoint { t, s, n: panel.n_symbols(), state: account.state };
             let can_enter = panel.is_member(t, s)
                 && positive(panel.close[i])
                 && self.filters.iter().all(|values| positive(values[i]));
-            let long = self.entry_long.filter(|clause| clause.matches(i));
-            let short = self.entry_short.filter(|clause| clause.matches(i));
+            let long = self.entry_long.filter(|clause| clause.matches(&point));
+            let short = self.entry_short.filter(|clause| clause.matches(&point));
             let (exit, entry, side) = if qty > POSITION_TOLERANCE {
                 (self.exit_long, short, TradeSide::Sell)
             } else if qty < -POSITION_TOLERANCE {
@@ -262,10 +294,10 @@ impl<'a> RuleOrders<'a> {
                 continue;
             }
             let parent = if qty.abs() > POSITION_TOLERANCE {
-                let Some(exit) = exit.filter(|clause| clause.matches(i)) else {
+                let Some(exit) = exit.filter(|clause| clause.matches(&point)) else {
                     continue;
                 };
-                let Some(kind) = exit.order_at(i, warnings.as_deref_mut()) else {
+                let Some(kind) = exit.order_at(&point, warnings.as_deref_mut()) else {
                     continue;
                 };
                 let index = exits.len();
@@ -280,7 +312,7 @@ impl<'a> RuleOrders<'a> {
             };
             if can_enter
                 && let Some(kind) =
-                    entry.and_then(|clause| clause.order_at(i, warnings.as_deref_mut()))
+                    entry.and_then(|clause| clause.order_at(&point, warnings.as_deref_mut()))
             {
                 entries.push(Entry {
                     symbol: s,
@@ -291,8 +323,13 @@ impl<'a> RuleOrders<'a> {
             }
         }
 
+        let previous = *exposure;
+        if let Some(overlay) = overlay {
+            *exposure = overlay.exposure(t, panel.n_symbols(), account.state, previous);
+        }
+
         let mut fresh_orders = Vec::new();
-        if !entries.is_empty() {
+        if !entries.is_empty() && *exposure > 0.0 {
             let sizing_warnings = warnings.as_ref().map(|_| SizingWarnings::default());
             let sizing = SizingContext {
                 warnings: sizing_warnings.as_ref(),
@@ -337,14 +374,14 @@ impl<'a> RuleOrders<'a> {
                 &mut new_weights,
                 &overflow,
             );
-            if let Some(warnings) = warnings {
+            if let Some(warnings) = warnings.as_deref_mut() {
                 warnings.unreachable_budget |= unreachable;
                 warnings.sizing_flags |= sizing_warnings.as_ref().map_or(0, SizingWarnings::take);
             }
             for entry in entries {
                 let s = entry.symbol;
                 let close = panel.close[panel.idx(t, s)];
-                let qty = new_weights[s].abs() * account.equity / (close * account.multipliers[s]);
+                let qty = new_weights[s].abs() * *exposure * account.equity / (close * account.multipliers[s]);
                 if !qty.is_finite() || qty <= POSITION_TOLERANCE {
                     continue;
                 }
@@ -356,7 +393,36 @@ impl<'a> RuleOrders<'a> {
                 }
             }
         }
-        for order in exits.into_iter().chain(fresh_orders) {
+        let ratio = if previous > 0.0 { *exposure / previous } else { 1.0 };
+        if ratio < 1.0 {
+            let changed = book.scale_pending_entries(ratio);
+            if let Some(warnings) = warnings {
+                warnings.scaled_orders += changed;
+            }
+        }
+        let mut adjustments = Vec::new();
+        if *exposure != previous && ratio != 1.0 {
+            for (s, &held) in account.quantities.iter().enumerate() {
+                let delta = held * (ratio - 1.0);
+                if delta.abs() <= POSITION_TOLERANCE || exits.iter().any(|exit| exit.symbol_idx == s) {
+                    continue;
+                }
+                let pending_exit = if ratio < 1.0 {
+                    book.has_rule_exit_remainder(s)
+                } else {
+                    book.pending().iter().any(|order| order.symbol_idx == s && order.reduce_only)
+                };
+                if pending_exit {
+                    continue;
+                }
+                let side = if delta > 0.0 { TradeSide::Buy } else { TradeSide::Sell };
+                adjustments.push(OrderSpec {
+                    reduce_only: ratio < 1.0,
+                    ..order(t, s, side, delta.abs(), (OrderKind::Market, TimeInForce::NextBar), "overlay")
+                });
+            }
+        }
+        for order in exits.into_iter().chain(fresh_orders).chain(adjustments) {
             book.submit(order)?;
         }
         Ok(())
@@ -492,6 +558,346 @@ mod tests {
             (trade.price - price).abs() < 1e-9,
             "{trade:?}, expected price {price}"
         );
+    }
+
+    fn run_overlay(
+        panel: &MarketPanel,
+        spec: &StrategySpec,
+        ctx: &RunContext,
+        rules: &[(&str, &[f64])],
+    ) -> BacktestOutput {
+        let strategy = resolve_strategy(spec, ctx.execution.clone(), &panel.market, panel.timeframe).unwrap();
+        let matrices = rules.iter().map(|&(expr, values)| (expr.into(), values)).collect();
+        let when = &spec.portfolio.overlay[0].when;
+        let expression = qb_dsl::compile_stateful(when, &panel.market, panel.timeframe).unwrap();
+        let slots: Vec<_> = expression.slots.iter().map(|slot| qb_dsl::eval(panel, slot).unwrap()).collect();
+        let states = StateExpressions::from([(
+            when.clone(), crate::StateExpression { expression: &expression, slots: slots.iter().map(Vec::as_slice).collect() },
+        )]);
+        crate::run_resolved_strategy_with_state(
+            panel, &HashMap::<String, &[f64]>::new(), &[], &matrices, &states,
+            &strategy, ctx, &HashMap::new(), "overlay", 0, &|| false,
+        ).unwrap()
+    }
+
+    #[test]
+    fn overlay_zero_cancels_old_gtc_entries_and_liquidates_each_side_without_reopening() {
+        let mut panel = panel(&[[QUIET, QUIET], [QUIET, QUIET], [QUIET, [100.0, 110.0, 90.0, 100.0]], [QUIET, QUIET], [QUIET, QUIET]]);
+        panel.extra.insert("gate".into(), vec![0., 0., 1., 0., 0., 0., 0., 0., 0., 0.]);
+        let mut ctx = account_context(&panel);
+        ctx.cost_sensitivity_bps = vec![0.0, 10.0, 20.0];
+        for side in [TradeSide::Buy, TradeSide::Sell] {
+            let entry = clause("entry", Some(RuleOrderSpec::Limit { price: "level".into(), tif: Some(RuleTimeInForce::Gtc) }));
+            let clauses = if side == TradeSide::Buy {
+                [entry, None, None, None]
+            } else {
+                [None, entry, None, None]
+            };
+            let mut spec = spec(fixed(&[("US:A", 0.4), ("US:B", 0.4)]), clauses);
+            spec.portfolio.overlay = vec![qb_schema::OverlayRule {
+                when: "gate".into(), symbol: Some("US:A".into()), exposure: 0.0,
+            }];
+            let sign = if side == TradeSide::Buy { 1.0 } else { -1.0 };
+            let levels = [100.0, 100.0 - sign * 5.0].repeat(5);
+            let out = run_overlay(&panel, &spec, &ctx, &[
+                ("entry", &[1., 1., 0., 0., 0., 0., 0., 0., 0., 0.]),
+                ("level", &levels),
+            ]);
+            assert_eq!(out.trades.len(), 2, "{:?}", out.trades);
+            assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", side, sign * 4.0, 100.0, "entry_rule");
+            let closing = if side == TradeSide::Buy { TradeSide::Sell } else { TradeSide::Buy };
+            assert_fill(&out.trades[1], &panel.bar_label(2), "US:A", closing, -sign * 4.0, 100.0, "overlay");
+            assert_eq!(out.trades[1].weight_after, 0.0);
+            let warnings: Vec<_> = out.summary.snooping_guard.compliance_warnings.iter()
+                .filter(|warning| warning.contains("overlay 缩减或取消")).collect();
+            assert_eq!(warnings, ["overlay 缩减或取消 1 笔入场挂单"]);
+        }
+    }
+
+    #[test]
+    fn overlay_retires_old_long_gtc_exit_before_reentry() {
+        overlay_retires_old_gtc_exit(TradeSide::Buy);
+    }
+
+    #[test]
+    fn overlay_retires_old_short_gtc_exit_before_reentry() {
+        overlay_retires_old_gtc_exit(TradeSide::Sell);
+    }
+
+    fn overlay_retires_old_gtc_exit(side: TradeSide) {
+        let (sign, exit_side) = if side == TradeSide::Buy {
+            (1.0, TradeSide::Sell)
+        } else {
+            (-1.0, TradeSide::Buy)
+        };
+        let mut bars = [[QUIET]; 8];
+        bars[6][0] = [100.0, 125.0, 75.0, 100.0];
+        let mut panel = panel(&bars);
+        panel.extra.insert("gate".into(), vec![0., 0., 1., 1., 0., 0., 0., 0.]);
+        let entry = clause("entry", None);
+        let exit = clause("exit", Some(RuleOrderSpec::Limit {
+            price: "far".into(), tif: Some(RuleTimeInForce::Gtc),
+        }));
+        let mut spec = spec(fixed(&[("US:A", 0.4)]), if side == TradeSide::Buy {
+            [entry, None, exit, None]
+        } else {
+            [None, entry, None, exit]
+        });
+        spec.portfolio.overlay = vec![qb_schema::OverlayRule {
+            when: "gate".into(), symbol: Some("US:A".into()), exposure: 0.0,
+        }];
+        let out = run_overlay(&panel, &spec, &account_context(&panel), &[
+            ("entry", &[1., 0., 0., 0., 1., 0., 0., 0.]),
+            ("exit", &[0., 1., 0., 0., 0., 0., 0., 0.]),
+            ("far", &[100.0 + sign * 20.0; 8]),
+        ]);
+        assert_eq!(out.trades.len(), 3, "{:?}", out.trades);
+        assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", side, sign * 4.0, 100.0, "entry_rule");
+        assert_fill(&out.trades[1], &panel.bar_label(3), "US:A", exit_side, -sign * 4.0, 100.0, "overlay");
+        assert_eq!(out.trades[1].weight_after, 0.0);
+        assert_fill(&out.trades[2], &panel.bar_label(5), "US:A", side, sign * 4.0, 100.0, "entry_rule");
+    }
+
+    #[test]
+    fn overlay_and_old_gtc_exit_share_the_actual_quantity_on_both_sides() {
+        let mut panel = panel(&[[QUIET], [QUIET], [QUIET], [[100.0, 125.0, 75.0, 100.0]], [QUIET]]);
+        panel.volume.fill(10_000.0);
+        panel.extra.insert("amount".into(), vec![10_000., 400., 10_000., 10_000., 10_000.]);
+        panel.extra.insert("gate".into(), vec![0., 0., 1., 1., 1.]);
+        let mut ctx = account_context(&panel);
+        ctx.execution.max_participation = Some(0.5);
+        for (side, close, sign) in [(TradeSide::Buy, TradeSide::Sell, 1.), (TradeSide::Sell, TradeSide::Buy, -1.)] {
+            let entry = clause("entry", None);
+            let exit = clause("exit", Some(RuleOrderSpec::Limit {
+                price: "far".into(), tif: Some(RuleTimeInForce::Gtc),
+            }));
+            let mut spec = spec(fixed(&[("US:A", 0.4)]), if sign > 0.0 {
+                [entry, None, exit, None]
+            } else {
+                [None, entry, None, exit]
+            });
+            spec.portfolio.overlay = vec![qb_schema::OverlayRule {
+                when: "gate".into(), symbol: Some("US:A".into()), exposure: 0.,
+            }];
+            let limit = 100. + sign * 20.;
+            let out = run_overlay(&panel, &spec, &ctx, &[
+                ("entry", &[1., 0., 0., 0., 0.]),
+                ("exit", &[0., 1., 0., 0., 0.]),
+                ("far", &[limit; 5]),
+            ]);
+            assert_eq!(out.trades.len(), 4, "{:?}", out.trades);
+            assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", side, sign * 2., 100., "entry_rule");
+            assert_fill(&out.trades[1], &panel.bar_label(2), "US:A", side, sign * 2., 100., "entry_rule");
+            assert_fill(&out.trades[2], &panel.bar_label(3), "US:A", close, -sign * 2., limit, "rule_exit");
+            assert_fill(&out.trades[3], &panel.bar_label(3), "US:A", close, -sign * 2., 100., "overlay");
+            assert_eq!(out.trades[3].weight_after, 0.);
+        }
+    }
+
+    #[test]
+    fn overlay_recovery_does_not_add_behind_an_old_gtc_exit_on_either_side() {
+        let mut panel = panel(&[[QUIET]; 5]);
+        panel.extra.insert("gate".into(), vec![1., 1., 0., 0., 0.]);
+        for (side, sign) in [(TradeSide::Buy, 1.), (TradeSide::Sell, -1.)] {
+            let entry = clause("entry", None);
+            let exit = clause("exit", Some(RuleOrderSpec::Limit {
+                price: "far".into(), tif: Some(RuleTimeInForce::Gtc),
+            }));
+            let mut spec = spec(fixed(&[("US:A", 0.4)]), if sign > 0.0 {
+                [entry, None, exit, None]
+            } else {
+                [None, entry, None, exit]
+            });
+            spec.portfolio.overlay = vec![qb_schema::OverlayRule {
+                when: "gate".into(), symbol: Some("US:A".into()), exposure: 0.5,
+            }];
+            let out = run_overlay(&panel, &spec, &account_context(&panel), &[
+                ("entry", &[1., 0., 0., 0., 0.]),
+                ("exit", &[0., 1., 0., 0., 0.]),
+                ("far", &[100. + sign * 20.; 5]),
+            ]);
+            assert_eq!(out.trades.len(), 1, "{:?}", out.trades);
+            assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", side, sign * 2., 100., "entry_rule");
+        }
+    }
+
+    #[test]
+    fn blocked_market_rule_exit_settles_as_a_remainder_before_overlay() {
+        for (sign, use_t_plus_one) in [(1., true), (1., false), (-1., false)] {
+            let close = if sign > 0.0 { TradeSide::Sell } else { TradeSide::Buy };
+            let mut panel = panel(&[[QUIET]; 5]);
+            panel.extra.insert("gate".into(), vec![0., 0., 1., 1., 1.]);
+            if use_t_plus_one {
+                panel.timeframe = Timeframe::H4;
+                panel.bars[2] = panel.bars[1] + 4 * 3_600_000;
+                for (end, &start) in panel.bar_ends.iter_mut().zip(&panel.bars) {
+                    *end = start + 4 * 3_600_000;
+                }
+                panel.bar_to_idx = panel.bars.iter().copied().zip(0..).collect();
+            } else {
+                let field = if sign > 0. { "limit_down" } else { "limit_up" };
+                let locked = 100. - sign * 10.;
+                panel.extra.insert(field.into(), vec![locked; 5]);
+                panel.open[2] = locked;
+                panel.high[2] = locked;
+                panel.low[2] = locked;
+                panel.close[2] = locked;
+            }
+            let mut ctx = account_context(&panel);
+            ctx.execution.constraints = Some(MarketConstraints {
+                preset: false, limit_pct: None, t_plus_one: Some(use_t_plus_one), lot_size: None, min_notional: None,
+            });
+            let entry = clause("entry", None);
+            let exit = clause("exit", None);
+            let mut spec = spec(fixed(&[("US:A", 0.4)]), if sign > 0.0 {
+                [entry, None, exit, None]
+            } else {
+                [None, entry, None, exit]
+            });
+            spec.portfolio.overlay = vec![qb_schema::OverlayRule {
+                when: "gate".into(), symbol: Some("US:A".into()), exposure: 0.,
+            }];
+            let out = run_overlay(&panel, &spec, &ctx, &[
+                ("entry", &[1., 0., 0., 0., 0.]),
+                ("exit", &[0., 1., 0., 0., 0.]),
+            ]);
+            assert_eq!(out.trades.len(), 2, "{:?}", out.trades);
+            assert_fill(&out.trades[1], &panel.bar_label(3), "US:A", close, -sign * 4., 100., "rule_exit");
+        }
+    }
+
+    #[test]
+    fn retiring_flat_or_reversed_protection_preserves_live_remainder_prefix() {
+        use crate::orders::{IntrabarMode, OrderSettlement};
+        use crate::state::SettledState;
+
+        let panel = panel(&[[QUIET, QUIET]; 4]);
+        let mut book = OrderBook::new(IntrabarMode::WorstCase).unwrap();
+        let market = (OrderKind::Market, TimeInForce::NextBar);
+        let sell_limit = (OrderKind::Limit { limit_price: 120.0 }, TimeInForce::Gtc);
+        let buy_stop = (OrderKind::Stop { stop_price: 110.0 }, TimeInForce::Gtc);
+        for (s, side) in [(0, TradeSide::Sell), (1, TradeSide::Buy)] {
+            book.submit(OrderSpec { reduce_only: true, ..order(0, s, side, 4., market, "rule_exit") }).unwrap();
+        }
+        book.process_bar_with(&panel, 1, &qb_schema::FillPrice::NextOpen, |_, _| Some(OrderSettlement {
+            quantity: 0., remaining: 4., position_closed: false,
+        })).unwrap();
+        let mut inactive = order(1, 0, TradeSide::Sell, 4., sell_limit, "rule_exit");
+        inactive.reduce_only = true;
+        inactive.on_full_close = Some(Box::new(order(1, 0, TradeSide::Sell, 1., market, "reverse")));
+        book.submit(inactive).unwrap();
+        book.submit(OrderSpec { reduce_only: true, ..order(1, 1, TradeSide::Buy, 2., buy_stop, "attached") }).unwrap();
+        book.retire_unreducible(|s| Some([-2., -4.][s]));
+        assert!(!book.has_rule_exit_remainder(0));
+        assert!(book.has_rule_exit_remainder(1));
+        assert_eq!(book.pending().iter().map(|order| order.reason.as_str()).collect::<Vec<_>>(), ["rule_exit", "attached"]);
+
+        let native = spec(fixed(&[("US:B", 0.4)]), [None, clause("entry", None), None, None]);
+        let ctx = account_context(&panel);
+        let strategy = resolve_strategy(&native, ctx.execution, &panel.market, panel.timeframe).unwrap();
+        let matrices = RuleMatrices::from([("entry".into(), &[0.; 8][..])]);
+        let expression = qb_dsl::compile_stateful("true", "US", panel.timeframe).unwrap();
+        let states = StateExpressions::from([("true".into(), StateExpression { expression: &expression, slots: vec![] })]);
+        let specs = [qb_schema::OverlayRule { when: "true".into(), symbol: None, exposure: 0. }];
+        let overlay = Overlay::new(&specs, &states, &panel).unwrap();
+        let sizing = SizingContext { panel: &panel, sizing: &strategy.sizing, volatility: &[], atr: &[], warnings: None };
+        let rules = RuleOrders::new(native.portfolio.select.as_ref(), &matrices, &states, &[], sizing, &strategy.budget).unwrap().unwrap();
+        let mut exposure = 1.;
+        rules.submit(1, RuleAccount {
+            quantities: &[0., -4.], weights: &mut [0., -0.4], multipliers: &[1., 1.],
+            equity: 1000., state: &SettledState { positions: &[], portfolio: None },
+        }, &mut book, overlay.as_ref(), &mut exposure, None).unwrap();
+        assert_eq!(exposure, 0.);
+        assert_eq!(book.pending().len(), 2, "triggered exit already targets a full close");
+        book.clear_remainders();
+        assert_eq!(book.pending().len(), 1);
+        assert_eq!(book.pending()[0].reason, "attached");
+        book.retire_unreducible(|_| Some(0.));
+        assert!(book.pending().is_empty());
+    }
+
+    #[test]
+    fn overlay_recovery_resizes_live_longs_and_shorts_once() {
+        let mut panel = panel(&[[QUIET, QUIET]; 6]);
+        panel.extra.insert("gate".into(), vec![0., 0., 1., 0., 1., 0., 0., 0., 0., 0., 0., 0.]);
+        let mut spec = spec(
+            fixed(&[("US:A", 0.4), ("US:B", 0.4)]),
+            [clause("long", None), clause("short", None), None, None],
+        );
+        spec.portfolio.overlay = vec![qb_schema::OverlayRule {
+            when: "gate".into(), symbol: Some("US:A".into()), exposure: 0.5,
+        }];
+        let out = run_overlay(&panel, &spec, &account_context(&panel), &[
+            ("long", &[1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]),
+            ("short", &[0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]),
+        ]);
+        assert_eq!(out.trades.len(), 6, "{:?}", out.trades);
+        for (trade, (bar, symbol, side, quantity)) in out.trades[2..].iter().zip([
+            (2, "US:A", TradeSide::Sell, -2.0), (2, "US:B", TradeSide::Buy, 2.0),
+            (4, "US:A", TradeSide::Buy, 2.0), (4, "US:B", TradeSide::Sell, -2.0),
+        ]) {
+            assert_fill(trade, &panel.bar_label(bar), symbol, side, quantity, 100.0, "overlay");
+        }
+    }
+
+    #[test]
+    fn overlay_reduction_waits_for_t_plus_one_and_uses_market_remainder() {
+        let mut panel = panel(&[[QUIET]; 5]);
+        panel.timeframe = Timeframe::H4;
+        panel.bars[2] = panel.bars[1] + 4 * 3_600_000;
+        for (end, &start) in panel.bar_ends.iter_mut().zip(&panel.bars) {
+            *end = start + 4 * 3_600_000;
+        }
+        panel.bar_to_idx = panel.bars.iter().copied().zip(0..).collect();
+        panel.extra.insert("gate".into(), vec![0., 1., 1., 1., 1.]);
+        let mut ctx = account_context(&panel);
+        ctx.execution.constraints = Some(MarketConstraints {
+            preset: false, limit_pct: None, t_plus_one: Some(true), lot_size: None, min_notional: None,
+        });
+        let mut spec = spec(fixed(&[("US:A", 0.4)]), [clause("entry", None), None, None, None]);
+        spec.portfolio.overlay = vec![qb_schema::OverlayRule {
+            when: "gate".into(), symbol: Some("US:A".into()), exposure: 0.0,
+        }];
+        let out = run_overlay(&panel, &spec, &ctx, &[("entry", &[1., 0., 0., 0., 0.])]);
+        assert_eq!(out.trades.len(), 2, "{:?}", out.trades);
+        assert_fill(&out.trades[0], &panel.bar_label(1), "US:A", TradeSide::Buy, 4.0, 100.0, "entry_rule");
+        assert_fill(&out.trades[1], &panel.bar_label(3), "US:A", TradeSide::Sell, -4.0, 100.0, "overlay");
+        assert_eq!(out.trades[1].weight_after, 0.0);
+    }
+
+    #[test]
+    fn overlay_scales_remainders_and_contingent_reversals_without_scaling_stops() {
+        use crate::orders::{IntrabarMode, OrderSettlement};
+        let panel = panel(&[[QUIET]; 4]);
+        let mut book = OrderBook::new(IntrabarMode::WorstCase).unwrap();
+        let market = (OrderKind::Market, TimeInForce::NextBar);
+        let stop = (OrderKind::Stop { stop_price: 95.0 }, TimeInForce::Gtc);
+        let mut entry = order(0, 0, TradeSide::Buy, 10.0, market, "entry");
+        entry.attached_stop = Some(Box::new(order(0, 0, TradeSide::Sell, 10.0, stop, "attached")));
+        book.submit(entry).unwrap();
+        book.process_bar_with(&panel, 1, &qb_schema::FillPrice::NextOpen, |_, _| Some(OrderSettlement {
+            quantity: 2.0, remaining: 8.0, position_closed: false,
+        })).unwrap();
+        let mut exit = order(1, 0, TradeSide::Sell, 2.0, market, "rule_exit");
+        exit.reduce_only = true;
+        exit.on_full_close = Some(Box::new(order(1, 0, TradeSide::Sell, 6.0, market, "reverse")));
+        book.submit(exit).unwrap();
+        assert_eq!(book.scale_pending_entries(0.5), 2);
+        let [remainder, attached, exit] = book.pending() else { panic!("{:?}", book.pending()) };
+        assert_eq!(remainder.quantity, 4.0);
+        assert_eq!(exit.quantity, 2.0);
+        assert_eq!(exit.on_full_close.as_ref().unwrap().quantity, 3.0);
+        assert!(attached.reduce_only);
+        assert_eq!(attached.quantity, 2.0);
+        assert_eq!(attached.reducible_quantity(0.75), Some(0.75));
+        assert_eq!(attached.reducible_quantity(-0.75), None);
+
+        assert_eq!(book.scale_pending_entries(0.0), 2);
+        assert_eq!(book.pending().len(), 2);
+        assert!(book.pending()[1].on_full_close.is_none());
+        book.clear_remainders();
+        assert_eq!(book.pending().len(), 2, "neither surviving order was a remainder");
+        assert_eq!(book.scale_pending_entries(2.0), 0);
     }
 
     #[test]

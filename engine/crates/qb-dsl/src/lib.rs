@@ -6,6 +6,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 mod neutralize;
+mod state;
+
+pub use state::{StateVar, StateVars, StatefulExpr, compile_stateful, validate_strategy_expression};
 
 #[derive(Debug, Error)]
 pub enum DslError {
@@ -19,14 +22,24 @@ pub enum DslError {
     UnknownSymbol(String),
     #[error("invalid arguments for '{func}': {msg}")]
     InvalidArgs { func: String, msg: String },
+    #[error("状态变量不能用于时序/截面/多周期算子中")]
+    StateInPanelOperator,
+    #[error("含状态变量的表达式需要组合或持仓状态")]
+    StateRequired,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     Let,
+    And,
+    Or,
+    Not,
+    Bool(bool),
     Ident(String),
     Number { value: f64, digits_only: bool },
     Str(String),
+    BareDuration(String),
+    Dot,
     LParen,
     RParen,
     LBracket,
@@ -119,6 +132,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                 out.push(Token::Str(input[start + 1..i].into()));
                 i += 1;
             }
+            '.' if !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+                out.push(Token::Dot);
+                i += 1;
+            }
             c if c.is_ascii_digit() || c == '.' => {
                 let start = i;
                 while i < bytes.len() {
@@ -136,13 +153,21 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                     }
                 }
                 let s = &input[start..i];
+                let digits_only = s.bytes().all(|b| b.is_ascii_digit());
+                if digits_only && matches!(bytes.get(i), Some(b'd' | b'w'))
+                    && !bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                {
+                    i += 1;
+                    out.push(Token::BareDuration(input[start..i].into()));
+                    continue;
+                }
                 let val: f64 = s.parse().map_err(|_| DslError::Lex {
                     pos: start,
                     msg: format!("invalid number '{}'", s),
                 })?;
                 out.push(Token::Number {
                     value: val,
-                    digits_only: s.bytes().all(|b| b.is_ascii_digit()),
+                    digits_only,
                 });
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
@@ -156,22 +181,14 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                     }
                 }
                 let name = input[start..i].to_lowercase();
-                if matches!(name.as_str(), "pos" | "portfolio") {
-                    let suffix = input[i..].trim_start();
-                    if suffix.strip_prefix('.').is_some_and(|field| {
-                        field.trim_start().as_bytes().first()
-                            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-                    }) {
-                        return Err(DslError::Lex {
-                            pos: start,
-                            msg: "状态变量将在 M6.5 支持".into(),
-                        });
-                    }
-                }
-                out.push(if name == "let" {
-                    Token::Let
-                } else {
-                    Token::Ident(name)
+                out.push(match name.as_str() {
+                    "let" => Token::Let,
+                    "and" => Token::And,
+                    "or" => Token::Or,
+                    "not" => Token::Not,
+                    "true" => Token::Bool(true),
+                    "false" => Token::Bool(false),
+                    _ => Token::Ident(name),
                 });
             }
             _ => {
@@ -189,10 +206,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Number(f64),
+    Bool(bool),
     Duration { n: usize, unit: DurationUnit },
     Str(String),
     Field(String),
+    State(StateVar),
     UnaryNeg(Box<Expr>),
+    UnaryNot(Box<Expr>),
     Binary {
         op: BinOp,
         lhs: Box<Expr>,
@@ -225,11 +245,13 @@ impl PartialEq for Expr {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => a.to_bits() == b.to_bits(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Duration { n, unit }, Self::Duration { n: other_n, unit: other_unit }) => {
                 n == other_n && unit == other_unit
             }
             (Self::Field(a), Self::Field(b)) | (Self::Str(a), Self::Str(b)) => a == b,
-            (Self::UnaryNeg(a), Self::UnaryNeg(b)) => a == b,
+            (Self::State(a), Self::State(b)) => a == b,
+            (Self::UnaryNeg(a), Self::UnaryNeg(b)) | (Self::UnaryNot(a), Self::UnaryNot(b)) => a == b,
             (Self::Binary { op, lhs, rhs }, Self::Binary { op: b, lhs: bl, rhs: br }) => {
                 op == b && lhs == bl && rhs == br
             }
@@ -254,12 +276,14 @@ impl Hash for Expr {
         std::mem::discriminant(self).hash(state);
         match self {
             Self::Number(v) => v.to_bits().hash(state),
+            Self::Bool(v) => v.hash(state),
             Self::Duration { n, unit } => {
                 n.hash(state);
                 unit.hash(state);
             }
             Self::Field(name) | Self::Str(name) => name.hash(state),
-            Self::UnaryNeg(inner) => inner.hash(state),
+            Self::State(var) => var.hash(state),
+            Self::UnaryNeg(inner) | Self::UnaryNot(inner) => inner.hash(state),
             Self::Binary { op, lhs, rhs } => {
                 op.hash(state);
                 lhs.hash(state);
@@ -296,6 +320,8 @@ pub enum BinOp {
     Le,
     Eq,
     Ne,
+    And,
+    Or,
 }
 
 #[derive(Clone, Copy)]
@@ -314,6 +340,7 @@ enum Function {
     Rolling,
     TimeRank,
     TimeCorr,
+    Atr,
     Ref,
     CrossSection(CsOp),
     Group(CsOp),
@@ -331,6 +358,7 @@ impl Function {
             "ts_mean" | "ts_sum" | "ts_std" | "ts_min" | "ts_max" | "ts_ema" => Self::Rolling,
             "ts_rank" => Self::TimeRank,
             "ts_corr" => Self::TimeCorr,
+            "atr" => Self::Atr,
             "ref" => Self::Ref,
             "cs_rank" => Self::CrossSection(CsOp::Rank),
             "cs_demean" => Self::CrossSection(CsOp::Demean),
@@ -347,6 +375,7 @@ impl Function {
         match self {
             Self::Lag | Self::Rolling | Self::TimeRank => Some(2),
             Self::TimeCorr => Some(3),
+            Self::Atr => Some(1),
             _ => None,
         }
     }
@@ -360,9 +389,12 @@ struct Parser<'a> {
     bindings: HashMap<String, (Expr, usize)>,
     unbound_fields: HashSet<String>,
     categorical_fields: HashSet<&'a str>,
+    preserve_field_plus: bool,
+    uses_pos: bool,
+    uses_portfolio: bool,
+    literal_count: u32,
     inside_intraday: bool,
     tf_target: Option<Timeframe>,
-    literal_count: u32,
     // The budget includes every expanded binding RHS and the expanded body.
     expanded_nodes: Option<usize>,
 }
@@ -419,6 +451,7 @@ impl Parser<'_> {
                 "let binding '{name}' is referenced before its definition"
             )));
         }
+        state::validate_locations(&expr, self.tf_target.is_none() && !self.inside_intraday)?;
         validate_no_lookahead(&expr, false, self.tf_target, self.inside_intraday)?;
         let size = self.expanded_nodes.unwrap_or_default() - before;
         self.bindings.insert(name.clone(), (expr, size));
@@ -465,7 +498,25 @@ impl Parser<'_> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, DslError> {
-        self.parse_cmp()
+        self.parse_logical(Token::Or, BinOp::Or, |parser| {
+            parser.parse_logical(Token::And, BinOp::And, Self::parse_cmp)
+        })
+    }
+
+    fn parse_logical(
+        &mut self,
+        token: Token,
+        op: BinOp,
+        next: impl Fn(&mut Self) -> Result<Expr, DslError>,
+    ) -> Result<Expr, DslError> {
+        let mut lhs = next(self)?;
+        while self.peek() == &token {
+            self.bump();
+            self.add_nodes(1)?;
+            let rhs = next(self)?;
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+        Ok(lhs)
     }
 
     fn parse_intraday(&mut self) -> Result<Expr, DslError> {
@@ -581,13 +632,20 @@ impl Parser<'_> {
             }
         }
 
-        let mut expr = self.parse_postfix()?;
+        let mut expr = if matches!(self.peek(), Token::Not) {
+            self.bump();
+            self.add_nodes(1)?;
+            Expr::UnaryNot(Box::new(self.parse_unary()?))
+        } else {
+            self.parse_postfix()?
+        };
         // Retain unary plus on strings and fields that are categorical on any
         // evaluation panel. Bindings can expand onto a different panel.
         if has_plus
             && negations == 0
             && (matches!(&expr, Expr::Str(_))
-                || matches!(&expr, Expr::Field(name) if !self.inside_intraday && self.categorical_fields.contains(name.as_str())))
+                || matches!(&expr, Expr::Field(name) if !self.inside_intraday
+                    && (self.preserve_field_plus || self.categorical_fields.contains(name.as_str()))))
         {
             self.add_nodes(1)?;
             expr = Expr::Call {
@@ -604,6 +662,7 @@ impl Parser<'_> {
     fn parse_postfix(&mut self) -> Result<Expr, DslError> {
         let mut expr = self.parse_primary()?;
         while matches!(self.peek(), Token::LBracket) {
+            state::validate_locations(&expr, false)?;
             self.bump();
             let lag = match self.bump() {
                 Token::Number { value, digits_only: true } if value.is_finite() => Expr::Number(value),
@@ -632,9 +691,45 @@ impl Parser<'_> {
                 self.literal_count += 1;
                 Ok(Expr::Number(value))
             }
+            Token::Bool(value) => {
+                self.add_nodes(1)?;
+                Ok(Expr::Bool(value))
+            }
             Token::Str(value) => {
                 self.add_nodes(1)?;
                 Ok(Expr::Str(value))
+            }
+            Token::Ident(scope) if matches!(self.peek(), Token::Dot) => {
+                self.bump();
+                let Token::Ident(name) = self.bump() else {
+                    return Err(DslError::Parse("expected a state variable name after '.'".into()));
+                };
+                self.add_nodes(1)?;
+                let window = if matches!(self.peek(), Token::LParen) {
+                    self.bump();
+                    let arg = if let Token::BareDuration(literal) = self.peek() {
+                        let literal = parse_duration(&name, literal)?;
+                        self.bump();
+                        self.add_nodes(1)?;
+                        literal
+                    } else {
+                        self.parse_expr()?
+                    };
+                    if !matches!(self.bump(), Token::RParen) {
+                        return Err(DslError::Parse(format!("expected ')' after {scope}.{name}")));
+                    }
+                    state::validate_locations(&arg, false)?;
+                    if matches!(arg, Expr::Duration { .. } | Expr::Str(_)) {
+                        self.literal_count += 1;
+                    }
+                    Some(arg)
+                } else {
+                    None
+                };
+                let var = StateVar::parse(&scope, name, window)?;
+                self.uses_pos |= var.is_pos();
+                self.uses_portfolio |= !var.is_pos();
+                Ok(Expr::State(var))
             }
             Token::Ident(name) => {
                 if matches!(self.peek(), Token::LParen) {
@@ -652,7 +747,14 @@ impl Parser<'_> {
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Token::RParen) {
                         loop {
-                            args.push(self.parse_expr()?);
+                            if name == "atr" && let Token::BareDuration(literal) = self.peek() {
+                                args.push(parse_duration(&name, literal)?);
+                                self.bump();
+                                self.add_nodes(1)?;
+                                self.literal_count += 1;
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
                             if matches!(self.peek(), Token::Comma) {
                                 self.bump();
                             } else {
@@ -699,13 +801,22 @@ impl Parser<'_> {
 }
 
 pub fn parse(expression: &str) -> Result<Expr, DslError> {
-    parse_with_bindings(expression, HashSet::new()).map(|(expr, _, _)| expr)
+    parse_with_bindings(expression, HashSet::new(), false).map(|parsed| parsed.expr)
+}
+
+struct Parsed {
+    expr: Expr,
+    bindings: Vec<String>,
+    uses_pos: bool,
+    uses_portfolio: bool,
+    literal_count: u32,
 }
 
 fn parse_with_bindings(
     expression: &str,
     categorical_fields: HashSet<&str>,
-) -> Result<(Expr, Vec<String>, u32), DslError> {
+    preserve_field_plus: bool,
+) -> Result<Parsed, DslError> {
     let tokens = tokenize(expression)?;
     let mut parser = Parser {
         expanded_nodes: tokens.contains(&Token::Let).then_some(0),
@@ -714,9 +825,12 @@ fn parse_with_bindings(
         bindings: HashMap::new(),
         unbound_fields: HashSet::new(),
         categorical_fields,
+        preserve_field_plus,
+        uses_pos: false,
+        uses_portfolio: false,
+        literal_count: 0,
         inside_intraday: false,
         tf_target: None,
-        literal_count: 0,
     };
     while matches!(parser.peek(), Token::Let) {
         parser.parse_binding()?;
@@ -725,10 +839,14 @@ fn parse_with_bindings(
     if !matches!(parser.peek(), Token::Eof) {
         return Err(DslError::Parse(format!("trailing token {:?}", parser.peek())));
     }
+    state::validate_locations(&expr, true)?;
     validate_no_lookahead(&expr, false, None, false)?;
     let mut names: Vec<_> = parser.bindings.into_keys().collect();
     names.sort_unstable();
-    Ok((expr, names, parser.literal_count))
+    Ok(Parsed {
+        expr, bindings: names, uses_pos: parser.uses_pos, uses_portfolio: parser.uses_portfolio,
+        literal_count: parser.literal_count,
+    })
 }
 
 fn parse_duration(func: &str, literal: &str) -> Result<Expr, DslError> {
@@ -755,6 +873,7 @@ fn parse_duration(func: &str, literal: &str) -> Result<Expr, DslError> {
     Ok(Expr::Duration { n, unit })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Window {
     Bars(usize),
     Duration { n: usize, unit: DurationUnit },
@@ -762,6 +881,10 @@ enum Window {
 
 impl Window {
     fn in_bars(self, func: &str, panel: &MarketPanel) -> Result<usize, DslError> {
+        self.resolve(func, panel.timeframe, &panel.market)
+    }
+
+    fn resolve(self, func: &str, timeframe: Timeframe, market: &str) -> Result<usize, DslError> {
         let (n, unit) = match self {
             Self::Bars(n) => return Ok(n),
             Self::Duration { n, unit } => (n, unit),
@@ -770,7 +893,7 @@ impl Window {
             DurationUnit::Day => 'd',
             DurationUnit::Week => 'w',
         };
-        panel.timeframe.parse_window_bars(&format!("{n}{suffix}"), &panel.market)
+        timeframe.parse_window_bars(&format!("{n}{suffix}"), market)
             .map_err(|msg| DslError::InvalidArgs { func: func.into(), msg })
     }
 }
@@ -835,7 +958,7 @@ fn normalize_intraday_child(expr: &mut Expr) {
             normalize_intraday_child(expr);
         }
         Expr::Call { args, .. } => args.iter_mut().for_each(normalize_intraday_child),
-        Expr::UnaryNeg(child) => normalize_intraday_child(child),
+        Expr::UnaryNeg(child) | Expr::UnaryNot(child) => normalize_intraday_child(child),
         Expr::Binary { lhs, rhs, .. } => {
             normalize_intraday_child(lhs);
             normalize_intraday_child(rhs);
@@ -851,14 +974,16 @@ fn validate_no_lookahead(
     inside_intraday: bool,
 ) -> Result<(), DslError> {
     match expr {
-        Expr::Number(_) | Expr::Field(_) => Ok(()),
+        Expr::Number(_) | Expr::Bool(_) | Expr::Field(_) | Expr::State(_) => Ok(()),
         Expr::Duration { .. } | Expr::Str(_) if inside_intraday => {
             Err(invalid_intraday(INTRADAY_INTEGER_WINDOW))
         }
         Expr::Duration { .. } | Expr::Str(_) => Err(DslError::Parse(
             "string literals are allowed only as durations in windows and lag indices or as designated arguments to ref, tf or intraday".into(),
         )),
-        Expr::UnaryNeg(inner) => validate_no_lookahead(inner, inside_ref, timeframe, inside_intraday),
+        Expr::UnaryNeg(inner) | Expr::UnaryNot(inner) => {
+            validate_no_lookahead(inner, inside_ref, timeframe, inside_intraday)
+        }
         Expr::Binary { lhs, rhs, .. } => {
             validate_no_lookahead(lhs, inside_ref, timeframe, inside_intraday)?;
             validate_no_lookahead(rhs, inside_ref, timeframe, inside_intraday)
@@ -922,6 +1047,9 @@ fn validate_no_lookahead(
 pub struct Analysis {
     /// Count of numeric and duration literals in the parsed AST (used for M8 parameter counting).
     pub literal_count: u32,
+    pub uses_pos: bool,
+    pub uses_portfolio: bool,
+    pub uses_state: bool,
     /// Panel fields the expression reads, sorted (e.g. `["close", "volume"]`).
     pub fields: Vec<String>,
     /// Raw source fields those need (`ret` needs `close`, `adv20` needs `close` and `volume`).
@@ -1009,7 +1137,7 @@ fn intraday_warmup(expr: &Expr) -> Result<usize, DslError> {
             "adv20" => 20,
             _ => 0,
         }),
-        Expr::UnaryNeg(child) => intraday_warmup(child),
+        Expr::UnaryNeg(child) | Expr::UnaryNot(child) => intraday_warmup(child),
         Expr::Binary { lhs, rhs, .. } => Ok(intraday_warmup(lhs)?.max(intraday_warmup(rhs)?)),
         Expr::Call { name, args } => {
             let window = match Function::from_name(name).and_then(|f| f.window_arity()) {
@@ -1030,12 +1158,15 @@ fn intraday_warmup(expr: &Expr) -> Result<usize, DslError> {
 
 /// Parse an expression and derive its data requirements, scope and reference symbols.
 pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
-    let (ast, _, literal_count) = parse_with_bindings(expression, HashSet::new())?;
+    let parsed = parse_with_bindings(expression, HashSet::new(), false)?;
     let mut walk = AnalysisWalk::default();
-    walk.visit(&ast, None, &mut Vec::new())?;
+    walk.visit(&parsed.expr, None, &mut Vec::new())?;
     let main = walk.panels.remove(&None).unwrap_or_default();
     Ok(Analysis {
-        literal_count,
+        literal_count: parsed.literal_count,
+        uses_pos: parsed.uses_pos,
+        uses_portfolio: parsed.uses_portfolio,
+        uses_state: parsed.uses_pos || parsed.uses_portfolio,
         requires: main.requirements(),
         fields: main.fields.into_iter().collect(),
         cross_sectional: walk.cross_sectional,
@@ -1091,7 +1222,7 @@ impl AnalysisWalk {
         refs: &mut Vec<&'e str>,
     ) -> Result<(), DslError> {
         match e {
-            Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) => Ok(()),
+            Expr::Number(_) | Expr::Bool(_) | Expr::Duration { .. } | Expr::Str(_) => Ok(()),
             Expr::Field(name) => {
                 let ident = name
                     .chars()
@@ -1114,7 +1245,8 @@ impl AnalysisWalk {
                     .insert(name.clone());
                 Ok(())
             }
-            Expr::UnaryNeg(inner) => self.visit(inner, timeframe, refs),
+            Expr::State(_) => Ok(()),
+            Expr::UnaryNeg(inner) | Expr::UnaryNot(inner) => self.visit(inner, timeframe, refs),
             Expr::Binary { lhs, rhs, .. } => {
                 self.visit(lhs, timeframe, refs)?;
                 self.visit(rhs, timeframe, refs)
@@ -1171,6 +1303,8 @@ impl AnalysisWalk {
                     Some(Function::CrossSection(_) | Function::Group(_) | Function::Neutralize) => {
                         self.cross_sectional = true;
                     }
+                    Some(Function::Atr) => self.panels.entry(timeframe).or_default().fields
+                        .extend(["high".into(), "low".into(), "close".into()]),
                     Some(_) => {}
                     None => return Err(DslError::UnknownSymbol(name.clone())),
                 }
@@ -1215,10 +1349,13 @@ pub fn eval_with_context(
         .flat_map(|p| p.categorical.keys().filter(|name| p.field(name).is_none()))
         .map(String::as_str)
         .collect();
-    let (ast, bindings, _) = parse_with_bindings(expression, categorical_fields)?;
-    check_bindings(panel, &bindings)?;
-    Ok(Evaluator::new(panel, ctx, &ast)
-        .eval_numeric(&ast, "formula result")?
+    let parsed = parse_with_bindings(expression, categorical_fields, false)?;
+    if parsed.uses_pos || parsed.uses_portfolio {
+        return Err(DslError::StateRequired);
+    }
+    check_bindings(panel, &parsed.bindings)?;
+    Ok(Evaluator::new(panel, ctx, &parsed.expr)
+        .eval_numeric(&parsed.expr, "formula result")?
         .into_vec(panel.n_dates() * panel.n_symbols()))
 }
 
@@ -1378,9 +1515,9 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
         );
         match expr {
             // Each tf body gets its own evaluator and expression cache.
-            Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) | Expr::Field(_) | Expr::Tf { .. }
-            | Expr::Intraday { .. } => {}
-            Expr::UnaryNeg(inner) => self.visit(inner),
+            Expr::Number(_) | Expr::Bool(_) | Expr::Duration { .. } | Expr::Str(_) | Expr::Field(_) | Expr::Tf { .. }
+            | Expr::Intraday { .. } | Expr::State(_) => {}
+            Expr::UnaryNeg(inner) | Expr::UnaryNot(inner) => self.visit(inner),
             Expr::Binary { lhs, rhs, .. } => {
                 self.visit(lhs);
                 self.visit(rhs);
@@ -1407,6 +1544,7 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
 
         let value = match expr {
             Expr::Number(v) => NumericValue::Scalar(*v).into(),
+            Expr::Bool(v) => NumericValue::Scalar(f64::from(*v)).into(),
             Expr::Duration { .. } | Expr::Str(_) => unreachable!("literal positions are validated when parsing"),
             Expr::Field(name) => {
                 if let Some(values) = self.panel.field(name) {
@@ -1418,22 +1556,12 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 }
             }
             Expr::UnaryNeg(inner) => unary(&self.eval_numeric(inner, "unary '-'")?, |v| -v).into(),
+            Expr::UnaryNot(inner) => unary(&self.eval_numeric(inner, "not")?, |v| f64::from(!truth(v))).into(),
+            Expr::State(_) => return Err(DslError::StateRequired),
             Expr::Binary { op, lhs, rhs } => {
                 let a = self.eval_numeric(lhs, "binary operator")?;
                 let b = self.eval_numeric(rhs, "binary operator")?;
-                let result = match op {
-                    BinOp::Add => binary(&a, &b, |x, y| x + y),
-                    BinOp::Sub => binary(&a, &b, |x, y| x - y),
-                    BinOp::Mul => binary(&a, &b, |x, y| x * y),
-                    BinOp::Div => binary(&a, &b, |x, y| if y == 0.0 { f64::NAN } else { x / y }),
-                    BinOp::Gt => compare(&a, &b, |x, y| x > y),
-                    BinOp::Ge => compare(&a, &b, |x, y| x >= y),
-                    BinOp::Lt => compare(&a, &b, |x, y| x < y),
-                    BinOp::Le => compare(&a, &b, |x, y| x <= y),
-                    BinOp::Eq => compare(&a, &b, |x, y| (x - y).abs() < 1e-12),
-                    BinOp::Ne => compare(&a, &b, |x, y| (x - y).abs() >= 1e-12),
-                };
-                result.into()
+                binary(&a, &b, |x, y| op.eval(x, y)).into()
             }
             Expr::Call { name, args } => self.call(name, args)?,
             Expr::Tf { target, child, bindings } => self.eval_tf(*target, child, bindings)?.into(),
@@ -1540,6 +1668,10 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
             Function::from_name(name).ok_or_else(|| DslError::UnknownSymbol(name.into()))?;
         match function {
             Function::UnaryPlus => Ok(self.eval_numeric(&args[0], "unary '+'")?.into()),
+            Function::Atr => {
+                let window = extract_positive_window(name, &args[0])?.in_bars(name, panel)?;
+                Ok(qb_data::wilder_atr(panel, window).into())
+            }
             Function::UnaryMath => {
                 check_arity(name, args, 1)?;
                 let x = self.eval_numeric(&args[0], name)?;
@@ -1771,18 +1903,33 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
     }
 }
 
-fn compare<'a>(
-    a: &NumericValue<'a>,
-    b: &NumericValue<'a>,
-    predicate: impl Fn(f64, f64) -> bool + Sync,
-) -> NumericValue<'a> {
-    binary(a, b, |x, y| {
-        if x.is_finite() && y.is_finite() {
-            f64::from(predicate(x, y))
+fn truth(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+impl BinOp {
+    fn eval(self, x: f64, y: f64) -> f64 {
+        let compare = |test| if x.is_finite() && y.is_finite() {
+            f64::from(test)
         } else {
             f64::NAN
+        };
+        match self {
+            Self::Add => x + y,
+            Self::Sub => x - y,
+            Self::Mul => x * y,
+            Self::Div if y == 0.0 => f64::NAN,
+            Self::Div => x / y,
+            Self::Gt => compare(x > y),
+            Self::Ge => compare(x >= y),
+            Self::Lt => compare(x < y),
+            Self::Le => compare(x <= y),
+            Self::Eq => compare((x - y).abs() < 1e-12),
+            Self::Ne => compare((x - y).abs() >= 1e-12),
+            Self::And => f64::from(truth(x) && truth(y)),
+            Self::Or => f64::from(truth(x) || truth(y)),
         }
-    })
+    }
 }
 
 fn rolling_intraday(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
@@ -2276,6 +2423,25 @@ mod tests {
     }
 
     #[test]
+    fn state_atr_logic_and_reference_literals_preserve_source_counts() {
+        for (expression, expected) in [
+            ("atr(20) + atr(20d) + atr('20d')", 3),
+            ("portfolio.ret(2) or portfolio.vol(2w) or portfolio.ret('5d')", 3),
+            ("let w = 20; let rule = atr(w) > .5; (rule and pos.side >= 1) or (rule and portfolio.vol(w) > 0)", 4),
+            ("tf('1w', let a = atr('2w'); a[1] > 0) or intraday('5m', atr(10) > 0, 'last')", 5),
+            ("ref('Tech', close) > close and not FALSE or TRUE and portfolio.nav > pos.avg_price", 0),
+            ("let inactive = portfolio.ret('20d'); not false and true", 1),
+        ] {
+            let analysis = analyze(expression).unwrap_or_else(|error| panic!("{expression}: {error}"));
+            assert_eq!(analysis.literal_count, expected, "{expression}");
+        }
+        let pure = analyze("true and not false").unwrap();
+        assert!(pure.fields.is_empty());
+        assert!(analyze("atr(true)").is_err());
+        assert!(analyze("portfolio.vol(false)").is_err());
+    }
+
+    #[test]
     fn intraday_dependencies_expand_bindings_and_deduplicate() {
         let analysis = analyze(
             "let a = custom + ref('US:SPY', ret); +             open + ref('US:QQQ', volume) + intraday('5m', a, 'mean') +             + intraday('5m', let b = custom; b + ref('US:SPY', ret), 'mean')",
@@ -2595,13 +2761,19 @@ mod tests {
     }
 
     #[test]
-    fn state_variables_are_rejected_only_in_code() {
-        for expr in ["pos.return > 0", "portfolio.nav > 0", "let x = POS . qty; x"] {
-            assert!(analyze(expr).unwrap_err().to_string().contains("状态变量将在 M6.5 支持"));
+    fn state_variables_are_recognized_only_in_code() {
+        for (expr, flags) in [
+            ("pos.return > 0", (true, false, true)),
+            ("portfolio.nav > 0", (false, true, true)),
+        ] {
+            let analysis = analyze(expr).unwrap();
+            assert_eq!((analysis.uses_pos, analysis.uses_portfolio, analysis.uses_state), flags);
         }
+        assert!(matches!(analyze("let x = POS . qty; x"), Err(DslError::UnknownSymbol(_))));
         let analysis = analyze(r#"ref("pos.x", close) + ref('portfolio.nav', close) + 1.5"#).unwrap();
         assert_eq!(analysis.extra_symbols, ["portfolio.nav", "pos.x"]);
-        assert!(analyze("let pos = 1.5; pos > .5").is_ok());
+        assert!(!analysis.uses_state);
+        assert!(!analyze("let pos = 1.5; pos > .5").unwrap().uses_state);
     }
 
     #[test]

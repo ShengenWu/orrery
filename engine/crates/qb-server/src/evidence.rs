@@ -1,6 +1,6 @@
 //! Evidence captured from the inputs of a completed backtest, and frozen replay.
 
-use crate::{Binding, EngineState, InlineExpression, PreparedBacktest, new_run_id, research};
+use crate::{Binding, EngineState, PreparedBacktest, RuleExpressions, new_run_id, research};
 use anyhow::{Result, ensure};
 use qb_backtest::{BacktestOutput, resolve_strategy};
 use qb_data::{
@@ -328,7 +328,7 @@ impl RunCapture {
         universe: UniverseEntry,
         signal_factors: Vec<FactorSpec>,
         filters: &[FactorSpec],
-        rules: &BTreeMap<String, InlineExpression>,
+        expressions: &RuleExpressions,
         panels: RunPanels,
         artifacts: Vec<ArtifactSnapshot>,
         artifact_drifts: Vec<String>,
@@ -341,7 +341,7 @@ impl RunCapture {
             signal_factors
                 .iter()
                 .chain(filters)
-                .chain(rules.values().map(|inline| &inline.factor)),
+                .chain(expressions.panel_inputs().map(|inline| &inline.factor)),
         )?;
         let (source_snapshot, redacted_keys) = redact_source_entry(source);
         let mut universe_snapshot = panel.universe_snapshot().ok_or(InvalidRunEvidence)?.clone();
@@ -622,23 +622,19 @@ pub(super) fn replay(
         cost_sensitivity_bps: inputs.cost_sensitivity_bps.clone(),
         hypothesis_id: original.hypothesis_id.clone(),
     };
-    let rules = EngineState::prepare_rule_expressions(
-        &data,
-        &evidence.source_id,
-        full.timeframe,
-        &original.spec,
-    )?;
+    let binding = Binding {
+        universe_id: universe.id.clone(),
+        source_id: evidence.source_id,
+        market: universe.market.clone(),
+    };
+    let expressions = EngineState::prepare_rule_expressions(&data, &binding, full.timeframe, &original.spec)?;
     let prepared = PreparedBacktest {
-        binding: Binding {
-            universe_id: universe.id.clone(),
-            source_id: evidence.source_id,
-            market: universe.market.clone(),
-        },
+        binding,
         timeframe: full.timeframe,
         strategy,
         actor: Some(actor),
         generation: data.factor_cache().generation(),
-        rules,
+        expressions,
     };
     let replay = ReplayPlan {
         data,
