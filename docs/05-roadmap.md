@@ -76,7 +76,7 @@
 - [x] **M5.4 调仓触发**：`every_n_bars`、`calendar`、`drift_trigger`、`min_trade_weight`。
 - [x] **M5.5 账户 v2**：股数记账、空头、保证金与强平。
 - [x] **M5.6 订单**：止损单、限价单、`vwap_next`、同一 bar 内成交顺序。
-- [ ] **M5.7a 成本**：最低佣金、冲击成本、成交额占比上限。
+- [x] **M5.7a 成本**：最低佣金、冲击成本、成交额占比上限。
 - [x] **M5.7b 融资与分红**：资金费率、融券费、分红与总回报口径（[12](12-quantdinger-hands-on-comparison.md) §4）。
 - [ ] **M5.8 市场约束**：涨跌停、A 股 T+1、整手、最小成交额、可卖空。
 - [x] **M5.9a App**：4h K 线解析与时间显示（`chart.html` RFC3339 对齐、`QB.parseBarTime`、按数据源时区显示与 `timeframe` 标签）。
