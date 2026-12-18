@@ -174,6 +174,17 @@ pub fn resolve_strategy(
 ) -> Result<ResolvedStrategy> {
     resolve_timeframe(spec.timeframe, Some(timeframe))?;
     let portfolio = &spec.portfolio;
+    ensure!(
+        spec.spec_version == Some(2) || portfolio.overlay.is_empty(),
+        "portfolio.overlay requires strategy.spec_version 2"
+    );
+    for (i, rule) in portfolio.overlay.iter().enumerate() {
+        ensure!(!rule.when.trim().is_empty(), "portfolio.overlay[{i}].when must be nonempty");
+        ensure!(
+            rule.exposure.is_finite() && (0.0..=1.0).contains(&rule.exposure),
+            "portfolio.overlay[{i}].exposure must be finite and between 0 and 1"
+        );
+    }
     validate_rebalance_config(portfolio.rebalance_config.as_ref())?;
     let (parts, is_from_v1) = match spec.spec_version.unwrap_or(1) {
         1 => (upgrade_v1(portfolio)?, true),

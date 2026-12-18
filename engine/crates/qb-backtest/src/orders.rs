@@ -137,6 +137,41 @@ impl OrderBook {
         &self.pending
     }
 
+    /// Shrink outstanding entries and contingent reversals, preserving the
+    /// relative order and prefix of triggered remainders.
+    pub(super) fn scale_pending_entries(&mut self, ratio: f64) -> usize {
+        if ratio >= 1.0 {
+            return 0;
+        }
+        let mut changed = 0;
+        let mut visited = 0;
+        let mut kept_remainders = 0;
+        self.pending.retain_mut(|order| {
+            let was_remainder = visited < self.remainder_count;
+            visited += 1;
+            if let Some(reverse) = &mut order.on_full_close
+                && !reverse.reduce_only
+            {
+                changed += 1;
+                reverse.quantity *= ratio;
+                if reverse.quantity <= POSITION_TOLERANCE {
+                    order.on_full_close = None;
+                }
+            }
+            if !order.reduce_only {
+                changed += 1;
+                order.quantity *= ratio;
+                if order.quantity <= POSITION_TOLERANCE {
+                    return false;
+                }
+            }
+            kept_remainders += usize::from(was_remainder);
+            true
+        });
+        self.remainder_count = kept_remainders;
+        changed
+    }
+
     pub fn has_pending(&self, symbol_idx: usize, side: TradeSide) -> bool {
         self.pending.iter().any(|order| order.symbol_idx == symbol_idx && order.side == side)
     }
@@ -149,11 +184,27 @@ impl OrderBook {
     /// Clear the usual remainders and retire exits with no position left to reduce.
     pub(super) fn clear_after_liquidation(&mut self, position_at: impl Fn(usize) -> Option<f64>) {
         self.clear_remainders();
+        self.retire_unreducible(position_at);
+    }
+
+    pub(super) fn retire_unreducible(&mut self, position_at: impl Fn(usize) -> Option<f64>) {
+        let mut index = 0;
+        let mut remainders = 0;
         self.pending.retain(|order| {
-            !order.reduce_only
+            let keep = !order.reduce_only
                 || position_at(order.symbol_idx)
-                    .is_none_or(|held| order.reducible_quantity(held).is_some())
+                    .is_none_or(|held| order.reducible_quantity(held).is_some());
+            remainders += usize::from(keep && index < self.remainder_count);
+            index += 1;
+            keep
         });
+        self.remainder_count = remainders;
+    }
+
+    pub(super) fn has_rule_exit_remainder(&self, symbol_idx: usize) -> bool {
+        self.pending[..self.remainder_count].iter().any(|order| {
+            order.symbol_idx == symbol_idx && order.reduce_only && order.reason == "rule_exit"
+        })
     }
 
     /// Match prices and report fills in settlement order without a share ledger.
