@@ -120,13 +120,27 @@ pub fn compute_factor_cached_with_coarse(
     spec: &FactorSpec,
     workspace_root: &Path,
 ) -> Result<Arc<Vec<f64>>> {
+    compute_factor_cached_with_context(cache, panel, coarse, spec, workspace_root, || Ok(Default::default()))
+}
+
+/// Load the intraday results only on a factor-cache miss, using the same immutable panel key.
+pub fn compute_factor_cached_with_context(
+    cache: &FactorCache,
+    panel: &FactorPanel,
+    coarse: &[(Timeframe, &FactorPanel)],
+    spec: &FactorSpec,
+    workspace_root: &Path,
+    load_intraday: impl FnOnce() -> Result<std::collections::BTreeMap<qb_dsl::IntradayKey, Vec<f64>>>,
+) -> Result<Arc<Vec<f64>>> {
     let artifact = match &spec.source {
         FactorSource::Dsl { .. } => None,
         FactorSource::Artifact { path, .. } => Some(artifact_path(path, workspace_root)),
     };
     cache.get_or_compute_with_coarse(panel, coarse, &spec.source, artifact.as_deref(), || {
+        let intraday = load_intraday()?;
         let ctx = EvalContext {
             coarse_panels: coarse.iter().map(|&(tf, p)| (tf, &**p)).collect(),
+            intraday_results: intraday.iter().map(|(key, matrix)| (key.clone(), matrix.as_slice())).collect(),
         };
         compute_factor_with_context(panel, spec, workspace_root, &ctx)
     })
@@ -607,12 +621,12 @@ mod tests {
         let root = Path::new(".");
         enrich_factor(&mut spec, root).unwrap();
         assert!(spec.requires.is_empty());
-        let ctx = EvalContext { coarse_panels: [(Timeframe::W1, &weekly)].into() };
+        let ctx = EvalContext { coarse_panels: [(Timeframe::W1, &weekly)].into(), ..Default::default() };
         let err = compute_factor_with_context(&daily, &spec, root, &ctx).unwrap_err();
         assert!(err.to_string().contains("needs field(s) weekly_value"));
 
         weekly.extra.insert("weekly_value".into(), vec![17.0; weekly.close.len()]);
-        let ctx = EvalContext { coarse_panels: [(Timeframe::W1, &weekly)].into() };
+        let ctx = EvalContext { coarse_panels: [(Timeframe::W1, &weekly)].into(), ..Default::default() };
         let values = compute_factor_with_context(&daily, &spec, root, &ctx).unwrap();
         assert_eq!(values, vec![17.0; daily.close.len()]);
     }

@@ -195,6 +195,12 @@ pub enum Expr {
         child: Box<Expr>,
         bindings: Vec<String>,
     },
+    Intraday {
+        fine: String,
+        child: Box<Expr>,
+        reducer: IntradayReducer,
+        bindings: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -220,6 +226,10 @@ impl PartialEq for Expr {
                 Self::Tf { target, child, bindings },
                 Self::Tf { target: other_target, child: other_child, bindings: other_bindings },
             ) => target == other_target && child == other_child && bindings == other_bindings,
+            (
+                Self::Intraday { fine, child, reducer, bindings },
+                Self::Intraday { fine: other_fine, child: other_child, reducer: other_reducer, bindings: other_bindings },
+            ) => fine == other_fine && child == other_child && reducer == other_reducer && bindings == other_bindings,
             _ => false,
         }
     }
@@ -250,6 +260,12 @@ impl Hash for Expr {
             Self::Tf { target, child, bindings } => {
                 target.hash(state);
                 child.hash(state);
+                bindings.hash(state);
+            }
+            Self::Intraday { fine, child, reducer, bindings } => {
+                fine.hash(state);
+                child.hash(state);
+                reducer.hash(state);
                 bindings.hash(state);
             }
         }
@@ -332,6 +348,8 @@ struct Parser<'a> {
     bindings: HashMap<String, (Expr, usize)>,
     unbound_fields: HashSet<String>,
     categorical_fields: HashSet<&'a str>,
+    inside_intraday: bool,
+    tf_target: Option<Timeframe>,
     // The budget includes every expanded binding RHS and the expanded body.
     expanded_nodes: Option<usize>,
 }
@@ -368,7 +386,7 @@ impl Parser<'_> {
             Token::Let => return Err(DslError::Parse("'let' is a reserved binding name".into())),
             _ => return Err(DslError::Parse("expected a binding name after 'let'".into())),
         };
-        if name == "tf" || Function::from_name(&name).is_some() || qb_data::field_requirements(&name).is_some() {
+        if matches!(name.as_str(), "tf" | "intraday") || Function::from_name(&name).is_some() || qb_data::field_requirements(&name).is_some() {
             return Err(DslError::Parse(format!("reserved binding name '{name}'")));
         }
         if self.bindings.contains_key(&name) {
@@ -388,7 +406,7 @@ impl Parser<'_> {
                 "let binding '{name}' is referenced before its definition"
             )));
         }
-        validate_no_lookahead(&expr, false, None)?;
+        validate_no_lookahead(&expr, false, self.tf_target, self.inside_intraday)?;
         let size = self.expanded_nodes.unwrap_or_default() - before;
         self.bindings.insert(name.clone(), (expr, size));
         Ok(name)
@@ -412,10 +430,12 @@ impl Parser<'_> {
         // so each expansion reads the fields of the panel on which it is evaluated.
         let outer_unbound = std::mem::take(&mut self.unbound_fields);
         let mut bindings = Vec::new();
+        let outer_tf = self.tf_target.replace(target);
         while matches!(self.peek(), Token::Let) {
             bindings.push(self.parse_binding()?);
         }
         let child = Box::new(self.parse_expr()?);
+        self.tf_target = outer_tf;
         if !matches!(self.bump(), Token::RParen) {
             return Err(invalid("expected ')' after the second argument"));
         }
@@ -433,6 +453,55 @@ impl Parser<'_> {
 
     fn parse_expr(&mut self) -> Result<Expr, DslError> {
         self.parse_cmp()
+    }
+
+    fn parse_intraday(&mut self) -> Result<Expr, DslError> {
+        if self.tf_target.is_some() {
+            return Err(invalid_intraday("intraday is forbidden inside tf"));
+        }
+        let Token::Str(fine) = self.bump() else {
+            return Err(invalid_intraday("first argument must be a fine frequency string literal"));
+        };
+        if !matches!(fine.as_str(), "1m" | "5m" | "1h") {
+            return Err(invalid_intraday("fine frequency must be '1m', '5m' or '1h'"));
+        }
+        if !matches!(self.bump(), Token::Comma) || matches!(self.peek(), Token::RParen) {
+            return Err(invalid_intraday("expected 3 arguments"));
+        }
+        self.add_nodes(2)?;
+        let outer_unbound = std::mem::take(&mut self.unbound_fields);
+        let mut bindings = Vec::new();
+        self.inside_intraday = true;
+        while matches!(self.peek(), Token::Let) {
+            bindings.push(self.parse_binding()?);
+        }
+        let mut child = Box::new(self.parse_expr()?);
+        normalize_intraday_child(&mut child);
+        self.inside_intraday = false;
+        for name in &bindings {
+            self.bindings.remove(name);
+        }
+        self.unbound_fields.extend(outer_unbound);
+        bindings.sort_unstable();
+
+        if !matches!(self.bump(), Token::Comma) {
+            return Err(invalid_intraday("expected 3 arguments"));
+        }
+        let Token::Str(literal) = self.bump() else {
+            return Err(invalid_intraday("third argument must be a reducer string literal"));
+        };
+        let reducer = match literal.as_str() {
+            "sum" => IntradayReducer::Sum,
+            "mean" => IntradayReducer::Mean,
+            "std" => IntradayReducer::Std,
+            "last" => IntradayReducer::Last,
+            "first" => IntradayReducer::First,
+            _ => return Err(invalid_intraday("reducer must be 'sum', 'mean', 'std', 'last' or 'first'")),
+        };
+        if !matches!(self.bump(), Token::RParen) {
+            return Err(invalid_intraday("expected ')' after the third argument"));
+        }
+        Ok(Expr::Intraday { fine, child, reducer, bindings })
     }
 
     fn parse_cmp(&mut self) -> Result<Expr, DslError> {
@@ -505,7 +574,7 @@ impl Parser<'_> {
         if has_plus
             && negations == 0
             && (matches!(&expr, Expr::Str(_))
-                || matches!(&expr, Expr::Field(name) if self.categorical_fields.contains(name.as_str())))
+                || matches!(&expr, Expr::Field(name) if !self.inside_intraday && self.categorical_fields.contains(name.as_str())))
         {
             self.add_nodes(1)?;
             expr = Expr::Call {
@@ -525,6 +594,7 @@ impl Parser<'_> {
             self.bump();
             let lag = match self.bump() {
                 Token::Number { value, digits_only: true } if value.is_finite() => Expr::Number(value),
+                Token::Str(_) if self.inside_intraday => return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW)),
                 Token::Str(value) => parse_duration("[]", &value)?,
                 _ => return Err(DslError::Parse(
                     "lag index must be a non-negative integer or a duration literal".into(),
@@ -555,8 +625,14 @@ impl Parser<'_> {
                 if matches!(self.peek(), Token::LParen) {
                     self.add_nodes(1)?;
                     self.bump();
+                    if self.inside_intraday && matches!(name.as_str(), "tf" | "intraday") {
+                        return Err(invalid_intraday("tf and nested intraday are forbidden inside intraday"));
+                    }
                     if name == "tf" {
                         return self.parse_tf();
+                    }
+                    if name == "intraday" {
+                        return self.parse_intraday();
                     }
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Token::RParen) {
@@ -576,6 +652,9 @@ impl Parser<'_> {
                         && args.len() == arity
                         && let Expr::Str(value) = &args[arity - 1]
                     {
+                        if self.inside_intraday {
+                            return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW));
+                        }
                         args[arity - 1] = parse_duration(&name, value)?;
                     }
                     Ok(Expr::Call { name, args })
@@ -619,6 +698,8 @@ fn parse_with_bindings(
         bindings: HashMap::new(),
         unbound_fields: HashSet::new(),
         categorical_fields,
+        inside_intraday: false,
+        tf_target: None,
     };
     while matches!(parser.peek(), Token::Let) {
         parser.parse_binding()?;
@@ -627,7 +708,7 @@ fn parse_with_bindings(
     if !matches!(parser.peek(), Token::Eof) {
         return Err(DslError::Parse(format!("trailing token {:?}", parser.peek())));
     }
-    validate_no_lookahead(&expr, false, None)?;
+    validate_no_lookahead(&expr, false, None, false)?;
     let mut names: Vec<_> = parser.bindings.into_keys().collect();
     names.sort_unstable();
     Ok((expr, names))
@@ -738,53 +819,97 @@ pub fn validate_tf_target(current: Timeframe, target: Timeframe) -> Result<(), D
     Ok(())
 }
 
+const INTRADAY_INTEGER_WINDOW: &str = "intraday 内窗口必须以细粒度 bar 整数指定";
+
+fn invalid_intraday(msg: impl Into<String>) -> DslError {
+    DslError::InvalidArgs { func: "intraday".into(), msg: msg.into() }
+}
+
+fn normalize_intraday_child(expr: &mut Expr) {
+    match expr {
+        Expr::Call { name, args } if name == "+" => {
+            *expr = args.pop().unwrap();
+            normalize_intraday_child(expr);
+        }
+        Expr::Call { args, .. } => args.iter_mut().for_each(normalize_intraday_child),
+        Expr::UnaryNeg(child) => normalize_intraday_child(child),
+        Expr::Binary { lhs, rhs, .. } => {
+            normalize_intraday_child(lhs);
+            normalize_intraday_child(rhs);
+        }
+        _ => {}
+    }
+}
+
 fn validate_no_lookahead(
     expr: &Expr,
     inside_ref: bool,
     timeframe: Option<Timeframe>,
+    inside_intraday: bool,
 ) -> Result<(), DslError> {
     match expr {
         Expr::Number(_) | Expr::Field(_) => Ok(()),
+        Expr::Duration { .. } | Expr::Str(_) if inside_intraday => {
+            Err(invalid_intraday(INTRADAY_INTEGER_WINDOW))
+        }
         Expr::Duration { .. } | Expr::Str(_) => Err(DslError::Parse(
-            "string literals are allowed only as durations in windows and lag indices or as the first argument to ref or tf".into(),
+            "string literals are allowed only as durations in windows and lag indices or as designated arguments to ref, tf or intraday".into(),
         )),
-        Expr::UnaryNeg(inner) => validate_no_lookahead(inner, inside_ref, timeframe),
+        Expr::UnaryNeg(inner) => validate_no_lookahead(inner, inside_ref, timeframe, inside_intraday),
         Expr::Binary { lhs, rhs, .. } => {
-            validate_no_lookahead(lhs, inside_ref, timeframe)?;
-            validate_no_lookahead(rhs, inside_ref, timeframe)
+            validate_no_lookahead(lhs, inside_ref, timeframe, inside_intraday)?;
+            validate_no_lookahead(rhs, inside_ref, timeframe, inside_intraday)
         }
         Expr::Tf { target, child, .. } => {
+            if inside_intraday {
+                return Err(invalid_intraday("tf is forbidden inside intraday"));
+            }
             if let Some(current) = timeframe {
                 validate_tf_target(current, *target)?;
             }
-            validate_no_lookahead(child, inside_ref, Some(*target))
+            validate_no_lookahead(child, inside_ref, Some(*target), false)
+        }
+        Expr::Intraday { child, .. } => {
+            if timeframe.is_some() || inside_intraday {
+                return Err(invalid_intraday("intraday is forbidden inside tf or intraday"));
+            }
+            validate_no_lookahead(child, inside_ref, None, true)
         }
         Expr::Call { name, args } => {
-            if inside_ref && (name.starts_with("cs_") || name.starts_with("group_")) {
-                return Err(DslError::InvalidArgs {
-                    func: "ref".into(),
-                    msg: format!("cross-sectional function '{name}' is forbidden inside ref"),
-                });
+            if (inside_ref || inside_intraday) && (name.starts_with("cs_") || name.starts_with("group_")) {
+                let func = if inside_intraday { "intraday" } else { "ref" };
+                return Err(DslError::InvalidArgs { func: func.into(), msg: format!("cross-sectional function '{name}' is forbidden inside {func}") });
             }
             let Some(function) = Function::from_name(name) else {
                 // Keep the generic call AST, but report unknown calls before literal-position errors.
                 return args.iter().try_for_each(|arg| {
-                    validate_no_lookahead(arg, inside_ref, timeframe)
+                    validate_no_lookahead(arg, inside_ref, timeframe, inside_intraday)
                         .map_err(|_| DslError::UnknownSymbol(name.clone()))
                 });
             };
             if matches!(function, Function::Ref) {
                 let (_, child) = ref_arguments(args)?;
-                return validate_no_lookahead(child, true, timeframe);
+                return validate_no_lookahead(child, true, timeframe, inside_intraday);
+            }
+            if inside_intraday {
+                match function {
+                    Function::UnaryPlus | Function::UnaryMath => check_arity(name, args, 1)?,
+                    Function::BinaryMath => check_arity(name, args, 2)?,
+                    Function::TernaryMath => check_arity(name, args, 3)?,
+                    _ => {}
+                }
             }
             let series = if let Some(arity) = function.window_arity() {
                 check_arity(name, args, arity)?;
-                extract_positive_window(name, &args[arity - 1])?;
+                let window = extract_positive_window(name, &args[arity - 1])?;
+                if inside_intraday && matches!(window, Window::Duration { .. }) {
+                    return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW));
+                }
                 &args[..arity - 1]
             } else {
                 args.as_slice()
             };
-            series.iter().try_for_each(|arg| validate_no_lookahead(arg, inside_ref, timeframe))
+            series.iter().try_for_each(|arg| validate_no_lookahead(arg, inside_ref, timeframe, inside_intraday))
         }
     }
 }
@@ -802,6 +927,8 @@ pub struct Analysis {
     pub extra_symbols: Vec<String>,
     /// Dependencies of `tf` bodies, sorted by timeframe from finer to coarser.
     pub coarse_refs: Vec<CoarseRef>,
+    /// Independent fine-panel expressions, deduplicated by their expanded AST.
+    pub intraday_refs: Vec<IntradayRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -810,6 +937,90 @@ pub struct CoarseRef {
     pub fields: Vec<String>,
     pub requires: Vec<String>,
     pub extra_symbols: Vec<String>,
+}
+
+pub type IntradayKey = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntradayReducer {
+    Sum,
+    Mean,
+    Std,
+    Last,
+    First,
+}
+
+impl IntradayReducer {
+    /// Reduce values in timestamp order. Only finite observations participate.
+    pub fn reduce(self, values: impl IntoIterator<Item = f64>) -> f64 {
+        let mut finite = values.into_iter().filter(|v| v.is_finite());
+        match self {
+            Self::First => finite.next().unwrap_or(f64::NAN),
+            Self::Last => finite.last().unwrap_or(f64::NAN),
+            Self::Std => {
+                let mut variance = Variance::default();
+                for v in finite {
+                    variance.push(v);
+                }
+                variance.std_with(Variance::default(), 2)
+            }
+            Self::Mean | Self::Sum => {
+                let mut state = RollingSum::default();
+                for v in finite {
+                    state.count += 1;
+                    state.add(v);
+                }
+                match (state.count, self) {
+                    (0, _) => f64::NAN,
+                    (count, Self::Mean) => (state.sum + state.correction) / count as f64 / state.scale,
+                    _ => (state.sum + state.correction) / state.scale,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntradayRef {
+    pub key: IntradayKey,
+    pub fine: String,
+    pub expr: Expr,
+    pub reducer: IntradayReducer,
+    pub fields: Vec<String>,
+    pub requires: Vec<String>,
+    pub extra_symbols: Vec<String>,
+    pub warmup_bars: usize,
+    bindings: BTreeSet<String>,
+}
+
+fn intraday_key(fine: &str, child: &Expr, reducer: IntradayReducer) -> IntradayKey {
+    format!("{fine}:{reducer:?}:{child:?}")
+}
+
+fn intraday_warmup(expr: &Expr) -> Result<usize, DslError> {
+    match expr {
+        Expr::Field(name) => Ok(match name.as_str() {
+            "ret" => 1,
+            "adv20" => 20,
+            _ => 0,
+        }),
+        Expr::UnaryNeg(child) => intraday_warmup(child),
+        Expr::Binary { lhs, rhs, .. } => Ok(intraday_warmup(lhs)?.max(intraday_warmup(rhs)?)),
+        Expr::Call { name, args } => {
+            let window = match Function::from_name(name).and_then(|f| f.window_arity()) {
+                Some(arity) => match extract_positive_window(name, &args[arity - 1])? {
+                    Window::Bars(w) => w,
+                    Window::Duration { .. } => return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW)),
+                },
+                None => 0,
+            };
+            let lookback = args.iter().try_fold(0, |max: usize, expr| {
+                Ok(max.max(intraday_warmup(expr)?))
+            })?;
+            Ok(window.saturating_add(lookback))
+        }
+        _ => Ok(0),
+    }
 }
 
 /// Parse an expression and derive its data requirements, scope and reference symbols.
@@ -833,6 +1044,7 @@ pub fn analyze(expression: &str) -> Result<Analysis, DslError> {
                 extra_symbols: reads.extra_symbols.into_iter().collect(),
             })
             .collect(),
+        intraday_refs: walk.intraday.into_values().collect(),
     })
 }
 
@@ -862,6 +1074,7 @@ impl PanelReads {
 struct AnalysisWalk {
     panels: BTreeMap<Option<Timeframe>, PanelReads>,
     cross_sectional: bool,
+    intraday: BTreeMap<IntradayKey, IntradayRef>,
 }
 
 impl AnalysisWalk {
@@ -910,6 +1123,31 @@ impl AnalysisWalk {
                     .extend(refs.iter().map(|s| s.to_string()));
                 self.visit(child, timeframe, refs)
             }
+            Expr::Intraday { fine, child, reducer, bindings } => {
+                let key = intraday_key(fine, child, *reducer);
+                if !self.intraday.contains_key(&key) {
+                    let mut walk = Self::default();
+                    walk.visit(child, None, &mut Vec::new())?;
+                    let reads = walk.panels.remove(&None).unwrap_or_default();
+                    self.intraday.insert(key.clone(), IntradayRef {
+                        key: key.clone(),
+                        fine: fine.clone(),
+                        expr: (**child).clone(),
+                        reducer: *reducer,
+                        requires: reads.requirements(),
+                        fields: reads.fields.into_iter().collect(),
+                        extra_symbols: reads.extra_symbols.into_iter().collect(),
+                        warmup_bars: intraday_warmup(child)?,
+                        bindings: BTreeSet::new(),
+                    });
+                }
+                let read = self.intraday.get_mut(&key).unwrap();
+                read.bindings.extend(bindings.iter().cloned());
+                read.extra_symbols.extend(refs.iter().map(|s| s.to_string()));
+                read.extra_symbols.sort_unstable();
+                read.extra_symbols.dedup();
+                Ok(())
+            }
             Expr::Call { name, args } => {
                 match Function::from_name(name) {
                     Some(Function::Ref) => {
@@ -942,6 +1180,17 @@ impl AnalysisWalk {
 #[derive(Default)]
 pub struct EvalContext<'a> {
     pub coarse_panels: BTreeMap<Timeframe, &'a MarketPanel>,
+    pub intraday_results: BTreeMap<IntradayKey, &'a [f64]>,
+}
+
+/// Evaluate the expanded expression directly on the fine panel using finite trailing windows.
+pub fn eval_intraday_expr(panel: &MarketPanel, reference: &IntradayRef) -> Result<Vec<f64>, DslError> {
+    check_bindings(panel, &reference.bindings)?;
+    let ctx = EvalContext::default();
+    let mut evaluator = Evaluator::new(panel, &ctx, &reference.expr);
+    evaluator.intraday = true;
+    Ok(evaluator.eval_numeric(&reference.expr, "intraday")?
+        .into_vec(panel.n_dates() * panel.n_symbols()))
 }
 
 /// Evaluate a DSL expression against a MarketPanel, producing a [T x N] row-major Vec<f64>.
@@ -967,7 +1216,7 @@ pub fn eval_with_context(
         .into_vec(panel.n_dates() * panel.n_symbols()))
 }
 
-fn check_bindings(panel: &MarketPanel, bindings: &[String]) -> Result<(), DslError> {
+fn check_bindings<'a>(panel: &MarketPanel, bindings: impl IntoIterator<Item = &'a String>) -> Result<(), DslError> {
     for name in bindings {
         if panel.field(name).is_some() || panel.categorical_field(name).is_some() {
             return Err(DslError::Parse(format!(
@@ -1097,11 +1346,12 @@ struct Evaluator<'a, 'e, 'c> {
     panel: &'a MarketPanel,
     ctx: &'c EvalContext<'a>,
     nodes: HashMap<&'e Expr, Node<'a>>,
+    intraday: bool,
 }
 
 impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
     fn new(panel: &'a MarketPanel, ctx: &'c EvalContext<'a>, expr: &'e Expr) -> Self {
-        let mut evaluator = Self { panel, ctx, nodes: HashMap::new() };
+        let mut evaluator = Self { panel, ctx, nodes: HashMap::new(), intraday: false };
         evaluator.visit(expr);
         evaluator
     }
@@ -1122,7 +1372,8 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
         );
         match expr {
             // Each tf body gets its own evaluator and expression cache.
-            Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) | Expr::Field(_) | Expr::Tf { .. } => {}
+            Expr::Number(_) | Expr::Duration { .. } | Expr::Str(_) | Expr::Field(_) | Expr::Tf { .. }
+            | Expr::Intraday { .. } => {}
             Expr::UnaryNeg(inner) => self.visit(inner),
             Expr::Binary { lhs, rhs, .. } => {
                 self.visit(lhs);
@@ -1180,6 +1431,15 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
             }
             Expr::Call { name, args } => self.call(name, args)?,
             Expr::Tf { target, child, bindings } => self.eval_tf(*target, child, bindings)?.into(),
+            Expr::Intraday { fine, child, reducer, .. } => {
+                let key = intraday_key(fine, child, *reducer);
+                let result = self.ctx.intraday_results.get(&key)
+                    .ok_or_else(|| invalid_intraday("调用方未提供盘中聚合结果"))?;
+                if result.len() != self.panel.n_dates() * self.panel.n_symbols() {
+                    return Err(invalid_intraday("盘中聚合结果长度必须等于主面板的 T × N"));
+                }
+                NumericValue::Field(result).into()
+            }
         };
         if reused {
             self.nodes.get_mut(expr).unwrap().value = Some(value.clone());
@@ -1355,7 +1615,12 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
             Function::Rolling => {
                 let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
-                Ok(rolling(name, &x, t_len, n_len, w).into())
+                let values = if self.intraday {
+                    rolling_intraday(name, &x, t_len, n_len, w)
+                } else {
+                    rolling(name, &x, t_len, n_len, w)
+                };
+                Ok(values.into())
             }
             Function::TimeRank => {
                 let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
@@ -1512,6 +1777,50 @@ fn compare<'a>(
             f64::NAN
         }
     })
+}
+
+fn rolling_intraday(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
+    // A window must produce the same bits regardless of the fine panel's start
+    // or Rayon partition. Start each accumulator at the first bar of its window.
+    if matches!(name, "ts_min" | "ts_max") {
+        return rolling(name, x, dates, symbols, window);
+    }
+    let alpha = 2.0 / (window as f64 + 1.0);
+    (0..dates * symbols).into_par_iter().map(|i| {
+        let t = i / symbols;
+        let start = (t + 1).saturating_sub(window);
+        let values = (start..=t).map(|k| x.at(k * symbols + i % symbols));
+        if name == "ts_ema" {
+            if !x.at(i).is_finite() {
+                return f64::NAN;
+            }
+            return values.filter(|v| v.is_finite()).reduce(|ema, v| {
+                alpha * v + (1.0 - alpha) * ema
+            }).unwrap_or(f64::NAN);
+        }
+        if t + 1 < window {
+            return f64::NAN;
+        }
+        let min_samples = window.div_ceil(2);
+        if name == "ts_std" {
+            let mut state = Variance::default();
+            for v in values.filter(|v| v.is_finite()) {
+                state.push(v);
+            }
+            state.std_with(Variance::default(), min_samples.max(2))
+        } else {
+            let mut state = RollingSum::default();
+            for v in values.filter(|v| v.is_finite()) {
+                state.count += 1;
+                state.add(v);
+            }
+            if state.count < min_samples {
+                return f64::NAN;
+            }
+            let sum = (state.sum + state.correction) / state.scale;
+            if name == "ts_mean" { sum / state.count as f64 } else { sum }
+        }
+    }).collect()
 }
 
 fn rolling(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
@@ -1943,6 +2252,92 @@ fn check_arity(func: &str, args: &[Expr], expected: usize) -> Result<(), DslErro
 mod tests {
     use super::*;
 
+    #[test]
+    fn intraday_dependencies_expand_bindings_and_deduplicate() {
+        let analysis = analyze(
+            "let a = custom + ref('US:SPY', ret); +             open + ref('US:QQQ', volume) + intraday('5m', a, 'mean') +             + intraday('5m', let b = custom; b + ref('US:SPY', ret), 'mean')",
+        ).unwrap();
+        assert_eq!(analysis.fields, ["open", "volume"]);
+        assert_eq!(analysis.requires, ["open", "volume"]);
+        assert_eq!(analysis.extra_symbols, ["US:QQQ"]);
+        assert!(!analysis.cross_sectional);
+        let [reference] = analysis.intraday_refs.as_slice() else { panic!("{analysis:?}") };
+        assert_eq!(reference.fine, "5m");
+        assert_eq!(reference.fields, ["custom", "ret"]);
+        assert_eq!(reference.requires, ["close", "custom"]);
+        assert_eq!(reference.extra_symbols, ["US:SPY"]);
+        assert_eq!(reference.warmup_bars, 1);
+
+        let panel = tf_panel(Timeframe::H4, &[1, 2, 3], &["US:A"], &[2.0, 4.0, 8.0]);
+        let expression = "let a = close; intraday('5m', a, 'mean') + intraday('5m', close, 'mean')";
+        let reference = analyze(expression).unwrap().intraday_refs.remove(0);
+        assert_eq!(eval_intraday_expr(&panel, &reference).unwrap(), [2.0, 4.0, 8.0]);
+        let mut context = EvalContext::default();
+        context.intraday_results.insert(reference.key.clone(), &[1.0]);
+        assert!(eval_with_context(&panel, expression, &context).unwrap_err().to_string().contains("T × N"));
+        context.intraday_results.insert(reference.key, &[1.0, 2.0, 3.0]);
+        assert_eq!(eval_with_context(&panel, expression, &context).unwrap(), [2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn intraday_validates_fine_reducer_arity_and_expanded_child() {
+        for (reducer, expected) in [
+            ("mean", IntradayReducer::Mean), ("sum", IntradayReducer::Sum),
+            ("std", IntradayReducer::Std), ("last", IntradayReducer::Last), ("first", IntradayReducer::First),
+        ] {
+            let analysis = analyze(&format!("intraday('5m', close, '{reducer}')")).unwrap();
+            assert_eq!(analysis.intraday_refs[0].reducer, expected);
+        }
+        for expression in [
+            "intraday('2m', close, 'mean')",
+            "intraday('4h', close, 'mean')",
+            "intraday(close, close, 'mean')",
+            "intraday('5m', close, close)",
+            "intraday('5m', close, 'median')",
+            "intraday('5m', close)",
+            "intraday('5m', close, 'mean', 2)",
+            "intraday('5m', abs(), 'mean')",
+            "intraday('5m', cs_rank(close), 'mean')",
+            "let a = group_demean(close, sector); intraday('5m', a, 'mean')",
+            "intraday('5m', tf('1d', close), 'mean')",
+            "let a = tf('1d', close); intraday('5m', a, 'mean')",
+            "intraday('5m', intraday('1m', close, 'mean'), 'mean')",
+            "tf('1d', intraday('5m', close, 'mean'))",
+            "let a = intraday('5m', close, 'mean'); tf('1d', a)",
+            "let a = intraday('5m', close, 'mean'); tf('1d', let b = a; close)",
+        ] {
+            assert!(matches!(parse(expression), Err(DslError::InvalidArgs { func, .. }) if func == "intraday" || func == "abs"), "{expression}");
+        }
+        for expression in [
+            "intraday('5m', ts_mean(close, '5d'), 'mean')",
+            "intraday('5m', close['5d'], 'mean')",
+            "let a = ts_sum(close, '5d'); intraday('5m', a, 'mean')",
+        ] {
+            assert!(parse(expression).unwrap_err().to_string().contains(INTRADAY_INTEGER_WINDOW));
+        }
+    }
+
+    #[test]
+    fn intraday_warmup_includes_each_finite_window_and_derived_field() {
+        for (child, expected) in [
+            ("ret", 1), ("adv20", 20), ("close[2]", 2), ("ts_mean(close, 5)", 5),
+            ("ts_mean(ts_delay(close, 3), 5)", 8),
+            ("ts_corr(ts_max(ret, 4), ref('US:B', adv20), 10)", 30),
+        ] {
+            let analysis = analyze(&format!("intraday('1h', {child}, 'mean')")).unwrap();
+            assert_eq!(analysis.intraday_refs[0].warmup_bars, expected, "{child}");
+        }
+    }
+
+    #[test]
+    fn intraday_sample_std_ignores_nonfinite_values() {
+        let std = IntradayReducer::Std;
+        assert!(std.reduce([]).is_nan());
+        assert!(std.reduce([f64::NAN, 7.0, f64::INFINITY]).is_nan());
+        assert_eq!(std.reduce([1e15 + 1.0, 1e15 + 2.0, f64::NEG_INFINITY, 1e15 + 3.0]), 1.0);
+        assert_eq!(std.reduce([1.0, 3.0]), 2.0_f64.sqrt());
+    }
+
     fn tf_panel(
         timeframe: Timeframe,
         ends: &[i64],
@@ -1971,6 +2366,7 @@ mod tests {
         let w = tf_panel(W1, &[4], &["US:A"], &[3.0]);
         let ctx = EvalContext {
             coarse_panels: BTreeMap::from([(H4, &h), (D1, &d), (W1, &w)]),
+            ..Default::default()
         };
         for (panel, target, expected) in [(&h, D1, 2.0), (&h, W1, 3.0), (&d, W1, 3.0)] {
             let expression = format!("tf('{target}', close)");
@@ -1997,8 +2393,6 @@ mod tests {
                 "{expression}"
             );
         }
-        assert!(matches!(analyze(r#"intraday("5m", close, "mean")"#),
-            Err(DslError::UnknownSymbol(name)) if name == "intraday"));
     }
 
     #[test]
@@ -2056,6 +2450,7 @@ mod tests {
         );
         let ctx = EvalContext {
             coarse_panels: BTreeMap::from([(W1, &weekly)]),
+            ..Default::default()
         };
         let nan = f64::NAN;
         assert_cells(
@@ -2069,6 +2464,7 @@ mod tests {
         let empty = tf_panel(W1, &[], &["US:A"], &[]);
         let empty_ctx = EvalContext {
             coarse_panels: BTreeMap::from([(W1, &empty)]),
+            ..Default::default()
         };
         assert_cells(
             &eval_with_context(&daily, expression, &empty_ctx).unwrap(),
@@ -2083,6 +2479,7 @@ mod tests {
         weekly.bar_ends.pop();
         let ctx = EvalContext {
             coarse_panels: BTreeMap::from([(W1, &weekly)]),
+            ..Default::default()
         };
         assert!(matches!(eval_with_context(&daily, expression, &ctx),
             Err(DslError::InvalidArgs { msg, .. }) if msg.contains("1w panel bar_ends")));
@@ -2102,6 +2499,7 @@ mod tests {
         let w = tf_panel(W1, &[10, 30], &["US:A"], &[4.0, 8.0]);
         let ctx = EvalContext {
             coarse_panels: BTreeMap::from([(D1, &d), (W1, &w)]),
+            ..Default::default()
         };
         let nan = f64::NAN;
         for (expression, expected) in [
@@ -2140,6 +2538,7 @@ mod tests {
         );
         let ctx = EvalContext {
             coarse_panels: BTreeMap::from([(Timeframe::W1, &weekly)]),
+            ..Default::default()
         };
         for (expression, expected) in [
             ("tf('1w', cs_rank(close))", [0.25, 0.75, f64::NAN]),

@@ -72,7 +72,7 @@
 - [x] **M5.2 重采样**：1m / 5m / 1h 按交易时段锚定生成 4h 与周线面板。
 - [x] **M5.3a DSL**：时长字面量、`x[k]`、跨标的 `ref(...)`。
 - [x] **M5.3b-tf DSL**：多周期 `tf(...)`。
-- [ ] **M5.3b-intraday DSL**：盘中聚合 `intraday(...)`。
+- [x] **M5.3b-intraday DSL**：盘中聚合 `intraday(...)`。
 - [x] **M5.4 调仓触发**：`every_n_bars`、`calendar`、`drift_trigger`、`min_trade_weight`。
 - [x] **M5.5 账户 v2**：股数记账、空头、保证金与强平。
 - [x] **M5.6 订单**：止损单、限价单、`vwap_next`、同一 bar 内成交顺序。
@@ -80,7 +80,7 @@
 - [x] **M5.7b 融资与分红**：资金费率、融券费、分红与总回报口径（[12](12-quantdinger-hands-on-comparison.md) §4）。
 - [ ] **M5.8 市场约束**：涨跌停、A 股 T+1、整手、最小成交额、可卖空。
 - [x] **M5.9a App**：4h K 线解析与时间显示（`chart.html` RFC3339 对齐、`QB.parseBarTime`、按数据源时区显示与 `timeframe` 标签）。
-- [ ] **M5.9b App**：账户新字段与交易原因展示、开空/平空标识、K 线页时间周期切换（待 M5.5–M5.8 与 M6.6）。
+- [ ] **M5.9b App**：账户新字段与交易原因展示、开空/平空标识、K 线页时间周期切换（待 M5.5–M5.8 与 M6.6）；盘中聚合因子副图：按目标周期同步出蜡烛与副图。
 
 ## M6：StrategySpec v2
 详见 [13](13-strategy-spec-v2-blueprint.md) §4。
