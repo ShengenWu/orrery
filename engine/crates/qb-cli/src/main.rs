@@ -963,15 +963,13 @@ fn print_report(r: &qb_data::sources::ValidationReport) {
 
 fn open_registry_for_write(registry_path: &Path) -> Result<DataManager> {
     let workspace = Path::new(".");
-    let local_path = workspace.join("registry.toml");
-    if !workspace.join("quant-bench.toml").is_file()
-        || !local_path.try_exists()?
-        || qb_data::registry::same_registry_path(&local_path, registry_path)
-    {
-        return DataManager::open(registry_path);
+    if workspace.join("quant-bench.toml").is_file() {
+        let config = WorkspaceConfig::load(workspace)?;
+        let datasets = config.state_dir_path(workspace).join("datasets");
+        DataManager::open_for_workspace(registry_path, workspace, datasets)
+    } else {
+        DataManager::open(registry_path)
     }
-    let config = WorkspaceConfig::load(workspace)?;
-    DataManager::open_for_workspace(registry_path, workspace, config.state_dir_path(workspace).join("datasets"))
 }
 
 fn print_registry_warnings(warnings: &[String]) {

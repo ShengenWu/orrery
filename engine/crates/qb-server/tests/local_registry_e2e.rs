@@ -12,13 +12,31 @@ use std::{
     env, fs,
     future::poll_fn,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::Arc,
     time::SystemTime,
 };
 
 const FIXTURE_ROOT: &str = "QB_M91A_FIXTURE_ROOT";
 const KEEP_EVIDENCE: &str = "QB_M91A_KEEP_EVIDENCE";
+
+fn qb_binary() -> PathBuf {
+    // Workspace tests build qb with the real standard adapter. A server-only run can set QB_BIN
+    // to an already built qb, or build qb-cli in the same target directory first.
+    env::var_os("QB_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(format!("qb{}", env::consts::EXE_SUFFIX))
+        })
+        .canonicalize()
+        .expect("build qb-cli or set QB_BIN for the local registry E2E")
+}
 
 #[test]
 fn local_registry_end_to_end() {
@@ -28,19 +46,8 @@ fn local_registry_end_to_end() {
             .block_on(exercise(Path::new(&root)));
         return;
     }
-    // Workspace tests build qb with the real standard adapter. A server-only run can set QB_BIN
-    // to an already built qb, or build qb-cli in the same target directory first.
     let exe = env::current_exe().unwrap();
-    let qb = env::var_os("QB_BIN").map(PathBuf::from).unwrap_or_else(|| {
-        exe.parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(format!("qb{}", env::consts::EXE_SUFFIX))
-    });
-    let qb = qb
-        .canonicalize()
-        .expect("build qb-cli or set QB_BIN for the local registry E2E");
+    let qb = qb_binary();
     let root = env::temp_dir().join(format!("qb-local-registry-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
@@ -65,6 +72,220 @@ fn local_registry_end_to_end() {
         fs::remove_dir_all(root).unwrap();
     }
     assert!(status.success(), "{status}");
+}
+
+#[test]
+fn cli_workspace_registry_writes_validate_dataset_fields() {
+    let qb = qb_binary();
+    let root = env::temp_dir().join(format!(
+        "qb-cli-workspace-registry-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let labels = root.join("labels.arrow");
+    fs::write(&labels, dataset_ipc()).unwrap();
+    for (name, same_file, independent_local) in [
+        ("no_local", false, false),
+        ("same_path", true, false),
+        ("empty_local", false, true),
+    ] {
+        let workspace = root.join(name);
+        let local = workspace.join("registry.toml");
+        let global = if same_file {
+            local.clone()
+        } else {
+            root.join(format!("{name}-global.toml"))
+        };
+        let categories = workspace.join("data/categories");
+        let bars = workspace.join("data/bars");
+        fs::create_dir_all(&categories).unwrap();
+        fs::create_dir_all(&bars).unwrap();
+        fs::write(
+            workspace.join("quant-bench.toml"),
+            "[workspace]\nname = 'CLI registry write'\n",
+        )
+        .unwrap();
+        fs::write(categories.join("prices.parquet"), category_prices_fixture()).unwrap();
+        fs::write(
+            bars.join("prices.csv"),
+            "symbol,ts,open,high,low,close,volume\nUS:A,2024-01-02,101,101,101,101,1000\n",
+        )
+        .unwrap();
+        let original_global = b"# Preserve these exact global bytes.\n\n";
+        fs::write(&global, original_global).unwrap();
+        if independent_local {
+            fs::write(&local, b"").unwrap();
+        }
+
+        let output = isolated_cli(&qb, &workspace, &global)
+            .current_dir(&root)
+            .args(["dataset", "register", "--id", "sectors", "--file"])
+            .arg(&labels)
+            .arg("--workspace")
+            .arg(&workspace)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dataset: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(dataset["fields"], json!(["sector"]));
+        assert!(
+            workspace
+                .join(".quant-bench/datasets/sectors/dataset.toml")
+                .is_file()
+        );
+
+        let output = register_cli_source(&qb, &workspace, &global, "conflict", &categories);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !output.status.success(),
+            "{name}: conflicting source was accepted"
+        );
+        assert!(stderr.contains("dataset field 'sector' from dataset 'sectors' is already declared by source 'conflict'"), "{name}: {stderr}");
+        assert_eq!(fs::read(&global).unwrap(), original_global, "{name}");
+        assert_eq!(local.exists(), same_file || independent_local, "{name}");
+        if independent_local {
+            assert!(fs::read(&local).unwrap().is_empty(), "{name}");
+        }
+        println!(
+            "{name}: {} rejects sector; global bytes unchanged; local exists={}; {}",
+            output.status,
+            local.exists(),
+            stderr.trim()
+        );
+        assert_cli_serves(&qb, &workspace, &global, "after rejection");
+
+        let output = register_cli_source(&qb, &workspace, &global, "valid", &bars);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let registry = Registry::load(&global).unwrap();
+        assert_eq!(
+            registry
+                .sources
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["valid"]
+        );
+        assert_cli_serves(&qb, &workspace, &global, "after valid registration");
+        assert_eq!(local.exists(), same_file || independent_local, "{name}");
+        if independent_local {
+            assert!(fs::read(&local).unwrap().is_empty(), "{name}");
+        }
+        println!("{name}: valid source registered in {}", global.display());
+    }
+
+    let outside = root.join("outside_workspace");
+    let global = root.join("outside-global.toml");
+    let output = register_cli_source(
+        &qb,
+        &outside,
+        &global,
+        "global_only",
+        &root.join("no_local/data/categories"),
+    );
+    assert!(
+        output.status.success(),
+        "outside workspace: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        Registry::load(&global)
+            .unwrap()
+            .sources
+            .contains_key("global_only")
+    );
+    assert!(!outside.join("registry.toml").exists());
+    println!("outside_workspace: global source registration passed");
+    if env::var_os(KEEP_EVIDENCE).is_none() {
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+fn isolated_cli(qb: &Path, workspace: &Path, global: &Path) -> Command {
+    let mut command = Command::new(qb);
+    command
+        .current_dir(workspace)
+        .env("QB_REGISTRY", global)
+        .env("QB_READ_CACHE_DIR", workspace.join(".quant-bench/reads"))
+        .env("QB_BIN", qb)
+        .env("RUST_LOG", "off");
+    command
+}
+
+fn register_cli_source(
+    qb: &Path,
+    workspace: &Path,
+    global: &Path,
+    id: &str,
+    path: &Path,
+) -> Output {
+    // serve removes its daemon metadata on exit. Isolate notify_daemon before every write.
+    let state = workspace.join(".quant-bench");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("daemon.json"), br#"{"port":0}"#).unwrap();
+    isolated_cli(qb, workspace, global)
+        .args([
+            "source",
+            "register",
+            id,
+            "--name",
+            id,
+            "--market",
+            "US",
+            "--timezone",
+            "America/New_York",
+            "--currency",
+            "USD",
+            "--adjustment",
+            "raw",
+            "--path",
+        ])
+        .arg(path)
+        .args(["--adapter", "standard", "--arg", "layout=long"])
+        .output()
+        .unwrap()
+}
+
+fn assert_cli_serves(qb: &Path, workspace: &Path, global: &Path, phase: &str) {
+    let output = isolated_cli(qb, workspace, global)
+        .args([
+            "serve",
+            "--workspace",
+            ".",
+            "--port",
+            "0",
+            "--exit-on-stdin-eof",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {phase}: {}",
+        workspace.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ready: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(ready["event"], "listening");
+    assert!(
+        ready["port"]
+            .as_u64()
+            .is_some_and(|port| (1..=u16::MAX as u64).contains(&port))
+    );
+    assert!(!workspace.join(".quant-bench/daemon.json").exists());
+    println!(
+        "{} {phase}: serve {ready}, {} with daemon metadata cleaned",
+        workspace.display(),
+        output.status
+    );
 }
 
 fn source_section(id: &str, path: &str) -> String {
