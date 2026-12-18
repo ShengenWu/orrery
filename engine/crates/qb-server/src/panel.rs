@@ -37,13 +37,14 @@ pub(super) async fn export_panel_handler(
     let fields = requested_fields(req.fields)?;
     let (panel, fields, timezone) = blocking(&st, move |st| {
         let binding = st.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
-        let panel = st.data.factor_panel(
+        let panel = st.data.factor_panel_at(
             &binding.source_id,
             &UniverseSel::Registered(binding.universe_id),
             req.start.as_deref(),
             req.end.as_deref(),
             &req.extra_symbols,
             &fields,
+            req.timeframe,
         )?;
         let timezone = st
             .data

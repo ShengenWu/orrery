@@ -231,7 +231,7 @@ impl EngineState {
             None => (None, None),
         };
         let extra_symbols = Self::factor_extra_symbols(&factor)?;
-        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires)?;
+        let panel = self.data.factor_panel_at(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &factor.requires, req.timeframe)?;
         let mat = self.compute_factor(&panel, &factor)?;
         let window = match &req.window {
             Some(w) => w.clone(),
@@ -255,7 +255,7 @@ impl EngineState {
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
-        let panel = self.data.factor_panel(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &fields)?;
+        let panel = self.data.factor_panel_at(&b.source_id, &UniverseSel::Registered(b.universe_id.clone()), start.as_deref(), end.as_deref(), &extra_symbols, &fields, req.timeframe)?;
         let mut mats = Vec::new();
         for f in &factors {
             mats.push((f.id.clone(), self.compute_factor(&panel, f)?));
@@ -352,13 +352,14 @@ impl EngineState {
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
-        let panel = self.data.factor_panel(
+        let panel = self.data.factor_panel_at(
             &b.source_id,
             &UniverseSel::Registered(b.universe_id.clone()),
             Some(&start),
             Some(w.end()),
             &extra_symbols,
             &fields,
+            req.timeframe,
         )?;
         let factor_mats = self.factor_matrices(&panel, req.strategy.signals.iter().map(|s| s.factor_id.clone()), is_cancelled)?;
         let filter_mats = filter_specs.iter().map(|filter| {

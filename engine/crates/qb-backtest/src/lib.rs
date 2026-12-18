@@ -499,7 +499,7 @@ fn run_from_weights_inner(
         min_trade_weight: config.and_then(|config| config.min_trade_weight),
     };
     let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
-    let annual_days = bars_per_year(&panel.market, panel.timeframe);
+    let annual_days = panel.effective_bars_per_year();
     let (t_start, t_end) = window_range(panel, &ctx.window)?;
 
     if rebalance.lag != exec.signal_lag_bars {
@@ -1314,7 +1314,7 @@ fn compute_metrics(
         .collect();
 
     let total_return = eqs.last().unwrap() / eqs.first().unwrap() - 1.0;
-    let ann = annual_days.max(1.0);
+    let ann = annual_days;
     let years = (rets.len() as f64 / ann).max(1.0 / ann);
     let cagr = (1.0 + total_return).max(1e-9).powf(1.0 / years) - 1.0;
 
