@@ -25,7 +25,7 @@ struct StrategiesView: View {
                 appState.selectedRunId = id
                 Task {
                     await appState.loadEquity(runId: id)
-                    await appState.loadRunTrades(runId: id)
+                    await appState.loadRunSymbols(runId: id)
                 }
             }
         )
@@ -89,8 +89,8 @@ struct StrategiesView: View {
     private func openChart(_ runId: String) {
         if let run = appState.runs.first(where: { $0.runId == runId }) {
             Task {
-                if appState.runTrades[runId] == nil {
-                    await appState.loadRunTrades(runId: runId)
+                if appState.runSymbols[runId] == nil {
+                    await appState.loadRunSymbols(runId: runId)
                 }
                 appState.openChartForRun(run)
             }
@@ -370,7 +370,7 @@ private struct BacktestComposer: View {
                 appState.runs = runs
             }
             await appState.loadEquity(runId: summary.runId)
-            await appState.loadRunTrades(runId: summary.runId)
+            await appState.loadRunSymbols(runId: summary.runId)
             await appState.loadChart()
             appState.statusBanner = String(format: "回测完成，用时 %.0f ms", ms)
             isPresented = false

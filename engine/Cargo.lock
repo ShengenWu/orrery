@@ -1350,6 +1350,7 @@ dependencies = [
  "qb-mcp",
  "qb-schema",
  "qb-server",
+ "reqwest",
  "serde_json",
  "tokio",
  "toml",

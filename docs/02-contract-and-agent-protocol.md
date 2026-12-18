@@ -137,7 +137,11 @@
 }
 ```
 
-### 1.5 `TradeMarker` & `ChartAnnotation`（K 线买卖点与批注）
+### 1.5 `RunSymbolSummary`（运行标的汇总）
+
+每行包含 `symbol`、`trade_count`、`closed_count`、`win_rate`、`cum_realized_pnl` 和 `ending_weight`。引擎按 `(date, id)` 排列每只标的的全量成交。已实现盈亏严格大于零的成交计为胜笔，胜率以有已实现盈亏的成交为分母。累计已实现盈亏按这些成交的 `1 + realized_pnl_pct` 连乘后减一。无已实现盈亏时，这两项均为 `null`。期末权重取最后一笔成交的 `weight_after`。
+
+### 1.6 `TradeMarker` & `ChartAnnotation`（K 线买卖点与批注）
 用于把回测成交记录和 Agent 分析直接映射到 TradingView K 线图上。
 
 ```json
@@ -176,6 +180,8 @@
 }
 ```
 
+`ChartBundle.total_trades` 在指定运行的日线图中给出该标的的成交总数，`trades` 最多返回 2000 笔。未指定运行或查询日内图时省略该字段。
+
 ---
 
 ## 2. Agent-Native 协议设计
@@ -196,18 +202,26 @@
 | | `import_run` | 导入外部研究结果（逐日目标仓位表交由引擎回放，或导入净值/日收益序列重算指标） |
 | | `list_runs` / `get_run` | 查询回测运行列表、完整指标、成本敏感性与谱系 |
 | | `compare_runs` | 横向对比多个 `run_id`（同起点样本外净值、超额、回撤、换手、分年表现） |
-| | `query_trades` | 按标的、年份、盈亏排序筛选某次运行的逐笔交易 |
+| | `get_run_symbols` | 按累计已实现盈亏或成交数排序，返回 `{"total": total, "symbols": [...]}`。默认最多返回 50 只标的 |
+| | `query_trades` | 按标的、年份和盈亏筛选逐笔成交，始终返回 `{"total": total, "offset": offset, "trades": [...]}`。默认偏移为 0 |
 | | `set_verdict` | 为某次运行标记结论（`supported` / `unsupported` / `insufficient_evidence`）及理由 |
 | **K 线与诊断** | `get_chart_bundle` | 获取某标的（可指定数据源）的 OHLCV + 指定运行的买卖点 + 因子副图序列 |
 | | `add_annotation` | 在指定标的与日期上添加文字批注，实时渲染在 K 线上 |
 | **UI 双向控制** | `ui_get_context` | 读取人类当前在 macOS 窗口中的共享视野（视图、run、标的、时间窗、框选区间、选中交易） |
 | | `ui_focus` | 控制 macOS 窗口切换视图 / 标的 / 日期区间 / 高亮交易，或触发多因子 / 多运行横向对比 |
 
-### 2.2 双向联动典型场景
+### 2.2 回测查询与预览 HTTP 接口
+
+- `GET /api/v1/runs/{run_id}/symbols` 返回标的汇总数组。`sort_by=pnl`（默认）按累计已实现盈亏、成交数降序排列，`sort_by=count` 交换这两个排序条件。两者均以标的 ID 升序打破最终平局，有盈亏数据的行排在空值前。`limit` 可选，传入时限制在 1–5000，省略时返回全量。`X-Total-Count` 为截断前标的数。无成交的运行返回 `200 []`，不存在的运行返回 `404`，非法运行 ID 或排序值返回 `400`。
+- `GET /api/v1/runs/{run_id}/trades` 仍返回成交数组。`offset` 默认 0，`limit` 默认 500，传入时限制在 1–5000。`X-Total-Count` 为筛选后、分页前的成交数。偏移达到总数时返回空数组，不存在的运行也返回空数组。
+- `POST /api/v1/runs/preview` 可同时携带 `X-QB-Preview-Session`（1–128 字节）和 `X-QB-Preview-Gen`（无符号 64 位整数）。首次请求可从 0 开始。同会话中新一代到达时立即使旧一代过期，相同或更低代数和计算中被取代的请求均返回 `409 {"error":"preview_superseded"}`。仅提供一个头或值无效时返回 `400`。省略两个头时照常执行预览。引擎最多追踪最近使用的 256 个会话。
+- MCP 的 `get_run_symbols` 和 `query_trades` 均从 `X-Total-Count` 读取返回对象中的 `total`。
+
+### 2.3 双向联动典型场景
 
 1. **Agent 主动引导人类复盘（Agent → UI）**
    - 人类问：*“帮我找出 `etf_mom_quality_v1` 在 2022 年回撤最大的两笔交易，在图上指给我看。”*
-   - Agent 调用 `query_trades(run_id=..., year=2022, sort_by="pnl_pct_asc", limit=2)` → 调用 `add_annotation(...)` 写下归因 → 调用 `ui_focus(tab="chart", instrument_id="US:QQQ", range=["2022-02-01", "2022-06-01"], run_id=..., highlight_trade_id="tr_0042_out")`。
+   - Agent 调用 `query_trades(run_id=..., year=2022, sort_by="pnl_asc", limit=2)` 并读取 `trades` → 调用 `add_annotation(...)` 写下归因 → 调用 `ui_focus(tab="chart", instrument_id="US:QQQ", range=["2022-02-01", "2022-06-01"], run_id=..., highlight_trade_id="tr_0042_out")`。
    - macOS 窗口通过 WebSocket 收到 `ui.command`，立刻平滑跳转到 `QQQ` 2022 年春季的 K 线，高亮该笔买卖点并展开右侧批注卡。
 
 2. **人类在图上点选，Agent 接手深挖（UI → Agent）**
@@ -226,7 +240,7 @@
      ```
    - Agent 基于该 `parent_run_id` 衍生出带 `ma200` 过滤的新 `StrategySpec` → 调 `run_backtest` → 调 `compare_runs` → 再把对比结果推回 UI。
 
-### 2.3 研究纪律与实验谱系护栏（Guardrails）
+### 2.4 研究纪律与实验谱系护栏（Guardrails）
 - **单一事实源 Schema 防漂移**：Swift 客户端结构体与 MCP `tools/list` 的 `inputSchema` 严格对齐 `qb-schema` 自动导出的 JSON Schema，避免手工维护两份字段命名。
 - **实验演化谱系（Lineage）**：每次 `run_backtest` 记录 `parent_run_id`、`change_note` 与完整策略配方 `spec`，SQLite 自动维护演化树，清晰追溯每一次参数或因子调整带来的边际变化。
 - **实战稳健性检验（替代教条式盲测计数）**：通过**样本内 vs 样本外（IS/OOS）衰减对比**、**年化换手率**与**4 档交易成本敏感性测试**检验策略真实容量；当 `signal_lag_bars < 1` 或零摩擦成本时，自动生成 `compliance_warnings` 并在 UI 醒目标示。

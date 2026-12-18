@@ -91,23 +91,51 @@ final class EngineClient {
         return try await postRaw("/api/v1/runs", data: data)
     }
 
-    func previewBacktest(payload: [String: Any]) async throws -> BacktestPreview {
+    func previewBacktest(
+        payload: [String: Any],
+        sessionId: String? = nil,
+        generation: UInt64? = nil
+    ) async throws -> BacktestPreview {
         let data = try JSONSerialization.data(withJSONObject: payload)
-        return try await postRaw("/api/v1/runs/preview", data: data)
+        var headers: [String: String] = [:]
+        if let sessionId, let generation {
+            headers = ["X-QB-Preview-Session": sessionId, "X-QB-Preview-Gen": String(generation)]
+        }
+        return try await postRaw("/api/v1/runs/preview", data: data, headers: headers)
     }
 
     func fetchEquityCurve(runId: String) async throws -> [EquityPoint] {
         try await get("/api/v1/runs/\(runId)/equity")
     }
 
-    func fetchTrades(runId: String, symbol: String? = nil, limit: Int = 5000) async throws -> [TradeRecord] {
+    func fetchRunSymbols(runId: String, sortBy: String = "pnl", limit: Int? = nil) async throws -> [RunSymbolSummary] {
+        var items = [URLQueryItem(name: "sort_by", value: sortBy)]
+        if let limit { items.append(URLQueryItem(name: "limit", value: String(limit))) }
+        return try await getQuery("/api/v1/runs/\(runId)/symbols", items)
+    }
+
+    func fetchTrades(runId: String, symbol: String? = nil, limit: Int = 5000, offset: Int = 0) async throws -> [TradeRecord] {
+        try await fetchTradesPage(runId: runId, symbol: symbol, limit: limit, offset: offset).trades
+    }
+
+    func fetchTradesPage(
+        runId: String,
+        symbol: String? = nil,
+        limit: Int = 5000,
+        offset: Int = 0
+    ) async throws -> (trades: [TradeRecord], total: Int) {
         var comps = URLComponents(url: baseURL.appendingPathComponent("/api/v1/runs/\(runId)/trades"), resolvingAgainstBaseURL: false)!
-        var items = [URLQueryItem(name: "limit", value: String(limit))]
+        var items = [
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset))
+        ]
         if let symbol { items.append(URLQueryItem(name: "symbol", value: symbol)) }
         comps.queryItems = items
         let (data, resp) = try await session.data(from: comps.url!)
         try validate(resp: resp, data: data)
-        return try await decodeOffMain([TradeRecord].self, from: data)
+        let trades = try await decodeOffMain([TradeRecord].self, from: data)
+        let total = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Total-Count").flatMap(Int.init)
+        return (trades, total ?? trades.count)
     }
 
     func updateVerdict(runId: String, verdict: String, reason: String = "") async throws -> BacktestRunSummary {
@@ -193,10 +221,11 @@ final class EngineClient {
         return try await postRaw(path, data: data)
     }
 
-    private func postRaw<Res: Decodable>(_ path: String, data: Data) async throws -> Res {
+    private func postRaw<Res: Decodable>(_ path: String, data: Data, headers: [String: String] = [:]) async throws -> Res {
         var req = URLRequest(url: baseURL.appendingPathComponent(path))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
         req.httpBody = data
         let (respData, resp) = try await session.data(for: req)
         try validate(resp: resp, data: respData)

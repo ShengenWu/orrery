@@ -1,19 +1,19 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use qb_backtest::{BacktestOutput, RunContext, run_backtest};
-use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseKind, default_registry_path};
+use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, UniverseEntry, UniverseKind, WorkspaceConfig, default_registry_path};
 use qb_schema::{
-    Direction, ExecutionConfig, FactorSource, FactorSpec, PortfolioConfig, RebalanceSchedule,
-    RunWindow, SelectionRule, SignalWeight, StrategySpec, WeightingScheme,
+    BacktestRunSummary, Direction, ExecutionConfig, FactorSource, FactorSpec, PortfolioConfig,
+    RebalanceSchedule, RunWindow, SelectionRule, SignalWeight, StrategySpec, WeightingScheme,
 };
 use qb_server::EngineState;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(name = "qb", about = "quant-bench: Agent-native quantitative research engine CLI")]
@@ -41,13 +41,15 @@ enum Commands {
         #[arg(long, default_value = "spec")]
         out: PathBuf,
     },
-    /// Run a backtest directly against a workspace without starting a server.
+    /// Run a backtest using the workspace's running daemon when available.
     /// The spec file is a BacktestRequest: { strategy, universe_id?, source_id?, window, benchmark? }.
     Backtest {
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
         #[arg(long)]
         spec: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     /// Benchmark full, in-memory factor calculations and backtests against synthetic daily bars.
     Bench {
@@ -201,14 +203,23 @@ fn main() -> Result<()> {
             println!("Exported {} JSON Schemas to {}", schemas.len(), out.display());
             Ok(())
         }
-        Commands::Backtest { workspace, spec } => {
+        Commands::Backtest { workspace, spec, json } => {
             let ws_abs = fs::canonicalize(&workspace)?;
-            let state = EngineState::load(&ws_abs)?;
             let raw = fs::read_to_string(&spec)?;
             let req: qb_schema::BacktestRequest = serde_json::from_str(&raw)
                 .with_context(|| format!("{} is not a BacktestRequest {{ strategy, universe_id?, source_id?, window }}", spec.display()))?;
             let t0 = std::time::Instant::now();
-            let summary = state.execute_backtest(req)?;
+            let summary = tokio::runtime::Runtime::new()?.block_on(async {
+                if let Some(daemon) = LocalDaemon::for_workspace(&ws_abs).await? {
+                    daemon.post("/api/v1/runs", serde_json::to_value(req)?).await
+                } else {
+                    EngineState::load(&ws_abs)?.execute_backtest(req)
+                }
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                return Ok(());
+            }
             println!(
                 "Run {} on {}/{} completed in {:.1}ms | Full CAGR: {:.2}% Sharpe: {:.2} MaxDD: {:.2}% | OOS CAGR: {:.2}% Sharpe: {:.2} (Bench OOS CAGR: {:.2}%)",
                 summary.run_id,
@@ -558,24 +569,149 @@ fn serve(workspace: PathBuf, port: u16) -> Result<()> {
         info.universes.len(),
         info.registry_path
     );
-    let daemon_meta = ws_abs.join(&state.config.storage.state_dir).join("daemon.json");
-    let _ = fs::write(
-        &daemon_meta,
-        serde_json::to_string_pretty(&serde_json::json!({
-            "port": port,
-            "url": format!("http://127.0.0.1:{}", port),
-            "workspace": ws_abs.display().to_string(),
-            "pid": std::process::id(),
-        }))?,
-    );
     tokio::runtime::Runtime::new()?.block_on(async move {
-        let app = qb_server::build_router(state);
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+        let addr = listener.local_addr()?;
+        let shutdown = shutdown_signal()?;
+        let daemon_meta = state.config.state_dir_path(&ws_abs).join("daemon.json");
+        let _daemon_file = DaemonFile::publish(daemon_meta, &ws_abs, addr.port())?;
+        // Keep the workspace lock through daemon metadata cleanup.
+        let app = qb_server::build_router(state.clone());
         tracing::info!("quant-bench-engine listening on http://{}", addr);
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
         Ok(())
     })
+}
+
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    Ok(async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "could not listen for Ctrl-C");
+        }
+    })
+}
+
+struct DaemonFile(PathBuf);
+
+impl DaemonFile {
+    fn publish(path: PathBuf, workspace: &Path, port: u16) -> Result<Self> {
+        let pid = std::process::id();
+        let metadata = serde_json::to_vec_pretty(&serde_json::json!({
+            "port": port,
+            "url": format!("http://127.0.0.1:{port}"),
+            "workspace": workspace.display().to_string(),
+            "pid": pid,
+        }))?;
+        let temporary = path.with_file_name(format!(".daemon-{pid}.json.tmp"));
+        let mut file = fs::File::create_new(&temporary)?;
+        let result = file.write_all(&metadata);
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&temporary, &path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result.with_context(|| format!("could not publish {}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for DaemonFile {
+    fn drop(&mut self) {
+        let pid = read_daemon_metadata(&self.0).ok().flatten()
+            .and_then(|record| record.get("pid")?.as_u64());
+        if pid == Some(u64::from(std::process::id()))
+            && let Err(error) = fs::remove_file(&self.0)
+        {
+            tracing::warn!(%error, path = %self.0.display(), "could not remove daemon metadata");
+        }
+    }
+}
+
+fn read_daemon_metadata(path: &Path) -> Result<Option<serde_json::Value>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+struct LocalDaemon {
+    client: reqwest::Client,
+    base: String,
+}
+
+impl LocalDaemon {
+    async fn for_workspace(workspace: &Path) -> Result<Option<Self>> {
+        const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+        let config = WorkspaceConfig::load(workspace)?;
+        let metadata = config.state_dir_path(workspace).join("daemon.json");
+        let port = read_daemon_metadata(&metadata)?
+            .and_then(|record| record.get("port")?.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|&port| port != 0);
+        let Some(port) = port else {
+            return Ok(None);
+        };
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(PROBE_TIMEOUT)
+            .build()?;
+        let probe = client.get(format!("{base}/api/v1/workspace")).timeout(PROBE_TIMEOUT);
+        let response = match probe.send().await {
+            Ok(response) => response,
+            Err(_) => return Ok(None),
+        };
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        let Ok(info) = response.json::<serde_json::Value>().await else {
+            return Ok(None);
+        };
+        let Some(root) = info.get("root_dir").and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
+        if !fs::canonicalize(root).is_ok_and(|root| root == workspace) {
+            return Ok(None);
+        }
+        Ok(Some(Self { client, base }))
+    }
+
+    async fn post(&self, path: &str, body: serde_json::Value) -> Result<BacktestRunSummary> {
+        eprintln!("Forwarding to quant-bench daemon at {}", self.base);
+        let response = self.client.post(format!("{}{path}", self.base)).json(&body).send().await?;
+        Ok(Self::check_status(response).await?.json().await?)
+    }
+
+    async fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.text().await.context(format!("HTTP {status} from the local daemon"))?;
+        let error = serde_json::from_str::<serde_json::Value>(&body).ok()
+            .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+            .unwrap_or(body);
+        bail!("HTTP {status} from the local daemon: {error}");
+    }
 }
 
 /// Tell a running daemon (if any) to re-read the registry.
@@ -851,8 +987,7 @@ struct ImportRunArgs {
 
 fn import_run(a: ImportRunArgs) -> Result<()> {
     let ws_abs = fs::canonicalize(&a.workspace)?;
-    let state = EngineState::load(&ws_abs)?;
-    let req: qb_schema::ImportRunRequest = if let Some(spec) = &a.spec {
+    let mut req: qb_schema::ImportRunRequest = if let Some(spec) = &a.spec {
         let raw = fs::read_to_string(spec)?;
         serde_json::from_str(&raw).with_context(|| format!("{} is not an ImportRunRequest", spec.display()))?
     } else {
@@ -865,9 +1000,8 @@ fn import_run(a: ImportRunArgs) -> Result<()> {
         } else {
             [String::new(), String::new()]
         };
-        let abs = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
         let weights = a.weights.as_ref().map(|p| qb_schema::ImportWeights {
-            path: abs(p),
+            path: p.display().to_string(),
             scale: a.scale.as_ref().map(|s| match s.parse::<f64>() {
                 Ok(f) => qb_schema::WeightScale::Factor(f),
                 Err(_) => qb_schema::WeightScale::Named(s.clone()),
@@ -876,7 +1010,7 @@ fn import_run(a: ImportRunArgs) -> Result<()> {
         });
         let equity = match &a.equity {
             Some(p) => Some(qb_schema::ImportEquity {
-                path: abs(p),
+                path: p.display().to_string(),
                 column: a.column.clone().ok_or_else(|| anyhow::anyhow!("--equity needs --column"))?,
                 values: if a.returns { qb_schema::EquityValues::Returns } else { qb_schema::EquityValues::Equity },
             }),
@@ -888,7 +1022,7 @@ fn import_run(a: ImportRunArgs) -> Result<()> {
             change_note: a.note.clone(),
             parent_run_id: None,
             created_by: "import:cli".into(),
-            report: a.report.as_ref().map(abs),
+            report: a.report.as_ref().map(|p| p.display().to_string()),
             universe_id: a.universe.clone(),
             source_id: a.source.clone(),
             window: qb_schema::RunWindow {
@@ -902,7 +1036,25 @@ fn import_run(a: ImportRunArgs) -> Result<()> {
             cost_sensitivity_bps: vec![0.0, 5.0, 10.0, 20.0],
         }
     };
-    let s = state.import_run(req)?;
+    let s = tokio::runtime::Runtime::new()?.block_on(async {
+        let daemon = LocalDaemon::for_workspace(&ws_abs).await?;
+        if daemon.is_some() || a.spec.is_none() {
+            for path in [
+                req.weights.as_mut().map(|weights| &mut weights.path),
+                req.equity.as_mut().map(|equity| &mut equity.path),
+                req.report.as_mut(),
+            ].into_iter().flatten() {
+                if Path::new(path).is_relative() {
+                    *path = std::path::absolute(&*path)?.display().to_string();
+                }
+            }
+        }
+        if let Some(daemon) = daemon {
+            daemon.post("/api/v1/runs/import", serde_json::to_value(req)?).await
+        } else {
+            EngineState::load(&ws_abs)?.import_run(req)
+        }
+    })?;
     if a.json {
         println!("{}", serde_json::to_string_pretty(&s)?);
         return Ok(());
@@ -928,4 +1080,132 @@ fn import_run(a: ImportRunArgs) -> Result<()> {
         println!("  note: {}", w);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{StatusCode, header};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestWorkspace(PathBuf);
+
+    impl TestWorkspace {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "qb-cli-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir(&path).unwrap();
+            let path = fs::canonicalize(path).unwrap();
+            fs::write(
+                path.join("quant-bench.toml"),
+                "[workspace]\nname = 'Test'\n[storage]\nstate_dir = 'custom-state'\n",
+            ).unwrap();
+            fs::create_dir(path.join("custom-state")).unwrap();
+            Self(path)
+        }
+
+        fn metadata(&self) -> PathBuf {
+            self.0.join("custom-state/daemon.json")
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn daemon_file_guard_removes_only_its_pid() {
+        let ws = TestWorkspace::new();
+        let path = ws.metadata();
+        let guard = DaemonFile::publish(path.clone(), &ws.0, 12345).unwrap();
+        let metadata = read_daemon_metadata(&path).unwrap().unwrap();
+        assert_eq!(metadata["pid"], std::process::id());
+        assert_eq!(metadata["port"], 12345);
+        drop(guard);
+        assert!(!path.exists());
+
+        let guard = DaemonFile::publish(path.clone(), &ws.0, 12345).unwrap();
+        let foreign = br#"{"pid":0,"port":12346}"#;
+        fs::write(&path, foreign).unwrap();
+        drop(guard);
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+    }
+
+    #[tokio::test]
+    async fn workspace_probe_falls_back_on_unsuitable_responses() {
+        let ws = TestWorkspace::new();
+        let valid = json!({"root_dir": ws.0}).to_string();
+        for (status, body) in [
+            (StatusCode::NOT_FOUND, valid.as_str()),
+            (StatusCode::INTERNAL_SERVER_ERROR, valid.as_str()),
+            (StatusCode::TEMPORARY_REDIRECT, valid.as_str()),
+            (StatusCode::OK, "invalid json"),
+            (StatusCode::OK, "{}"),
+        ] {
+            let response_body = body.to_owned();
+            let redirect_body = valid.clone();
+            let app = Router::new()
+                .route("/api/v1/workspace", get(move || async move {
+                    (status, [(header::LOCATION, "/target")], response_body)
+                }))
+                .route("/target", get(move || async move { redirect_body }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            fs::write(ws.metadata(), json!({"port": port}).to_string()).unwrap();
+
+            let result = LocalDaemon::for_workspace(&ws.0).await;
+            assert!(matches!(result, Ok(None)), "expected fallback after HTTP {status}: {body}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarding_checks_workspace_and_preserves_daemon_errors_and_redirects() {
+        let ws = TestWorkspace::new();
+        assert!(LocalDaemon::for_workspace(&ws.0).await.unwrap().is_none());
+        fs::write(ws.metadata(), b"invalid json").unwrap();
+        assert!(LocalDaemon::for_workspace(&ws.0).await.unwrap().is_none());
+
+        let root = ws.0.join(".");
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let redirected = redirects.clone();
+        let app = Router::new()
+            .route("/api/v1/workspace", get(move || async move { Json(json!({"root_dir": root})) }))
+            .route("/api/v1/runs", post(|| async {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error":"daemon error"})))
+            }))
+            .route("/api/v1/runs/import", post(|| async {
+                (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/target")])
+            }))
+            .route("/target", post(move || async move {
+                redirected.fetch_add(1, Ordering::Relaxed);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let other = TestWorkspace::new();
+        let metadata = json!({"port": port, "url": "https://untrusted.invalid"});
+        for workspace in [&ws, &other] {
+            fs::write(workspace.metadata(), serde_json::to_vec(&metadata).unwrap()).unwrap();
+        }
+
+        assert!(LocalDaemon::for_workspace(&other.0).await.unwrap().is_none());
+        let daemon = LocalDaemon::for_workspace(&ws.0).await.unwrap().unwrap();
+        let error = daemon.post("/api/v1/runs", json!({})).await.unwrap_err().to_string();
+        assert!(error.contains("422") && error.contains("daemon error"), "{error}");
+        let error = daemon.post("/api/v1/runs/import", json!({})).await.unwrap_err().to_string();
+        assert!(error.contains("307"), "{error}");
+        assert_eq!(redirects.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
 }

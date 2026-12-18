@@ -721,6 +721,16 @@ pub struct TradeRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RunSymbolSummary {
+    pub symbol: String,
+    pub trade_count: usize,
+    pub closed_count: usize,
+    pub win_rate: Option<f64>,
+    pub cum_realized_pnl: Option<f64>,
+    pub ending_weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OhlcvBar {
     pub time: String,
     pub open: f64,
@@ -775,6 +785,8 @@ pub struct ChartBundle {
     pub run_id: Option<String>,
     pub candles: Vec<OhlcvBar>,
     pub trades: Vec<TradeRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_trades: Option<usize>,
     pub annotations: Vec<ChartAnnotation>,
     pub overlays: Vec<SubSeries>,
     pub sub_series: Vec<SubSeries>,
@@ -861,6 +873,7 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("BacktestRunSummary".into(), serde_json::to_value(schema_for!(BacktestRunSummary)).unwrap());
     map.insert("BacktestPreview".into(), serde_json::to_value(schema_for!(BacktestPreview)).unwrap());
     map.insert("TradeRecord".into(), serde_json::to_value(schema_for!(TradeRecord)).unwrap());
+    map.insert("RunSymbolSummary".into(), serde_json::to_value(schema_for!(RunSymbolSummary)).unwrap());
     map.insert("ChartBundle".into(), serde_json::to_value(schema_for!(ChartBundle)).unwrap());
     map.insert("ChartAnnotation".into(), serde_json::to_value(schema_for!(ChartAnnotation)).unwrap());
     map.insert("UiContext".into(), serde_json::to_value(schema_for!(UiContext)).unwrap());

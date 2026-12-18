@@ -30,12 +30,10 @@ struct OverviewView: View {
     @State private var symbolSort: SymbolSort = .pnl
     @State private var showAllSymbols = false
 
-    // Cached derived chart/table models so body evaluation never parses dates or sorts thousands of trades.
+    // Cache parsed chart points outside body evaluation.
     @State private var cachedBaseKey: String = ""
     @State private var cachedBasePoints: [DatedEquity] = []
     @State private var cachedPreviewPoints: [DatedEquity]?
-    @State private var cachedSymbolsKey: String = ""
-    @State private var cachedSymbolRows: [SymbolSummary] = []
 
     // Live Sandbox state
     @State private var sandboxOpen = false
@@ -49,6 +47,8 @@ struct OverviewView: View {
     @State private var isPreviewing = false
     @State private var isSavingSandbox = false
     @State private var previewTask: Task<Void, Never>?
+    @State private var previewSessionId = UUID().uuidString
+    @State private var previewGen: UInt64 = 0
 
     var body: some View {
         ScrollView {
@@ -84,39 +84,29 @@ struct OverviewView: View {
                 .frame(maxWidth: .infinity)
                 .onAppear {
                     refreshCachedBasePoints(for: run)
-                    refreshCachedSymbols(for: run)
                 }
                 .onChange(of: run.runId) { _, _ in
                     showAllSymbols = false
                     refreshCachedBasePoints(for: run)
-                    refreshCachedSymbols(for: run)
+                    if sandboxOpen, canSandbox(run) {
+                        resetSandbox(from: run)
+                    } else {
+                        sandboxOpen = false
+                        clearSandboxPreview()
+                    }
                 }
                 .onChange(of: appState.equityCurves[run.runId]?.count) { _, _ in
                     refreshCachedBasePoints(for: run)
                 }
-                .onChange(of: appState.runTrades[run.runId]?.count) { _, _ in
-                    refreshCachedSymbols(for: run)
-                }
-                .onChange(of: symbolSort) { _, _ in
-                    cachedSymbolsKey = ""
-                    refreshCachedSymbols(for: run)
+                .onDisappear {
+                    clearSandboxPreview()
                 }
                 .task(id: run.runId) {
-                    if sandboxOpen {
-                        if canSandbox(run) {
-                            resetSandbox(from: run)
-                        } else {
-                            sandboxOpen = false
-                        }
-                    } else {
-                        sandboxPreview = nil
-                        cachedPreviewPoints = nil
-                    }
                     if appState.equityCurves[run.runId] == nil {
                         await appState.loadEquity(runId: run.runId)
                     }
-                    if appState.runTrades[run.runId] == nil, run.origin?.kind != "equity" {
-                        await appState.loadRunTrades(runId: run.runId)
+                    if appState.runSymbols[run.runId] == nil, run.origin?.kind != "equity" {
+                        await appState.loadRunSymbols(runId: run.runId)
                     }
                 }
             } else {
@@ -154,10 +144,7 @@ struct OverviewView: View {
                                 if on {
                                     resetSandbox(from: run)
                                 } else {
-                                    previewTask?.cancel()
-                                    sandboxPreview = nil
-                                    cachedPreviewPoints = nil
-                                    sandboxError = nil
+                                    clearSandboxPreview()
                                 }
                             }
                         }
@@ -168,7 +155,13 @@ struct OverviewView: View {
                 }
 
                 Button {
-                    appState.openChartForRun(run)
+                    Task {
+                        if run.origin?.kind != "equity" {
+                            await appState.loadRunSymbols(runId: run.runId)
+                        }
+                        guard appState.selectedRun?.runId == run.runId else { return }
+                        appState.openChartForRun(run)
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         CandlestickGlyph(size: 14)
@@ -239,7 +232,7 @@ struct OverviewView: View {
                 appState.selectedRunId = parent.runId
                 Task {
                     await appState.loadEquity(runId: parent.runId)
-                    await appState.loadRunTrades(runId: parent.runId)
+                    await appState.loadRunSymbols(runId: parent.runId)
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -274,7 +267,7 @@ struct OverviewView: View {
                     appState.selectedRunId = child.runId
                     Task {
                         await appState.loadEquity(runId: child.runId)
-                        await appState.loadRunTrades(runId: child.runId)
+                        await appState.loadRunSymbols(runId: child.runId)
                     }
                 }
             }
@@ -347,11 +340,23 @@ struct OverviewView: View {
         run.origin == nil && !(run.spec?.signals.isEmpty ?? true) && run.window != nil
     }
 
-    private func resetSandbox(from run: BacktestRunSummary) {
+    private func advancePreviewGeneration() -> UInt64 {
         previewTask?.cancel()
+        previewTask = nil
+        previewGen &+= 1
+        return previewGen
+    }
+
+    private func clearSandboxPreview() {
+        _ = advancePreviewGeneration()
+        isPreviewing = false
         sandboxPreview = nil
         cachedPreviewPoints = nil
         sandboxError = nil
+    }
+
+    private func resetSandbox(from run: BacktestRunSummary) {
+        clearSandboxPreview()
         guard let spec = run.spec else { return }
         sandboxSignals = spec.signals.map { SandboxSignal(factorId: $0.factorId, weight: $0.weight) }
         sandboxTopN = max(1, spec.portfolio.selection.n ?? 5)
@@ -530,28 +535,40 @@ struct OverviewView: View {
     }
 
     private func schedulePreview(baseRun: BacktestRunSummary) {
-        previewTask?.cancel()
+        let gen = advancePreviewGeneration()
+        let sessionId = previewSessionId
         guard let payload = buildSandboxPayload(baseRun: baseRun, forCommit: false) else {
+            isPreviewing = false
             sandboxError = "至少保留一个非零权重因子"
             return
         }
         sandboxError = nil
         previewTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(75))
-            guard !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard isCurrentPreview(gen, runId: baseRun.runId) else { return }
             isPreviewing = true
-            defer { isPreviewing = false }
+            defer {
+                if previewGen == gen { isPreviewing = false }
+            }
             do {
-                let res = try await appState.client.previewBacktest(payload: payload)
-                let pts = Self.dated(res.equityCurve, maxPoints: 500)
-                guard !Task.isCancelled else { return }
+                let res = try await appState.client.previewBacktest(
+                    payload: payload, sessionId: sessionId, generation: gen
+                )
+                guard isCurrentPreview(gen, runId: baseRun.runId) else { return }
                 sandboxPreview = res
-                cachedPreviewPoints = pts
+                cachedPreviewPoints = Self.dated(res.equityCurve, maxPoints: 500)
             } catch {
-                guard !Task.isCancelled else { return }
+                guard isCurrentPreview(gen, runId: baseRun.runId), !(error is CancellationError) else { return }
+                let failure = error as NSError
+                if failure.domain == NSURLErrorDomain && failure.code == URLError.Code.cancelled.rawValue { return }
+                if failure.domain == "QuantBenchEngine" && failure.code == 409 { return }
                 sandboxError = error.localizedDescription
             }
         }
+    }
+
+    private func isCurrentPreview(_ generation: UInt64, runId: String) -> Bool {
+        !Task.isCancelled && previewGen == generation && sandboxOpen && appState.selectedRun?.runId == runId
     }
 
     private func commitSandbox(baseRun: BacktestRunSummary) async {
@@ -563,12 +580,11 @@ struct OverviewView: View {
             if let runs = try? await appState.client.fetchRuns() {
                 appState.runs = runs
             }
+            sandboxOpen = false
+            clearSandboxPreview()
             appState.selectedRunId = saved.runId
             await appState.loadEquity(runId: saved.runId)
-            await appState.loadRunTrades(runId: saved.runId)
-            sandboxOpen = false
-            sandboxPreview = nil
-            cachedPreviewPoints = nil
+            await appState.loadRunSymbols(runId: saved.runId)
             appState.statusBanner = "已保存沙盒派生运行"
         } catch {
             sandboxError = error.localizedDescription
@@ -585,18 +601,6 @@ struct OverviewView: View {
         guard key != cachedBaseKey else { return }
         cachedBaseKey = key
         cachedBasePoints = Self.dated(raw, maxPoints: 500)
-    }
-
-    private func refreshCachedSymbols(for run: BacktestRunSummary) {
-        guard let trades = appState.runTrades[run.runId] else {
-            cachedSymbolsKey = ""
-            cachedSymbolRows = []
-            return
-        }
-        let key = "\(run.runId)|\(trades.count)|\(symbolSort.rawValue)"
-        guard key != cachedSymbolsKey else { return }
-        cachedSymbolsKey = key
-        cachedSymbolRows = Self.summarizeSymbols(trades, sort: symbolSort)
     }
 
     // MARK: Detail grid
@@ -694,65 +698,17 @@ struct OverviewView: View {
 
     // MARK: Traded Instruments Breakdown
 
-    fileprivate struct SymbolSummary: Identifiable {
-        var id: String { symbol }
-        let symbol: String
-        let tradeCount: Int
-        let closedCount: Int
-        let winRate: Double?
-        let cumRealizedPnl: Double?
-        let endingWeight: Double
-    }
-
-    private static func summarizeSymbols(_ trades: [TradeRecord], sort: SymbolSort) -> [SymbolSummary] {
-        var grouped: [String: [TradeRecord]] = [:]
-        for tr in trades {
-            grouped[tr.symbol, default: []].append(tr)
-        }
-        var rows: [SymbolSummary] = grouped.map { symbol, list in
-            let sorted = list.sorted { ($0.date, $0.id) < ($1.date, $1.id) }
-            let closed = sorted.compactMap(\.realizedPnlPct)
-            let wins = closed.filter { $0 > 0 }.count
-            let winRate = closed.isEmpty ? nil : Double(wins) / Double(closed.count)
-            let cumPnl: Double? = closed.isEmpty ? nil : (closed.reduce(1.0) { $0 * (1.0 + $1) } - 1.0)
-            let endW = sorted.last?.weightAfter ?? 0
-            return SymbolSummary(
-                symbol: symbol,
-                tradeCount: sorted.count,
-                closedCount: closed.count,
-                winRate: winRate,
-                cumRealizedPnl: cumPnl,
-                endingWeight: endW
-            )
-        }
-        switch sort {
-        case .pnl:
-            rows.sort { a, b in
-                switch (a.cumRealizedPnl, b.cumRealizedPnl) {
-                case let (pa?, pb?) where pa != pb: return pa > pb
-                case (_?, nil): return true
-                case (nil, _?): return false
-                default: return a.tradeCount != b.tradeCount ? a.tradeCount > b.tradeCount : a.symbol < b.symbol
-                }
-            }
-        case .count:
-            rows.sort { a, b in
-                if a.tradeCount != b.tradeCount { return a.tradeCount > b.tradeCount }
-                return (a.cumRealizedPnl ?? -.infinity) > (b.cumRealizedPnl ?? -.infinity)
-            }
-        }
-        return rows
-    }
-
     private func tradedSymbolsPanel(run: BacktestRunSummary) -> some View {
-        let trades = appState.runTrades[run.runId]
-        let rows = cachedSymbolRows
+        let summaries = appState.runSymbols[run.runId]
+        let pnlRows = summaries ?? []
+        let rows = symbolSort == .pnl ? pnlRows : RunSymbolSummary.orderedByTradeCount(pnlRows)
+        let totalTrades = rows.reduce(0) { $0 + $1.tradeCount }
         let maxAbsPnl = max(0.01, rows.compactMap { $0.cumRealizedPnl.map(abs) }.max() ?? 0.01)
         let displayedRows = showAllSymbols || rows.count <= 30 ? rows : Array(rows.prefix(30))
 
         return Panel(
             title: "交易标的明细",
-            detail: trades == nil ? nil : "\(rows.count) 只标的 · \(trades?.count ?? 0) 笔交易"
+            detail: summaries == nil ? nil : "\(rows.count) 只标的 · \(totalTrades) 笔交易"
         ) {
             if rows.count > 1 {
                 Picker("排序", selection: $symbolSort) {
@@ -765,7 +721,7 @@ struct OverviewView: View {
                 .fixedSize()
             }
         } content: {
-            if trades == nil {
+            if summaries == nil {
                 ProgressView()
                     .controlSize(.small)
                     .frame(maxWidth: .infinity)
@@ -775,7 +731,7 @@ struct OverviewView: View {
                     .font(.title3)
                     .foregroundStyle(.secondary)
             } else {
-                VStack(spacing: 2) {
+                LazyVStack(spacing: 2) {
                     HStack(spacing: 12) {
                         Text("标的").frame(width: 150, alignment: .leading)
                         Text("交易").frame(width: 68, alignment: .trailing)
@@ -974,7 +930,7 @@ private struct EquityChartSection: View {
 
 /// Self-contained symbol row so hovering rows never invalidates `OverviewView`, and without `GeometryReader` layout passes.
 private struct TradedSymbolRow: View {
-    let row: OverviewView.SymbolSummary
+    let row: RunSymbolSummary
     let maxAbsPnl: Double
     let action: () -> Void
     @State private var isHovered = false

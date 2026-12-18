@@ -111,7 +111,7 @@ final class AppState: ObservableObject {
     @Published var runs: [BacktestRunSummary] = []
     @Published var selectedRunId: String?
     @Published var equityCurves: [String: [EquityPoint]] = [:]
-    @Published var runTrades: [String: [TradeRecord]] = [:]
+    @Published private(set) var runSymbols: [String: [RunSymbolSummary]] = [:]
 
     /// Global instrument id shown on the K-line page.
     @Published var selectedSymbol: String = "US:SPY"
@@ -234,7 +234,7 @@ final class AppState: ObservableObject {
             case .strategies:
                 if let rid = selectedRunId {
                     await loadEquity(runId: rid)
-                    await loadRunTrades(runId: rid)
+                    await loadRunSymbols(runId: rid)
                 }
             case .chart:
                 await loadChart()
@@ -254,9 +254,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    func loadRunTrades(runId: String) async {
-        if let tr = try? await client.fetchTrades(runId: runId, limit: 5000) {
-            runTrades[runId] = tr
+    func loadRunSymbols(runId: String) async {
+        if runSymbols[runId] == nil,
+           let symbols = try? await client.fetchRunSymbols(runId: runId, sortBy: "pnl") {
+            runSymbols[runId] = symbols
         }
     }
 
@@ -279,15 +280,9 @@ final class AppState: ObservableObject {
         }
         if let symbol {
             selectedSymbol = symbol
-        } else if let trades = runTrades[run.runId], !trades.isEmpty {
-            let tradedSymbols = Set(trades.map(\.symbol))
-            if !tradedSymbols.contains(selectedSymbol) {
-                var counts: [String: Int] = [:]
-                for t in trades { counts[t.symbol, default: 0] += 1 }
-                if let topSym = counts.max(by: { $0.value < $1.value })?.key {
-                    selectedSymbol = topSym
-                }
-            }
+        } else if let rows = runSymbols[run.runId],
+                  let first = RunSymbolSummary.orderedByTradeCount(rows).first {
+            selectedSymbol = first.symbol
         }
         selectedTab = .chart
         Task { await loadChart() }
@@ -546,7 +541,7 @@ final class AppState: ObservableObject {
                 if let first = self.runs.first {
                     self.selectedRunId = first.runId
                     await self.loadEquity(runId: first.runId)
-                    await self.loadRunTrades(runId: first.runId)
+                    await self.loadRunSymbols(runId: first.runId)
                     await self.loadChart()
                 }
             }

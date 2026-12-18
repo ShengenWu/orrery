@@ -117,6 +117,7 @@ fn run_id_whitelist_applies_at_all_path_entry_points() {
             store.save_run(&summary(id), &[], &[]).unwrap_err(),
             store.get_equity_curve(id).unwrap_err(),
             store.query_trades(id, None, None, None, 10).unwrap_err(),
+            store.summarize_run_symbols(id, None).unwrap_err(),
         ] {
             assert!(result.to_string().contains("invalid run_id"));
         }
@@ -220,6 +221,18 @@ fn sorts_and_filters_trades_with_sqlite_ordering() {
         ["win", "first", "t10", "t2"]
     );
     assert_eq!(query(Some("Us:A"), Some(2024), None, 0), ["first"]);
+    let (page, total) = store
+        .query_trades_page("trades", Some("us:a"), Some(2024), Some("pnl_asc"), 1, 2)
+        .unwrap();
+    assert_eq!(total, 4);
+    assert_eq!(page.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["t10", "t2"]);
+    for offset in [4, usize::MAX] {
+        let (page, total) = store
+            .query_trades_page("trades", Some("us:a"), Some(2024), Some("pnl_asc"), offset, 2)
+            .unwrap();
+        assert_eq!(total, 4);
+        assert!(page.is_empty());
+    }
 
     let large: Vec<_> = (0..8200)
         .map(|id| trade("large", &format!("{id:04}"), "2024-01-01", "US:A", None))
@@ -236,6 +249,85 @@ fn sorts_and_filters_trades_with_sqlite_ordering() {
     let builder = ParquetRecordBatchReaderBuilder::try_new(parquet).unwrap();
     assert_eq!(builder.metadata().row_group(0).num_rows(), 8192);
     assert_eq!(builder.metadata().row_group(1).num_rows(), 8);
+    let symbols = store.summarize_run_symbols("large", None).unwrap().unwrap();
+    assert_eq!(symbols[0].trade_count, 8200);
+    assert_eq!(symbols[0].closed_count, 0);
+}
+
+#[test]
+fn symbol_summaries_match_overview_aggregation_and_total_order() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    let id = "symbols";
+    let mut rows = vec![
+        trade(id, "a-open", "2024-01-03", "US:A", None),
+        trade(id, "a-win", "2024-01-02", "US:A", Some(0.5)),
+        trade(id, "a-loss", "2024-01-01", "US:A", Some(-0.2)),
+        trade(id, "a-flat", "2024-01-03", "US:A", Some(0.0)),
+        trade(id, "b-loss", "2024-01-01", "US:B", Some(-0.5)),
+        trade(id, "b-win", "2024-01-02", "US:B", Some(0.5)),
+        trade(id, "c-loss", "2024-01-01", "US:C", Some(-0.5)),
+        trade(id, "c-win", "2024-01-02", "US:C", Some(0.5)),
+        trade(id, "d-open", "2024-01-01", "US:D", None),
+        trade(id, "n1", "2024-01-01", "US:N1", Some(f64::NAN)),
+        trade(id, "n2", "2024-01-01", "US:N2", Some(f64::NAN)),
+        trade(id, "e-win", "2024-01-01", "US:E", Some(0.25)),
+    ];
+    rows[0].weight_after = 0.8; // Same date as a-flat; the last ID determines ending weight.
+    store.save_run(&summary(id), &[], &rows).unwrap();
+    for (sort, expected) in [
+        (None, ["US:N1", "US:N2", "US:E", "US:A", "US:B", "US:C", "US:D"]),
+        (Some("pnl"), ["US:N1", "US:N2", "US:E", "US:A", "US:B", "US:C", "US:D"]),
+        (Some("count"), ["US:A", "US:B", "US:C", "US:N1", "US:N2", "US:E", "US:D"]),
+    ] {
+        let symbols = store.summarize_run_symbols(id, sort).unwrap().unwrap();
+        assert_eq!(symbols.iter().map(|row| row.symbol.as_str()).collect::<Vec<_>>(), expected);
+        for row in symbols {
+            // Reference from OverviewView.summarizeSymbols.
+            let mut list: Vec<_> = rows.iter().filter(|trade| trade.symbol == row.symbol).collect();
+            list.sort_by_key(|trade| (&trade.date, &trade.id));
+            let closed: Vec<_> = list.iter().filter_map(|trade| trade.realized_pnl_pct).collect();
+            let wins = closed.iter().filter(|&&pnl| pnl > 0.0).count();
+            let win_rate = (!closed.is_empty()).then(|| wins as f64 / closed.len() as f64);
+            let cum_pnl = (!closed.is_empty())
+                .then(|| closed.iter().fold(1.0, |acc, pnl| acc * (1.0 + pnl)) - 1.0);
+            assert_eq!(row.trade_count, list.len());
+            assert_eq!(row.closed_count, closed.len());
+            assert_eq!(row.win_rate, win_rate);
+            assert_eq!(row.cum_realized_pnl.map(f64::to_bits), cum_pnl.map(f64::to_bits));
+            assert_eq!(row.ending_weight, list.last().unwrap().weight_after);
+        }
+    }
+
+    store.save_run(&summary("empty"), &[], &[]).unwrap();
+    assert!(store.summarize_run_symbols("empty", None).unwrap().unwrap().is_empty());
+    assert!(store.summarize_run_symbols("missing", None).unwrap().is_none());
+}
+
+#[test]
+fn symbol_summaries_read_legacy_trade_rows() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    store.save_run(&summary("legacy"), &[], &[]).unwrap();
+    let sample = trade("legacy", "t1", "2024-01-01", "US:A", Some(0.0));
+    {
+        let conn = store.writer.lock().unwrap();
+        conn.execute("UPDATE runs SET storage = 'sqlite' WHERE run_id = 'legacy'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO run_trades (id, run_id, date, symbol, pnl_pct, trade_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![sample.id, sample.run_id, sample.date, sample.symbol, sample.realized_pnl_pct,
+                serde_json::to_string(&sample).unwrap()],
+        ).unwrap();
+    }
+    let rows = store.summarize_run_symbols("legacy", None).unwrap().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].symbol, "US:A");
+    assert_eq!(rows[0].trade_count, 1);
+    assert_eq!(rows[0].closed_count, 1);
+    assert_eq!(rows[0].win_rate, Some(0.0));
+    assert_eq!(rows[0].cum_realized_pnl, Some(0.0));
 }
 
 #[test]
@@ -274,6 +366,7 @@ fn parquet_io_releases_read_pool_and_uses_open_file_across_overwrite() {
                     Ok(columnar::read_equity(file)?.0)
                 })
                 .unwrap()
+                .unwrap()
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         store
@@ -284,7 +377,7 @@ fn parquet_io_releases_read_pool_and_uses_open_file_across_overwrite() {
     });
     assert_eq!(store.get_equity_curve("same").unwrap()[0].equity, 2.0);
     assert_eq!(fs::read_dir(&store.runs).unwrap().count(), 1);
-    let forced: Result<Vec<EquityPoint>> =
+    let forced: Result<Option<Vec<EquityPoint>>> =
         store.read_run_column("same", columnar::EQUITY, migration::legacy_equity, |_| {
             bail!("decoder failure")
         });

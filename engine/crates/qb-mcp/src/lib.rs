@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -355,8 +355,21 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_run_symbols",
+            "description": "Summarize all trades per symbol for a run, sorted by cumulative realized PnL or trade count. Returns {total, symbols}, where total counts symbols before the limit.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "sort_by": { "type": "string", "enum": ["pnl", "count"], "default": "pnl" },
+                    "limit": { "type": "integer", "minimum": 1, "default": 50 }
+                }
+            }
+        },
+        {
             "name": "query_trades",
-            "description": "Query trades from a backtest run filtered by symbol/year and sorted by PnL or date.",
+            "description": "Page through trades filtered by symbol/year and sorted by PnL or date. Returns {total, offset, trades}, where total counts matching trades before pagination.",
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id"],
@@ -365,6 +378,7 @@ fn tool_definitions() -> Value {
                     "symbol": { "type": "string", "description": "Global id, e.g. US:QQQ" },
                     "year": { "type": "integer" },
                     "sort_by": { "type": "string", "enum": ["date", "pnl_asc", "pnl_desc"] },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
                     "limit": { "type": "integer", "default": 50 }
                 }
             }
@@ -651,6 +665,7 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
     let post = |path: &str| client.post(url(path)).header("x-qb-agent-tool", name);
     let patch = |path: &str| client.patch(url(path)).header("x-qb-agent-tool", name);
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
     let resp = match name {
         "get_workspace" => get("/api/v1/workspace").send().await?,
         "list_sources" => get("/api/v1/sources").send().await?,
@@ -810,8 +825,18 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
                 "daily_return_correlation": matrix
             }));
         }
+        "get_run_symbols" => {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50);
+            let mut req = get(&format!("/api/v1/runs/{}/symbols", s("run_id")))
+                .query(&[("limit", limit)]);
+            if let Some(sort) = args.get("sort_by").and_then(Value::as_str) {
+                req = req.query(&[("sort_by", sort)]);
+            }
+            req.send().await?
+        }
         "query_trades" => {
-            let mut req = get(&format!("/api/v1/runs/{}/trades", s("run_id")));
+            let mut req = get(&format!("/api/v1/runs/{}/trades", s("run_id")))
+                .query(&[("offset", offset)]);
             if let Some(v) = args.get("symbol").and_then(|v| v.as_str()) {
                 req = req.query(&[("symbol", v)]);
             }
@@ -859,11 +884,23 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
         _ => bail!("unknown tool '{}'", name),
     };
     let status = resp.status();
+    let total = resp.headers().get("x-total-count").and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
     let body: Value = resp.json().await?;
     if !status.is_success() {
         bail!("HTTP {}: {}", status, body.get("error").cloned().unwrap_or(body));
     }
-    Ok(body)
+    match name {
+        "get_run_symbols" | "query_trades" => {
+            let total = total.context("missing or invalid X-Total-Count from the engine")?;
+            if name == "get_run_symbols" {
+                Ok(json!({ "total": total, "symbols": body }))
+            } else {
+                Ok(json!({ "total": total, "offset": offset, "trades": body }))
+            }
+        }
+        _ => Ok(body),
+    }
 }
 
 fn pairwise_return_correlation(series: &[HashMap<String, f64>]) -> Vec<Vec<f64>> {
@@ -996,7 +1033,7 @@ mod tests {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
         let names: Vec<&str> = arr.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str())).collect();
-        for expected in ["run_backtest", "register_factor", "import_run", "get_run", "compare_runs", "get_chart_bundle"] {
+        for expected in ["run_backtest", "register_factor", "import_run", "get_run", "compare_runs", "get_chart_bundle", "get_run_symbols", "query_trades"] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }
         for tool in arr {
@@ -1017,5 +1054,49 @@ mod tests {
         let src_props = &rf["inputSchema"]["properties"]["source"]["properties"];
         assert_eq!(src_props["type"]["enum"], json!(["dsl", "artifact"]));
         assert!(rf["inputSchema"]["properties"].get("requires").is_none());
+
+        let symbols = arr.iter().find(|t| t["name"] == "get_run_symbols").unwrap();
+        assert_eq!(symbols["inputSchema"]["properties"]["limit"]["minimum"], 1);
+    }
+
+    #[tokio::test]
+    async fn trade_tools_use_total_count_header_and_fixed_result_objects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let fixtures = [
+                ("/api/v1/runs/a/symbols?limit=50&sort_by=count", r#"[{"symbol":"US:A"}]"#),
+                ("/api/v1/runs/a/trades?offset=0", r#"[{"id":"t1"}]"#),
+                ("/api/v1/runs/a/trades?offset=7&limit=1", r#"[{"id":"t8"}]"#),
+            ];
+            for (path, body) in fixtures {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Total-Count: 10\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy()
+            .timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let symbols = dispatch_tool(&client, &base, "get_run_symbols", json!({"run_id":"a","sort_by":"count"})).await.unwrap();
+        assert_eq!(symbols, json!({"total":10,"symbols":[{"symbol":"US:A"}]}));
+        let first = dispatch_tool(&client, &base, "query_trades", json!({"run_id":"a"})).await.unwrap();
+        assert_eq!(first, json!({"total":10,"offset":0,"trades":[{"id":"t1"}]}));
+        let later = dispatch_tool(&client, &base, "query_trades", json!({"run_id":"a","offset":7,"limit":1})).await.unwrap();
+        assert_eq!(later, json!({"total":10,"offset":7,"trades":[{"id":"t8"}]}));
+        server.await.unwrap();
     }
 }
