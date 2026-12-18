@@ -78,7 +78,7 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 
 #### 事件型数据源（M7.3b）
 
-注册表与适配器 `describe` 均声明 `kind = "events"`，`frequency` 可为 `"events"` 或省略。缺省 `kind` 为 `"bars"`。事件源与 Bars 源共用健康检查和工作区信任规则。行情面板、回测、因子评估、相关性及 `POST /api/v1/bars` 的主源必须是 Bars 源。
+注册表与适配器 `describe` 均声明 `kind = "events"`，`frequency` 可为 `"events"` 或省略。缺省 `kind` 为 `"bars"`。事件源与 Bars 源共用健康检查和工作区信任规则。行情面板、回测、因子评估、相关性及 `POST /api/v1/bars` 的主源必须是 Bars 源。Rust 适配器 SDK 通过 `read_events` 和 `EventSink` 输出事件源。
 
 - 每批 Arrow IPC 包含非空 `symbol: Utf8` 和 `event_time: Timestamp(Millisecond, UTC)`。`available_at` 存在时必须为同一时间戳型且整列非空。只有整列缺失且注册表显式配置了正整数 `delay`（`m`、`h`、`d`、`w`）时，才用带溢出检查的 `event_time + delay` 计算可见时刻。适配器按 `available_at` 的 UTC 日期执行包含首尾的读请求。由 `delay` 合成的源按 `event_time` 的 UTC 日期执行请求，引擎相应提前读起点并按毫秒过滤。
 - `fields` 声明可空的 `Float64` 数值，`categorical_fields` 声明可空的 `Utf8` 分类，两者合计至少一列。事件列名及其派生的 `<field>_count` 在生效的源和工作区 Dataset 之间全局唯一。事件字段保留标准 bar 字段、`symbol`、`ts`、`event_time`、`available_at`、`member` 和 `_count` 后缀。DSL 直接按字段名引用，既有主源字段和 Dataset 保有解析优先级。纯 Bars 请求无需探测事件源。

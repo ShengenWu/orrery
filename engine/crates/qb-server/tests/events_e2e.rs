@@ -31,6 +31,187 @@ const SYMBOLS: [&str; 5] = ["US:A", "US:B", "US:C", "US:D", "US:SPY"];
 const DAYS: [u32; 14] = [2, 3, 4, 5, 8, 9, 10, 11, 12, 15, 16, 17, 18, 19];
 const FIXTURE_TOKEN: &str = "event-fixture-credential";
 
+const RUST_EVENT_ADAPTER: &str = r#"
+use anyhow::{Result, bail};
+use qb_adapter_sdk::{Adapter, BarSink, EventSink, EventValue, InstrumentEntry, NaturalOrder, ReadRequest, SourceDescription, SourceKind};
+
+struct AdapterFixture {
+    delayed: bool,
+}
+
+fn time(day: i64, hour: i64) -> i64 {
+    1_704_153_600_000 + ((day - 2) * 24 + hour) * 3_600_000
+}
+
+impl Adapter for AdapterFixture {
+    fn describe(&self) -> Result<SourceDescription> {
+        Ok(SourceDescription {
+            market: "US".into(), frequency: "events".into(), kind: SourceKind::Events,
+            timezone: "UTC".into(), currency: "USD".into(), adjustment: "raw".into(),
+            fields: vec!["sdk_eps".into()], categorical_fields: vec!["sdk_rating".into()],
+            natural_order: NaturalOrder::ByTime, memberships: vec![],
+        })
+    }
+
+    fn instruments(&self) -> Result<Vec<InstrumentEntry>> {
+        Ok(vec![InstrumentEntry {
+            symbol: "US:A".into(), start: "2024-01-02".into(), end: "2024-01-19".into(),
+            name: None, kind: None, lot_size: None, tick_size: None,
+            multiplier: None, margin_rate: None, shortable: None,
+        }])
+    }
+
+    fn read(&self, _: &ReadRequest, _: &mut BarSink) -> Result<()> {
+        bail!("the server must dispatch the event source through read_events")
+    }
+
+    fn read_events(&self, req: &ReadRequest, sink: &mut EventSink) -> Result<()> {
+        if self.delayed {
+            sink.omit_available_at()?;
+        }
+        let fields = sink.fields().to_vec();
+        for (day, date, number) in [(2, "2024-01-02", 7.0), (19, "2024-01-19", 99.0)] {
+            if req.wants_symbol("US:A") && req.wants_date_str(date) {
+                let values: Vec<_> = fields.iter().map(|field| {
+                    let value = match field.as_str() {
+                        "sdk_eps" => EventValue::Number(number),
+                        "sdk_rating" => EventValue::Category("released"),
+                        _ => unreachable!(),
+                    };
+                    (field.as_str(), value)
+                }).collect();
+                sink.push("US:A", time(day, 20), (!self.delayed).then(|| time(day, 22)), &values)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn main() {
+    qb_adapter_sdk::run(|args| Ok(AdapterFixture { delayed: args.get("fixture_mode") == Some("delay") }));
+}
+"#;
+
+fn build_rust_event_adapter(root: &Path) -> PathBuf {
+    let project = root.join("rust-event-adapter");
+    fs::create_dir_all(project.join("src")).unwrap();
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../qb-adapter-sdk")
+        .canonicalize()
+        .unwrap();
+    let manifest = project.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "[workspace]\n[package]\nname = 'qb-rust-event-fixture'\nversion = '0.1.0'\nedition = '2024'\n\
+            [dependencies]\nanyhow = '=1.0.105'\nqb-adapter-sdk = {{ path = {} }}\n",
+            json!(sdk),
+        ),
+    ).unwrap();
+    fs::write(project.join("src/main.rs"), RUST_EVENT_ADAPTER).unwrap();
+
+    // The parent Cargo process is running this test. Build the fixture in a separate target.
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|path| PathBuf::from(path).join("event-sdk-fixture"))
+        .unwrap_or_else(|| project.join("target"));
+    for (subcommand, args) in [
+        ("generate-lockfile", &["--offline"][..]),
+        ("build", &["--offline", "--locked"][..]),
+    ] {
+        let output = Command::new(env!("CARGO"))
+            .arg(subcommand)
+            .args(args)
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .env("CARGO_TARGET_DIR", &target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "offline Rust SDK fixture {subcommand}: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    let binary = target.join("debug/qb-rust-event-fixture");
+    eprintln!("Rust SDK event fixture binary {}", binary.display());
+    binary
+}
+
+#[test]
+fn rust_sdk_serve_round_trips_explicit_and_delayed_event_availability() {
+    let f = Fixture::new(false);
+    let binary = build_rust_event_adapter(&f.root);
+    for mode in ["explicit", "delay"] {
+        let data = f.root.join("earnings");
+        let outcome = Command::new(&binary)
+            .args(["test", "--path"])
+            .arg(&data)
+            .args(["--fixture_mode", mode])
+            .output()
+            .unwrap();
+        let diagnostics = String::from_utf8_lossy(&outcome.stderr);
+        assert!(outcome.status.success(), "{mode}: {diagnostics}");
+        assert!(diagnostics.contains("RESULT: PASS"), "{diagnostics}");
+        assert_eq!(
+            diagnostics.contains("only with a positive registry delay"),
+            mode == "delay",
+            "{diagnostics}"
+        );
+
+        let entry: SourceEntry = serde_json::from_value(json!({
+            "name": "Rust SDK events", "kind": "events", "market": "US", "frequency": "events",
+            "timezone": "UTC", "currency": "USD", "adjustment": "raw",
+            "path": data, "adapter": binary, "fixture_mode": mode,
+            "delay": (mode == "delay").then_some("1d"),
+        }))
+        .unwrap();
+        f.state
+            .data
+            .update_registry(|registry| {
+                registry.sources.insert("rust_sdk_events".into(), entry);
+                Ok(())
+            })
+            .unwrap();
+        let panel = f
+            .panel(
+                &["sdk_eps", "sdk_rating", "sdk_rating_count"],
+                Timeframe::D1,
+            )
+            .unwrap();
+        let a = panel.symbol_to_idx["US:A"];
+        for t in 0..panel.n_dates() {
+            let cell = panel.idx(t, a);
+            let expected_count = if t == 1 { 1.0 } else { 0.0 };
+            assert_eq!(
+                panel.extra["sdk_eps_count"][cell], expected_count,
+                "{mode} bar {t}"
+            );
+            assert_eq!(
+                panel.extra["sdk_rating_count"][cell], expected_count,
+                "{mode} bar {t}"
+            );
+            if t == 1 {
+                assert_eq!(panel.extra["sdk_eps"][cell], 7.0, "{mode}");
+                assert_eq!(
+                    panel.categorical["sdk_rating"].get(cell),
+                    Some("released"),
+                    "{mode}"
+                );
+            } else {
+                assert!(panel.extra["sdk_eps"][cell].is_nan(), "{mode} bar {t}");
+                assert_eq!(
+                    panel.categorical["sdk_rating"].get(cell),
+                    None,
+                    "{mode} bar {t}"
+                );
+            }
+        }
+        eprintln!("Rust SDK {mode} stream passed self-test and PIT round-trip");
+    }
+}
+
 fn isolated_trust(test: &str) -> bool {
     const CHILD_TEST: &str = "QB_EVENTS_TRUST_TEST";
     if std::env::var(CHILD_TEST).as_deref() == Ok(test) {
