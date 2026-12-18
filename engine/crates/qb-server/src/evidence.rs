@@ -15,7 +15,7 @@ use qb_data::{
 use qb_schema::{
     AccountingMode, Actor, ArtifactSnapshot, BacktestRequest, BacktestRunSummary, DatasetSnapshot,
     EquityPoint, ExecutionAssumptionsFull, ExecutionAssumptionsSummary, FactorSource, FactorSpec,
-    FillPrice, PanelSnapshotHash, PerformanceMetrics, ReplayRequest, ReplayResult, RunEvidence,
+    PanelSnapshotHash, PerformanceMetrics, ReplayRequest, ReplayResult, RunEvidence,
     RunPurpose, UniverseSnapshot, sha256_hex,
 };
 use qb_store::{InvalidRunEvidence, Store};

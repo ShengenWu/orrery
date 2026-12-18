@@ -899,7 +899,7 @@ impl PanelBuilder {
             categorical.insert(name, CategoricalColumn { dict: column.dict, codes });
         }
 
-        if !vwap_filled.iter().any(|&filled| filled) { vwap_filled.clear(); }
+        if !vwap_filled.iter().any(|&filled| filled) { vwap_filled = Vec::new(); }
         let (ret, open_to_next_open_ret, close_to_next_close_ret, adv20) = derive(&open, &close, &volume, &dividend, t_len, n_len);
         let mut panel = MarketPanel {
             source_id: source_id.to_string(),
@@ -996,6 +996,28 @@ fn derive(open: &[f64], close: &[f64], volume: &[f64], dividend: &[f64], t_len: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwritten_missing_vwap_releases_mask_and_preserves_hash() {
+        use arrow_array::{ArrayRef, Date32Array, Float64Array, StringArray};
+        use std::sync::Arc;
+
+        let batch = RecordBatch::try_from_iter([
+            ("symbol", Arc::new(StringArray::from(vec!["A", "A"])) as ArrayRef),
+            ("ts", Arc::new(Date32Array::from(vec![1, 1])) as ArrayRef),
+            ("close", Arc::new(Float64Array::from(vec![10.0, 10.0])) as ArrayRef),
+            ("vwap", Arc::new(Float64Array::from(vec![None, Some(10.0)])) as ArrayRef),
+        ]).unwrap();
+        let mut builder = PanelBuilder::new();
+        builder.add_batch(&batch).unwrap();
+        let mut panel = builder.finish("s", "s", "u", "US", false, |_, _| true, 0).unwrap();
+        assert_eq!(panel.vwap, vec![10.0]);
+        assert_eq!(panel.vwap_filled.len(), 0);
+        assert_eq!(panel.vwap_filled.capacity(), 0);
+        let empty_hash = crate::hash::panel_snapshot_hash(&panel);
+        panel.vwap_filled = vec![false; panel.vwap.len()];
+        assert_eq!(empty_hash, crate::hash::panel_snapshot_hash(&panel));
+    }
 
     #[test]
     fn native_vwap_fills_only_invalid_existing_rows() {

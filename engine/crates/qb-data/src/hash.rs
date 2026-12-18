@@ -133,7 +133,7 @@ fn hash_tile(
         numbers(&mut hashes, values);
     }
     for (col, hash) in hashes.iter_mut().enumerate() {
-        if (0..n_bars).any(|row| panel.is_vwap_filled(row * width + first + col)) {
+        if !panel.vwap_filled.is_empty() && (0..n_bars).any(|row| panel.is_vwap_filled(row * width + first + col)) {
             string(hash, "vwap_filled");
             count(hash, n_bars);
             for row in 0..n_bars { hash.update(&[u8::from(panel.is_vwap_filled(row * width + first + col))]); }
