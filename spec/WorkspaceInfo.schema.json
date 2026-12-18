@@ -105,7 +105,8 @@
     "FillPrice": {
       "enum": [
         "next_open",
-        "next_close"
+        "next_close",
+        "vwap_next"
       ],
       "type": "string"
     },
