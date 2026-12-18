@@ -1,3 +1,6 @@
+mod common;
+use common::qb_binary;
+
 use arrow_array::{Date32Array, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use axum::{
@@ -19,24 +22,6 @@ use std::{
 
 const FIXTURE_ROOT: &str = "QB_M91A_FIXTURE_ROOT";
 const KEEP_EVIDENCE: &str = "QB_M91A_KEEP_EVIDENCE";
-
-fn qb_binary() -> PathBuf {
-    // Workspace tests build qb with the real standard adapter. A server-only run can set QB_BIN
-    // to an already built qb, or build qb-cli in the same target directory first.
-    env::var_os("QB_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join(format!("qb{}", env::consts::EXE_SUFFIX))
-        })
-        .canonicalize()
-        .expect("build qb-cli or set QB_BIN for the local registry E2E")
-}
 
 #[test]
 fn local_registry_end_to_end() {

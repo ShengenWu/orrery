@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod common;
+use common::qb_binary;
+
 use arrow_array::{ArrayRef, Date32Array, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use axum::{
@@ -14,7 +17,7 @@ use std::{
     env, fs,
     future::poll_fn,
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -22,22 +25,6 @@ use std::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 const ROOT_VAR: &str = "QB_M91C_SERVER_FIXTURE";
-
-fn qb_binary() -> PathBuf {
-    env::var_os("QB_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("qb")
-        })
-        .canonicalize()
-        .expect("build qb-cli or set QB_BIN for the workspace trust test")
-}
 
 #[test]
 fn workspace_execution_boundary() {

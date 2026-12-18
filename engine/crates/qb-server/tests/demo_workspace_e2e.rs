@@ -1,3 +1,6 @@
+mod common;
+use common::qb_binary;
+
 use axum::{
     Router, ServiceExt,
     body::{Body, to_bytes},
@@ -53,19 +56,25 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     entries
 }
 
-fn qb_binary() -> PathBuf {
-    env::var_os("QB_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // cargo test --workspace builds qb in the target directory beside deps/.
-            env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .with_file_name(format!("qb{}", env::consts::EXE_SUFFIX))
-        })
-        .canonicalize()
-        .expect("build qb-cli or set QB_BIN for the demo workspace test")
+#[test]
+fn locates_qb_in_cargo_profiles() {
+    let root = TempDir(env::temp_dir().join(format!("qb-locate-{}", uuid::Uuid::new_v4())));
+    let qb = format!("qb{}", env::consts::EXE_SUFFIX);
+    fs::create_dir_all(&root.0).unwrap();
+    fs::write(root.0.join(&qb), b"outside").unwrap();
+    for profile in ["target/debug", "target/aarch64-apple-darwin/release", "custom-target/custom-profile"] {
+        let profile = root.0.join(profile);
+        let candidate = profile.join(&qb);
+        for suffix in ["deps/test-bin", "build/qb-server/abc/out/test-bin"] {
+            let exe = profile.join(suffix);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(exe.parent().unwrap().join(&qb), b"decoy").unwrap();
+            assert_eq!(common::locate_qb_from(&exe), None);
+            fs::write(&candidate, b"profile").unwrap();
+            assert_eq!(common::locate_qb_from(&exe), Some(candidate.clone()));
+            fs::remove_file(&candidate).unwrap();
+        }
+    }
 }
 
 #[test]
