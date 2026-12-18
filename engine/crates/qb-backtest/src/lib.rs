@@ -1,4 +1,5 @@
 mod account;
+pub mod constraints;
 pub mod costs;
 pub mod financing;
 pub mod orders;
@@ -590,7 +591,7 @@ fn run_from_weights_inner(
     } else {
         0.0
     };
-    let account = account::Settings::resolve(exec, panel, instruments)?;
+    let account = account::Settings::resolve(exec, panel, instruments, exec.constraints.as_ref())?;
     let simulate = |bps, record_trades| {
         if let Some(account) = &account {
             let spread_and_slippage = exec.slippage_bps + exec.spread_bps;

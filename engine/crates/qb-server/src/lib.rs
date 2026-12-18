@@ -646,13 +646,18 @@ impl EngineState {
     ) -> Result<qb_backtest::BacktestOutput> {
         ensure!(!is_cancelled(), BacktestCancelled);
         qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())?;
-        validate_execution_costs(&req.strategy.execution_overrides)?;
+        let overrides = &req.strategy.execution_overrides;
+        validate_execution_costs(overrides)?;
+        ensure!(overrides.constraints.is_none() || overrides.account.is_some(), "constraints 须启用 execution.account");
         if let qb_schema::SelectionRule::TopNBuffer { entry_n, keep_n } = req.strategy.portfolio.selection {
             ensure!(entry_n >= 1 && entry_n <= keep_n, "top_n_buffer requires 1 <= entry_n <= keep_n");
             ensure!(matches!(req.strategy.portfolio.direction, qb_schema::Direction::LongOnly), "top_n_buffer requires long_only direction");
         }
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
-        let execution = ExecutionConfig::preset(&b.market).with_overrides(&req.strategy.execution_overrides);
+        let mut execution = ExecutionConfig::preset(&b.market).with_overrides(overrides);
+        execution.constraints = qb_backtest::constraints::resolve(
+            execution.constraints.as_ref(), &b.market, execution.account.is_some(),
+        )?;
         validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
         qb_backtest::validate_account_config(execution.account.as_ref(), &b.market)?;
         let reg = self.data.registry();
@@ -709,7 +714,9 @@ impl EngineState {
         let universe = UniverseSel::Registered(b.universe_id.clone());
         if execution.account.is_some() {
             let desc = self.data.describe(&b.source_id)?;
-            for field in ["funding_rate", "borrow_rate"] {
+            let market_fields = ["limit_up", "limit_down"];
+            let market_fields = if execution.constraints.is_some() { market_fields.as_slice() } else { &[] };
+            for &field in ["funding_rate", "borrow_rate"].iter().chain(market_fields) {
                 if desc.fields.iter().any(|name| name == field) && !fields.iter().any(|name| name == field) {
                     fields.push(field.into());
                 }
@@ -726,6 +733,33 @@ impl EngineState {
             req.timeframe,
             &mut dividend_warning,
         )?;
+        let mut instrument_warning = None;
+        let instruments = if execution.account.is_some() {
+            let instruments = match self.data.list_instruments(&b.source_id, None, usize::MAX) {
+                Ok(list) => {
+                    let mut instruments = HashMap::new();
+                    let use_lots = execution.constraints.as_ref().is_some_and(|rules| rules.lot_size == Some(true));
+                    for instrument in list.into_iter().filter(|info| panel.symbol_to_idx.contains_key(&info.id)) {
+                        if use_lots {
+                            qb_backtest::constraints::validate_lot_size(&instrument.id, instrument.lot_size)?;
+                        }
+                        instruments.insert(instrument.id.clone(), instrument);
+                    }
+                    instruments
+                }
+                Err(error) => {
+                    tracing::warn!(source_id = %b.source_id, %error, "using market account defaults without instrument metadata");
+                    instrument_warning = Some(format!(
+                        "数据源 {} 无法加载标的交易元数据，使用市场账户默认值：{error:#}", b.source_id,
+                    ));
+                    HashMap::new()
+                }
+            };
+            ensure!(!is_cancelled(), BacktestCancelled);
+            instruments
+        } else {
+            HashMap::new()
+        };
         let window = Some([w.start(), w.end()]);
         let factor_mats = self.factor_matrices(
             &panel, &universe, window, req.strategy.signals.iter().map(|s| s.factor_id.clone()),
@@ -749,25 +783,6 @@ impl EngineState {
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         ensure!(!is_cancelled(), BacktestCancelled);
-        let mut instrument_warning = None;
-        let instruments = if ctx.execution.account.is_some() {
-            let instruments = match self.data.list_instruments(&b.source_id, None, usize::MAX) {
-                Ok(list) => list.into_iter()
-                    .filter(|instrument| panel.symbol_to_idx.contains_key(&instrument.id))
-                    .map(|instrument| (instrument.id.clone(), instrument)).collect(),
-                Err(error) => {
-                    tracing::warn!(source_id = %b.source_id, %error, "using market account defaults without instrument metadata");
-                    instrument_warning = Some(format!(
-                        "数据源 {} 无法加载标的交易元数据，使用市场账户默认值：{error:#}", b.source_id,
-                    ));
-                    HashMap::new()
-                }
-            };
-            ensure!(!is_cancelled(), BacktestCancelled);
-            instruments
-        } else {
-            HashMap::new()
-        };
         let mut output = qb_backtest::run_backtest_with_filters_and_meta(
             &panel, &factor_mats, &filter_mats, &req.strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
         )?;
@@ -1246,7 +1261,7 @@ fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestReques
                 && (field.starts_with("strategy.portfolio.rebalance_config.")
                     || field.starts_with("strategy.portfolio.rebalance_config:")
                     || field.strip_prefix("strategy.execution_overrides.").is_some_and(|path| {
-                        ["account", "borrow_rate_annual", "min_commission", "impact", "max_participation"]
+                        ["account", "borrow_rate_annual", "min_commission", "impact", "max_participation", "constraints"]
                             .iter().any(|name| path.strip_prefix(name)
                                 .is_some_and(|suffix| suffix.starts_with(['.', ':'])))
                     }))
