@@ -1,11 +1,11 @@
 use super::orders::{OrderBook, OrderFill, OrderSchedule};
 use super::{
     BacktestCancelled, PendingRebalance, RebalancePlan, SignalTargets, SimResult, benchmark_return,
-    open_price, trade_reason, update_basis_on_trade, vwap_next_return, vwap_price,
+    financing, open_price, trade_reason, update_basis_on_trade, vwap_next_return, vwap_price,
 };
 use anyhow::{Result, ensure};
 use qb_data::MarketPanel;
-use qb_schema::{AccountConfig, EquityPoint, FillPrice, InstrumentInfo, TradeRecord, TradeSide};
+use qb_schema::{AccountConfig, EquityPoint, ExecutionConfig, FillPrice, InstrumentInfo, TradeRecord, TradeSide};
 use std::collections::{HashMap, VecDeque};
 
 pub fn validate_account_config(config: Option<&AccountConfig>, market: &str) -> Result<()> {
@@ -78,15 +78,17 @@ impl InstrumentMeta {
 
 pub(super) struct Settings {
     initial_capital: f64,
+    borrow_rate_annual: f64,
     instruments: Vec<InstrumentMeta>,
 }
 
 impl Settings {
     pub(super) fn resolve(
-        config: &AccountConfig,
+        execution: &ExecutionConfig,
         panel: &MarketPanel,
         instruments: &HashMap<String, InstrumentInfo>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
+        let Some(config) = &execution.account else { return Ok(None) };
         validate_account_config(Some(config), &panel.market)?;
         let account_rates = margin_rates(config, &panel.market);
         let instruments = panel
@@ -104,10 +106,11 @@ impl Settings {
                 }
             })
             .collect::<Result<_>>()?;
-        Ok(Self {
+        Ok(Some(Self {
             initial_capital: config.initial_capital,
+            borrow_rate_annual: execution.borrow_rate_annual.unwrap_or_default(),
             instruments,
-        })
+        }))
     }
 }
 
@@ -307,10 +310,22 @@ pub(super) fn simulate(
     let mut weights = vec![0.0; n];
     let mut quantities = vec![0.0; n];
     let mut pending_weights = vec![0.0; n];
+    let funding_rates = panel.extra.get("funding_rate");
+    let borrow_rates = panel.extra.get("borrow_rate");
+    let bars_per_year = panel.effective_bars_per_year();
 
     for t in range.0..=range.1 {
         if (t - range.0) % 256 == 0 {
             ensure!(!is_cancelled(), BacktestCancelled);
+        }
+        if !bankrupt && let Some(rates) = funding_rates {
+            for (s, (position, instrument)) in book.positions.iter().zip(book.instruments).enumerate() {
+                let i = panel.idx(t, s);
+                book.cash += financing::funding_cash_flow(
+                    position.quantity, instrument.multiplier, rates[i], panel.open[i],
+                    || position.last_tradable(),
+                );
+            }
         }
         for (s, position) in book.positions.iter_mut().enumerate() {
             let price = fill_at(panel, panel.idx(t, s), fill_price);
@@ -464,7 +479,15 @@ pub(super) fn simulate(
 
         // Margin and drift decisions only use information available at this bar's close.
         for (s, position) in book.positions.iter_mut().enumerate() {
-            let close = panel.close[panel.idx(t, s)];
+            let i = panel.idx(t, s);
+            let close = panel.close[i];
+            if !bankrupt && position.quantity < 0.0 {
+                book.cash -= financing::borrow_fee(
+                    position.quantity, book.instruments[s].multiplier, borrow_rates.map(|rates| rates[i]),
+                    settings.borrow_rate_annual, bars_per_year, close,
+                    || fill_prices[s].or_else(|| position.last_tradable()),
+                );
+            }
             position.last_close = (close.is_finite() && close >= 0.0)
                 .then_some(close)
                 .or(fill_prices[s])
@@ -582,7 +605,8 @@ pub(super) fn simulate(
                     *mark = fill_at(panel, next, fill_price).unwrap_or(*mark);
                 }
                 let dividend = panel.dividend[next];
-                if interval_return.is_finite() && dividend.is_finite() {
+                // The position held across the ex-date boundary earns (or owes) this cash flow.
+                if !bankrupt && dividend.is_finite() {
                     book.cash +=
                         book.positions[s].quantity * dividend * book.instruments[s].multiplier;
                 }
@@ -751,6 +775,7 @@ mod tests {
         simulate(
             &Settings {
                 initial_capital: 1000.0,
+                borrow_rate_annual: 0.0,
                 instruments,
             },
             panel,
