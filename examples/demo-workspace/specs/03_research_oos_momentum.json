@@ -1,0 +1,21 @@
+{
+  "source_id": "demo_us_daily",
+  "universe_id": "demo_us_8",
+  "hypothesis_id": "demo_oos_momentum",
+  "window": {
+    "in_sample": ["2023-03-01", "2024-06-28"],
+    "out_of_sample": ["2024-07-01", "2024-12-31"]
+  },
+  "strategy": {
+    "spec_version": 2,
+    "id": "demo_research_oos_momentum",
+    "name": "Demo · held-out momentum",
+    "signals": [{ "factor_id": "demo_momentum_20", "weight": 1.0 }],
+    "portfolio": {
+      "select": { "type": "rank", "long": { "type": "top_n", "n": 3 } },
+      "sizing": { "type": "equal" },
+      "rebalance_config": { "schedule": { "type": "calendar", "period": "week", "nth_bar": 1 } }
+    },
+    "execution_overrides": { "accounting": "shares" }
+  }
+}

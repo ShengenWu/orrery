@@ -1,0 +1,42 @@
+[sources.demo_us_daily]
+name = "Synthetic US daily bars"
+market = "US"
+frequency = "1d"
+timezone = "America/New_York"
+currency = "USD"
+adjustment = "total_return"
+path = "./data/us_daily"
+adapter = "standard"
+layout = "long"
+
+[sources.demo_crypto_hourly]
+name = "Synthetic crypto hourly bars"
+market = "CRYPTO"
+frequency = "1h"
+timezone = "UTC"
+currency = "USD"
+adjustment = "raw"
+path = "./data/crypto_hourly"
+adapter = "standard"
+layout = "long"
+
+[universes.demo_us_8]
+market = "US"
+type = "static"
+symbols = [
+    "US:DEMO_ALPHA", "US:DEMO_BETA", "US:DEMO_GAMMA", "US:DEMO_DELTA",
+    "US:DEMO_EPSILON", "US:DEMO_ZETA", "US:DEMO_ETA", "US:DEMO_THETA",
+]
+
+[universes.demo_crypto_4]
+market = "CRYPTO"
+type = "static"
+symbols = ["CRYPTO:COIN_A", "CRYPTO:COIN_B", "CRYPTO:COIN_C", "CRYPTO:COIN_D"]
+
+[markets.US]
+primary_source = "demo_us_daily"
+default_benchmark = "US:BENCH"
+
+[markets.CRYPTO]
+primary_source = "demo_crypto_hourly"
+default_benchmark = "CRYPTO:COIN_A"

@@ -1,0 +1,29 @@
+{
+  "source_id": "demo_crypto_hourly",
+  "universe_id": "demo_crypto_4",
+  "timeframe": "4h",
+  "window": { "in_sample": ["2024-01-06", "2024-04-29"] },
+  "strategy": {
+    "spec_version": 2,
+    "id": "demo_rule_turtle_4h",
+    "name": "Demo · 4-hour Turtle breakout",
+    "portfolio": {
+      "select": {
+        "type": "rule",
+        "entry_long": { "when": "close > ts_max(high, 20)[1]" },
+        "exit_long": { "when": "close < ts_min(low, 10)[1]" }
+      },
+      "sizing": { "type": "atr_risk", "risk_per_trade": 0.005, "atr_window": "20", "stop_atr": 2.0 },
+      "budget": { "gross_max": 0.8, "max_position_weight": 0.25 },
+      "exit": [
+        {
+          "type": "order",
+          "when": "pos.side == 1 and atr(20) > 0",
+          "action": { "type": "close" },
+          "order": { "type": "stop", "price": "pos.peak_price - 2 * atr(20)" }
+        }
+      ]
+    },
+    "execution_overrides": { "accounting": "shares" }
+  }
+}

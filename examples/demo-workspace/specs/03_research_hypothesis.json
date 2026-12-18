@@ -1,0 +1,6 @@
+{
+  "id": "demo_oos_momentum",
+  "title": "Momentum on held-out synthetic prices",
+  "statement": "The three strongest stocks by 20-session return outperform the synthetic benchmark after costs in July–December 2024.",
+  "family": "demo_momentum"
+}

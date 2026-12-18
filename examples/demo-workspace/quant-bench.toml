@@ -1,0 +1,7 @@
+[workspace]
+name = "Quant-Bench Demo"
+base_currency = "USD"
+default_universe = "demo_us_8"
+
+[storage]
+state_dir = ".quant-bench"
