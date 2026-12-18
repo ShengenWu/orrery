@@ -12,7 +12,7 @@ pub use account::validate_account_config;
 pub use resolve::{ResolvedStrategy, resolve_strategy, resolve_timeframe, validate_rebalance_config};
 
 use anyhow::{Result, anyhow, ensure};
-use budget::weight_budget;
+use budget::{BudgetWarnings, apply_limits, cap_turnover, weight_budget};
 use chrono::Datelike;
 use orders::{IntrabarMode, OrderSchedule, OrderSpec};
 use qb_data::MarketPanel;
@@ -20,11 +20,12 @@ use qb_data::panel::bar_window_bounds;
 use qb_schema::{
     AccountingMode, BacktestRunSummary, CalendarPeriod, CostSensitivityPoint, EquityPoint, ExecutionConfig, FillPrice, InstrumentInfo,
     PerformanceMetrics, RebalanceTrigger, RunMetricsBundle,
-    RunOrigin, RunWindow, SelectionRule, SnoopingGuard, StrategySpec, Timeframe, TradeRecord, TradeSide, Verdict,
+    RunOrigin, RunWindow, SnoopingGuard, StrategySpec, Timeframe, TradeRecord, TradeSide, Verdict,
     YearlyReturnRow, bars_per_year,
 };
-use select::{BufferOrder, BufferPlan, rank_candidates, select_long, select_matched_short, select_short};
+use select::{Picks, rank_candidates, select_sides};
 use sizing::{assign_weights, volatility};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
@@ -176,6 +177,9 @@ pub fn run_resolved_strategy(
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
     ensure!(strategy.timeframe == panel.timeframe, "resolved strategy timeframe conflicts with panel timeframe");
+    for field in strategy.categorical_fields() {
+        ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
+    }
     let spec = &strategy.spec;
     if spec.signals.is_empty() {
         return Err(anyhow!("strategy '{}' must specify at least one signal", spec.id));
@@ -230,28 +234,30 @@ pub fn run_resolved_strategy(
 
     ensure!(!is_cancelled(), BacktestCancelled);
 
-    // 3. Decision bars and precomputed targets or ranked candidates for buffered selection.
+    // 3. Prepare targets, deferring buffered selections until positions are known.
     let signal_rebalance = rebalance_schedule(panel, &strategy.rebalance_config.schedule, t_start);
     let drift_trigger = strategy.rebalance_config.drift_trigger;
     // Per rebalance day t: (candidate_count, rank_1based_per_symbol (0 = not ranked))
     let mut day_ranks: HashMap<usize, (usize, Vec<u32>)> = HashMap::new();
 
     let select = &strategy.select;
-    let has_both_sides = select.long.is_some() && (select.short.is_some() || select.v1_match_long);
+    let has_both_sides = select.long.is_some() && select.short.is_some();
     let (leg_budget, effective_cap) = weight_budget(&strategy.budget, has_both_sides, strategy.is_from_v1);
-    let mut buffer = match select.long {
-        Some(SelectionRule::TopNBuffer { entry_n, keep_n }) => Some(BufferPlan {
-            entry_n,
-            keep_n,
-            candidates: vec![Vec::new(); t_len],
-            sizing: strategy.sizing,
-            leg_budget,
-            effective_cap,
-            volatility: &volatility,
-        }),
-        _ => None,
+    let builder = TargetBuilder {
+        strategy, panel, volatility: &volatility, leg_budget, effective_cap,
     };
-    let mut signal_weights = if buffer.is_none() { vec![0.0_f64; total] } else { Vec::new() };
+    let mut buffered_candidates = select.uses_buffer().then(|| vec![Vec::new(); t_len]);
+    let mut signal_weights = if buffered_candidates.is_none() { vec![0.0; total] } else { Vec::new() };
+    let mut diagnostics = if buffered_candidates.is_none()
+        && (select.grouping.is_some() || strategy.budget.can_warn())
+    {
+        vec![DecisionDiagnostics::default(); t_len]
+    } else {
+        Vec::new()
+    };
+    let group_column = select.grouping.as_ref().map(|group| {
+        panel.categorical_field(&group.field).expect("validated selection category")
+    });
 
     for t in t_start..=t_end {
         if (t - t_start) % 64 == 0 {
@@ -262,36 +268,27 @@ pub fn run_resolved_strategy(
         }
         let candidates = rank_candidates(panel, &composite, filter_matrices, t);
 
-        if let Some(buffer) = &mut buffer {
-            buffer.candidates[t] = candidates;
+        if let Some(buffered) = &mut buffered_candidates {
+            buffered[t] = candidates;
             continue;
         }
 
-        let mut target = vec![0.0_f64; n_len];
+        let row = t * n_len..(t + 1) * n_len;
+        let codes = group_column.map(|column| &column.codes[row.clone()]);
+        let picks = select_sides(select, &candidates, codes, None);
+        let result = builder.size(t, &picks, &mut signal_weights[row]);
+        if let Some(bar) = diagnostics.get_mut(t) {
+            *bar = result;
+        }
+
         let m = candidates.len();
         if m > 0 {
-            let selected_long = select.long.as_ref()
-                .map_or_else(Vec::new, |rule| select_long(&candidates, rule));
-            assign_weights(
-                &selected_long, 1.0, leg_budget, strategy.sizing, effective_cap, &volatility, t, n_len, &mut target,
-            );
-
-            let selected_short = if select.v1_match_long && m >= 2 {
-                select_matched_short(&candidates, selected_long.len())
-            } else {
-                select.short.as_ref().map_or_else(Vec::new, |rule| select_short(&candidates, rule))
-            };
-            assign_weights(
-                &selected_short, -1.0, leg_budget, strategy.sizing, effective_cap, &volatility, t, n_len, &mut target,
-            );
-
             let mut ranks = vec![0u32; n_len];
             for (rank_idx, &(s, _)) in candidates.iter().enumerate() {
                 ranks[s] = (rank_idx + 1) as u32;
             }
             day_ranks.insert(t, (m, ranks));
         }
-        signal_weights[t * n_len..(t + 1) * n_len].copy_from_slice(&target);
     }
 
     // Lazy reason formatter: only allocates strings for actual executed trades.
@@ -317,12 +314,14 @@ pub fn run_resolved_strategy(
         parts.join(", ")
     };
 
+    let dynamic = match &buffered_candidates {
+        Some(candidates) => Some(DynamicTargets::Buffered { candidates, builder }),
+        None => strategy.budget.max_turnover.map(|cap| DynamicTargets::Turnover { weights: &signal_weights, cap }),
+    };
     let mut out = simulate_targets(
         panel,
-        match &buffer {
-            Some(buffer) => SignalTargets::Buffered(buffer),
-            None => SignalTargets::Precomputed(&signal_weights),
-        },
+        dynamic.as_ref().map_or(SignalTargets::Precomputed(&signal_weights), SignalTargets::Dynamic),
+        &diagnostics,
         Some(&signal_rebalance),
         &reason_fn,
         strategy,
@@ -458,7 +457,7 @@ fn run_from_weights_inner(
     let strategy = resolve_strategy(spec, ctx.execution.clone(), &panel.market, panel.timeframe)?;
     ensure!(orders.is_none() || strategy.accounting == AccountingMode::Shares, "orders require an account configuration");
     simulate_targets(
-        panel, signal_targets, signal_rebalance, reason_at, &strategy, ctx, run_id, oos_access_count,
+        panel, signal_targets, &[], signal_rebalance, reason_at, &strategy, ctx, run_id, oos_access_count,
         warnings, origin, instruments, is_cancelled, orders,
     )
 }
@@ -467,6 +466,7 @@ fn run_from_weights_inner(
 fn simulate_targets(
     panel: &MarketPanel,
     signal_targets: SignalTargets<'_>,
+    diagnostics: &[DecisionDiagnostics],
     signal_rebalance: Option<&[bool]>,
     reason_at: &dyn Fn(usize, usize) -> String,
     strategy: &ResolvedStrategy,
@@ -483,11 +483,15 @@ fn simulate_targets(
     let config = &strategy.rebalance_config;
     let exec = strategy.execution();
     let drift_trigger = config.drift_trigger;
+    // With positive lag, v2 dynamic targets use the close-marked decision path
+    // even on a purely scheduled run. Infinity prevents extra drift decisions.
+    let scheduled_at_close = !strategy.is_from_v1 && exec.signal_lag_bars > 0
+        && matches!(signal_targets, SignalTargets::Dynamic(_));
     let rebalance = RebalancePlan {
         scheduled: signal_rebalance,
         // Close-time drift decisions require at least one bar of execution lag.
         lag: exec.signal_lag_bars.max(usize::from(drift_trigger.is_some())),
-        drift_trigger,
+        drift_trigger: drift_trigger.or(scheduled_at_close.then_some(f64::INFINITY)),
         min_trade_weight: config.min_trade_weight,
     };
     let total_bps = exec.commission_bps + exec.slippage_bps + exec.spread_bps;
@@ -519,7 +523,16 @@ fn simulate_targets(
     };
     let account = account::Settings::resolve(exec, panel, instruments, exec.constraints.as_ref())?;
     let simulate = |bps, record_trades| {
-        if let Some(account) = &account {
+        let warnings = Cell::new(DecisionWarnings::default());
+        let signal_targets = if record_trades && (!diagnostics.is_empty()
+            || (strategy.budget.can_warn()
+                && matches!(signal_targets, SignalTargets::Dynamic(DynamicTargets::Buffered { .. }))))
+        {
+            SignalTargets::Observed { targets: &signal_targets, diagnostics, warnings: &warnings }
+        } else {
+            signal_targets
+        };
+        let mut result = if let Some(account) = &account {
             let spread_and_slippage = exec.slippage_bps + exec.spread_bps;
             let (commission, spread_and_slippage) = if record_trades {
                 (exec.commission_bps, spread_and_slippage)
@@ -540,7 +553,9 @@ fn simulate_targets(
                 panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
                 bps, cash_daily_rate, bench_idx, run_id, record_trades, range, is_cancelled,
             )
-        }
+        }?;
+        warnings.into_inner().append_to(&mut result.warnings);
+        Ok::<_, anyhow::Error>(result)
     };
     let sim = simulate(total_bps, true)?;
     warnings.extend(sim.warnings);
@@ -810,10 +825,154 @@ struct SimResult {
     warnings: Vec<String>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct DecisionDiagnostics {
+    missing_categories: usize,
+    budget: BudgetWarnings,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DecisionWarnings {
+    missing_cells: usize,
+    missing_bars: usize,
+    target_vol_skipped: usize,
+    net_unreachable: usize,
+}
+
+impl DecisionWarnings {
+    fn record(&mut self, diagnostics: DecisionDiagnostics) {
+        self.missing_cells += diagnostics.missing_categories;
+        self.missing_bars += usize::from(diagnostics.missing_categories > 0);
+        self.target_vol_skipped += usize::from(diagnostics.budget.target_vol_skipped);
+        self.net_unreachable += usize::from(diagnostics.budget.net_unreachable);
+    }
+
+    fn append_to(self, warnings: &mut Vec<String>) {
+        if self.missing_cells > 0 {
+            warnings.push(format!(
+                "select.group_by skipped {} candidates with missing categories across {} decision bars",
+                self.missing_cells, self.missing_bars,
+            ));
+        }
+        if self.target_vol_skipped > 0 {
+            warnings.push(format!(
+                "budget.target_vol skipped on {} decision bars with insufficient complete returns or invalid volatility",
+                self.target_vol_skipped,
+            ));
+        }
+        if self.net_unreachable > 0 {
+            warnings.push(format!(
+                "budget net exposure bound could not be reached by reducing positions on {} decision bars",
+                self.net_unreachable,
+            ));
+        }
+    }
+}
+
+struct TargetBuilder<'a> {
+    strategy: &'a ResolvedStrategy,
+    panel: &'a MarketPanel,
+    volatility: &'a [f64],
+    leg_budget: f64,
+    effective_cap: f64,
+}
+
+impl TargetBuilder<'_> {
+    fn size(&self, t: usize, picks: &Picks, target: &mut [f64]) -> DecisionDiagnostics {
+        for (sign, side) in [(1.0, &picks.long), (-1.0, &picks.short)] {
+            // MatchLong assigns shorts second, preserving the v1 overlap overwrite.
+            assign_weights(
+                side,
+                sign,
+                self.leg_budget,
+                self.strategy.sizing,
+                self.effective_cap,
+                self.volatility,
+                t,
+                target.len(),
+                target,
+            );
+        }
+        let budget = &self.strategy.budget;
+        let budget = if !self.strategy.is_from_v1 && budget.has_additional_limits() {
+            apply_limits(self.panel, t, budget, target)
+        } else {
+            BudgetWarnings::default()
+        };
+        DecisionDiagnostics {
+            missing_categories: picks.missing_categories,
+            budget,
+        }
+    }
+}
+
+enum DynamicTargets<'a> {
+    Buffered {
+        candidates: &'a [Vec<(usize, f64)>],
+        builder: TargetBuilder<'a>,
+    },
+    Turnover {
+        weights: &'a [f64],
+        cap: f64,
+    },
+}
+
+struct DynamicOrder {
+    weights: Vec<f64>,
+    retained: Option<Vec<bool>>,
+}
+
+impl DynamicTargets<'_> {
+    fn order(&self, t: usize, drifted: &[f64]) -> (DynamicOrder, DecisionDiagnostics) {
+        let n = drifted.len();
+        match self {
+            Self::Buffered {
+                candidates,
+                builder,
+            } => {
+                let picks = select_sides(
+                    &builder.strategy.select,
+                    &candidates[t],
+                    None,
+                    Some(drifted),
+                );
+                let mut weights = vec![0.0; n];
+                let diagnostics = builder.size(t, &picks, &mut weights);
+                if let Some(cap) = builder.strategy.budget.max_turnover {
+                    cap_turnover(&mut weights, drifted, cap);
+                }
+                (
+                    DynamicOrder {
+                        weights,
+                        retained: picks.retained,
+                    },
+                    diagnostics,
+                )
+            }
+            Self::Turnover { weights, cap } => {
+                let mut weights = weights[t * n..(t + 1) * n].to_vec();
+                cap_turnover(&mut weights, drifted, *cap);
+                (
+                    DynamicOrder {
+                        weights,
+                        retained: None,
+                    },
+                    DecisionDiagnostics::default(),
+                )
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SignalTargets<'a> {
     Precomputed(&'a [f64]),
-    Buffered(&'a BufferPlan<'a>),
+    Dynamic(&'a DynamicTargets<'a>),
+    Observed {
+        targets: &'a SignalTargets<'a>,
+        diagnostics: &'a [DecisionDiagnostics],
+        warnings: &'a Cell<DecisionWarnings>,
+    },
 }
 
 struct RebalancePlan<'a> {
@@ -832,16 +991,45 @@ impl RebalancePlan<'_> {
 struct PendingRebalance {
     decision_bar: usize,
     fill_bar: usize,
-    buffered: Option<BufferOrder>,
+    dynamic: Option<DynamicOrder>,
 }
 
 impl PendingRebalance {
-    fn new(decision_bar: usize, fill_bar: usize, targets: SignalTargets<'_>, weights: &[f64]) -> Self {
-        let buffered = match targets {
-            SignalTargets::Buffered(plan) => Some(plan.order(decision_bar, weights)),
-            SignalTargets::Precomputed(_) => None,
+    fn new(
+        decision_bar: usize,
+        fill_bar: usize,
+        targets: SignalTargets<'_>,
+        weights: &[f64],
+    ) -> Self {
+        let (base, observer) = match targets {
+            SignalTargets::Observed {
+                targets,
+                diagnostics,
+                warnings,
+            } => (*targets, Some((diagnostics, warnings))),
+            _ => (targets, None),
         };
-        Self { decision_bar, fill_bar, buffered }
+        let (dynamic, diagnostics) = if let SignalTargets::Dynamic(plan) = base {
+            let (order, diagnostics) = plan.order(decision_bar, weights);
+            (Some(order), diagnostics)
+        } else {
+            (None, DecisionDiagnostics::default())
+        };
+        if let Some((precomputed, warnings)) = observer {
+            let mut counts = warnings.get();
+            counts.record(
+                precomputed
+                    .get(decision_bar)
+                    .copied()
+                    .unwrap_or(diagnostics),
+            );
+            warnings.set(counts);
+        }
+        Self {
+            decision_bar,
+            fill_bar,
+            dynamic,
+        }
     }
 
     fn target<'a>(&'a self, targets: SignalTargets<'a>, n_symbols: usize) -> &'a [f64] {
@@ -850,23 +1038,39 @@ impl PendingRebalance {
                 let start = self.decision_bar * n_symbols;
                 &weights[start..start + n_symbols]
             }
-            SignalTargets::Buffered(_) => &self.buffered.as_ref().unwrap().weights,
+            SignalTargets::Dynamic(_) => &self.dynamic.as_ref().unwrap().weights,
+            SignalTargets::Observed { targets, .. } => self.target(*targets, n_symbols),
         }
     }
 }
 
-fn trade_reason(order: &PendingRebalance, reason_at: &dyn Fn(usize, usize) -> String, s: usize, w_old: f64, w_new: f64) -> String {
-    if let Some(buffer) = &order.buffered {
+fn trade_reason(
+    order: &PendingRebalance,
+    reason_at: &dyn Fn(usize, usize) -> String,
+    s: usize,
+    w_old: f64,
+    w_new: f64,
+) -> String {
+    if let Some(retained) = order
+        .dynamic
+        .as_ref()
+        .and_then(|order| order.retained.as_ref())
+    {
         if w_old > 0.0 && w_new <= 0.0 {
             "rebalance_exit"
         } else if w_old <= 0.0 && w_new > 0.0 {
             "entry"
-        } else if buffer.retained[s] {
+        } else if w_old < 0.0 && w_new >= 0.0 {
+            "rebalance_exit"
+        } else if w_old >= 0.0 && w_new < 0.0 {
+            "entry"
+        } else if retained[s] {
             "buffer_keep"
         } else {
             // An intervening fill may have opened this name after the decision bar.
             "rebalance"
-        }.to_owned()
+        }
+        .to_owned()
     } else {
         reason_at(order.decision_bar, s)
     }
@@ -1363,7 +1567,7 @@ mod tests {
     use crate::sizing::Sizing;
     use qb_schema::{
         Direction, ExecutionConfig, ExecutionOverrides, PortfolioConfig, RebalanceConfig,
-        RebalanceSchedule, RunOriginKind, RunWindow, SignalWeight, WeightingScheme,
+        RebalanceSchedule, RunOriginKind, RunWindow, SelectionRule, SignalWeight, WeightingScheme,
     };
     use std::collections::HashMap;
 
@@ -1675,7 +1879,9 @@ mod tests {
         v1.portfolio.weighting = Some(WeightingScheme::InvVol20d);
         let mut v2 = v1.clone();
         v2.spec_version = Some(2);
-        v2.portfolio.select = Some(SelectSpec::Rank { long: v2.portfolio.selection.take(), short: None });
+        v2.portfolio.select = Some(SelectSpec::Rank {
+            long: v2.portfolio.selection.take(), short: None, group_by: None, per_group_n: None,
+        });
         v2.portfolio.sizing = Some(SizingSpec::InvVol { window: "20".into() });
         v2.portfolio.direction = None;
         v2.portfolio.weighting = None;
@@ -1692,12 +1898,37 @@ mod tests {
 
     #[test]
     fn v2_rank_applies_explicit_short_rules_and_budget_caps() {
-        use qb_schema::{BudgetSpec, SelectSpec, SizingSpec};
+        use qb_schema::{BudgetSpec, ShortSelectionRule};
 
         let panel = panel_from_prices(&[[100.0; 5]; 3]);
         let mut ctx = full_panel_context(&panel);
         ctx.execution.accounting = Some(AccountingMode::Weights);
         let factors = HashMap::from([("f".into(), [3.0, 2.0, 1.0, -1.0, -2.0].repeat(3))]);
+        for (long, short, expected) in [
+            (
+                Some(SelectionRule::TopN { n: 1 }),
+                ShortSelectionRule::TopPct { pct: 0.4 },
+                [0.5, 0.0, 0.0, -0.375, -0.375],
+            ),
+            (
+                None,
+                ShortSelectionRule::Threshold { min_score: 1.5 },
+                [0.0, 0.0, 0.0, 0.0, -0.5],
+            ),
+        ] {
+            let mut spec = v2_rank(long, Some(short));
+            spec.portfolio.budget = Some(BudgetSpec {
+                gross_max: Some(1.5), max_position_weight: Some(0.5), ..BudgetSpec::default()
+            });
+            let output = run_backtest(&panel, &factors, &spec, &ctx, "v2-rank", 0).unwrap();
+            assert_eq!(output.realized_weights[5..10], expected);
+        }
+    }
+
+    fn v2_rank(
+        long: Option<SelectionRule>,
+        short: Option<qb_schema::ShortSelectionRule>,
+    ) -> StrategySpec {
         let mut spec = spec_top1("v2-rank");
         spec.spec_version = Some(2);
         spec.portfolio.direction = None;
@@ -1705,30 +1936,309 @@ mod tests {
         spec.portfolio.weighting = None;
         spec.portfolio.rebalance = None;
         spec.portfolio.allow_leverage = None;
-        spec.portfolio.sizing = Some(SizingSpec::Equal);
-        spec.portfolio.budget = Some(BudgetSpec { gross_max: Some(1.5), max_position_weight: Some(0.5) });
+        spec.portfolio.select = Some(qb_schema::SelectSpec::Rank {
+            long,
+            short,
+            group_by: None,
+            per_group_n: None,
+        });
+        spec.portfolio.sizing = Some(qb_schema::SizingSpec::Equal);
+        spec
+    }
 
-        for (long, short, expected) in [
+    #[test]
+    fn v2_match_long_overwrites_overlap_while_explicit_short_uses_remaining_candidates() {
+        use qb_schema::ShortSelectionRule;
+
+        let panel = panel_from_prices(&[[100.0; 4]; 3]);
+        let factors = HashMap::from([("f".into(), [4.0, 3.0, 2.0, 1.0].repeat(3))]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        for (short, expected) in [
             (
-                Some(SelectionRule::TopN { n: 1 }),
-                SelectionRule::TopPct { pct: 0.4 },
-                [0.5, 0.0, 0.0, -0.375, -0.375],
+                ShortSelectionRule::MatchLong,
+                [1.0 / 6.0, 1.0 / 6.0, -0.25, -0.25],
             ),
             (
-                None,
-                SelectionRule::Threshold { min_score: 1.5 },
-                [0.0, 0.0, 0.0, 0.0, -0.5],
+                ShortSelectionRule::TopN { n: 3 },
+                [1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, -0.5],
             ),
         ] {
-            spec.portfolio.select = Some(SelectSpec::Rank { long, short: Some(short) });
-            let output = run_backtest(&panel, &factors, &spec, &ctx, "v2-rank", 0).unwrap();
-            assert_eq!(output.realized_weights[5..10], expected);
+            let spec = v2_rank(Some(SelectionRule::TopN { n: 3 }), Some(short));
+            let out = run_backtest(&panel, &factors, &spec, &ctx, "overlap", 0).unwrap();
+            assert_eq!(out.realized_weights[4..8], expected);
         }
     }
 
     #[test]
+    fn v2_short_buffer_keeps_incumbents_then_fills_vacancies_with_symmetric_trade_reasons() {
+        use qb_schema::ShortSelectionRule;
+
+        let panel = panel_from_prices(&[
+            [100.0; 4],
+            [100.0; 4],
+            [120.0, 100.0, 100.0, 100.0],
+            [120.0; 4],
+        ]);
+        let scores = [
+            [0.0, 1.0, 2.0, 3.0],
+            [1.0, 2.0, 0.0, 3.0],
+            [1.0, 3.0, 0.0, 2.0],
+            [0.0; 4],
+        ];
+        let factors = HashMap::from([("f".into(), scores.as_flattened())]);
+        let spec = v2_rank(
+            None,
+            Some(ShortSelectionRule::TopNBuffer {
+                entry_n: 2,
+                keep_n: 3,
+            }),
+        );
+        let mut ctx = full_panel_context(&panel);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "short-buffer", 0).unwrap();
+        assert_eq!(
+            out.realized_weights[4..12],
+            [-0.5, -0.5, 0.0, 0.0].repeat(2)
+        );
+        assert_eq!(out.realized_weights[12..], [-0.5, 0.0, -0.5, 0.0]);
+        let reasons = |t| {
+            out.trades
+                .iter()
+                .filter(|trade| trade.date == panel.bar_label(t))
+                .map(|trade| (trade.symbol.as_str(), trade.reason.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reasons(1), [("US:A", "entry"), ("US:B", "entry")]);
+        assert_eq!(
+            reasons(2),
+            [("US:A", "buffer_keep"), ("US:B", "buffer_keep")]
+        );
+        assert!(reasons(3).contains(&("US:B", "rebalance_exit")));
+        assert!(reasons(3).contains(&("US:C", "entry")));
+    }
+
+    #[test]
+    fn v2_turnover_uses_close_drifted_positions_on_scheduled_and_drift_decisions() {
+        use qb_schema::BudgetSpec;
+
+        let scores = [[2.0, 1.0], [1.0, 2.0], [1.0, 2.0]];
+        let factors = HashMap::from([("f".into(), scores.as_flattened())]);
+        let mut spec = v2_rank(Some(SelectionRule::TopN { n: 1 }), None);
+        spec.portfolio.budget = Some(BudgetSpec {
+            max_position_weight: Some(0.3),
+            max_turnover: Some(0.2),
+            ..Default::default()
+        });
+        for fill_open in [150.0, 350.0] {
+            let mut panel = panel_from_prices(&[[100.0; 2], [100.0; 2], [fill_open, 100.0]]);
+            panel.close[2] = 400.0;
+            for account in [Some(share_account()), None] {
+                let mut ctx = account_context(&panel);
+                ctx.execution.accounting = Some(if account.is_some() {
+                    AccountingMode::Shares
+                } else {
+                    AccountingMode::Weights
+                });
+                ctx.execution.account = account;
+                for (n, drift_trigger) in [(1, None), (10, Some(0.05))] {
+                    spec.portfolio.rebalance_config = Some(RebalanceConfig {
+                        schedule: RebalanceTrigger::EveryNBars { n },
+                        drift_trigger,
+                        min_trade_weight: None,
+                    });
+                    let out = run_backtest(&panel, &factors, &spec, &ctx, "turnover", 0).unwrap();
+                    // 0.20 bought at bar 1 open becomes 0.50 by its close.
+                    // The 0.20 cap moves 1/4 of the way to [0.00, 0.30].
+                    assert_near(out.realized_weights[4], 0.375, "drifted A");
+                    assert_near(out.realized_weights[5], 0.075, "new B");
+                    let b = out
+                        .trades
+                        .iter()
+                        .find(|trade| trade.symbol == "US:B")
+                        .unwrap();
+                    assert!(b.reason.starts_with("rank=1/2"), "{}", b.reason);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v2_turnover_cap_does_not_limit_margin_liquidation_or_insolvency_closeout() {
+        use qb_schema::{BudgetSpec, ShortSelectionRule};
+
+        let mut spec = v2_rank(None, Some(ShortSelectionRule::TopN { n: 1 }));
+        spec.portfolio.budget = Some(BudgetSpec {
+            max_turnover: Some(0.25),
+            ..Default::default()
+        });
+        let factors = HashMap::from([("f".into(), [-1.0; 4])]);
+        for (shock, warning, bankrupt) in
+            [(450.0, "维持保证金不足", false), (550.0, "账户穿仓", true)]
+        {
+            let mut panel = panel_from_prices(&[[100.0], [100.0], [shock], [shock]]);
+            panel.close[1] = shock;
+            let ctx = account_context(&panel);
+            let out =
+                run_backtest(&panel, &factors, &spec, &ctx, "turnover-liquidation", 0).unwrap();
+            assert_near(
+                out.trades[0].quantity.unwrap(),
+                -2.5,
+                "opening short capped by turnover",
+            );
+            let forced = &out.trades[1];
+            assert_eq!(forced.reason, "liquidation");
+            assert_eq!(forced.date, panel.bar_label(2));
+            assert_eq!(forced.side, TradeSide::Buy);
+            if bankrupt {
+                assert_near(forced.quantity.unwrap(), 2.5, "full insolvency closeout");
+                assert_eq!(out.trades.len(), 2);
+                assert!(out.equity_curve[2].equity < 0.0);
+            } else {
+                assert!((forced.weight_after - forced.weight_before).abs() > 0.25);
+                assert!(forced.quantity.unwrap() > 0.0 && forced.quantity.unwrap() < 2.5);
+            }
+            assert!(
+                out.summary
+                    .snooping_guard
+                    .compliance_warnings
+                    .iter()
+                    .any(|w| w.contains(warning))
+            );
+        }
+    }
+
+    #[test]
+    fn v2_dynamic_budget_warnings_count_own_decisions_and_remain_isolated_across_costs() {
+        use qb_schema::{BudgetSpec, TargetVolSpec};
+
+        let panel = panel_from_prices(&[[100.0]; 6]);
+        let factors = HashMap::from([("f".into(), [1.0; 6])]);
+        let mut spec = v2_rank(
+            Some(SelectionRule::TopNBuffer {
+                entry_n: 1,
+                keep_n: 1,
+            }),
+            None,
+        );
+        spec.portfolio.budget = Some(BudgetSpec {
+            net_min: Some(0.6),
+            max_position_weight: Some(0.5),
+            max_turnover: Some(0.5),
+            target_vol: Some(TargetVolSpec {
+                annual: 0.1,
+                window: "10".into(),
+                max_leverage: 2.0,
+            }),
+            ..Default::default()
+        });
+        spec.portfolio.rebalance_config = Some(RebalanceConfig {
+            schedule: RebalanceTrigger::EveryNBars { n: 10 },
+            drift_trigger: Some(0.01),
+            min_trade_weight: None,
+        });
+        let mut ctx = account_context(&panel);
+        ctx.execution.commission_bps = 1.0;
+        ctx.cost_sensitivity_bps = vec![0.0, 1.0, 1000.0];
+        let main = run_backtest(&panel, &factors, &spec, &ctx, "warnings", 0).unwrap();
+        let warnings = &main.summary.snooping_guard.compliance_warnings;
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("target_vol skipped on 1 decision bars"));
+        assert!(warnings[1].contains("reducing positions on 1 decision bars"));
+        ctx.cost_sensitivity_bps.clear();
+        for point in &main.summary.cost_sensitivity {
+            ctx.execution.commission_bps = point.total_bps;
+            let replay = run_backtest(&panel, &factors, &spec, &ctx, "grid-replay", 0).unwrap();
+            assert_eq!(
+                point.full_cagr.to_bits(),
+                replay.summary.metrics.full.cagr.to_bits()
+            );
+            assert_eq!(
+                point.full_sharpe.to_bits(),
+                replay.summary.metrics.full.sharpe.to_bits()
+            );
+            if point.total_bps == 1000.0 {
+                let grid_warnings = &replay.summary.snooping_guard.compliance_warnings;
+                assert!(grid_warnings[0].contains("target_vol skipped on 2 decision bars"));
+                assert!(grid_warnings[1].contains("reducing positions on 2 decision bars"));
+            }
+        }
+    }
+
+    #[test]
+    fn v2_target_vol_zero_estimate_aggregates_once_for_precomputed_targets() {
+        use qb_schema::{BudgetSpec, TargetVolSpec};
+
+        let panel = panel_from_prices(&[[100.0]; 16]);
+        let mut ctx = full_panel_context(&panel);
+        ctx.window.in_sample[0] = panel.bar_label(10);
+        ctx.execution.accounting = Some(AccountingMode::Weights);
+        let mut spec = v2_rank(Some(SelectionRule::TopN { n: 1 }), None);
+        spec.portfolio.budget = Some(BudgetSpec {
+            target_vol: Some(TargetVolSpec {
+                annual: 0.1,
+                window: "10".into(),
+                max_leverage: 2.0,
+            }),
+            ..Default::default()
+        });
+        let factors = HashMap::from([("f".into(), [1.0; 16])]);
+        let out = run_backtest(&panel, &factors, &spec, &ctx, "zero-vol", 0).unwrap();
+        let warnings: Vec<_> = out
+            .summary
+            .snooping_guard
+            .compliance_warnings
+            .iter()
+            .filter(|w| w.contains("target_vol"))
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("on 5 decision bars"));
+        assert_eq!(out.realized_weights[11..], [1.0; 5]);
+    }
+
+    #[test]
+    fn v2_backtest_requires_categorical_fields_even_without_http_validation() {
+        use qb_schema::{BudgetSpec, SelectSpec};
+
+        let panel = panel_from_prices(&[[100.0]; 3]);
+        let factors = HashMap::from([("f".into(), [1.0; 3])]);
+        let ctx = full_panel_context(&panel);
+        let mut spec = v2_rank(Some(SelectionRule::TopN { n: 1 }), None);
+        spec.portfolio.budget = Some(BudgetSpec {
+            max_group_weight: Some(BTreeMap::from([("missing_cap_field".into(), 0.5)])),
+            ..Default::default()
+        });
+        let run =
+            |spec: &StrategySpec| run_backtest(&panel, &factors, spec, &ctx, "invalid-category", 0);
+        assert!(
+            run(&spec)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing_cap_field")
+        );
+        let Some(SelectSpec::Rank {
+            group_by,
+            per_group_n,
+            ..
+        }) = &mut spec.portfolio.select
+        else {
+            unreachable!();
+        };
+        *group_by = Some("missing_rank_field".into());
+        *per_group_n = Some(1);
+        assert!(
+            run(&spec)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing_rank_field")
+        );
+    }
+
+    #[test]
     fn resolved_strategy_validates_v2_budget_and_maps_v1_execution() {
-        use qb_schema::{BudgetSpec, SelectSpec, SizingSpec};
+        use qb_schema::{BudgetSpec, SelectSpec, ShortSelectionRule, SizingSpec};
 
         let mut spec = spec_top1("resolve");
         spec.spec_version = Some(1);
@@ -1738,9 +2248,10 @@ mod tests {
         spec.portfolio.weighting = Some(WeightingScheme::InvVol20d);
         let resolve = |spec: &StrategySpec, exec| resolve_strategy(spec, exec, "US", Timeframe::D1);
         let legacy = resolve(&spec, ExecutionConfig::preset("US")).unwrap();
-        assert!(legacy.is_from_v1 && legacy.select.v1_match_long);
+        assert!(legacy.is_from_v1 && matches!(legacy.select.short, Some(resolve::ResolvedShort::MatchLong)));
         assert_eq!(legacy.sizing, Sizing::InvVol { window: 20 });
-        assert_eq!(legacy.budget, BudgetSpec { gross_max: Some(2.0), max_position_weight: Some(0.2) });
+        assert_eq!(legacy.budget.gross_max, 2.0);
+        assert_eq!(legacy.budget.max_position_weight, Some(0.2));
         assert_eq!(legacy.accounting, AccountingMode::Weights);
         assert!(legacy.execution().accounting.is_none());
         let with_account = ExecutionConfig { account: Some(share_account()), ..ExecutionConfig::preset("US") };
@@ -1750,21 +2261,24 @@ mod tests {
         assert!(explicit.execution().accounting.is_none());
 
         spec.spec_version = Some(2);
-        spec.portfolio.select = Some(SelectSpec::Rank { long: None, short: spec.portfolio.selection.take() });
+        spec.portfolio.selection = None;
+        spec.portfolio.select = Some(SelectSpec::Rank {
+            long: None, short: Some(ShortSelectionRule::TopN { n: 1 }), group_by: None, per_group_n: None,
+        });
         spec.portfolio.sizing = Some(SizingSpec::Signal);
         spec.portfolio.direction = None;
         spec.portfolio.weighting = None;
         spec.portfolio.rebalance = None;
         spec.portfolio.allow_leverage = None;
         let modern = resolve(&spec, ExecutionConfig::preset("US")).unwrap();
-        assert!(!modern.is_from_v1 && !modern.select.v1_match_long);
+        assert!(!modern.is_from_v1 && matches!(modern.select.short, Some(resolve::ResolvedShort::Rule(_))));
         assert_eq!(modern.accounting, qb_schema::DEFAULT_V2_ACCOUNTING);
         assert_eq!(modern.execution().account.as_ref().unwrap().initial_capital, qb_schema::DEFAULT_V2_INITIAL_CAPITAL);
 
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.1] {
             for (budget, field) in [
-                (BudgetSpec { gross_max: Some(invalid), max_position_weight: None }, "gross_max"),
-                (BudgetSpec { gross_max: None, max_position_weight: Some(invalid) }, "max_position_weight"),
+                (BudgetSpec { gross_max: Some(invalid), ..BudgetSpec::default() }, "gross_max"),
+                (BudgetSpec { max_position_weight: Some(invalid), ..BudgetSpec::default() }, "max_position_weight"),
             ] {
                 spec.portfolio.budget = Some(budget);
                 assert!(resolve(&spec, ExecutionConfig::preset("US")).unwrap_err().to_string().contains(field));
@@ -2886,18 +3400,19 @@ mod tests {
 
     #[test]
     fn top_n_buffer_truncates_excess_held_names_in_rank_order() {
-        let plan = BufferPlan {
-            entry_n: 2,
-            keep_n: 4,
-            candidates: vec![vec![(3, 4.0), (2, 3.0), (1, 2.0), (0, 1.0)]],
-            sizing: Sizing::Equal,
-            leg_budget: 1.0,
-            effective_cap: 1.0,
-            volatility: &[],
+        let panel = panel_from_prices(&[[100.0; 4]]);
+        let mut spec = spec_top1("buffer");
+        spec.portfolio.selection = Some(SelectionRule::TopNBuffer { entry_n: 2, keep_n: 4 });
+        let strategy = resolve_strategy(&spec, ExecutionConfig::preset("US"), "US", Timeframe::D1).unwrap();
+        let plan = DynamicTargets::Buffered {
+            candidates: &[vec![(3, 4.0), (2, 3.0), (1, 2.0), (0, 1.0)]],
+            builder: TargetBuilder {
+                strategy: &strategy, panel: &panel, volatility: &[], leg_budget: 1.0, effective_cap: 1.0,
+            },
         };
-        let order = plan.order(0, &[0.3, 0.3, 0.3, 0.0]);
+        let (order, _) = plan.order(0, &[0.3, 0.3, 0.3, 0.0]);
         assert_eq!(order.weights, [0.0, 0.5, 0.5, 0.0]);
-        assert_eq!(order.retained, [false, true, true, false]);
+        assert_eq!(order.retained.unwrap(), [false, true, true, false]);
     }
 
     #[test]
