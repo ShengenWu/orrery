@@ -312,6 +312,8 @@ impl EngineState {
             ensure!(matches!(req.strategy.portfolio.direction, qb_schema::Direction::LongOnly), "top_n_buffer requires long_only direction");
         }
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
+        let execution = ExecutionConfig::preset(&b.market).with_overrides(&req.strategy.execution_overrides);
+        qb_backtest::validate_account_config(execution.account.as_ref(), &b.market)?;
         let reg = self.data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
         if !benchmark.starts_with(&format!("{}:", b.market)) {
@@ -370,7 +372,7 @@ impl EngineState {
         let ctx = qb_backtest::RunContext {
             window: req.window.clone(),
             benchmark,
-            execution: ExecutionConfig::preset(&b.market).with_overrides(&req.strategy.execution_overrides),
+            execution,
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
         };
         let oos_count = if persist_oos_count && w.has_oos() {
@@ -380,7 +382,24 @@ impl EngineState {
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         ensure!(!is_cancelled(), BacktestCancelled);
-        qb_backtest::run_backtest_with_filters(&panel, &factor_mats, &filter_mats, &req.strategy, &ctx, run_id, oos_count, is_cancelled)
+        let instruments = if ctx.execution.account.is_some() {
+            let instruments = match self.data.list_instruments(&b.source_id, None, usize::MAX) {
+                Ok(list) => list.into_iter()
+                    .filter(|instrument| panel.symbol_to_idx.contains_key(&instrument.id))
+                    .map(|instrument| (instrument.id.clone(), instrument)).collect(),
+                Err(error) => {
+                    tracing::warn!(source_id = %b.source_id, %error, "using market account defaults without instrument metadata");
+                    HashMap::new()
+                }
+            };
+            ensure!(!is_cancelled(), BacktestCancelled);
+            instruments
+        } else {
+            HashMap::new()
+        };
+        qb_backtest::run_backtest_with_filters_and_meta(
+            &panel, &factor_mats, &filter_mats, &req.strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
+        )
     }
 
     pub fn execute_backtest(&self, req: BacktestRequest) -> Result<BacktestRunSummary> {
@@ -800,14 +819,16 @@ async fn import_run_handler(State(st): State<Arc<EngineState>>, Json(req): Json<
     Ok(Json(summary))
 }
 
-fn validated_backtest_request(body: Result<Json<BacktestRequest>, JsonRejection>) -> Result<BacktestRequest, Response> {
+fn validated_backtest_request(st: &EngineState, body: Result<Json<BacktestRequest>, JsonRejection>) -> Result<BacktestRequest, Response> {
     let Json(req) = body.map_err(|rejection| {
         // Axum's JSON data errors include the Serde path of the first invalid field.
         if let JsonRejection::JsonDataError(error) = &rejection {
             let message = error.body_text();
             if let Some((_, field)) = message.split_once(": ")
                 && (field.starts_with("strategy.portfolio.rebalance_config.")
-                    || field.starts_with("strategy.portfolio.rebalance_config:"))
+                    || field.starts_with("strategy.portfolio.rebalance_config:")
+                    || field.starts_with("strategy.execution_overrides.account.")
+                    || field.starts_with("strategy.execution_overrides.account:"))
             {
                 return err_resp(StatusCode::BAD_REQUEST, field).into_response();
             }
@@ -816,6 +837,11 @@ fn validated_backtest_request(body: Result<Json<BacktestRequest>, JsonRejection>
     })?;
     qb_backtest::validate_rebalance_config(req.strategy.portfolio.rebalance_config.as_ref())
         .map_err(|error| err_resp(StatusCode::BAD_REQUEST, error).into_response())?;
+    if let Some(account) = &req.strategy.execution_overrides.account {
+        let bad_request = |error| err_resp(StatusCode::BAD_REQUEST, error).into_response();
+        let binding = st.bind(req.universe_id.as_deref(), req.source_id.as_deref()).map_err(bad_request)?;
+        qb_backtest::validate_account_config(Some(account), &binding.market).map_err(bad_request)?;
+    }
     Ok(req)
 }
 
@@ -823,7 +849,7 @@ async fn run_backtest_handler(
     State(st): State<Arc<EngineState>>,
     body: Result<Json<BacktestRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, Response> {
-    let req = validated_backtest_request(body)?;
+    let req = validated_backtest_request(&st, body)?;
     let summary = blocking(&st, move |st| st.execute_backtest(req)).await.map_err(IntoResponse::into_response)?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
@@ -855,7 +881,7 @@ async fn preview_backtest_handler(
     headers: HeaderMap,
     body: Result<Json<BacktestRequest>, JsonRejection>,
 ) -> Result<Response, Response> {
-    let req = validated_backtest_request(body)?;
+    let req = validated_backtest_request(&st, body)?;
     let ticket = begin_preview(&st, &headers).map_err(IntoResponse::into_response)?;
     let running = ticket.clone();
     let preview = blocking(&st, move |st| {
@@ -1543,6 +1569,7 @@ done
             realized_pnl_pct: Some(0.0),
             holding_days: Some(1),
             reason: String::new(),
+            quantity: None,
         }).collect();
         state.store.save_run(&run, &[], &trades).unwrap();
 
@@ -1795,7 +1822,11 @@ while IFS= read -r request; do
         *'"op":"describe"'*)
             printf '%s\n' '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"split","natural_order":"by_symbol","fields":["open","high","low","close","volume","only_filter"]}}' ;;
         *'"op":"instruments"'*)
-            printf '%s\n' '{"ok":true,"result":[{"symbol":"US:AAA","start":"2024-01-01","end":"2024-01-04"},{"symbol":"US:SPY","start":"2024-01-01","end":"2024-01-04"}]}' ;;
+            if [ -f "$3/instruments-unavailable" ]; then
+                printf '%s\n' '{"ok":false,"error":"fixture instrument listing unavailable"}'
+            else
+                printf '%s\n' '{"ok":true,"result":[{"symbol":"US:AAA","start":"2024-01-01","end":"2024-01-04"},{"symbol":"US:SPY","start":"2024-01-01","end":"2024-01-04","lot_size":10,"tick_size":0.05,"multiplier":4,"margin_rate":0.2,"shortable":false}]}'
+            fi ;;
         *'"op":"read"'*'"only_filter"'*)
             if [ -p "$3/read-ready" ] && [ -z "$read_released" ]; then
                 printf '\n' > "$3/read-ready"
@@ -1851,6 +1882,130 @@ done
                 }
             })).unwrap();
             (workspace, state, request)
+        }
+
+        async fn account_route(
+            mut service: impl axum::ServiceExt<axum::extract::Request, Response = Response, Error = std::convert::Infallible>,
+            path: &str,
+            body: Option<String>,
+        ) -> Response {
+            let request = if let Some(body) = body {
+                axum::extract::Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body)).unwrap()
+            } else {
+                axum::extract::Request::get(path).body(axum::body::Body::empty()).unwrap()
+            };
+            std::future::poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+            service.call(request).await.unwrap()
+        }
+
+        #[tokio::test]
+        async fn account_config_validation_returns_400_before_loading_factors() {
+            let (_workspace, state, mut req) = fixture();
+            req.strategy.signals[0].factor_id = "deliberately-unregistered".into();
+            req.strategy.execution_overrides.account = Some(qb_schema::AccountConfig {
+                initial_capital: f64::NAN, initial_margin_rate: None, maintenance_margin_rate: None,
+            });
+            let native = validated_backtest_request(&state, Ok(Json(req.clone()))).unwrap_err();
+            assert_eq!(native.status(), StatusCode::BAD_REQUEST);
+            assert!(body_json(native).await["error"].as_str().unwrap().contains("initial_capital"));
+            // JSON serializes native NaN as null. Test literal NaN as malformed JSON as well.
+            let payload = serde_json::to_value(req).unwrap();
+            let mut router = build_router(state);
+            for path in ["/api/v1/runs", "/api/v1/runs/preview"] {
+                for (account, field) in [
+                    (json!({"initial_capital": 0.0}), "initial_capital"),
+                    (json!({"initial_capital": -1.0}), "initial_capital"),
+                    (json!({"initial_capital": null}), "initial_capital"),
+                    (json!({"initial_capital": 1000.0, "initial_margin_rate": 0.1}), "maintenance_margin_rate"),
+                    (json!({"initial_capital": 1000.0, "initial_margin_rate": 1.01}), "initial_margin_rate"),
+                    (json!({"initial_capital": 1000.0, "maintenance_margin_rate": 0.51}), "maintenance_margin_rate"),
+                    (json!({"initial_capital": 1000.0, "maintenance_margin_rate": 0.0}), "maintenance_margin_rate"),
+                ] {
+                    let mut body = payload.clone();
+                    body["strategy"]["execution_overrides"]["account"] = account;
+                    let response = account_route(router.as_service(), path, Some(body.to_string())).await;
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+                    let error = body_json(response).await;
+                    assert!(error["error"].as_str().unwrap().contains(field), "{path}: {error}");
+                }
+                let invalid_token = payload.to_string().replace("\"initial_capital\":null", "\"initial_capital\":NaN");
+                assert_ne!(invalid_token, payload.to_string());
+                let response = account_route(router.as_service(), path, Some(invalid_token)).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+        }
+
+        #[tokio::test]
+        async fn account_v2_persists_execution_and_returns_account_fields_through_http() {
+            let (_workspace, state, mut req) = fixture();
+            let mut router = build_router(state.clone());
+            let legacy = account_route(router.as_service(), "/api/v1/runs", Some(serde_json::to_string(&req).unwrap())).await;
+            assert_eq!(legacy.status(), StatusCode::CREATED);
+            let legacy = body_json(legacy).await;
+            assert!(legacy["execution"].get("account").is_none());
+            let legacy_path = format!("/api/v1/runs/{}", legacy["run_id"].as_str().unwrap());
+            for (endpoint, keys) in [("equity", &["cash", "margin_used", "net_exposure"][..]), ("trades", &["quantity"][..])] {
+                let response = account_route(router.as_service(), &format!("{legacy_path}/{endpoint}"), None).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let response = body_json(response).await;
+                let rows = response.as_array().unwrap();
+                assert!(!rows.is_empty());
+                assert!(rows.iter().all(|row| keys.iter().all(|key| row.get(key).is_none())));
+            }
+
+            let configured = json!({"initial_capital": 1000.0, "initial_margin_rate": 0.5, "maintenance_margin_rate": 0.25});
+            req.strategy.execution_overrides.account = Some(serde_json::from_value(configured.clone()).unwrap());
+            let payload = serde_json::to_string(&req).unwrap();
+            let preview = account_route(router.as_service(), "/api/v1/runs/preview", Some(payload.clone())).await;
+            assert_eq!(preview.status(), StatusCode::OK);
+            let preview = body_json(preview).await;
+            assert_eq!(preview["summary"]["execution"]["account"], configured);
+            let created = account_route(router.as_service(), "/api/v1/runs", Some(payload)).await;
+            assert_eq!(created.status(), StatusCode::CREATED);
+            let summary = body_json(created).await;
+            let run_path = format!("/api/v1/runs/{}", summary["run_id"].as_str().unwrap());
+            let saved = account_route(router.as_service(), &run_path, None).await;
+            assert_eq!(saved.status(), StatusCode::OK);
+            assert_eq!(body_json(saved).await, summary);
+            assert_eq!(summary["execution"]["account"], configured);
+
+            let equity = account_route(router.as_service(), &format!("{run_path}/equity"), None).await;
+            assert_eq!(equity.status(), StatusCode::OK);
+            let equity = body_json(equity).await;
+            assert_eq!(equity, preview["equity_curve"]);
+            for point in equity.as_array().unwrap() {
+                for field in ["cash", "margin_used", "net_exposure"] {
+                    assert!(point[field].is_number(), "{field}: {point}");
+                }
+            }
+            assert!((equity[1]["margin_used"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+            let trades = account_route(router.as_service(), &format!("{run_path}/trades"), None).await;
+            assert_eq!(trades.status(), StatusCode::OK);
+            let trades = body_json(trades).await;
+            let first = trades.as_array().unwrap().iter().find(|tr| tr["date"] == "2024-01-02").unwrap();
+            assert_eq!(first["symbol"], BENCHMARK);
+            assert_eq!(first["price"], 11.0);
+            assert!((first["quantity"].as_f64().unwrap() - 1000.0 / (11.0 * 4.0)).abs() < 1e-9);
+            let instrument = state.data.list_instruments(SOURCE, Some(BENCHMARK), 1).unwrap().pop().unwrap();
+            assert_eq!(instrument.lot_size, Some(10.0));
+            assert_eq!(instrument.tick_size, Some(0.05));
+            assert_eq!(instrument.shortable, Some(false));
+        }
+
+        #[test]
+        fn account_v2_uses_market_defaults_when_instrument_listing_fails() {
+            let (workspace, state, mut req) = fixture();
+            std::fs::write(workspace.0.join("instruments-unavailable"), "").unwrap();
+            req.strategy.execution_overrides.account = Some(qb_schema::AccountConfig {
+                initial_capital: 1000.0, initial_margin_rate: None, maintenance_margin_rate: None,
+            });
+            let output = state.simulate_request(&req, "account-defaults", false, &|| false).unwrap();
+            let first = output.trades.first().unwrap();
+            assert_eq!(first.symbol, BENCHMARK);
+            assert!((first.quantity.unwrap() - 1000.0 / 11.0).abs() < 1e-9);
+            assert!((output.equity_curve[1].margin_used.unwrap() - 500.0).abs() < 1e-9);
         }
 
         #[test]

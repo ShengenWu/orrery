@@ -190,6 +190,11 @@ impl StandardAdapter {
                     end,
                     name: None,
                     kind: None,
+                    lot_size: None,
+                    tick_size: None,
+                    multiplier: None,
+                    margin_rate: None,
+                    shortable: None,
                 })
                 .collect(),
         });

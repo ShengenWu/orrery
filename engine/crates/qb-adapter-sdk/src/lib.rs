@@ -104,6 +104,28 @@ pub struct InstrumentEntry {
     /// `stock` / `etf` / `index` / `crypto` …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortable: Option<bool>,
+}
+
+#[test]
+fn legacy_instrument_entry_omits_account_metadata() {
+    let json = r#"{"symbol":"US:SPY","start":"2024-01-02","end":"2024-01-10","name":"SPY","kind":"etf"}"#;
+    let entry: InstrumentEntry = serde_json::from_str(json).unwrap();
+    assert_eq!(entry.lot_size, None);
+    assert_eq!(entry.tick_size, None);
+    assert_eq!(entry.multiplier, None);
+    assert_eq!(entry.margin_rate, None);
+    assert_eq!(entry.shortable, None);
+    assert_eq!(serde_json::to_string(&entry).unwrap(), json);
 }
 
 /// A read request. Adapters **must** honour it (push-down): only open what is needed.

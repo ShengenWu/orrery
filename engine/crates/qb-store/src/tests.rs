@@ -61,6 +61,9 @@ fn equity(value: f64) -> EquityPoint {
         benchmark_drawdown: -0.0,
         daily_return: 0.025,
         gross_exposure: 0.95,
+        cash: None,
+        margin_used: None,
+        net_exposure: None,
     }
 }
 
@@ -82,6 +85,7 @@ fn trade(run_id: &str, id: &str, date: &str, symbol: &str, pnl: Option<f64>) -> 
         realized_pnl_pct: pnl,
         holding_days: pnl.map(|_| 2),
         reason: "策略".into(),
+        quantity: None,
     }
 }
 
@@ -138,10 +142,14 @@ fn parquet_round_trips_all_fields_and_writes_empty_schema() {
     let store = Store::open(dir.path()).unwrap();
     let mut points = vec![equity(1.0), equity(2.0)];
     points[0].date = "2024-02-02".into();
-    let samples = vec![
+    points[0].cash = Some(421.25);
+    points[0].margin_used = Some(600.0);
+    points[0].net_exposure = Some(-0.35);
+    let mut samples = vec![
         trade("round", "z", "2024-01-01", "US:Z", None),
         trade("round", "a", "2024-02-01", "US:A", Some(-0.0)),
     ];
+    samples[1].quantity = Some(-17.25);
     store
         .save_run(&summary("round"), &points, &samples)
         .unwrap();
@@ -173,7 +181,7 @@ fn parquet_round_trips_all_fields_and_writes_empty_schema() {
     );
 
     store.save_run(&summary("empty"), &[], &[]).unwrap();
-    for (name, columns) in [(columnar::EQUITY, 7), (columnar::TRADES, 11)] {
+    for (name, columns) in [(columnar::EQUITY, 10), (columnar::TRADES, 12)] {
         let open = |id| {
             ParquetRecordBatchReaderBuilder::try_new(
                 File::open(store.runs.join(id).join(name)).unwrap(),
@@ -185,6 +193,56 @@ fn parquet_round_trips_all_fields_and_writes_empty_schema() {
         assert_eq!(empty.schema().fields().len(), columns);
         assert_eq!(empty.metadata().file_metadata().num_rows(), 0);
     }
+}
+
+#[test]
+fn reads_baseline_parquet_without_account_columns() {
+    use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray, UInt64Array};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+
+    let dir = TempDir::new();
+    let write = |name, fields, columns: Vec<ArrayRef>| {
+        let path = dir.path().join(name);
+        let schema = Arc::new(Schema::new(fields));
+        let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema.clone(), None).unwrap();
+        writer.write(&RecordBatch::try_new(schema, columns).unwrap()).unwrap();
+        writer.close().unwrap();
+        File::open(path).unwrap()
+    };
+    let string = |value: &str| -> ArrayRef { Arc::new(StringArray::from(vec![value])) };
+    let float = |value| -> ArrayRef { Arc::new(Float64Array::from(vec![value])) };
+    let txt = |name| Field::new(name, DataType::Utf8, false);
+    let num = |name| Field::new(name, DataType::Float64, false);
+
+    let point = equity(1.75);
+    let file = write(
+        columnar::EQUITY,
+        vec![txt("date"), num("equity"), num("drawdown"), num("benchmark_equity"),
+            num("benchmark_drawdown"), num("daily_return"), num("gross_exposure")],
+        vec![string(&point.date), float(point.equity), float(point.drawdown), float(point.benchmark_equity),
+            float(point.benchmark_drawdown), float(point.daily_return), float(point.gross_exposure)],
+    );
+    let (rows, _) = columnar::read_equity(file).unwrap();
+    assert_eq!(encode(rows), encode([point]));
+
+    // The baseline stores 11 physical columns. The reader attaches the logical run_id.
+    let sample = trade("legacy", "tr_00001", "2024-01-02", "US:TEST", Some(-0.125));
+    let file = write(
+        columnar::TRADES,
+        vec![txt("id"), txt("date"), txt("symbol"), txt("side"), num("price"),
+            num("weight_before"), num("weight_after"), num("weight_delta"),
+            Field::new("realized_pnl_pct", DataType::Float64, true),
+            Field::new("holding_days", DataType::UInt64, true), txt("reason")],
+        vec![string(&sample.id), string(&sample.date), string(&sample.symbol), string("sell"),
+            float(sample.price), float(sample.weight_before), float(sample.weight_after), float(sample.weight_delta),
+            Arc::new(Float64Array::from(vec![sample.realized_pnl_pct])),
+            Arc::new(UInt64Array::from(vec![sample.holding_days.map(|days| days as u64)])),
+            string(&sample.reason)],
+    );
+    let (rows, _) = columnar::read_trades(file, "legacy").unwrap();
+    assert_eq!(encode(rows), encode([sample]));
 }
 
 #[test]

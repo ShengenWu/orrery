@@ -1,6 +1,33 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "AccountConfig": {
+      "description": "Enable a share-based account with capital in account currency.",
+      "properties": {
+        "initial_capital": {
+          "format": "double",
+          "type": "number"
+        },
+        "initial_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "maintenance_margin_rate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "initial_capital"
+      ],
+      "type": "object"
+    },
     "Coverage": {
       "description": "What a data source covers.",
       "properties": {
@@ -27,6 +54,16 @@
     "ExecutionConfig": {
       "description": "Resolved execution rules: the market preset with the strategy's overrides applied.",
       "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AccountConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "cash_rate_annual": {
           "default": 0.0,
           "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",

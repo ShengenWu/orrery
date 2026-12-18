@@ -26,6 +26,10 @@
 }
 ```
 
+`InstrumentInfo` 可包含数据源提供的 `lot_size`、`tick_size`、`multiplier`、`margin_rate` 和 `shortable`。账户按 `股数或合约数 × 价格 × multiplier` 计算名义金额。乘数默认 `1.0`，适配器指定的值须为有限正数。`margin_rate` 指定标的初始保证金率，取值为 `(0, 1]`，维持保证金率按 `margin_rate × 账户维持保证金率 / 账户初始保证金率` 计算。手数与最小报价变动目前随元数据透传。
+
+`shortable` 默认在 US 和 HK 为 `true`，在 CN、CRYPTO 及其他市场为 `false`。适配器可覆盖该值。标的列表不可用或缺少相应字段时，账户使用市场预设。
+
 ### 1.2 `FactorSpec`（因子定义）
 统一抽象“引擎内 DSL 因子”和“外部物化因子”。因子**不绑定任何数据源**：DSL 因子只引用标准字段，引擎从表达式自动推导 `requires`（所需字段）与 `scope`（`time_series` / `cross_sectional`）；外部因子注册时记录 `coverage`（覆盖的市场、标的与日期），只能在覆盖范围内使用。
 
@@ -94,6 +98,18 @@
 
 `POST /api/v1/runs` 和 `POST /api/v1/runs/preview` 在回测前校验 `rebalance_config`。`n` 须至少为 1，`nth_bar` 须为非零整数，`drift_trigger` 须为有限正数，`min_trade_weight` 须为 `[0, 1)` 内的有限数。非法配置返回 HTTP 400，响应体为 `{"error":"..."}`。
 
+#### 账户 v2
+
+配置 `strategy.execution_overrides.account` 可启用股数账本，例如 `{"initial_capital":100000,"initial_margin_rate":0.5,"maintenance_margin_rate":0.25}`。保存的回测将此配置保留在 `execution.account`。省略账户配置时执行原有权重回测，响应省略账户专用字段。
+
+`initial_capital` 为账户币种金额，须为有限正数。US 的初始与维持保证金率预设为 `0.5/0.25`。CN、HK、CRYPTO 与其余市场为 `1.0/1.0`。两个保证金率可分别覆盖，解析结果须为有限数并满足 `0 < maintenance_margin_rate <= initial_margin_rate <= 1`。`POST /api/v1/runs` 与 `POST /api/v1/runs/preview` 在加载因子前校验账户配置，非法值返回 HTTP 400。
+
+账户保留小数股数，沿用策略方向、杠杆配置和成交时点。对于禁止卖空的标的，空头目标归零并生成提示。初始保证金不足时，账户执行减仓并按可用保证金比例缩减新开仓或加仓量。佣金、滑点和全额点差按实际成交名义金额统一计费，成交价取原始价格。每根 bar 的现金利息按成交后本次费用扣除前的现金和每 bar 利率计算，卖空所得现金也计入基数。
+
+强平仅用收盘价判断，盘中最低价不参与判断。收盘价缺失时沿用最近有效价格。权益低于维持保证金时，按统一的持仓保留比例减仓，目标是使收盘估值下的初始保证金等于当时权益。强平在下一根 bar 按配置的成交价执行，独立于 `signal_lag_bars`，并取代该 bar 到期的常规调仓。强平照常扣费，成交原因记为 `liquidation`。权益降至零或以下时全部平仓，常规交易及后续现金计息停止，净值保留实际亏损。下一根 bar 无法成交时，穿仓持仓按最近可交易价格平仓。
+
+旧权重路径的漂移分母以扣费前权益近似，净值已计入费用。股数账本使用真实持仓与扣费后的现金。有费用时，费用率与后续收益或换手的乘积会形成二阶净值差异。M5.5 合成回归矩阵逐 bar 验证了此差异小于累计费用率加 `1e-9` 数值余量。
+
 ### 1.4 `BacktestRun`（回测结果）
 一次不可变的回测运行记录（Immutable Run Artifact）。**数据在这里绑定**：提交运行时指定策略、标的池、数据源、样本内外窗口与成本敏感性档位：
 
@@ -147,6 +163,8 @@
   }
 }
 ```
+
+账户 v2 的 `EquityPoint.equity` 等于账户权益除以初始资金，使用开盘到下根开盘或收盘到下根收盘的收益区间。`cash` 是该区间结算后的现金，`margin_used` 是当根 bar 收盘时的初始保证金占用，两者都是账户币种金额。`gross_exposure` 是成交后、结算费用与区间收益前的绝对权重之和，`net_exposure` 是同一时点的有符号权重之和。两者以当时的成交参考权益归一化。`TradeRecord.quantity` 为有符号股数或合约数，买入为正，卖出为负。
 
 ### 1.5 `RunSymbolSummary`（运行标的汇总）
 

@@ -75,6 +75,7 @@ fn backtests(panel: &MarketPanel, dates: &[NaiveDate], rank: Vec<f64>) -> Vec<Ba
             slippage_bps: 2.0,
             spread_bps: 1.0,
             cash_rate_annual: 0.0,
+            account: None,
         },
         cost_sensitivity_bps: vec![],
     };
