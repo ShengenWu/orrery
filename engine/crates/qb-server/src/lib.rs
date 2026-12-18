@@ -27,7 +27,7 @@ use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo, StrategySpec,
-    FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec, UniverseSnapshot,
+    FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
 };
 use qb_store::{OosAccessKind, OosBudgetExceeded, Store};
@@ -553,7 +553,7 @@ impl EngineState {
         universe: &UniverseSel,
         window: Option<[&str; 2]>,
         dividend_warning: &mut DividendWarning,
-        mut auxiliary_panels: Option<&mut BTreeMap<Timeframe, UniverseSnapshot>>,
+        mut panels: Option<&mut evidence::RunPanels>,
     ) -> Result<Arc<Vec<f64>>> {
         let cache = data.factor_cache();
         let qb_schema::FactorSource::Dsl { expression } = &factor.source else {
@@ -573,7 +573,7 @@ impl EngineState {
             } else {
                 (None, None)
             };
-            let coarse_panel = data.factor_panel_at_with_dividend_warning(
+            let coarse_panel = data.factor_panel_with_datasets(
                 &panel.source_id,
                 universe,
                 start.as_deref(),
@@ -582,11 +582,10 @@ impl EngineState {
                 &coarse_ref.requires,
                 Some(timeframe),
                 dividend_warning,
+                panels.as_ref().map(|panels| &panels.datasets),
             )?;
-            if let Some(panels) = auxiliary_panels.as_deref_mut()
-                && let Some(snapshot) = coarse_panel.universe_snapshot()
-            {
-                panels.entry(timeframe).or_insert_with(|| snapshot.clone());
+            if let Some(panels) = panels.as_deref_mut() {
+                panels.observe(&coarse_panel, Some(timeframe));
             }
             coarse.push((timeframe, coarse_panel));
         }
@@ -886,8 +885,8 @@ impl EngineState {
             if let qb_schema::FactorSource::Dsl { expression } = &factor.source {
                 let analysis = qb_dsl::analyze(expression)?;
                 Self::validate_factor_analysis(data, &b.source_id, timeframe, &analysis)?;
+                auxiliary_fields.extend(analysis.coarse_refs.into_iter().flat_map(|coarse| coarse.requires));
                 if agent_oos {
-                    auxiliary_fields.extend(analysis.coarse_refs.into_iter().flat_map(|coarse| coarse.requires));
                     intraday_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
                 }
                 extra_symbols.extend(analysis.extra_symbols);
@@ -902,8 +901,8 @@ impl EngineState {
             let analysis = qb_dsl::analyze(expression)?;
             Self::validate_factor_analysis(data, &b.source_id, timeframe, &analysis)?;
             let inline = InlineExpression::new(expression, "filter", analysis);
+            auxiliary_fields.extend(inline.auxiliary_fields);
             if agent_oos {
-                auxiliary_fields.extend(inline.auxiliary_fields);
                 intraday_fields.extend(inline.intraday_fields);
             }
             extra_symbols.extend(inline.extra_symbols);
@@ -911,8 +910,8 @@ impl EngineState {
             filter_specs.push(inline.factor);
         }
         for inline in rules.values() {
+            auxiliary_fields.extend(inline.auxiliary_fields.iter().cloned());
             if agent_oos {
-                auxiliary_fields.extend(inline.auxiliary_fields.iter().cloned());
                 intraday_fields.extend(inline.intraday_fields.iter().cloned());
             }
             extra_symbols.extend(inline.extra_symbols.iter().cloned());
@@ -940,12 +939,12 @@ impl EngineState {
             }
         }
         let mut dividend_warning = DividendWarning::default();
+        let panel_fields = || fields.iter().chain(&auxiliary_fields);
+        let mut panels = evidence::RunPanels::pin(data, &b.source_id, panel_fields(), replay, persist_oos_count)?;
         let oos_access = if agent_oos {
-            let dataset_fields = data.dataset_field_names()?;
-            let adapter_fields = fields.iter().chain(&auxiliary_fields)
-                .filter(|field| !dataset_fields.contains(*field))
-                .chain(&intraday_fields);
-            research::check_oos_source(data, &b.source_id, timeframe, adapter_fields)?;
+            research::check_oos_source(
+                data, &b.source_id, timeframe, panel_fields(), &intraday_fields, &panels.datasets,
+            )?;
             ensure!(!is_cancelled(), BacktestCancelled);
             let hypothesis = req.hypothesis_id.as_deref().ok_or_else(|| anyhow!("缺少 hypothesis_id"))?;
             let kind = if persist_oos_count { OosAccessKind::Run } else { OosAccessKind::Preview };
@@ -953,20 +952,17 @@ impl EngineState {
         } else {
             None
         };
+        panels.verify(replay)?;
         let evidence::RunArtifacts { snapshots: artifacts, files: artifacts_read, drifts: artifact_drifts } = if persist_oos_count {
             evidence::snapshot_artifacts(self, &signal_factors, replay)?
         } else {
             Default::default()
         };
-        let panel = if replay.is_some() {
-            data.factor_panel_from_snapshot(
-                &b.source_id, &universe, &start, w.end(), &extra_symbols, &fields, timeframe, &mut dividend_warning,
-            )?
-        } else {
-            data.factor_panel_at_with_dividend_warning(
-                &b.source_id, &universe, Some(&start), Some(w.end()), &extra_symbols, &fields, Some(timeframe), &mut dividend_warning,
-            )?
-        };
+        let panel = data.factor_panel_with_datasets(
+            &b.source_id, &universe, Some(&start), Some(w.end()), &extra_symbols, &fields,
+            Some(timeframe), &mut dividend_warning, Some(&panels.datasets),
+        )?;
+        panels.observe(&panel, None);
         strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
         for field in strategy.categorical_fields() {
             ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
@@ -999,12 +995,11 @@ impl EngineState {
             HashMap::new()
         };
         let window = Some([w.start(), w.end()]);
-        let mut auxiliary_panels = BTreeMap::new();
         let mut compute = |factor: &FactorSpec| {
             ensure!(!is_cancelled(), BacktestCancelled);
             self.compute_factor_in(
                 data, &panel, factor, &universe, window, &mut dividend_warning,
-                persist_oos_count.then_some(&mut auxiliary_panels),
+                Some(&mut panels),
             )
         };
         let mut factor_mats = HashMap::new();
@@ -1047,7 +1042,7 @@ impl EngineState {
             Some(evidence::RunCapture::new(
                 req, &output.summary, &panel, reg.source(&b.source_id)?,
                 reg.universe(&b.universe_id)?.clone(), signal_factors, &filter_specs, &rules,
-                auxiliary_panels, artifacts, artifact_drifts,
+                panels, artifacts, artifact_drifts,
             )?)
         } else {
             None
@@ -1245,7 +1240,9 @@ fn operation_error(error: anyhow::Error) -> ApiError {
         preview_superseded()
     } else if error.is::<OosBudgetExceeded>() {
         err_resp(StatusCode::FORBIDDEN, error)
-    } else if error.is::<qb_store::InvalidRunEvidence>() || error.is::<evidence::ArtifactDrift>() {
+    } else if error.is::<qb_store::InvalidRunEvidence>() || error.is::<evidence::ArtifactDrift>()
+        || error.is::<evidence::DatasetDrift>()
+    {
         err_resp(StatusCode::CONFLICT, error)
     } else if error.is::<evidence::EvidenceNotFound>() {
         err_resp(StatusCode::NOT_FOUND, error)

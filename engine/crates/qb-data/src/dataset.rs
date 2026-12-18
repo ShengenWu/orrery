@@ -10,10 +10,10 @@ use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use chrono::Utc;
 use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
 use qb_adapter_sdk::is_reserved_field;
-use qb_schema::{DatasetInfo, sha256_hex};
+use qb_schema::{DatasetInfo, DatasetSnapshot, sha256_hex};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -431,20 +431,58 @@ pub(crate) struct Snapshot {
 }
 
 pub(crate) fn resolve(root: &Path, fields: &[&String]) -> Result<Vec<Snapshot>> {
-    if fields.is_empty() {
-        return Ok(Vec::new());
+    Ok(pin(Some(root), fields, &[])?.0)
+}
+
+/// The open Parquet files and metadata selected together under the catalog lock.
+#[derive(Default)]
+pub struct PinnedDatasets(Vec<Snapshot>);
+
+pub(crate) fn pin(
+    root: Option<&Path>,
+    fields: &[&String],
+    frozen: &[DatasetSnapshot],
+) -> Result<PinnedDatasets> {
+    if fields.is_empty() && frozen.is_empty() {
+        return Ok(PinnedDatasets::default());
     }
-    let Some(_lock) = catalog_lock(root, false)? else {
-        return Ok(Vec::new());
+    let lock = root
+        .map(|dir| catalog_lock(dir, false))
+        .transpose()?
+        .flatten();
+    let (Some(root), Some(_lock)) = (root, lock) else {
+        ensure!(frozen.is_empty(), "dataset catalog is unavailable");
+        return Ok(PinnedDatasets::default());
+    };
+    let catalog = if frozen.is_empty() {
+        read_catalog(root)?
+    } else {
+        let mut catalog = BTreeMap::new();
+        for version in frozen {
+            validate_id(&version.id)?;
+            let info = read_info(root, &version.id)?
+                .with_context(|| format!("dataset '{}' is missing", version.id))?;
+            ensure!(
+                catalog.insert(version.id.as_str(), info).is_none(),
+                "duplicate frozen dataset '{}'",
+                version.id
+            );
+        }
+        catalog.into_values().collect()
     };
     let mut snapshots = Vec::new();
-    for info in read_catalog(root)? {
+    for info in catalog {
         let fields: Vec<_> = fields
             .iter()
             .filter(|field| info.fields.contains(field))
             .map(|field| (*field).clone())
             .collect();
         if fields.is_empty() {
+            ensure!(
+                frozen.is_empty(),
+                "dataset '{}' no longer provides a requested field",
+                info.id
+            );
             continue;
         }
         let dir = root.join(&info.id);
@@ -459,17 +497,99 @@ pub(crate) fn resolve(root: &Path, fields: &[&String]) -> Result<Vec<Snapshot>> 
             "missing dataset data '{}'",
             path.display()
         );
-        snapshots.push(Snapshot {
-            info,
-            fields,
-            data: File::open(path)?,
-        });
+        let data =
+            File::open(&path).with_context(|| format!("open dataset data '{}'", path.display()))?;
+        snapshots.push(Snapshot { info, fields, data });
     }
-    Ok(snapshots)
+    Ok(PinnedDatasets(snapshots))
+}
+
+impl PinnedDatasets {
+    pub fn contains_field(&self, field: &str) -> bool {
+        self.0
+            .iter()
+            .any(|snapshot| snapshot.fields.iter().any(|name| name == field))
+    }
+
+    /// Check the archived bytes before a run records or compares their digest.
+    pub fn verify_checksums(&self) -> Result<()> {
+        for snapshot in &self.0 {
+            let mut file = &snapshot.data;
+            let mut bytes = Vec::new();
+            file.rewind()
+                .and_then(|()| file.read_to_end(&mut bytes))
+                .with_context(|| format!("read dataset '{}'", snapshot.info.id))?;
+            ensure!(
+                sha256_hex(&bytes) == snapshot.info.sha256,
+                "dataset '{}' Parquet checksum does not match its metadata",
+                snapshot.info.id
+            );
+        }
+        Ok(())
+    }
+
+    pub fn versions(&self) -> impl Iterator<Item = DatasetSnapshot> + '_ {
+        self.0.iter().map(Snapshot::version)
+    }
+
+    pub(crate) fn project(&self, fields: &[&String]) -> Result<Vec<Snapshot>> {
+        let mut selected = Vec::new();
+        for snapshot in &self.0 {
+            let fields: Vec<_> = fields
+                .iter()
+                .filter(|field| snapshot.fields.contains(field))
+                .map(|field| (*field).clone())
+                .collect();
+            if !fields.is_empty() {
+                let data = snapshot
+                    .data
+                    .try_clone()
+                    .map_err(|error| DatasetReadError {
+                        id: snapshot.info.id.clone(),
+                        source: error.into(),
+                    })?;
+                selected.push(Snapshot {
+                    info: snapshot.info.clone(),
+                    fields,
+                    data,
+                });
+            }
+        }
+        Ok(selected)
+    }
+}
+
+#[derive(Debug)]
+pub struct DatasetReadError {
+    id: String,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for DatasetReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not read dataset '{}': {:#}", self.id, self.source)
+    }
+}
+
+impl std::error::Error for DatasetReadError {}
+
+impl Snapshot {
+    fn version(&self) -> DatasetSnapshot {
+        DatasetSnapshot {
+            id: self.info.id.clone(),
+            sha256: self.info.sha256.clone(),
+        }
+    }
 }
 
 impl Snapshot {
     pub(crate) fn add_to_panel(self, panel: &mut MarketPanel) -> Result<()> {
+        let id = self.info.id.clone();
+        self.merge_labels(panel)
+            .map_err(|source| DatasetReadError { id, source }.into())
+    }
+
+    fn merge_labels(self, panel: &mut MarketPanel) -> Result<()> {
         let reader = ParquetRecordBatchReaderBuilder::try_new(self.data)?;
         let layout = Layout::read(reader.schema())?;
         let indices: Vec<_> =

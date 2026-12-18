@@ -92,8 +92,14 @@ while IFS= read -r request; do
         *'"op":"instruments"'*) cat "$3/instruments.json" ;;
         *'"op":"membership"'*) cat "$3/membership.json" ;;
         *'"op":"read"'*)
+            printf '%s\n' "$request" >> "$3/reads.jsonl"
+            attempts=0
+            while [ -f "$3/hold-read" ] && [ "$attempts" -lt 500 ]; do
+                sleep 0.02
+                attempts=$((attempts + 1))
+            done
             case "$request" in
-                *'"my_sector"'*|*'"regime"'*|*'"resampled_label"'*) printf '%s\n' '{"ok":false,"error":"dataset field sent to adapter"}' ;;
+                *'"my_sector"'*|*'"regime"'*|*'"resampled_label"'*|*'"weekly_sector"'*) printf '%s\n' '{"ok":false,"error":"dataset field sent to adapter"}' ;;
                 *'"US:C"'*'"US:SPY"'*) printf '%s\n' '{"ok":true,"stream":true}'; cat "$3/bars.arrow" ;;
                 *'"US:C"'*) printf '%s\n' '{"ok":true,"stream":true}'; cat "$3/pool-bars.arrow" ;;
                 *) printf '%s\n' '{"ok":true,"stream":true}'; cat "$3/rotating-bars.arrow" ;;
@@ -245,6 +251,13 @@ done
     async fn get(&self, path: &str, expected: StatusCode) -> Value {
         self.request(Request::get(path).body(Body::empty()).unwrap(), expected)
             .await
+    }
+
+    fn read_count(&self) -> usize {
+        fs::read_to_string(self.root.join("reads.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .count()
     }
 
     async fn upload(&self, id: &str, bytes: Vec<u8>, expected: StatusCode) -> Value {
@@ -418,6 +431,221 @@ async fn asof_uses_final_resampled_bar_coverage_and_honors_null() {
     let category = &panel.categorical["resampled_label"];
     assert_eq!(category.get(panel.idx(0, symbol)), None);
     assert_eq!(category.get(panel.idx(1, symbol)), Some("new"));
+}
+
+#[tokio::test]
+async fn replay_pins_main_and_coarse_datasets_and_records_the_replayed_versions() {
+    let f = Fixture::new();
+    let initial_daily = labels(&[("my_sector", vec!["T", "T", "T", "F", "F", "F", "X"])]);
+    let initial_weekly = labels(&[("weekly_sector", vec!["T", "T", "T", "F", "F", "F", "X"])]);
+    let next_daily = labels(&[("my_sector", vec!["F", "T", "T", "F", "F", "F", "X"])]);
+    let next_weekly = labels(&[("weekly_sector", vec!["T", "T", "T", "T", "F", "F", "X"])]);
+    let old_daily = f
+        .upload("daily", initial_daily.clone(), StatusCode::CREATED)
+        .await;
+    let old_weekly = f
+        .upload("weekly", initial_weekly.clone(), StatusCode::CREATED)
+        .await;
+    f.upload(
+        "unused",
+        labels(&[("unreferenced", vec!["U"; SYMBOLS.len()])]),
+        StatusCode::CREATED,
+    )
+    .await;
+    f.factor(
+        "combined",
+        "group_rank(close, my_sector) + tf('1w', group_demean(close, weekly_sector))",
+    )
+    .await;
+    let mut spec = rank_run();
+    spec["strategy"]["signals"][0]["factor_id"] = json!("combined");
+
+    let hold = f.root.join("hold-read");
+    fs::write(&hold, "").unwrap();
+    let replace_during_read = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while f.read_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("original run entered its first adapter read");
+        let daily = f.upload("daily", next_daily, StatusCode::CREATED).await;
+        let weekly = f
+            .upload("weekly", next_weekly.clone(), StatusCode::CREATED)
+            .await;
+        fs::remove_file(&hold).unwrap();
+        (daily, weekly)
+    };
+    let (original, (new_daily, new_weekly)) = tokio::join!(
+        f.post(RUNS, None, &spec, StatusCode::CREATED),
+        replace_during_read
+    );
+    let id = original["run_id"].as_str().unwrap();
+    let base = format!("{RUNS}/{id}");
+    let original_evidence = f.get(&format!("{base}/evidence"), StatusCode::OK).await;
+    assert_eq!(
+        original_evidence["datasets"],
+        json!([
+            {"id":"daily", "sha256":old_daily["sha256"]},
+            {"id":"weekly", "sha256":old_weekly["sha256"]}
+        ])
+    );
+    assert_eq!(
+        original_evidence["dataset_coarse_hashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let replay = format!("{base}/replay");
+    for args in [json!({}), json!({"allow_artifact_drift":true})] {
+        let failure = f.post(&replay, None, &args, StatusCode::CONFLICT).await;
+        assert!(failure["error"].as_str().unwrap().contains("daily"));
+    }
+    let drift = f
+        .post(
+            &replay,
+            None,
+            &json!({"allow_dataset_drift":true}),
+            StatusCode::CREATED,
+        )
+        .await;
+    assert_eq!(drift["drifted_datasets"], json!(["daily", "weekly"]));
+    assert_eq!(drift["artifact_drifts"], json!([]));
+    assert_eq!(drift["warnings"].as_array().unwrap().len(), 2);
+    assert_eq!(drift["summary"]["purpose"], "replay");
+    assert_eq!(drift["reproduced"], false);
+    assert_eq!(drift["mismatched_symbols"], json!(["US:A", "US:D"]));
+    let replay_id = drift["replay_run_id"].as_str().unwrap();
+    let replayed_evidence = f
+        .get(&format!("{RUNS}/{replay_id}/evidence"), StatusCode::OK)
+        .await;
+    assert_eq!(
+        replayed_evidence["datasets"],
+        json!([
+            {"id":"daily", "sha256":new_daily["sha256"]},
+            {"id":"weekly", "sha256":new_weekly["sha256"]}
+        ])
+    );
+    assert_ne!(
+        original_evidence["data_hash"]["symbol_sha256"]["US:A"],
+        replayed_evidence["data_hash"]["symbol_sha256"]["US:A"]
+    );
+    assert_eq!(
+        original_evidence["data_hash"]["symbol_sha256"]["US:D"],
+        replayed_evidence["data_hash"]["symbol_sha256"]["US:D"]
+    );
+    assert_eq!(
+        f.post(
+            &format!("{RUNS}/{replay_id}/replay"),
+            None,
+            &json!({}),
+            StatusCode::CREATED
+        )
+        .await["reproduced"],
+        true
+    );
+
+    f.upload("daily", initial_daily, StatusCode::CREATED).await;
+    f.upload("weekly", initial_weekly, StatusCode::CREATED)
+        .await;
+    let identical = f.post(&replay, None, &json!({}), StatusCode::CREATED).await;
+    assert_eq!(identical["reproduced"], true);
+    assert_eq!(identical["mismatched_symbols"], json!([]));
+    f.upload("weekly", next_weekly, StatusCode::CREATED).await;
+    let coarse_only = f
+        .post(
+            &replay,
+            None,
+            &json!({"allow_dataset_drift":true}),
+            StatusCode::CREATED,
+        )
+        .await;
+    assert_eq!(coarse_only["reproduced"], false);
+    assert_eq!(coarse_only["drifted_datasets"], json!(["weekly"]));
+    assert_eq!(coarse_only["mismatched_symbols"], json!(["US:D"]));
+}
+
+#[tokio::test]
+async fn replay_rejects_unavailable_dataset_and_does_not_enable_artifact_drift() {
+    let f = Fixture::new();
+    let dataset = f
+        .upload(
+            "sectors",
+            labels(&[("my_sector", vec!["Tech"; SYMBOLS.len()])]),
+            StatusCode::CREATED,
+        )
+        .await;
+    let artifact = f.root.join("score.csv");
+    let mut csv = "date,symbol,value\n".to_owned();
+    for day in DAYS {
+        for (index, symbol) in SYMBOLS.iter().enumerate() {
+            csv.push_str(&format!("2024-01-{day:02},{symbol},{index}\n"));
+        }
+    }
+    fs::write(&artifact, &csv).unwrap();
+    f.post("/api/v1/factors", None, &json!({
+        "id":"score", "name":"score",
+        "source":{"type":"artifact", "path":"score.csv", "date_col":"date", "symbol_col":"symbol", "value_col":"value"}
+    }), StatusCode::CREATED).await;
+    let mut spec = rank_run();
+    spec["strategy"]["signals"][0]["factor_id"] = json!("score");
+    spec["strategy"]["portfolio"]["select"]["group_by"] = json!("my_sector");
+    spec["strategy"]["portfolio"]["select"]["per_group_n"] = json!(1);
+    let original = f.post(RUNS, None, &spec, StatusCode::CREATED).await;
+    let replay = format!("{RUNS}/{}/replay", original["run_id"].as_str().unwrap());
+    fs::write(&artifact, csv.replace(",0\n", ",100\n")).unwrap();
+    let failure = f
+        .post(
+            &replay,
+            None,
+            &json!({"allow_dataset_drift":true}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert!(failure["error"].as_str().unwrap().contains("score"));
+    let artifact_drift = f
+        .post(
+            &replay,
+            None,
+            &json!({"allow_artifact_drift":true}),
+            StatusCode::CREATED,
+        )
+        .await;
+    assert_eq!(artifact_drift["artifact_drifts"], json!(["score"]));
+    assert!(artifact_drift.get("drifted_datasets").is_none());
+    fs::write(&artifact, csv).unwrap();
+
+    let dir = f.root.join("custom-state/datasets/sectors");
+    let archive = dir.join("data.parquet");
+    let kept = f.root.join("kept.parquet");
+    fs::rename(&archive, &kept).unwrap();
+    let allow = json!({"allow_dataset_drift":true});
+    let missing = f.post(&replay, None, &allow, StatusCode::CONFLICT).await;
+    assert!(missing["error"].as_str().unwrap().contains("sectors"));
+    std::os::unix::fs::symlink(&kept, &archive).unwrap();
+    let unreadable = f.post(&replay, None, &allow, StatusCode::CONFLICT).await;
+    assert!(unreadable["error"].as_str().unwrap().contains("sectors"));
+    fs::remove_file(&archive).unwrap();
+    let corrupt = b"not a Parquet file";
+    fs::write(&archive, corrupt).unwrap();
+    let mismatch = f.post(&replay, None, &allow, StatusCode::CONFLICT).await;
+    assert!(mismatch["error"].as_str().unwrap().contains("checksum"));
+    let metadata = dir.join("dataset.toml");
+    let original_meta = fs::read_to_string(&metadata).unwrap();
+    fs::write(
+        &metadata,
+        original_meta.replace(dataset["sha256"].as_str().unwrap(), &sha256_hex(corrupt)),
+    )
+    .unwrap();
+    let corrupt_format = f.post(&replay, None, &allow, StatusCode::CONFLICT).await;
+    assert!(
+        corrupt_format["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not read dataset 'sectors'")
+    );
 }
 
 #[tokio::test]
@@ -752,8 +980,72 @@ async fn panel_and_factor_cache_refresh_with_downstream_categories() {
     filtered["window"] = json!({
         "in_sample": ["2024-01-02", "2024-01-08"], "out_of_sample": ["2024-01-09", "2024-01-22"]
     });
+    f.factor("missing_oos_field", "close + unknown_dataset_field")
+        .await;
+    let mut invalid = filtered.clone();
+    invalid["strategy"]["signals"][0]["factor_id"] = json!("missing_oos_field");
+    let reads = f.read_count();
+    let detail = format!("/api/v1/hypotheses/{hypothesis}");
+    let error = f
+        .post(RUNS, Some("agent"), &invalid, StatusCode::BAD_REQUEST)
+        .await;
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown_dataset_field")
+    );
+    assert_eq!(f.read_count(), reads);
+    assert_eq!(
+        f.get(&detail, StatusCode::OK).await["hypothesis"]["oos_used"],
+        0
+    );
     let oos = f
         .post(RUNS, Some("agent"), &filtered, StatusCode::CREATED)
         .await;
     assert_eq!(oos["snooping_guard"]["oos_access_count"], 1);
+    let replay = format!("{RUNS}/{}/replay", oos["run_id"].as_str().unwrap());
+    let reads = f.read_count();
+    let allow = json!({"allow_dataset_drift":true});
+    f.post(&replay, Some("agent"), &allow, StatusCode::FORBIDDEN)
+        .await;
+    assert_eq!(f.read_count(), reads);
+    f.post(
+        &grant,
+        None,
+        &json!({"delta":1,"reason":"replay"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let dir = f.root.join("custom-state/datasets/sectors");
+    let held = f.root.join("held-dataset");
+    fs::rename(&dir, &held).unwrap();
+    let missing = f
+        .post(&replay, Some("agent"), &allow, StatusCode::CONFLICT)
+        .await;
+    assert!(missing["error"].as_str().unwrap().contains("sectors"));
+    assert_eq!(f.read_count(), reads);
+    assert_eq!(
+        f.get(&detail, StatusCode::OK).await["hypothesis"]["oos_used"],
+        1
+    );
+    fs::rename(held, dir).unwrap();
+    f.upload(
+        "sectors",
+        labels(&[
+            ("my_sector", vec!["Together"; SYMBOLS.len()]),
+            ("regime", vec!["Bull"; SYMBOLS.len()]),
+        ]),
+        StatusCode::CREATED,
+    )
+    .await;
+    let opted_in = f
+        .post(&replay, Some("agent"), &allow, StatusCode::CREATED)
+        .await;
+    assert_eq!(opted_in["drifted_datasets"], json!(["sectors"]));
+    assert_eq!(opted_in["summary"]["purpose"], "replay");
+    assert_eq!(
+        f.get(&detail, StatusCode::OK).await["hypothesis"]["oos_used"],
+        2
+    );
 }

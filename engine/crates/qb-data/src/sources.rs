@@ -1,6 +1,6 @@
 //! Adapter processes, source metadata caches, and the panel cache.
 
-use crate::dataset;
+use crate::dataset::{self, PinnedDatasets};
 use crate::disk_cache::{CacheStats, ReadCache};
 use crate::hash::panel_snapshot_hash;
 use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
@@ -13,7 +13,7 @@ use qb_adapter_sdk::client::AdapterProcess;
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription};
 use qb_schema::{
-    Coverage, DatasetInfo, FactorSource, InstrumentInfo, MembershipRange, MembershipSource, PanelSnapshotHash,
+    Coverage, DatasetInfo, DatasetSnapshot, FactorSource, InstrumentInfo, MembershipRange, MembershipSource, PanelSnapshotHash,
     SourceInfo, Timeframe, UniverseSnapshot, sha256_hex,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -208,6 +208,7 @@ struct CachedPanel {
     panel: Arc<MarketPanel>,
     hash: OnceLock<PanelSnapshotHash>,
     universe: Option<UniverseSnapshot>,
+    datasets: Vec<DatasetSnapshot>,
 }
 
 /// An immutable panel and the cache generation in which it was acquired.
@@ -232,6 +233,10 @@ impl FactorPanel {
 
     pub fn universe_snapshot(&self) -> Option<&UniverseSnapshot> {
         self.cached.universe.as_ref()
+    }
+
+    pub fn dataset_snapshots(&self) -> &[DatasetSnapshot] {
+        &self.cached.datasets
     }
 }
 
@@ -368,7 +373,7 @@ impl FactorCache {
     /// Bind an in-memory panel to this cache, for callers that build their own panels.
     pub fn snapshot(&self, panel: Arc<MarketPanel>) -> FactorPanel {
         FactorPanel {
-            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None }),
+            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None, datasets: Vec::new() }),
             generation: self.generation(),
         }
     }
@@ -517,7 +522,8 @@ impl DataManager {
             universes: [(universe_id.to_owned(), universe)].into(),
             ..Registry::default()
         };
-        let data = Self::with_registry(registry, PathBuf::new(), true);
+        let mut data = Self::with_registry(registry, PathBuf::new(), true);
+        data.datasets_dir = self.datasets_dir.clone();
         data.set_intraday_chunk_trading_days(self.intraday_chunk_trading_days());
         data.set_intraday_chunk_max_bytes(self.intraday_chunk_max_bytes());
         data
@@ -550,6 +556,10 @@ impl DataManager {
 
     pub(crate) fn datasets_dir(&self) -> Option<&Path> {
         self.datasets_dir.as_deref()
+    }
+
+    pub fn pin_datasets(&self, fields: &[&String], frozen: &[DatasetSnapshot]) -> Result<PinnedDatasets> {
+        dataset::pin(self.datasets_dir(), fields, frozen)
     }
 
     pub fn list_datasets(&self) -> Result<Vec<DatasetInfo>> {
@@ -1090,6 +1100,22 @@ impl DataManager {
         timeframe: Option<Timeframe>,
         warning: &mut DividendWarning,
     ) -> Result<FactorPanel> {
+        self.factor_panel_with_datasets(source_id, universe, start, end, extra_symbols, fields, timeframe, warning, None)
+    }
+
+    /// Build a panel against the same pinned inputs as the other panels in this run.
+    pub fn factor_panel_with_datasets(
+        &self,
+        source_id: &str,
+        universe: &UniverseSel,
+        start: Option<&str>,
+        end: Option<&str>,
+        extra_symbols: &[String],
+        fields: &[String],
+        timeframe: Option<Timeframe>,
+        warning: &mut DividendWarning,
+        pinned: Option<&PinnedDatasets>,
+    ) -> Result<FactorPanel> {
         ensure!(
             self.fresh_reads == matches!(universe, UniverseSel::Frozen { .. }),
             "frozen universe selection requires a snapshot data manager",
@@ -1142,7 +1168,10 @@ impl DataManager {
             let unknown: Vec<_> = source_fields.iter()
                 .filter(|field| !description.fields.contains(field) && !description.categorical_fields.contains(field))
                 .collect();
-            datasets = dataset::resolve(dir, &unknown)?;
+            datasets = match pinned {
+                Some(pinned) => pinned.project(&unknown)?,
+                None => dataset::resolve(dir, &unknown)?,
+            };
             key.datasets = datasets.iter().map(|dataset| (dataset.info.id.clone(), dataset.info.sha256.clone())).collect();
             source_fields.retain(|field| !datasets.iter().any(|dataset| dataset.fields.contains(field)));
             desc = Some(description);
@@ -1335,7 +1364,12 @@ impl DataManager {
             membership_ranges: membership,
             membership_source,
         };
-        let mut cached = Arc::new(CachedPanel { panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe) });
+        let dataset_versions = key.datasets.iter().map(|(id, sha256)| {
+            DatasetSnapshot { id: id.clone(), sha256: sha256.clone() }
+        }).collect();
+        let mut cached = Arc::new(CachedPanel {
+            panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions,
+        });
         let mut cache = self.cache.lock().unwrap();
         if Arc::ptr_eq(&generation, &self.factors.generation()) {
             if let Some(existing) = cache.get(&key) {
@@ -1814,7 +1848,7 @@ mod factor_cache_tests {
                 fields: vec![],
                 datasets: vec![],
             },
-            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None }),
+            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None, datasets: Vec::new() }),
         );
         result
     }
@@ -1954,7 +1988,7 @@ done
             let mut cache = dm.cache.lock().unwrap();
             let mut key = cache.entries.keys().next().unwrap().clone();
             key.timeframe = Timeframe::H4;
-            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None }));
+            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None, datasets: Vec::new() }));
             assert_eq!(cache.entries.len(), 2);
         }
         assert!(Arc::ptr_eq(&daily, &hit_fixture_panel(&dm)));

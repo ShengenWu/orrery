@@ -1359,6 +1359,7 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("MembershipRange".into(), serde_json::to_value(schema_for!(MembershipRange)).unwrap());
     map.insert("MembershipSource".into(), serde_json::to_value(schema_for!(MembershipSource)).unwrap());
     map.insert("ArtifactSnapshot".into(), serde_json::to_value(schema_for!(ArtifactSnapshot)).unwrap());
+    map.insert("DatasetSnapshot".into(), serde_json::to_value(schema_for!(DatasetSnapshot)).unwrap());
     map.insert("RunEvidence".into(), serde_json::to_value(schema_for!(RunEvidence)).unwrap());
     map.insert("ReplayRequest".into(), serde_json::to_value(schema_for!(ReplayRequest)).unwrap());
     map.insert("ReplayResult".into(), serde_json::to_value(schema_for!(ReplayResult)).unwrap());
@@ -1672,6 +1673,12 @@ pub struct ArtifactSnapshot {
     pub sha256: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DatasetSnapshot {
+    pub id: String,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunEvidence {
     pub schema_version: u32,
@@ -1685,7 +1692,11 @@ pub struct RunEvidence {
     pub redacted_keys: Vec<String>,
     pub universe_snapshot: UniverseSnapshot,
     pub data_hash: PanelSnapshotHash,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dataset_coarse_hashes: Vec<PanelSnapshotHash>,
     pub artifacts: Vec<ArtifactSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datasets: Vec<DatasetSnapshot>,
     pub execution_assumptions: ExecutionAssumptionsFull,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subprocess: Option<serde_json::Value>,
@@ -1695,6 +1706,8 @@ pub struct RunEvidence {
 pub struct ReplayRequest {
     #[serde(default)]
     pub allow_artifact_drift: bool,
+    #[serde(default)]
+    pub allow_dataset_drift: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1705,6 +1718,8 @@ pub struct ReplayResult {
     pub evidence_verified: bool,
     pub mismatched_symbols: Vec<String>,
     pub artifact_drifts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drifted_datasets: Vec<String>,
     pub restored_redacted_keys: Vec<String>,
     pub warnings: Vec<String>,
     pub summary: BacktestRunSummary,

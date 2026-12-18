@@ -57,8 +57,14 @@ fn registered(output: Output) -> DatasetInfo {
 
 #[test]
 fn registers_pyarrow_stream_and_parquet_in_configured_state_dir() {
-    let required = env::var_os("QB_PYTHON");
-    let python = required.clone().unwrap_or_else(|| "python3".into());
+    let python = env::var_os("QB_PYTHON")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let stock =
+                PathBuf::from(env::var_os("HOME")?).join("miniconda3/envs/stock/bin/python");
+            stock.is_file().then_some(stock)
+        })
+        .unwrap_or_else(|| PathBuf::from("python3"));
     let workspace = Workspace::new();
     let arrow = workspace.0.join("input.arrow");
     let parquet = workspace.0.join("input.parquet");
@@ -79,28 +85,27 @@ table = table.set_column(2, 'my_sector', pa.array(['Group Two', None, 'Group One
 pq.write_table(table, sys.argv[2])
 print(f'{sys.executable} Python {sys.version.split()[0]} PyArrow {pa.__version__}')
 "#]).arg(&arrow).arg(&parquet).output();
-    if required.is_none() {
-        if let Err(error) = &generated {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                eprintln!("skipping dataset CLI interop: python3 not found");
-                return;
-            }
+    let generated = match generated {
+        Ok(output) => output,
+        Err(error)
+            if python == Path::new("python3") && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            eprintln!("skipping dataset CLI interop: python3 not found");
+            return;
         }
-        if let Ok(output) = &generated {
-            if !output.status.success()
-                && String::from_utf8_lossy(&output.stderr).contains("No module named 'pyarrow'")
-            {
-                eprintln!("skipping dataset CLI interop: PyArrow not installed");
-                return;
-            }
-        }
+        Err(error) => panic!("could not run {}: {error}", python.display()),
+    };
+    let stderr = String::from_utf8_lossy(&generated.stderr);
+    if !generated.status.success()
+        && stderr.lines().last() == Some("ModuleNotFoundError: No module named 'pyarrow'")
+    {
+        eprintln!(
+            "skipping dataset CLI interop: {} has no PyArrow",
+            python.display()
+        );
+        return;
     }
-    let generated = generated.unwrap();
-    assert!(
-        generated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&generated.stderr)
-    );
+    assert!(generated.status.success(), "{}: {stderr}", python.display());
     eprintln!(
         "Dataset CLI interop with {}",
         String::from_utf8_lossy(&generated.stdout).trim()

@@ -501,11 +501,12 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 
 ### 2.7 冻结证据与重放（M8.2）
 
-正式回测和重放在运行目录保存 `evidence.json`，与净值、成交文件同代发布。运行摘要的 `evidence_sha256` 对应该文件的原始字节。证据包含引擎版本、策略及参数哈希、绑定的数据源、按实际读取跨度冻结的标的池、主要面板的逐标 SHA-256，以及实际计算使用的 Artifact 文件哈希。PIT 标的池保存与读取期（含预热）相交的原始成员区间和成员表来源。回测预览仅返回内存结果。
+正式回测和重放在运行目录保存 `evidence.json`，与净值、成交文件同代发布。运行摘要的 `evidence_sha256` 对应该文件的原始字节。证据包含引擎版本、策略及参数哈希、绑定的数据源、按实际读取跨度冻结的标的池、主要面板的逐标 SHA-256，以及实际计算使用的 Artifact 文件哈希。使用 Dataset 时，`datasets` 记录主面板和粗面板实际读取的 Dataset ID 和 Parquet SHA-256，`dataset_coarse_hashes` 记录引用了 Dataset 的粗面板哈希。同一次计算的各面板使用固定版本，重放会为新运行保存当次实际读取的版本。历史证据可省略这两个字段。PIT 标的池保存与读取期（含预热）相交的原始成员区间和成员表来源。回测预览仅返回内存结果。
 
 - `GET /api/v1/runs/{id}/evidence` 返回 [RunEvidence](../spec/RunEvidence.schema.json)。运行或历史证据不存在时返回 HTTP 404。已保存摘要哈希的证据丢失或校验失败时返回 HTTP 409。
-- `POST /api/v1/runs/{id}/replay` 接收 [ReplayRequest](../spec/ReplayRequest.schema.json)，按原策略、因子定义、窗口、基准和实际执行配置重建数据，并保存父级为原运行的新运行。重放使用新读取的数据，返回 [ReplayResult](../spec/ReplayResult.schema.json)，逐标列出主面板差异，比较净值、日收益和摘要指标。证据校验失败或 Artifact 文件发生漂移时返回 HTTP 409。传入 `{"allow_artifact_drift":true}` 可使用仍可读取的新版 Artifact，结果列出发生漂移的因子和警告。
+- `POST /api/v1/runs/{id}/replay` 接收 [ReplayRequest](../spec/ReplayRequest.schema.json)，按原策略、因子定义、窗口、基准和实际执行配置重建数据，并保存父级为原运行的新运行。重放使用新读取的数据，返回 [ReplayResult](../spec/ReplayResult.schema.json)，逐标列出面板差异，比较净值、日收益和摘要指标。证据校验失败或 Artifact 文件发生漂移时返回 HTTP 409。传入 `{"allow_artifact_drift":true}` 可使用仍可读取的新版 Artifact，结果列出发生漂移的因子和警告。
+- REST 与 MCP 的重放均支持独立的 `allow_dataset_drift`，默认值为 `false`。已冻结的 Dataset 发生内容哈希变化时默认返回 HTTP 409。传入 `{"allow_dataset_drift":true}` 可使用完整且仍提供所需字段的新版本，响应在 `drifted_datasets` 中列出相应 ID，并给出警告。Dataset 缺失、损坏或不可读时均返回 HTTP 409。`mismatched_symbols` 汇总主面板与已记录的粗面板中发生哈希变化的标的。
 - 数据源快照仅在适配器参数中脱敏。参数键名（含嵌套对象）中包含 `token`、`secret`、`password` 或 `key` 时，不区分大小写，将值替换为 `"<redacted>"`。顶层参数以键名记录，嵌套参数以 JSON Pointer 记录。重放只从当前同名数据源补回列出的参数，缺失时返回错误。其他配置取自原运行。
-- 重放继承原运行的课题，以本次请求的身份保存，并标记 `purpose = replay`。Agent 必须具备原课题，有样本外窗口时在读取行情或 Artifact 字节前原子扣减该课题额度，并记录访问。重放计入样本外访问记录，工作区和课题族试验次数保持不变。
+- 重放继承原运行的课题，以本次请求的身份保存，并标记 `purpose = replay`。Agent 必须具备原课题，有样本外窗口时在读取行情、Artifact 或 Dataset 内容前原子扣减该课题额度，并记录访问。预检通过数据源声明及 Dataset 元数据校验面板字段，普通请求引用未知字段时返回 HTTP 400 并保留额度。重放计入样本外访问记录，工作区和课题族试验次数保持不变。
 
 摘要的 [execution_assumptions](../spec/ExecutionAssumptionsSummary.schema.json) 提供实际周期、核算模式、成交价、信号延迟、基础费率和执行配置标记。证据保存 [完整执行假设](../spec/ExecutionAssumptionsFull.schema.json)，含账户、融资、冲击、参与率与解析后的市场约束。两处均披露按本次配置及数据触发的已知局限。

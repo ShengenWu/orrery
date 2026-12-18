@@ -5,14 +5,15 @@ use anyhow::{Result, ensure};
 use qb_backtest::{BacktestOutput, resolve_strategy};
 use qb_data::{
     DataManager, MarketPanel, SourceEntry, Timeframe, UniverseEntry, UniverseKind, UniverseSel,
+    dataset::PinnedDatasets,
     registry::{redact_source_entry, restore_redacted_entry},
     sources::{FactorPanel, membership_sha256},
 };
 use qb_schema::{
-    AccountingMode, Actor, ArtifactSnapshot, BacktestRequest, BacktestRunSummary, EquityPoint,
-    ExecutionAssumptionsFull, ExecutionAssumptionsSummary, FactorSource, FactorSpec, FillPrice,
-    PanelSnapshotHash, PerformanceMetrics, ReplayRequest, ReplayResult, RunEvidence, RunPurpose,
-    UniverseSnapshot, sha256_hex,
+    AccountingMode, Actor, ArtifactSnapshot, BacktestRequest, BacktestRunSummary, DatasetSnapshot,
+    EquityPoint, ExecutionAssumptionsFull, ExecutionAssumptionsSummary, FactorSource, FactorSpec,
+    FillPrice, PanelSnapshotHash, PerformanceMetrics, ReplayRequest, ReplayResult, RunEvidence,
+    RunPurpose, UniverseSnapshot, sha256_hex,
 };
 use qb_store::{InvalidRunEvidence, Store};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,17 @@ impl std::fmt::Display for ArtifactDrift {
 
 impl std::error::Error for ArtifactDrift {}
 
+#[derive(Debug)]
+pub(super) struct DatasetDrift(String);
+
+impl std::fmt::Display for DatasetDrift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Dataset 无法按冻结证据重放：{}", self.0)
+    }
+}
+
+impl std::error::Error for DatasetDrift {}
+
 /// Private SQLite summary fields. The evidence digest binds these resolved
 /// inputs without changing the public strategy or request representation.
 #[derive(Serialize, Deserialize)]
@@ -59,6 +71,115 @@ pub(super) struct ReplayPlan {
     pub(super) inputs: ReplayInputs,
     artifacts: Vec<ArtifactSnapshot>,
     allow_artifact_drift: bool,
+    datasets: Vec<DatasetSnapshot>,
+    allow_dataset_drift: bool,
+}
+
+/// Pin one archive version per dataset before any panel build. Capture evidence
+/// from the panels that were actually built or reused.
+pub(super) struct RunPanels {
+    pub(super) datasets: PinnedDatasets,
+    capture: bool,
+    universes: BTreeMap<Timeframe, UniverseSnapshot>,
+    used_datasets: BTreeMap<String, DatasetSnapshot>,
+    dataset_coarse_hashes: Vec<PanelSnapshotHash>,
+    dataset_drifts: Vec<String>,
+}
+
+impl RunPanels {
+    pub(super) fn pin<'a>(
+        data: &DataManager,
+        source: &str,
+        fields: impl Iterator<Item = &'a String>,
+        replay: Option<&ReplayPlan>,
+        capture: bool,
+    ) -> Result<Self> {
+        let frozen = replay.map_or(&[][..], |plan| plan.datasets.as_slice());
+        let mut unknown: Vec<_> = fields
+            .filter(|field| !qb_data::panel::is_bar_field(field))
+            .collect();
+        if !unknown.is_empty() {
+            let desc = data.describe(source)?;
+            unknown.retain(|field| {
+                !desc.fields.contains(field) && !desc.categorical_fields.contains(field)
+            });
+        }
+        let datasets = match data.pin_datasets(&unknown, frozen) {
+            Ok(datasets) => datasets,
+            Err(error) if replay.is_some() => return Err(DatasetDrift(format!("{error:#}")).into()),
+            Err(error) => return Err(error),
+        };
+        if !frozen.is_empty()
+            && let Some(field) = unknown
+                .into_iter()
+                .find(|field| !datasets.contains_field(field))
+        {
+            return Err(DatasetDrift(format!("冻结输入缺少字段 {field}")).into());
+        }
+        Ok(Self {
+            datasets,
+            capture,
+            universes: BTreeMap::new(),
+            used_datasets: BTreeMap::new(),
+            dataset_coarse_hashes: Vec::new(),
+            dataset_drifts: Vec::new(),
+        })
+    }
+
+    /// Run after the OOS gate and debit, before reading any market or Artifact data.
+    pub(super) fn verify(&mut self, replay: Option<&ReplayPlan>) -> Result<()> {
+        if !self.capture {
+            return Ok(());
+        }
+        match self.datasets.verify_checksums() {
+            Ok(()) => {}
+            Err(error) if replay.is_some() => return Err(DatasetDrift(format!("{error:#}")).into()),
+            Err(error) => return Err(error),
+        }
+        if let Some(plan) = replay {
+            let frozen: BTreeMap<_, _> = plan
+                .datasets
+                .iter()
+                .map(|version| (version.id.as_str(), version.sha256.as_str()))
+                .collect();
+            for current in self.datasets.versions() {
+                if frozen
+                    .get(current.id.as_str())
+                    .is_some_and(|sha| *sha != current.sha256)
+                {
+                    if !plan.allow_dataset_drift {
+                        return Err(
+                            DatasetDrift(format!("{} 的 SHA-256 已变更", current.id)).into()
+                        );
+                    }
+                    self.dataset_drifts.push(current.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe(&mut self, panel: &FactorPanel, coarse: Option<Timeframe>) {
+        if !self.capture {
+            return;
+        }
+        if let Some(timeframe) = coarse {
+            if let Some(snapshot) = panel.universe_snapshot() {
+                self.universes
+                    .entry(timeframe)
+                    .or_insert_with(|| snapshot.clone());
+            }
+            if !panel.dataset_snapshots().is_empty() {
+                self.dataset_coarse_hashes
+                    .push(panel.snapshot_hash().clone());
+            }
+        }
+        for version in panel.dataset_snapshots() {
+            self.used_datasets
+                .entry(version.id.clone())
+                .or_insert_with(|| version.clone());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -194,6 +315,7 @@ pub(super) struct RunCapture {
     assumptions: ExecutionAssumptionsSummary,
     inputs: ReplayInputs,
     artifact_drifts: Vec<String>,
+    dataset_drifts: Vec<String>,
 }
 
 impl RunCapture {
@@ -207,10 +329,11 @@ impl RunCapture {
         signal_factors: Vec<FactorSpec>,
         filters: &[FactorSpec],
         rules: &BTreeMap<String, InlineExpression>,
-        auxiliary_panels: BTreeMap<Timeframe, UniverseSnapshot>,
+        panels: RunPanels,
         artifacts: Vec<ArtifactSnapshot>,
         artifact_drifts: Vec<String>,
     ) -> Result<Self> {
+        let auxiliary_panels = panels.universes;
         let (assumptions, full) = execution_assumptions(
             panel,
             summary,
@@ -276,7 +399,9 @@ impl RunCapture {
             redacted_keys,
             universe_snapshot,
             data_hash: panel.snapshot_hash().clone(),
+            dataset_coarse_hashes: panels.dataset_coarse_hashes,
             artifacts,
+            datasets: panels.used_datasets.into_values().collect(),
             execution_assumptions: full,
             subprocess: None,
         };
@@ -285,6 +410,7 @@ impl RunCapture {
             assumptions,
             inputs,
             artifact_drifts,
+            dataset_drifts: panels.dataset_drifts,
         })
     }
 
@@ -523,28 +649,59 @@ pub(super) fn replay(
         inputs,
         artifacts: evidence.artifacts,
         allow_artifact_drift: request.allow_artifact_drift,
+        datasets: evidence.datasets,
+        allow_dataset_drift: request.allow_dataset_drift,
     };
     let replay_run_id = new_run_id();
-    let (mut output, access, capture) = st.simulate_frozen_request(
-        &backtest,
-        prepared,
-        &replay_run_id,
-        true,
-        &|| false,
-        Some(&replay),
-    )?;
+    let (mut output, access, capture) = st
+        .simulate_frozen_request(
+            &backtest,
+            prepared,
+            &replay_run_id,
+            true,
+            &|| false,
+            Some(&replay),
+        )
+        .map_err(|error| {
+            if error.is::<qb_data::dataset::DatasetReadError>() {
+                DatasetDrift(format!("{error:#}")).into()
+            } else {
+                error
+            }
+        })?;
     let capture = capture.expect("replay simulation captures evidence");
     let data_hash = &capture.evidence.data_hash;
-    let mismatched_symbols = mismatches(&evidence.data_hash, data_hash);
+    let coarse_hashes = &capture.evidence.dataset_coarse_hashes;
+    let mut mismatched_symbols: BTreeSet<_> = mismatches(&evidence.data_hash, data_hash)
+        .into_iter()
+        .collect();
+    let mut coarse_match = true;
+    if !evidence.dataset_coarse_hashes.is_empty() {
+        ensure!(
+            evidence.dataset_coarse_hashes.len() == coarse_hashes.len(),
+            InvalidRunEvidence
+        );
+        for (old, new) in evidence.dataset_coarse_hashes.iter().zip(coarse_hashes) {
+            coarse_match &= old.total_sha256 == new.total_sha256;
+            mismatched_symbols.extend(mismatches(old, new));
+        }
+    }
     let old_curve = st.store.get_verified_run_equity(id, &digest)?;
     let reproduced = evidence.data_hash.total_sha256 == data_hash.total_sha256
+        && coarse_match
         && mismatched_symbols.is_empty()
         && same_curve(&old_curve, &output.equity_curve)
         && same_metrics(&original, &output.summary);
     let artifact_drifts = capture.artifact_drifts.clone();
+    let drifted_datasets = capture.dataset_drifts.clone();
     let warnings = artifact_drifts
         .iter()
         .map(|id| format!("因子文件已变更：{id}"))
+        .chain(
+            drifted_datasets
+                .iter()
+                .map(|id| format!("Dataset SHA-256 已变更：{id}")),
+        )
         .collect();
     output.summary.hypothesis_id = original.hypothesis_id;
     output.summary.actor = Some(actor);
@@ -556,8 +713,9 @@ pub(super) fn replay(
         replay_run_id,
         reproduced,
         evidence_verified: true,
-        mismatched_symbols,
+        mismatched_symbols: mismatched_symbols.into_iter().collect(),
         artifact_drifts,
+        drifted_datasets,
         restored_redacted_keys,
         warnings,
         summary: output.summary,
