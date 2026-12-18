@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use qb_schema::{
     AccountConfig, AccountingMode, BudgetSpec, CalendarPeriod, DEFAULT_V2_ACCOUNTING,
     DEFAULT_V2_INITIAL_CAPITAL, Direction, ExecutionConfig, PortfolioConfig, RebalanceConfig,
-    RebalanceSchedule, RebalanceTrigger, SelectSpec, SelectionRule, ShortSelectionRule, SizingSpec,
+    RebalanceSchedule, RebalanceTrigger, RuleOrderSpec, SelectSpec, SelectionRule, ShortSelectionRule, SizingSpec,
     StrategySpec, Timeframe, WeightingScheme,
 };
 use std::collections::BTreeMap;
@@ -71,10 +71,14 @@ impl ResolvedStrategy {
         &self.filters
     }
 
+    pub fn uses_rules(&self) -> bool {
+        matches!(self.spec.portfolio.select, Some(SelectSpec::Rule { .. }))
+    }
+
     /// Weight and equity imports supply their own positions or returns.
     pub fn validate_native_signals(&self) -> Result<()> {
         ensure!(
-            !self.spec.signals.is_empty() || matches!(self.sizing, Sizing::Fixed { .. }),
+            !self.spec.signals.is_empty() || matches!(self.sizing, Sizing::Fixed { .. }) || self.uses_rules(),
             "strategy '{}' must specify at least one signal",
             self.spec.id,
         );
@@ -177,10 +181,10 @@ pub fn resolve_strategy(
         version => bail!("strategy.spec_version must be 1 or 2, got {version}"),
     };
 
-    let select = parts
-        .select
-        .map(|select| resolve_select(select, is_from_v1))
-        .transpose()?;
+    let select = match parts.select {
+        Some(select @ SelectSpec::Rank { .. }) => Some(resolve_select(select, is_from_v1)?),
+        _ => None,
+    };
     let budget = resolve_budget(parts.budget, is_from_v1, timeframe, market)?;
 
     let parse_window = |field, window: &str| {
@@ -277,6 +281,12 @@ pub fn resolve_strategy(
         mode
     };
 
+    if matches!(portfolio.select, Some(SelectSpec::Rule { .. })) {
+        ensure!(accounting == AccountingMode::Shares, "portfolio.select rule requires execution.accounting=shares");
+        // Rule orders are always eligible from the bar after the decision close.
+        execution.signal_lag_bars = 1;
+    }
+
     execution.constraints = crate::constraints::resolve(
         execution.constraints.as_ref(),
         market,
@@ -303,7 +313,9 @@ fn resolve_select(select: SelectSpec, is_from_v1: bool) -> Result<ResolvedSelect
         short,
         group_by,
         per_group_n,
-    } = select;
+    } = select else {
+        bail!("expected portfolio.select rank");
+    };
     ensure!(
         long.is_some() || short.is_some(),
         "portfolio.select rank requires a long or short rule"
@@ -513,11 +525,35 @@ fn read_v2(portfolio: &PortfolioConfig) -> Result<StrategyParts> {
     let select = portfolio.select.clone();
     if matches!(sizing, SizingSpec::Fixed { .. }) {
         ensure!(
-            select.is_none(),
+            !matches!(select, Some(SelectSpec::Rank { .. })),
             "portfolio.sizing.fixed requires omitting portfolio.select"
         );
     } else {
         ensure!(select.is_some(), "v2 portfolio requires select");
+    }
+    if let Some(SelectSpec::Rule { entry_long, entry_short, exit_long, exit_short }) = &select {
+        ensure!(entry_long.is_some() || entry_short.is_some(), "portfolio.select rule requires entry_long or entry_short");
+        for (name, clause) in [
+            ("entry_long", entry_long),
+            ("entry_short", entry_short),
+            ("exit_long", exit_long),
+            ("exit_short", exit_short),
+        ] {
+            if let Some(clause) = clause {
+                ensure!(!clause.when.trim().is_empty(), "portfolio.select.{name}.when must be nonempty");
+                if let Some(RuleOrderSpec::Stop { price, .. } | RuleOrderSpec::Limit { price, .. }) = &clause.order {
+                    ensure!(!price.trim().is_empty(), "portfolio.select.{name}.order.price must be nonempty");
+                }
+            }
+        }
+        ensure!(portfolio.rebalance_config.is_none(), "portfolio.select rule cannot use rebalance_config");
+        ensure!(
+            matches!(sizing, SizingSpec::AtrRisk { .. } | SizingSpec::VolTarget { .. } | SizingSpec::Fixed { .. }),
+            "portfolio.select rule requires atr_risk, vol_target, or fixed sizing"
+        );
+        if let Some(budget) = &portfolio.budget {
+            ensure!(budget.target_vol.is_none() && budget.max_turnover.is_none(), "portfolio.select rule cannot use budget.target_vol or budget.max_turnover");
+        }
     }
     let rebalance_config = portfolio
         .rebalance_config

@@ -2,7 +2,11 @@ use super::constraints::{self, LotSize, MinNotional, PriceLimits, TPlusOne};
 use super::costs::{
     Costs, ExecutionCap, FeeQuote, FillCap, FillCapContext, ParticipationCap, unfilled_qty,
 };
-use super::orders::{OrderBook, OrderFill, OrderSchedule, OrderSettlement};
+use super::orders::{
+    IntrabarMode, OrderBook, OrderFill, OrderSchedule, OrderSettlement, POSITION_TOLERANCE,
+    make_fill,
+};
+use super::rule::{RuleAccount, RuleOrders, RuleWarnings};
 use super::{
     BacktestCancelled, PendingRebalance, RebalancePlan, SignalTargets, SimResult, benchmark_return,
     financing, open_price, trade_reason, update_basis_on_trade, vwap_next_return, vwap_price,
@@ -595,6 +599,7 @@ pub(super) fn simulate(
     range: (usize, usize),
     is_cancelled: &(dyn Fn() -> bool + Sync),
     orders: Option<OrderSchedule<'_>>,
+    rules: Option<&RuleOrders<'_>>,
 ) -> Result<SimResult> {
     let n = panel.n_symbols();
     let mut book = Ledger {
@@ -625,9 +630,17 @@ pub(super) fn simulate(
         warnings: Vec::new(),
     };
     let mut pending = VecDeque::new();
-    let mut order_book = orders
-        .map(|schedule| OrderBook::new(schedule.intrabar))
-        .transpose()?;
+    let mut order_book = if orders.is_some() || rules.is_some() {
+        Some(OrderBook::new(orders.map_or(IntrabarMode::WorstCase, |schedule| schedule.intrabar))?)
+    } else {
+        None
+    };
+    let multipliers: Vec<_> = if rules.is_some() {
+        book.instruments.iter().map(|instrument| instrument.multiplier).collect()
+    } else {
+        Vec::new()
+    };
+    let mut rule_warnings = (rules.is_some() && record_trades).then(RuleWarnings::default);
     let mut liquidation: Option<Vec<f64>> = None;
     let mut bankrupt = false;
     let mut margin_warning = false;
@@ -717,7 +730,7 @@ pub(super) fn simulate(
         let liquidating = liquidation.is_some();
         if liquidating || order.is_some() {
             remainders.fill_with(|| None);
-            if let Some(order_book) = &mut order_book {
+            if !liquidating && let Some(order_book) = &mut order_book {
                 order_book.clear_remainders();
             }
         }
@@ -767,6 +780,11 @@ pub(super) fn simulate(
             }
             if retry {
                 liquidation = Some(target);
+            }
+            if let Some(order_book) = &mut order_book {
+                order_book.clear_after_liquidation(|s| {
+                    book.positions.get(s).map(|position| position.quantity)
+                });
             }
         } else if !bankrupt
             && fill_equity > 0.0
@@ -948,9 +966,13 @@ pub(super) fn simulate(
         }
 
         if let Some(order_book) = &mut order_book {
-            order_book.process_bar_with(panel, t, fill_price, |fill| {
+            order_book.process_bar_with(panel, t, fill_price, |order, price| {
                 if bankrupt || liquidating {
-                    return OrderSettlement::default();
+                    return Some(OrderSettlement::default());
+                }
+                if order.reduce_only {
+                    let held = book.positions[order.symbol_idx].quantity;
+                    order.quantity = order.reducible_quantity(held)?;
                 }
                 let (settlement, fee) = settle_order(
                     &mut book,
@@ -958,12 +980,12 @@ pub(super) fn simulate(
                     panel,
                     run_id,
                     t,
-                    fill,
+                    &make_fill(order, price),
                     &mut marks,
                     &mut quantities,
                 );
                 fees += fee;
-                settlement
+                Some(settlement)
             })?;
         }
 
@@ -1026,6 +1048,25 @@ pub(super) fn simulate(
             for order in submitted {
                 order_book.submit(order.clone())?;
             }
+        }
+
+        if t < range.1 && !bankrupt && !liquidating && liquidation.is_none()
+            && let (Some(rules), Some(order_book)) = (rules, &mut order_book)
+        {
+            for (s, position) in book.positions.iter().enumerate() {
+                quantities[s] = position.quantity;
+                pending_weights[s] = if position.quantity.abs() > POSITION_TOLERANCE {
+                    book.weight(s, close_marks[s], close_equity)
+                } else {
+                    0.0
+                };
+            }
+            rules.submit(t, RuleAccount {
+                quantities: &quantities,
+                weights: &mut pending_weights,
+                multipliers: &multipliers,
+                equity: close_equity,
+            }, order_book, rule_warnings.as_mut())?;
         }
 
         if !bankrupt
@@ -1159,6 +1200,9 @@ pub(super) fn simulate(
         out.warnings
             .push("强平受一字板或 T+1 锁仓限制，受限部分顺延".into());
     }
+    if let Some(warnings) = rule_warnings {
+        warnings.append_to(&mut out.warnings);
+    }
     Ok(out)
 }
 
@@ -1191,13 +1235,16 @@ fn settle_order(
     book.cap_opening_quantities(quantities, marks, equity, panel, |_| t.checked_sub(1));
     marks[s] = previous_mark;
 
+    let target = quantities[s];
+    let target = if target.abs() <= POSITION_TOLERANCE { 0.0 } else { target };
     let CappedFill {
         target, remaining, ..
-    } = book.cap_fill(panel, t, s, fill.price, quantities[s], false);
+    } = book.cap_fill(panel, t, s, fill.price, target, false);
     let quantity = (target - held).abs();
-    let settlement = OrderSettlement {
+    let mut settlement = OrderSettlement {
         quantity,
         remaining: remaining.abs(),
+        position_closed: false,
     };
     if quantity == 0.0 {
         return (settlement, 0.0);
@@ -1216,6 +1263,7 @@ fn settle_order(
         t.checked_sub(1),
         remaining != 0.0,
     );
+    settlement.position_closed = book.positions[s].quantity.abs() <= POSITION_TOLERANCE;
     (settlement, fee)
 }
 
@@ -1336,6 +1384,7 @@ mod tests {
             (0, panel.n_dates() - 1),
             &|| false,
             None,
+            None,
         )
         .unwrap()
     }
@@ -1407,6 +1456,7 @@ mod tests {
             (0, panel.n_dates() - 1),
             &|| false,
             orders,
+            None,
         )
         .unwrap()
     }
@@ -1630,10 +1680,12 @@ mod tests {
             symbol_idx: 0,
             side: TradeSide::Sell,
             quantity: 3.0,
+            reduce_only: false,
             kind: OrderKind::Stop { stop_price: 100.0 },
             tif: TimeInForce::Gtc,
             oco_group: None,
             attached_stop: None,
+            on_full_close: None,
             reason: "stop".into(),
         };
         let orders = BTreeMap::from([(
@@ -1643,10 +1695,12 @@ mod tests {
                 symbol_idx: 0,
                 side: TradeSide::Buy,
                 quantity: 5.0,
+                reduce_only: false,
                 kind: OrderKind::Limit { limit_price: 100.0 },
                 tif: TimeInForce::Gtc,
                 oco_group: None,
                 attached_stop: Some(Box::new(stop)),
+                on_full_close: None,
                 reason: "limit".into(),
             }],
         )]);

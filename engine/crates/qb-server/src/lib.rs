@@ -25,7 +25,7 @@ use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, ChartAnnotation, ChartBundle, DateValuePoint,
     EngineEvent, ExecutionConfig, FactorCorrelation, FactorCorrelationRequest, FactorEvalRequest, ImportRunRequest, FactorEvaluation, FactorScope, FactorSpec, SourceInfo,
-    FactorEvalRecord, ImpactModel, RunPurpose,
+    FactorEvalRecord, ImpactModel, RuleOrderSpec, RunPurpose, SelectSpec,
     SubSeries, UiContext, UiFocusCommand, UniverseInfo, Verdict, WorkspaceInfo, bars_per_year,
 };
 use qb_store::{OosAccessKind, OosBudgetExceeded, Store};
@@ -122,6 +122,41 @@ struct PreparedBacktest {
     timeframe: Timeframe,
     strategy: ResolvedStrategy,
     actor: Option<Actor>,
+    rules: BTreeMap<String, InlineExpression>,
+}
+
+struct InlineExpression {
+    factor: FactorSpec,
+    extra_symbols: Vec<String>,
+    auxiliary_fields: Vec<String>,
+}
+
+impl InlineExpression {
+    fn new(expression: &str, category: &str, analysis: qb_dsl::Analysis) -> Self {
+        // The auxiliary panels have their own projections. Check them before debit as well.
+        let auxiliary_fields = analysis.coarse_refs.into_iter()
+            .flat_map(|coarse| coarse.requires)
+            .chain(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires))
+            .collect();
+        Self {
+            factor: FactorSpec {
+                id: format!("__{category}:{expression}"),
+                name: expression.into(),
+                version: "1.0.0".into(),
+                category: category.into(),
+                source: qb_schema::FactorSource::Dsl { expression: expression.into() },
+                tags: vec![],
+                description: String::new(),
+                created_by: "engine".into(),
+                requires: analysis.requires,
+                scope: Some(if analysis.cross_sectional { FactorScope::CrossSectional } else { FactorScope::TimeSeries }),
+                coverage: None,
+                parent_factor_id: None,
+            },
+            extra_symbols: analysis.extra_symbols,
+            auxiliary_fields,
+        }
+    }
 }
 
 fn shift_date(date: &str, days: i64) -> Result<String> {
@@ -698,6 +733,22 @@ impl EngineState {
         let execution = ExecutionConfig::preset(&binding.market).with_overrides(&req.strategy.execution_overrides);
         let strategy = resolve_strategy(&req.strategy, execution, &binding.market, timeframe)?;
         strategy.validate_native_signals()?;
+        let mut rules = BTreeMap::new();
+        if let Some(SelectSpec::Rule { entry_long, entry_short, exit_long, exit_short }) = &req.strategy.portfolio.select {
+            for clause in [entry_long, entry_short, exit_long, exit_short].into_iter().flatten() {
+                let price = match &clause.order {
+                    Some(RuleOrderSpec::Stop { price, .. } | RuleOrderSpec::Limit { price, .. }) => Some(price),
+                    _ => None,
+                };
+                for expression in std::iter::once(&clause.when).chain(price) {
+                    if !rules.contains_key(expression) {
+                        let analysis = qb_dsl::analyze(expression)?;
+                        self.validate_factor_analysis(&binding.source_id, timeframe, &analysis)?;
+                        rules.insert(expression.clone(), InlineExpression::new(expression, "rule", analysis));
+                    }
+                }
+            }
+        }
         let universe = registry.universe(&binding.universe_id)?;
         if matches!(universe.kind, qb_data::UniverseKind::Static) {
             strategy.validate_fixed_symbols(
@@ -719,7 +770,7 @@ impl EngineState {
         validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
         validate_execution_costs(execution)?;
         qb_backtest::validate_account_config(execution.account.as_ref(), &binding.market)?;
-        Ok(PreparedBacktest { binding, timeframe, strategy, actor: None })
+        Ok(PreparedBacktest { binding, timeframe, strategy, actor: None, rules })
     }
 
     fn simulate_request(
@@ -731,7 +782,7 @@ impl EngineState {
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(qb_backtest::BacktestOutput, Option<i64>)> {
         ensure!(!is_cancelled(), BacktestCancelled);
-        let PreparedBacktest { binding: b, timeframe, strategy, actor } = prepared;
+        let PreparedBacktest { binding: b, timeframe, strategy, actor, rules } = prepared;
         let execution = strategy.execution();
         let reg = self.data.registry();
         let benchmark = req.benchmark.clone().unwrap_or_else(|| reg.benchmark(&b.market));
@@ -782,26 +833,20 @@ impl EngineState {
         for expression in strategy.filters() {
             let analysis = qb_dsl::analyze(expression)?;
             self.validate_factor_analysis(&b.source_id, timeframe, &analysis)?;
+            let inline = InlineExpression::new(expression, "filter", analysis);
             if agent_oos {
-                auxiliary_fields.extend(analysis.coarse_refs.into_iter().flat_map(|coarse| coarse.requires));
-                auxiliary_fields.extend(analysis.intraday_refs.into_iter().flat_map(|fine| fine.requires));
+                auxiliary_fields.extend(inline.auxiliary_fields);
             }
-            extra_symbols.extend(analysis.extra_symbols);
-            fields.extend(analysis.requires.iter().cloned());
-            filter_specs.push(FactorSpec {
-                id: format!("__filter:{expression}"),
-                name: expression.clone(),
-                version: "1.0.0".into(),
-                category: "filter".into(),
-                source: qb_schema::FactorSource::Dsl { expression: expression.clone() },
-                tags: vec![],
-                description: String::new(),
-                created_by: "engine".into(),
-                requires: analysis.requires,
-                scope: Some(if analysis.cross_sectional { FactorScope::CrossSectional } else { FactorScope::TimeSeries }),
-                coverage: None,
-                parent_factor_id: None,
-            });
+            extra_symbols.extend(inline.extra_symbols);
+            fields.extend(inline.factor.requires.iter().cloned());
+            filter_specs.push(inline.factor);
+        }
+        for inline in rules.values() {
+            if agent_oos {
+                auxiliary_fields.extend(inline.auxiliary_fields.iter().cloned());
+            }
+            extra_symbols.extend(inline.extra_symbols.iter().cloned());
+            fields.extend(inline.factor.requires.iter().cloned());
         }
         extra_symbols.sort_unstable();
         extra_symbols.dedup();
@@ -882,6 +927,12 @@ impl EngineState {
             self.compute_factor(&panel, filter, &universe, window, &mut dividend_warning)
         }).collect::<Result<Vec<_>>>()?;
         let filter_mats: Vec<_> = filter_mats.iter().map(|mat| mat.as_slice()).collect();
+        let rule_mats = rules.into_iter().map(|(expression, inline)| {
+            ensure!(!is_cancelled(), BacktestCancelled);
+            let values = self.compute_factor(&panel, &inline.factor, &universe, window, &mut dividend_warning)?;
+            Ok((expression, values))
+        }).collect::<Result<Vec<_>>>()?;
+        let rule_mats = rule_mats.iter().map(|(expr, values)| (expr.clone(), values.as_slice())).collect();
         let ctx = qb_backtest::RunContext {
             window: req.window.clone(),
             benchmark,
@@ -895,8 +946,8 @@ impl EngineState {
         };
         let factor_mats = factor_mats.iter().map(|(id, mat)| (id.clone(), mat.as_slice())).collect();
         ensure!(!is_cancelled(), BacktestCancelled);
-        let mut output = qb_backtest::run_resolved_strategy(
-            &panel, &factor_mats, &filter_mats, &strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
+        let mut output = qb_backtest::run_resolved_strategy_with_rules(
+            &panel, &factor_mats, &filter_mats, &rule_mats, &strategy, &ctx, &instruments, run_id, oos_count, is_cancelled,
         )?;
         output.summary.snooping_guard.compliance_warnings.extend(instrument_warning);
         Ok((output, oos_access))
@@ -1390,10 +1441,6 @@ fn validate_raw_strategy(raw: &Value) -> Result<()> {
     for field in ["scale", "exit", "overlay"] {
         ensure!(portfolio.get(field).is_none(), "strategy.portfolio.{field} 待 M6.4/M6.5 实现");
     }
-    ensure!(
-        portfolio["select"]["type"] != "rule",
-        "strategy.portfolio.select.type=rule 待 M6.4/M6.5 实现",
-    );
     ensure!(
         portfolio["select"]["long"]["type"] != "match_long" && portfolio["selection"]["type"] != "match_long",
         "match_long is only valid for select.short",
@@ -2742,10 +2789,10 @@ done
                     invalid.push((body, "待 M6.4/M6.5 实现"));
                 }
             }
-            for source in [&v1, &v2] {
+            for (source, expected) in [(&v1, "v1 portfolio cannot contain select"), (&v2, "requires entry_long or entry_short")] {
                 let mut body = source.clone();
                 body["strategy"]["portfolio"]["select"] = json!({"type": "rule"});
-                invalid.push((body, "待 M6.4/M6.5 实现"));
+                invalid.push((body, expected));
             }
             for (field, value) in [
                 ("select", v2["strategy"]["portfolio"]["select"].clone()),

@@ -5,11 +5,13 @@ pub mod costs;
 pub mod financing;
 pub mod orders;
 mod resolve;
+mod rule;
 mod select;
 mod sizing;
 
 pub use account::validate_account_config;
 pub use resolve::{ResolvedStrategy, resolve_strategy, resolve_timeframe, validate_rebalance_config};
+pub use rule::RuleMatrices;
 
 use anyhow::{Result, anyhow, ensure};
 use budget::{BudgetWarnings, apply_limits, cap_turnover, weight_budget};
@@ -176,6 +178,25 @@ pub fn run_resolved_strategy(
     oos_access_count: u64,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BacktestOutput> {
+    run_resolved_strategy_with_rules(
+        panel, factor_matrices, filter_matrices, &RuleMatrices::new(), strategy,
+        ctx, instruments, run_id, oos_access_count, is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_resolved_strategy_with_rules(
+    panel: &MarketPanel,
+    factor_matrices: &HashMap<String, impl AsRef<[f64]>>,
+    filter_matrices: &[&[f64]],
+    rule_matrices: &RuleMatrices<'_>,
+    strategy: &ResolvedStrategy,
+    ctx: &RunContext,
+    instruments: &HashMap<String, InstrumentInfo>,
+    run_id: &str,
+    oos_access_count: u64,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<BacktestOutput> {
     ensure!(strategy.timeframe == panel.timeframe, "resolved strategy timeframe conflicts with panel timeframe");
     strategy.validate_native_signals()?;
     strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
@@ -234,6 +255,19 @@ pub fn run_resolved_strategy(
         Sizing::AtrRisk { atr_window, .. } => qb_data::wilder_atr(panel, atr_window),
         _ => Vec::new(),
     };
+    let sizing = SizingContext { panel, sizing: &strategy.sizing, volatility: &volatility, atr: &atr, warnings: None };
+
+    if let Some(rules) = rule::RuleOrders::new(
+        spec.portfolio.select.as_ref(), rule_matrices, filter_matrices, sizing, &strategy.budget,
+    )? {
+        let scheduled = vec![false; t_len];
+        let mut out = simulate_targets(
+            panel, SignalTargets::Precomputed(&[]), &[], Some(&scheduled), &|_, _| String::new(),
+            strategy, ctx, run_id, oos_access_count, warnings, None, instruments, is_cancelled, None, Some(&rules),
+        )?;
+        out.composite_signal = composite;
+        return Ok(out);
+    }
 
     ensure!(!is_cancelled(), BacktestCancelled);
 
@@ -248,7 +282,7 @@ pub fn run_resolved_strategy(
     let (leg_budget, effective_cap) = weight_budget(&strategy.budget, has_both_sides, strategy.is_from_v1);
     let builder = TargetBuilder {
         strategy,
-        sizing: SizingContext { panel, sizing: &strategy.sizing, volatility: &volatility, atr: &atr, warnings: None },
+        sizing,
         filter_matrices,
         leg_budget,
         effective_cap,
@@ -344,6 +378,7 @@ pub fn run_resolved_strategy(
         None,
         instruments,
         is_cancelled,
+        None,
         None,
     )?;
     out.composite_signal = composite;
@@ -470,7 +505,7 @@ fn run_from_weights_inner(
     ensure!(orders.is_none() || strategy.accounting == AccountingMode::Shares, "orders require an account configuration");
     simulate_targets(
         panel, signal_targets, &[], signal_rebalance, reason_at, &strategy, ctx, run_id, oos_access_count,
-        warnings, origin, instruments, is_cancelled, orders,
+        warnings, origin, instruments, is_cancelled, orders, None,
     )
 }
 
@@ -490,6 +525,7 @@ fn simulate_targets(
     instruments: &HashMap<String, InstrumentInfo>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     orders: Option<OrderSchedule<'_>>,
+    rules: Option<&rule::RuleOrders<'_>>,
 ) -> Result<BacktestOutput> {
     let spec = &strategy.spec;
     let config = &strategy.rebalance_config;
@@ -512,7 +548,7 @@ fn simulate_targets(
 
     if rebalance.lag != exec.signal_lag_bars {
         warnings.push("drift_trigger requires at least one bar of execution lag; using signal_lag_bars = 1".into());
-    } else if rebalance.lag == 0 {
+    } else if rebalance.lag == 0 && rules.is_none() {
         warnings.push("signal_lag_bars < 1 violates strict T+1 no-lookahead rule".into());
     }
     if total_bps <= 0.0 && exec.min_commission.unwrap_or(0.0) == 0.0 && exec.impact.is_none() {
@@ -558,7 +594,7 @@ fn simulate_targets(
                 account, panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
                 account.costs(bps, commission, spread_and_slippage),
                 cash_daily_rate, bench_idx, run_id, record_trades, range, is_cancelled,
-                orders,
+                orders, rules,
             )
         } else {
             simulate_with_cost(

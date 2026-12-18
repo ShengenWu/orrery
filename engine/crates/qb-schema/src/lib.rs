@@ -351,6 +351,37 @@ pub struct RebalanceConfig {
     pub min_trade_weight: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleTimeInForce {
+    #[default]
+    NextBar,
+    Gtc,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuleOrderSpec {
+    Market,
+    Stop {
+        price: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tif: Option<RuleTimeInForce>,
+    },
+    Limit {
+        price: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tif: Option<RuleTimeInForce>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleClause {
+    pub when: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<RuleOrderSpec>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SelectSpec {
@@ -363,6 +394,16 @@ pub enum SelectSpec {
         group_by: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         per_group_n: Option<usize>,
+    },
+    Rule {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_long: Option<RuleClause>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_short: Option<RuleClause>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_long: Option<RuleClause>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_short: Option<RuleClause>,
     },
 }
 
