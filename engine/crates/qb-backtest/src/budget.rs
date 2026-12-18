@@ -1,14 +1,13 @@
-use qb_schema::Direction;
+use qb_schema::BudgetSpec;
 
 pub(super) fn weight_budget(
-    direction: &Direction,
-    allow_leverage: bool,
-    max_position_weight: f64,
+    budget: &BudgetSpec,
+    has_both_sides: bool,
+    is_from_v1: bool,
 ) -> (f64, f64) {
-    let leg_budget = match (direction, allow_leverage) {
-        (Direction::LongShort, false) => 0.5,
-        _ => 1.0,
-    };
-    let effective_cap = max_position_weight.clamp(1e-4, 1.0).min(leg_budget);
-    (leg_budget, effective_cap)
+    let gross = budget.gross_max.unwrap_or(1.0);
+    let leg_budget = if has_both_sides { gross / 2.0 } else { gross };
+    let cap = budget.max_position_weight.unwrap_or(leg_budget);
+    let cap = if is_from_v1 { cap.clamp(1e-4, 1.0) } else { cap };
+    (leg_budget, cap.min(leg_budget))
 }

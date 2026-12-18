@@ -1,26 +1,46 @@
 use qb_data::MarketPanel;
-use qb_schema::WeightingScheme;
 
-pub(super) fn vol20(panel: &MarketPanel) -> Vec<f64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sizing {
+    Equal,
+    Signal,
+    InvVol { window: usize },
+}
+
+pub(super) fn volatility(panel: &MarketPanel, sizing: Sizing) -> Vec<f64> {
+    match sizing {
+        Sizing::InvVol { window: 20 } => vol20(panel),
+        Sizing::InvVol { window } => rolling_volatility(panel, window),
+        _ => Vec::new(),
+    }
+}
+
+fn vol20(panel: &MarketPanel) -> Vec<f64> {
+    rolling_volatility(panel, 20)
+}
+
+fn rolling_volatility(panel: &MarketPanel, window: usize) -> Vec<f64> {
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
     let total = t_len * n_len;
-    let mut vol20 = vec![f64::NAN; total];
+    let mut volatility = vec![f64::NAN; total];
+    let offset = window - 1;
+    let min_samples = window.div_ceil(2).max(2);
     for s in 0..n_len {
-        for t in 19..t_len {
+        for t in offset..t_len {
             let mut sum = 0.0;
             let mut cnt = 0usize;
-            for k in (t - 19)..=t {
+            for k in (t - offset)..=t {
                 let r = panel.ret[k * n_len + s];
                 if r.is_finite() {
                     sum += r;
                     cnt += 1;
                 }
             }
-            if cnt >= 10 {
+            if cnt >= min_samples {
                 let m = sum / cnt as f64;
                 let mut var = 0.0;
-                for k in (t - 19)..=t {
+                for k in (t - offset)..=t {
                     let r = panel.ret[k * n_len + s];
                     if r.is_finite() {
                         let d = r - m;
@@ -29,12 +49,12 @@ pub(super) fn vol20(panel: &MarketPanel) -> Vec<f64> {
                 }
                 let sd = (var / (cnt as f64 - 1.0)).sqrt();
                 if sd > 1e-8 {
-                    vol20[t * n_len + s] = sd;
+                    volatility[t * n_len + s] = sd;
                 }
             }
         }
     }
-    vol20
+    volatility
 }
 
 /// Assign target weights across `selected` assets totaling up to `leg_budget` (with `sign` +1 or -1),
@@ -44,9 +64,9 @@ pub(super) fn assign_weights(
     selected: &[(usize, f64, usize)],
     sign: f64,
     leg_budget: f64,
-    scheme: &WeightingScheme,
+    sizing: Sizing,
     max_w: f64,
-    vol20: &[f64],
+    volatility: &[f64],
     t: usize,
     n_len: usize,
     target: &mut [f64],
@@ -56,13 +76,13 @@ pub(super) fn assign_weights(
     }
     let raw: Vec<f64> = selected
         .iter()
-        .map(|&(s, score, _)| match scheme {
-            WeightingScheme::Equal => 1.0,
-            WeightingScheme::InvVol20d => {
-                let v = vol20[t * n_len + s];
+        .map(|&(s, score, _)| match sizing {
+            Sizing::Equal => 1.0,
+            Sizing::InvVol { .. } => {
+                let v = volatility[t * n_len + s];
                 if v.is_finite() && v > 1e-8 { 1.0 / v } else { 1.0 }
             }
-            WeightingScheme::SignalProportional => score.abs().max(1e-4),
+            Sizing::Signal => score.abs().max(1e-4),
         })
         .collect();
 
