@@ -1824,7 +1824,20 @@ mod tests {
             } else {
                 110.0 / 120.0 - 1.0
             };
-            for (point, expected) in out.equity_curve.iter().zip([0.0, 0.22, post_dividend_return, 0.0, 0.0, 0.0]) {
+            let recovery_return = if ctx.execution.account.is_some() {
+                let gap = &out.equity_curve[4];
+                let recovery = &out.equity_curve[5];
+                let compounded = out.equity_curve.iter().map(|point| 1.0 + point.daily_return).product::<f64>();
+                eprintln!("VWAP gap: equity {:.12}, return {:.12}; recovery: equity {:.12}, return {:.12}; compounded {:.12}",
+                    gap.equity, gap.daily_return, recovery.equity, recovery.daily_return, compounded);
+                assert_near(gap.equity, 1.12, "gap equity");
+                assert_near(recovery.equity, 1.27, "recovery equity");
+                assert_weight(compounded, 1.27, "compounded recovery equity");
+                1270.0 / 1120.0 - 1.0
+            } else {
+                0.0
+            };
+            for (point, expected) in out.equity_curve.iter().zip([0.0, 0.22, post_dividend_return, 0.0, 0.0, recovery_return]) {
                 assert_near(point.daily_return, expected, "portfolio interval");
             }
             let mut benchmark = 1.0;
@@ -1840,6 +1853,53 @@ mod tests {
         let expected = (0.22 + (204.0 / 210.0 - 1.0)) / 2.0;
         assert_near(benchmark_return(&panel, 1, &FillPrice::VwapNext, None), expected, "universe benchmark");
         assert_eq!(benchmark_return(&panel, 3, &FillPrice::VwapNext, Some(0)), 0.0);
+    }
+
+    #[test]
+    fn account_returns_compound_to_settled_equity_across_missing_prices() {
+        let prices = vec![100.0, 100.0, 108.0, 110.0, f64::NAN, 125.0, 125.0];
+        let mut panel = MarketPanel::from_prices(
+            (1..=prices.len()).map(|day| format!("2024-01-{day:02}")).collect(),
+            vec!["US:A".into()],
+            prices.clone(),
+            prices,
+            vec![0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+            vec![true; 7],
+        );
+        panel.has_vwap = true;
+        let mut ctx = account_context(&panel);
+        ctx.execution.cash_rate_annual = 0.05;
+        let daily_rate = 1.05_f64.powf(1.0 / panel.effective_bars_per_year()) - 1.0;
+        let schedule = [true, false, false, false, false, false, false];
+
+        for fill in [FillPrice::NextOpen, FillPrice::NextClose, FillPrice::VwapNext] {
+            ctx.execution.fill_price = fill.clone();
+            let out = replay_account(&panel, &[0.5; 7], &schedule, &ctx);
+            let [trade] = out.trades.as_slice() else { panic!("{fill:?}: {:?}", out.trades) };
+            assert_eq!(trade.price, 100.0);
+            let curve = &out.equity_curve;
+            let start_cash = 1000.0 * (1.0 + daily_rate);
+            let shares = trade.quantity.unwrap();
+            assert_near(curve[0].cash.unwrap(), start_cash, "pre-entry cash interest");
+            assert_near(shares, start_cash * 0.5 / 100.0, "shares at half weight");
+            let post_fill_cash = start_cash - shares * trade.price;
+            assert_near(curve[1].cash.unwrap(), post_fill_cash * (1.0 + daily_rate) + shares * 2.0,
+                "post-fill cash interest and dividend");
+
+            let mut compounded = 1.0;
+            let mut max_error = 0.0_f64;
+            for (t, point) in curve.iter().enumerate() {
+                compounded *= 1.0 + point.daily_return;
+                let error = (compounded - point.equity).abs();
+                max_error = max_error.max(error);
+                if (3..=5).contains(&t) {
+                    eprintln!("{fill:?} {}: equity {:.12}, return {:.12}, compounded {:.12}",
+                        point.date, point.equity, point.daily_return, compounded);
+                }
+            }
+            eprintln!("{fill:?}: max prefix error {max_error:e}");
+            assert!(max_error <= 1e-9, "{fill:?}: max prefix error {max_error:e}");
+        }
     }
 
     fn account_matrix_fixture() -> (MarketPanel, HashMap<String, Vec<f64>>) {

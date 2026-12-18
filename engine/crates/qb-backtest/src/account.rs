@@ -298,6 +298,7 @@ pub(super) fn simulate(
     let mut margin_warning = false;
     let mut last_target = rebalance.drift_trigger.map(|_| vec![0.0; n]);
     let mut peak = 1.0_f64;
+    let mut period_start_equity = settings.initial_capital;
     let mut bench_equity = 1.0_f64;
     let mut bench_peak = 1.0_f64;
     let mut fill_prices = vec![None; n];
@@ -603,8 +604,8 @@ pub(super) fn simulate(
             drawdown: equity / peak - 1.0,
             benchmark_equity: bench_equity,
             benchmark_drawdown: bench_equity / bench_peak - 1.0,
-            daily_return: if fill_equity > 0.0 {
-                equity_value / fill_equity - 1.0
+            daily_return: if period_start_equity > 0.0 {
+                equity_value / period_start_equity - 1.0
             } else {
                 0.0
             },
@@ -613,6 +614,7 @@ pub(super) fn simulate(
             margin_used: Some(init_margin),
             net_exposure: Some(net_exposure),
         });
+        period_start_equity = equity_value;
     }
     Ok(out)
 }
