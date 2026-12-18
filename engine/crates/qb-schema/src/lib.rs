@@ -886,5 +886,26 @@ pub fn export_all_schemas() -> BTreeMap<String, serde_json::Value> {
     map.insert("UiContext".into(), serde_json::to_value(schema_for!(UiContext)).unwrap());
     map.insert("UiFocusCommand".into(), serde_json::to_value(schema_for!(UiFocusCommand)).unwrap());
     map.insert("EngineEvent".into(), serde_json::to_value(schema_for!(EngineEvent)).unwrap());
+    map.insert(
+        "PanelRequest".into(),
+        serde_json::to_value(schema_for!(PanelRequest)).unwrap(),
+    );
     map
+}
+
+/// Export a market panel as a long-form Arrow IPC stream.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PanelRequest {
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub universe_id: Option<String>,
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub end: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub extra_symbols: Vec<String>,
 }

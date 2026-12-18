@@ -1,0 +1,50 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Export a market panel as a long-form Arrow IPC stream.",
+  "properties": {
+    "end": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "extra_symbols": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "fields": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "source_id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "start": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "universe_id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "PanelRequest",
+  "type": "object"
+}
