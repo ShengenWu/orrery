@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     future::poll_fn,
+    io::Write,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
@@ -328,6 +329,17 @@ const CONFIG: &str = "lookback_bars = 2\nfields = ['close']\ncommand = ['./strat
 const WORKER: &str = r#"
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path.cwd().parent.parent
+
+def mark_after_release(stage, process):
+    with (root / f"{stage}-{process}-release").open("rb") as gate:
+        if gate.readline() != b"release\n":
+            raise RuntimeError(f"{stage} {process} FIFO closed without a release")
+    (root / f"{stage}-{process}-delayed").touch()
+
+if sys.argv[1:2] == ["--delayed-child"]:
+    mark_after_release(sys.argv[2], "child")
+    sys.exit(0)
+
 (root / "started").touch()
 import pyarrow as pa
 assert "DUMMY_HOST_SECRET" not in os.environ
@@ -343,17 +355,14 @@ def send(kind, **fields):
 def hold(stage):
     if not (root / f"hold-{stage}").exists():
         return
-    child = subprocess.Popen([sys.executable, "-c",
-        "import pathlib, sys, time; time.sleep(3); pathlib.Path(sys.argv[1]).touch()",
-        str(root / f"{stage}-child-delayed")])
+    child = subprocess.Popen([sys.executable, __file__, "--delayed-child", stage])
     if stage == "step":
         sys.stderr.write("discard-this-prefix\n" + "a" * (1100 * 1024) + "\nwaiting in step\n")
         sys.stderr.flush()
     marker = root / f"{stage}-pending"
     marker.write_text(f"{os.getpid()} {child.pid}\n")
     marker.replace(root / f"{stage}-ready")
-    time.sleep(3)
-    (root / f"{stage}-leader-delayed").touch()
+    mark_after_release(stage, "leader")
     child.wait()
 
 hello = receive()
@@ -936,7 +945,7 @@ async fn reload_and_check(
         tokio::join!(reload, responses, pids)
     })
     .await
-    .expect("reload, HTTP 409 and group termination must finish well before the 3 s worker delay");
+    .expect("reload, HTTP 409 and group termination must finish before the FIFO releases");
     assert!(!f.state.data.is_workspace_trusted());
     for body in &bodies {
         assert!(
@@ -948,12 +957,37 @@ async fn reload_and_check(
     bodies
 }
 
-async fn assert_no_delayed_markers(root: &Path, start: Instant, stages: &[&str]) {
-    tokio::time::sleep_until((start + Duration::from_millis(3500)).into()).await;
-    for stage in stages {
-        for process in ["leader", "child"] {
-            let path = root.join(format!("{stage}-{process}-delayed"));
-            assert!(!path.exists(), "delayed marker written: {}", path.display());
+struct DelayedWrites {
+    gates: [(fs::File, PathBuf); 2],
+}
+
+impl DelayedWrites {
+    fn new(root: &Path, stage: &str) -> Self {
+        let gates = ["leader", "child"].map(|process| {
+            let fifo = root.join(format!("{stage}-{process}-release"));
+            let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+            assert!(status.success(), "could not create FIFO {}", fifo.display());
+            // Keep both ends open so a worker waits for a token even with no other writer.
+            let fifo = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo)
+                .unwrap();
+            (fifo, root.join(format!("{stage}-{process}-delayed")))
+        });
+        Self { gates }
+    }
+
+    fn release_and_check(mut self) {
+        for (fifo, _) in &mut self.gates {
+            fifo.write_all(b"release\n").unwrap();
+        }
+        for (_, marker) in &self.gates {
+            assert!(
+                !marker.try_exists().unwrap(),
+                "delayed marker written: {}",
+                marker.display()
+            );
         }
     }
 }
@@ -994,6 +1028,7 @@ async fn revocation_during_strategy_step_keeps_partial_results_and_oos_debit() {
     request["hypothesis_id"] = json!("revoked");
     request["window"] = json!({"in_sample": ["2024-01-04", "2024-01-08"], "out_of_sample": ["2024-01-09", "2024-01-12"]});
     let expected = f.post(PREVIEW, request.clone(), StatusCode::OK).await;
+    let delayed = DelayedWrites::new(f.root(), "step");
     fs::write(f.root().join("hold-step"), "").unwrap();
     let request = start_request(&f, RUNS, request, "agent");
     let group = wait_ready(f.root(), "step").await;
@@ -1022,7 +1057,7 @@ async fn revocation_during_strategy_step_keeps_partial_results_and_oos_debit() {
     assert!(hypothesis.run_ids.is_empty());
     let counts = f.state.store.trial_counts().unwrap();
     assert_eq!((counts.total_trials, counts.total_runs), (0, 0));
-    assert_no_delayed_markers(f.root(), start, &["step"]).await;
+    delayed.release_and_check();
 }
 
 #[tokio::test]
@@ -1033,6 +1068,7 @@ async fn revocation_during_preview_handshake_does_not_block_reload() {
     let f = Arc::new(Fixture::new());
     f.trust(true);
     f.worker("toy", WORKER, CONFIG);
+    let delayed = DelayedWrites::new(f.root(), "handshake");
     fs::write(f.root().join("hold-handshake"), "").unwrap();
     let request = start_request(&f, PREVIEW, run("toy"), "human");
     let group = wait_ready(f.root(), "handshake").await;
@@ -1051,7 +1087,7 @@ async fn revocation_during_preview_handshake_does_not_block_reload() {
             .exists()
     );
     assert_eq!(f.get(RUNS).await, json!([]));
-    assert_no_delayed_markers(f.root(), start, &["handshake"]).await;
+    delayed.release_and_check();
 }
 
 #[tokio::test]
@@ -1064,12 +1100,15 @@ async fn registry_change_revokes_strategy_and_resident_adapter_together() {
     let adapter = original.replace(
         "*'\"op\":\"read\"'*)",
         r#"*'"op":"read"'*)
-            ( /bin/sleep 3; touch "$3/adapter-child-delayed" ) &
+            mark_after_release() {
+                IFS= read -r token < "$1" && [ "$token" = release ] && : > "$2"
+            }
+            mark_after_release "$3/adapter-child-release" "$3/adapter-child-delayed" &
             child=$!
             printf '%s %s\n' "$$" "$child" > "$3/adapter-pending"
             mv "$3/adapter-pending" "$3/adapter-ready"
-            /bin/sleep 3
-            touch "$3/adapter-leader-delayed"
+            mark_after_release "$3/adapter-leader-release" "$3/adapter-leader-delayed"
+            exit 1
         "#,
     );
     executable(&f.root().join("blocking-adapter"), &adapter);
@@ -1089,6 +1128,8 @@ async fn registry_change_revokes_strategy_and_resident_adapter_together() {
     .unwrap();
     f.state.data.reload().unwrap();
     f.worker("toy", WORKER, CONFIG);
+    let delayed_strategy = DelayedWrites::new(f.root(), "step");
+    let delayed_adapter = DelayedWrites::new(f.root(), "adapter");
     fs::write(f.root().join("hold-step"), "").unwrap();
     let strategy = start_request(&f, RUNS, run("toy"), "human");
     let adapter = start_request(
@@ -1125,7 +1166,8 @@ async fn registry_change_revokes_strategy_and_resident_adapter_together() {
         2
     );
     assert_eq!(f.get(RUNS).await, json!([]));
-    assert_no_delayed_markers(f.root(), start, &["step", "adapter"]).await;
+    delayed_strategy.release_and_check();
+    delayed_adapter.release_and_check();
 }
 
 #[tokio::test]
@@ -1141,6 +1183,7 @@ async fn revocation_during_replay_exit_saves_failure_and_keeps_original() {
     request["hypothesis_id"] = json!("replay-revoked");
     let original = f.post(RUNS, request, StatusCode::CREATED).await;
     let id = original["run_id"].as_str().unwrap();
+    let delayed = DelayedWrites::new(f.root(), "end");
     fs::write(f.root().join("hold-end"), "").unwrap();
     let replay = start_request(&f, format!("{RUNS}/{id}/replay"), json!({}), "human");
     let group = wait_ready(f.root(), "end").await;
@@ -1159,7 +1202,7 @@ async fn revocation_during_replay_exit_saves_failure_and_keeps_original() {
     assert_eq!(runs[0]["run_id"], id);
     let counts = f.state.store.trial_counts().unwrap();
     assert_eq!((counts.total_trials, counts.total_runs), (1, 1));
-    assert_no_delayed_markers(f.root(), start, &["end"]).await;
+    delayed.release_and_check();
 }
 
 #[tokio::test]
