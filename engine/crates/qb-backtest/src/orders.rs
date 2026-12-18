@@ -7,6 +7,8 @@ use qb_data::MarketPanel;
 use qb_schema::{FillPrice, TradeSide};
 use std::collections::{BTreeMap, HashSet};
 
+pub(super) const POSITION_TOLERANCE: f64 = 1e-12;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OrderKind {
     Market,
@@ -40,6 +42,8 @@ pub struct OrderSpec {
     pub tif: TimeInForce,
     pub oco_group: Option<String>,
     pub attached_stop: Option<Box<OrderSpec>>,
+    /// Same-bar entry eligible only after this order fully closes the position.
+    pub on_full_close: Option<Box<OrderSpec>>,
     pub reason: String,
 }
 
@@ -58,6 +62,7 @@ pub(super) struct OrderSettlement {
     pub quantity: f64,
     /// Unexecuted quantity that the account can retry after a fill limit.
     pub remaining: f64,
+    pub position_closed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -94,8 +99,21 @@ impl OrderBook {
                     && stop.side != order.side
                     && stop.symbol_idx == order.symbol_idx
                     && stop.quantity <= order.quantity
-                    && stop.attached_stop.is_none(),
+                    && stop.attached_stop.is_none()
+                    && stop.on_full_close.is_none(),
                 "order '{}' must attach a single opposite-side stop for at most its own quantity",
+                order.id,
+            );
+        }
+        if let Some(reverse) = &order.on_full_close {
+            validate_order(reverse)?;
+            ensure!(
+                reverse.side == order.side
+                    && reverse.symbol_idx == order.symbol_idx
+                    && order.attached_stop.is_none()
+                    && reverse.attached_stop.is_none()
+                    && reverse.on_full_close.is_none(),
+                "order '{}' must attach a standalone same-side reversal for its own symbol",
                 order.id,
             );
         }
@@ -105,6 +123,10 @@ impl OrderBook {
 
     pub fn pending(&self) -> &[OrderSpec] {
         &self.pending
+    }
+
+    pub fn has_pending(&self, symbol_idx: usize, side: TradeSide) -> bool {
+        self.pending.iter().any(|order| order.symbol_idx == symbol_idx && order.side == side)
     }
 
     pub(super) fn clear_remainders(&mut self) {
@@ -124,7 +146,7 @@ impl OrderBook {
             fills.push(fill.clone());
             OrderSettlement {
                 quantity: fill.quantity,
-                remaining: 0.0,
+                ..OrderSettlement::default()
             }
         })?;
         Ok(fills)
@@ -157,6 +179,9 @@ impl OrderBook {
         let mut remainders = Vec::new();
         let mut cancelled_groups = HashSet::new();
         for (mut order, is_remainder) in pending {
+            // A reversal belongs to the first eligible bar, including when the
+            // parent itself stays in the book as a GTC order or remainder.
+            let reverse = order.on_full_close.take();
             if cancelled(&order, &cancelled_groups) {
                 continue;
             }
@@ -179,6 +204,16 @@ impl OrderBook {
                 continue;
             }
             cancelled_groups.extend(order.oco_group.take());
+            if result.remaining <= POSITION_TOLERANCE
+                && result.position_closed
+                && order.quantity - result.quantity <= POSITION_TOLERANCE
+                && let Some(reverse) = reverse
+                && !cancelled(&reverse, &cancelled_groups)
+                && let Some(price) = price_for(&reverse, panel, t, fill_price, None)
+                && settle(&make_fill(&reverse, price)).quantity > 0.0
+            {
+                cancelled_groups.extend(reverse.oco_group);
+            }
             if let Some(mut stop) = order.attached_stop.take()
                 && !cancelled(&stop, &cancelled_groups)
             {
@@ -372,6 +407,7 @@ mod tests {
             tif: TimeInForce::NextBar,
             oco_group: None,
             attached_stop: None,
+            on_full_close: None,
             reason: id.into(),
         }
     }
@@ -662,6 +698,7 @@ mod tests {
                 OrderSettlement {
                     quantity: 2.0,
                     remaining: 3.0,
+                    ..OrderSettlement::default()
                 }
             })
             .unwrap();
@@ -675,6 +712,7 @@ mod tests {
             OrderSettlement {
                 quantity: 0.0,
                 remaining: 3.0,
+                ..OrderSettlement::default()
             }
         })
         .unwrap();
@@ -704,11 +742,64 @@ mod tests {
         book.process_bar_with(&panel, 0, OPEN, |fill| OrderSettlement {
             quantity: 0.0,
             remaining: fill.quantity,
+            ..OrderSettlement::default()
         })
         .unwrap();
         assert_eq!(book.pending().len(), 1);
         assert_eq!(book.pending()[0].id, "gtc");
         assert_eq!(book.process_bar(&panel, 1, OPEN).unwrap()[0].id, "gtc");
+    }
+
+    #[test]
+    fn rule_gate_parent_retries_never_carry_the_reversal() {
+        let panel = panel(&[QUIET, BOTH_TOUCHED]);
+        for (kind, first) in [
+            (STOP_SELL, None),
+            (OrderKind::Market, Some((0.0, 1.0, false))),
+            (OrderKind::Market, Some((0.75, 0.25, false))),
+            // A discarded tail can leave remaining=0 while shares are still held.
+            (OrderKind::Market, Some((0.75, 0.0, false))),
+            (OrderKind::Market, Some((1.0, 0.0, false))),
+        ] {
+            let mut book = OrderBook::new(IntrabarMode::WorstCase).unwrap();
+            let mut parent = order("exit", TradeSide::Sell, kind);
+            parent.tif = TimeInForce::Gtc;
+            parent.on_full_close = Some(Box::new(order("reverse", TradeSide::Sell, OrderKind::Market)));
+            book.submit(parent).unwrap();
+            let mut attempted = Vec::new();
+            book.process_bar_with(&panel, 0, OPEN, |fill| {
+                attempted.push(fill.id.clone());
+                let (quantity, remaining, position_closed) = first.expect("parent should not trigger");
+                OrderSettlement { quantity, remaining, position_closed }
+            }).unwrap();
+            assert_eq!(attempted.len(), usize::from(first.is_some()));
+            let pending = usize::from(first.is_none_or(|(_, remaining, _)| remaining > 0.0));
+            assert_eq!(book.pending().len(), pending);
+            assert!(book.pending().iter().all(|order| order.on_full_close.is_none()));
+            attempted.clear();
+            book.process_bar_with(&panel, 1, OPEN, |fill| {
+                attempted.push(fill.id.clone());
+                OrderSettlement { quantity: fill.quantity, remaining: 0.0, position_closed: true }
+            }).unwrap();
+            assert_eq!(attempted, vec!["exit"; pending]);
+        }
+    }
+
+    #[test]
+    fn rule_gate_untriggered_gtc_reversal_expires_even_after_a_full_close() {
+        let panel = panel(&[QUIET, BOTH_TOUCHED]);
+        let mut book = OrderBook::new(IntrabarMode::WorstCase).unwrap();
+        let mut parent = order("exit", TradeSide::Sell, OrderKind::Market);
+        let mut reverse = order("reverse", TradeSide::Sell, STOP_SELL);
+        reverse.tif = TimeInForce::Gtc;
+        parent.on_full_close = Some(Box::new(reverse));
+        book.submit(parent).unwrap();
+        book.process_bar_with(&panel, 0, OPEN, |fill| {
+            assert_eq!(fill.id, "exit");
+            OrderSettlement { quantity: fill.quantity, remaining: 0.0, position_closed: true }
+        }).unwrap();
+        assert!(book.pending().is_empty());
+        assert!(book.process_bar(&panel, 1, OPEN).unwrap().is_empty());
     }
 
     fn run_account_orders(

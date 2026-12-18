@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use qb_data::{MISSING_CATEGORY, MarketPanel};
 
 use crate::resolve::{ResolvedBudget, ResolvedTargetVol};
+use crate::sizing::relative_weights;
 
 const TOLERANCE: f64 = 1e-12;
 
@@ -80,6 +81,78 @@ pub(super) fn apply_limits(
         target_vol_skipped,
         net_unreachable,
     }
+}
+
+/// Apply the rule budget to fresh entries with held exposure already committed.
+pub(super) fn apply_new_entry_limits(
+    panel: &MarketPanel,
+    t: usize,
+    budget: &ResolvedBudget,
+    existing: &[f64],
+    entries: &mut [f64],
+    overflow: &BTreeMap<usize, f64>,
+) -> bool {
+    let (existing_long, existing_short) = exposures(existing);
+    let room = (budget.gross_max - (existing_long + existing_short)).max(0.0);
+    if relative_weights(entries, overflow).is_some() {
+        entries.iter_mut().for_each(|w| *w *= room);
+    } else {
+        let (long, short) = exposures(entries);
+        let gross = long + short;
+        if gross > room + TOLERANCE {
+            entries.iter_mut().for_each(|w| *w *= room / gross);
+        }
+    }
+
+    let (mut long, short) = exposures(entries);
+    let existing_net = existing_long - existing_short;
+    let mut unreachable = false;
+    if let Some(max) = budget.net_max
+        && existing_net + (long - short) > max + TOLERANCE
+    {
+        let room = max - existing_net + short;
+        unreachable = room < -TOLERANCE;
+        if long > 0.0 {
+            let scale = (room / long).clamp(0.0, 1.0);
+            entries.iter_mut().filter(|w| **w > 0.0).for_each(|w| *w *= scale);
+            long *= scale;
+        }
+    }
+    if let Some(min) = budget.net_min
+        && existing_net + (long - short) < min - TOLERANCE
+    {
+        let room = existing_net + long - min;
+        unreachable |= room < -TOLERANCE;
+        if short > 0.0 {
+            let scale = (room / short).clamp(0.0, 1.0);
+            entries.iter_mut().filter(|w| **w < 0.0).for_each(|w| *w *= scale);
+        }
+    }
+    if let Some(cap) = budget.max_position_weight {
+        entries.iter_mut().for_each(|w| *w = w.clamp(-cap, cap));
+    }
+    for (field, &cap) in budget.max_group_weight.iter().flatten() {
+        let column = panel.categorical_field(field).expect("validated budget category");
+        let start = t * panel.n_symbols();
+        let codes = &column.codes[start..start + entries.len()];
+        let mut groups = BTreeMap::<u32, (f64, f64)>::new();
+        for ((&code, &held), &entry) in codes.iter().zip(existing).zip(entries.iter()) {
+            if code != MISSING_CATEGORY {
+                let (held_gross, entry_gross) = groups.entry(code).or_default();
+                *held_gross += held.abs();
+                *entry_gross += entry.abs();
+            }
+        }
+        for (&code, weight) in codes.iter().zip(entries.iter_mut()) {
+            if let Some(&(held, entry)) = groups.get(&code) {
+                let room = (cap - held).max(0.0);
+                if entry > room + TOLERANCE {
+                    *weight *= room / entry;
+                }
+            }
+        }
+    }
+    unreachable
 }
 
 /// Return whether a nonempty portfolio lacked a usable volatility estimate.
@@ -246,6 +319,60 @@ mod tests {
         assert_eq!(actual.len(), expected.len());
         for (&a, &e) in actual.iter().zip(expected) {
             assert!((a - e).abs() < 1e-12, "{a} != {e}");
+        }
+    }
+
+    #[test]
+    fn rule_budget_caps_net_by_reducing_only_the_excess_side_of_new_entries() {
+        let panel = panel();
+        let mut config = ResolvedBudget { gross_max: 2.0, net_max: Some(0.9), ..budget() };
+        let mut entries = [0.0, 0.4, -0.2];
+        let overflow = BTreeMap::new();
+        assert!(!apply_new_entry_limits(&panel, 0, &config, &[0.8, 0.0, 0.0], &mut entries, &overflow));
+        near(&entries, &[0.0, 0.3, -0.2]);
+        config.net_max = Some(0.5);
+        assert!(apply_new_entry_limits(&panel, 0, &config, &[0.8, 0.0, 0.0], &mut entries, &overflow));
+        near(&entries, &[0.0, 0.0, -0.2]);
+
+        config.net_max = None;
+        config.net_min = Some(-0.9);
+        entries = [0.0, -0.4, 0.2];
+        assert!(!apply_new_entry_limits(&panel, 0, &config, &[-0.8, 0.0, 0.0], &mut entries, &overflow));
+        near(&entries, &[0.0, -0.3, 0.2]);
+        config.net_min = Some(-0.5);
+        assert!(apply_new_entry_limits(&panel, 0, &config, &[-0.8, 0.0, 0.0], &mut entries, &overflow));
+        near(&entries, &[0.0, 0.0, 0.2]);
+    }
+
+    #[test]
+    fn rule_budget_group_room_excludes_missing_category_and_charges_existing_gross() {
+        let mut panel = panel();
+        panel.categorical.insert("sector".into(), CategoricalColumn {
+            dict: vec!["a".into()], codes: [0, 0, MISSING_CATEGORY].repeat(panel.n_dates()),
+        });
+        let config = ResolvedBudget {
+            gross_max: 2.0,
+            max_position_weight: Some(0.3),
+            max_group_weight: Some(BTreeMap::from([("sector".into(), 0.7)])),
+            ..budget()
+        };
+        let mut entries = [0.0, -0.4, 0.4];
+        assert!(!apply_new_entry_limits(&panel, 0, &config, &[-0.6, 0.0, 0.0], &mut entries, &BTreeMap::new()));
+        near(&entries, &[0.0, -0.1, 0.3]);
+    }
+
+    #[test]
+    fn rule_budget_gross_normalizes_overflow_after_existing_exposure() {
+        for (mut entries, overflow) in [
+            ([0.0, f64::MAX, -f64::MAX], BTreeMap::new()),
+            ([0.0, f64::INFINITY, f64::NEG_INFINITY], BTreeMap::from([(1, 800.0), (2, 800.0)])),
+        ] {
+            let existing = [0.8, 0.0, 0.0];
+            assert!(!apply_new_entry_limits(&panel(), 0, &budget(), &existing, &mut entries, &overflow));
+            near(&entries, &[0.0, 0.1, -0.1]);
+            let config = ResolvedBudget { gross_max: 0.7, ..budget() };
+            assert!(!apply_new_entry_limits(&panel(), 0, &config, &existing, &mut entries, &BTreeMap::new()));
+            near(&entries, &[0.0; 3]);
         }
     }
 
