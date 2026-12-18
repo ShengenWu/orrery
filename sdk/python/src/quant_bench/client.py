@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from http.client import HTTPException
 import json
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 if TYPE_CHECKING:
-    from pyarrow import Table
+    from pyarrow import RecordBatch, Table
 
 
 class QuantBenchError(Exception):
@@ -169,6 +170,33 @@ class QuantBench:
         }
         with self._request("POST", "/api/v1/panel", payload, timeout=timeout) as response:
             return pa_ipc.open_stream(response).read_all()
+
+    def bars(
+        self,
+        source_id: str,
+        symbols: Sequence[str],
+        *,
+        start: str,
+        end: str,
+        fields: Sequence[str] | None = None,
+        max_rows: int | None = None,
+        timeout: float | None = None,
+    ) -> Iterator[RecordBatch]:
+        """Yield raw PyArrow record batches, including their schema metadata."""
+        import pyarrow.ipc as pa_ipc
+
+        payload = {
+            "source_id": source_id,
+            "symbols": list(symbols),
+            "start": start,
+            "end": end,
+            "fields": [] if fields is None else list(fields),
+        }
+        if max_rows is not None:
+            payload["max_rows"] = max_rows
+        with self._request("POST", "/api/v1/bars", payload, timeout=timeout) as response:
+            with pa_ipc.open_stream(response) as batches:
+                yield from batches
 
     def save_factor(
         self,

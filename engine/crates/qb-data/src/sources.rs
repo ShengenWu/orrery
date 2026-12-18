@@ -31,6 +31,12 @@ pub struct DividendWarning {
     emitted: bool,
 }
 
+pub const TOTAL_RETURN_DIVIDEND_WARNING: &str = "total_return 价格已含分红，dividend 列已置零以避免重复计算";
+
+pub fn suppresses_dividends(adjustment: &str) -> bool {
+    adjustment == "total_return"
+}
+
 /// Load a builder with the source's dividend policy before resampling or deriving returns.
 pub fn builder_for_source(
     source_id: &str,
@@ -41,13 +47,13 @@ pub fn builder_for_source(
 ) -> Result<(PanelBuilder, usize)> {
     let mut builder = PanelBuilder::for_timeframe(timeframe);
     load(&mut builder)?;
-    let suppressed = if entry.adjustment == "total_return" {
+    let suppressed = if suppresses_dividends(&entry.adjustment) {
         builder.suppress_dividends()
     } else {
         0
     };
     if suppressed != 0 && !warning.emitted {
-        tracing::warn!(source_id, "total_return 价格已含分红，dividend 列已置零以避免重复计算");
+        tracing::warn!(source_id, "{TOTAL_RETURN_DIVIDEND_WARNING}");
         warning.emitted = true;
     }
     Ok((builder, suppressed))

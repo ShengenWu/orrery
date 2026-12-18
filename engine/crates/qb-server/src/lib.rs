@@ -1,3 +1,4 @@
+mod bars;
 mod import;
 mod panel;
 
@@ -1032,6 +1033,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/factors/{id}/evaluate", post(evaluate_factor_handler))
         .route("/api/v1/factors/correlation", post(factor_correlation_handler))
         .route("/api/v1/panel", post(panel::export_panel_handler))
+        .route("/api/v1/bars", post(bars::export_bars_handler))
         .route("/api/v1/runs", get(list_runs).post(run_backtest_handler))
         .route("/api/v1/runs/preview", post(preview_backtest_handler))
         .route("/api/v1/runs/import", post(import_run_handler))
