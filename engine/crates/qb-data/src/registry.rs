@@ -10,7 +10,7 @@
 //! adjustment = "split"
 //! path = "/data/alpaca/daily_clean"   # raw data, read in place
 //! adapter = "/adapters/alpaca_csv"     # `standard`, an adapter executable, or its cargo project dir
-//! # any other key is passed to the adapter as `--key value` (e.g. `layout = "long"` for `standard`)
+//! # extra keys use `--key value` or the credential init message
 //!
 //! [universes.us_etf_38]
 //! market = "US"
@@ -23,7 +23,7 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use qb_adapter_sdk::SourceKind;
-use qb_schema::{ExecutionConfig, MarketInfo, UniverseInfo, default_benchmark};
+use qb_schema::{ExecutionConfig, MarketInfo, UniverseInfo, default_benchmark, secrets::{is_secret_key, secret_top_level_keys}};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -64,24 +64,19 @@ pub struct SourceEntry {
     pub field_aggregations: BTreeMap<String, FieldAgg>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bars_per_year: BTreeMap<qb_schema::Timeframe, f64>,
-    /// Everything else is passed to the adapter as `--key value`.
+    /// Extra adapter parameters, including credentials sent via stdin.
     #[serde(flatten)]
     pub adapter_args: BTreeMap<String, toml::Value>,
 }
 
 const REDACTED: &str = "<redacted>";
 
-fn secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    ["token", "secret", "password", "key"].iter().any(|part| key.contains(part))
-}
-
 fn pointer_key(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
 fn redact_arg(key: &str, value: &mut Value, pointer: &str, root: bool, keys: &mut Vec<String>) {
-    if secret_key(key) {
+    if is_secret_key(key) {
         *value = Value::String(REDACTED.into());
         keys.push(if root && !key.starts_with('/') { key.into() } else { pointer.into() });
     } else {
@@ -132,11 +127,10 @@ pub fn restore_redacted_entry(
     let current = current.context("the frozen source needs credentials from the current registry")?;
     let mut args = serde_json::to_value(&entry.adapter_args)?;
     let current_args = serde_json::to_value(&current.adapter_args)?;
-    let (_, keys) = redact_source_entry(&entry);
-    let mut requested = redacted_keys.to_vec();
-    requested.sort_unstable();
-    requested.dedup();
-    ensure!(keys == requested, "invalid redacted adapter argument list");
+    // The evidence may have been created under an older key classification rule.
+    let mut keys = redacted_keys.to_vec();
+    keys.sort_unstable();
+    keys.dedup();
     for key in &keys {
         let pointer = if key.starts_with('/') { key.clone() } else { format!("/{}", pointer_key(key)) };
         let slot = args.pointer_mut(&pointer).context("invalid redacted adapter argument")?;
@@ -582,6 +576,12 @@ impl SourceEntry {
 
     /// `--key value` pairs for the adapter process: the source's own metadata plus its extra keys.
     pub fn process_args(&self) -> Vec<(String, String)> {
+        self.process_parameters().0
+    }
+
+    /// Build argv and the init object together so a credential-bearing top-level argument
+    /// travels as one value, including any ordinary fields in the same table or array.
+    pub(crate) fn process_parameters(&self) -> (Vec<(String, String)>, serde_json::Map<String, Value>) {
         let mut out = vec![
             ("market".to_string(), self.market.clone()),
             ("frequency".to_string(), self.frequency.clone()),
@@ -589,14 +589,24 @@ impl SourceEntry {
             ("currency".to_string(), self.currency.clone()),
             ("adjustment".to_string(), self.adjustment.clone()),
         ];
-        for (k, v) in &self.adapter_args {
+        let mut parameters = self.adapter_args.iter()
+            .map(|(key, value)| (key.clone(), serde_json::to_value(value).expect("adapter argument serializes to JSON")))
+            .collect::<serde_json::Map<_, _>>();
+        let init = secret_top_level_keys(&parameters).into_iter()
+            .map(|key| {
+                let value = parameters.remove(&key).expect("credential key came from parameters");
+                (key, value)
+            })
+            .collect();
+        for k in parameters.keys() {
+            let v = &self.adapter_args[k];
             let val = match v {
                 toml::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
             out.push((k.clone(), val));
         }
-        out
+        (out, init)
     }
 
     /// Resolve the adapter into (executable, leading args).
@@ -734,12 +744,12 @@ symbols = ["US:AAA", "US:BBB"]
             "currency": "USD", "adjustment": "raw", "path": "/data", "adapter": "standard",
             "field_aggregations": {"new_key_price":"last"},
             "api_key": secret, "API_TOKEN": secret, "db_password": secret, "clientSecret": secret,
-            "ordinary": {"client/Key": secret, "retries": 3, "endpoints": [{"oauthToken": secret}]},
+            "ordinary": {"client/label~.Secret": secret, "retries": 3, "endpoints": [{"oauthToken": secret}]},
             "layout": "long",
         })).unwrap();
         let (snapshot, keys) = redact_source_entry(&source);
         assert_eq!(keys, [
-            "/ordinary/client~1Key", "/ordinary/endpoints/0/oauthToken",
+            "/ordinary/client~1label~0.Secret", "/ordinary/endpoints/0/oauthToken",
             "API_TOKEN", "api_key", "clientSecret", "db_password",
         ]);
         assert!(!snapshot.to_string().contains(secret));
@@ -751,7 +761,7 @@ symbols = ["US:AAA", "US:BBB"]
         for key in ["API_TOKEN", "api_key", "db_password", "clientSecret"] {
             current[key] = serde_json::json!(replacement);
         }
-        current["ordinary"]["client/Key"] = serde_json::json!(replacement);
+        current["ordinary"]["client/label~.Secret"] = serde_json::json!(replacement);
         current["ordinary"]["endpoints"][0]["oauthToken"] = serde_json::json!(replacement);
         current["ordinary"]["retries"] = serde_json::json!(99);
         current["path"] = serde_json::json!("/different");
@@ -764,7 +774,7 @@ symbols = ["US:AAA", "US:BBB"]
         assert_eq!(restored.adapter_args["layout"].as_str(), Some("long"));
         assert!(!restored.adapter_args.contains_key("additional_key"));
         assert_eq!(restored.adapter_args["ordinary"]["retries"].as_integer(), Some(3));
-        assert_eq!(restored.adapter_args["ordinary"]["client/Key"].as_str(), Some(replacement));
+        assert_eq!(restored.adapter_args["ordinary"]["client/label~.Secret"].as_str(), Some(replacement));
         assert_eq!(restored.adapter_args["ordinary"]["endpoints"][0]["oauthToken"].as_str(), Some(replacement));
         for key in ["API_TOKEN", "api_key", "db_password", "clientSecret"] {
             assert_eq!(restored.adapter_args[key].as_str(), Some(replacement));

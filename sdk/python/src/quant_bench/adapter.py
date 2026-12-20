@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from datetime import date, datetime
+from itertools import chain
 from pathlib import Path
 from typing import BinaryIO, NoReturn, TextIO
 
@@ -483,7 +484,7 @@ def _write_stream(stdout: BinaryIO, schema: pa.Schema, batches: list[pa.RecordBa
     stdout.flush()
 
 
-def _serve(adapter: Adapter, stdin: BinaryIO | TextIO, stdout: BinaryIO) -> None:
+def _serve(adapter: Adapter, stdin: Iterable[bytes | str], stdout: BinaryIO) -> None:
     desc = adapter.describe()
     for line in stdin:
         if not line.strip():
@@ -522,6 +523,35 @@ def _serve(adapter: Adapter, stdin: BinaryIO | TextIO, stdout: BinaryIO) -> None
         if stream is not None:
             _write_stream(stdout, *stream)
             del stream
+
+
+def _receive_init(
+    stdin: BinaryIO | TextIO, stdout: BinaryIO, args: AdapterArgs
+) -> Iterable[bytes | str]:
+    for line in stdin:
+        if not line.strip():
+            continue
+        try:
+            request = json.loads(line, parse_constant=_reject_json_constant)
+        except (ValueError, UnicodeError):
+            request = None
+        if not isinstance(request, dict) or request.get("op") != "init":
+            return chain((line,), stdin)
+        values = request.get("args")
+        if not isinstance(values, dict):
+            stdout.write(_json_line({"ok": False, "error": "init args must be an object"}))
+            stdout.flush()
+            raise AdapterError("invalid adapter init")
+        args.extra.update({
+            key: value if isinstance(value, str) else json.dumps(
+                value, ensure_ascii=False, separators=(",", ":"),
+            )
+            for key, value in values.items()
+        })
+        stdout.write(_json_line({"ok": True, "result": {"init": True}}))
+        stdout.flush()
+        return stdin
+    return stdin
 
 
 def serve(
@@ -592,7 +622,10 @@ def run(make: Callable[[AdapterArgs], Adapter], argv: Sequence[str] | None = Non
         with _protocol_stdout() as out:
             command, args = AdapterArgs.parse_from(sys.argv[1:] if argv is None else argv)
             qb = None
-            if command == "test":
+            requests: Iterable[bytes | str] = ()
+            if command == "serve":
+                requests = _receive_init(sys.stdin.buffer, out, args)
+            else:
                 qb = os.environ.get("QB_BIN") or shutil.which("qb")
                 if not qb:
                     raise AdapterError("qb not found; set QB_BIN or install qb on PATH")
@@ -601,7 +634,7 @@ def run(make: Callable[[AdapterArgs], Adapter], argv: Sequence[str] | None = Non
             except Exception as error:
                 raise AdapterError(f"failed to construct adapter: {error}") from error
             if qb is None:
-                _serve(adapter, sys.stdin.buffer, out)
+                _serve(adapter, requests, out)
                 code = 0
             else:
                 code = _test_source(qb, adapter, args, Path(sys.argv[0]).absolute(), out)

@@ -44,12 +44,14 @@ impl Fixture {
             &adapter,
             r#"#!/bin/sh
 root=$3
-shift 3
-while [ "$#" -gt 1 ]; do
-    if [ "$1" = "--api_key" ]; then key=$2; fi
-    shift 2
-done
 while IFS= read -r request; do
+    case "$request" in
+        *'"op":"init"'*)
+            key=${request#*'"api_key":"'}
+            key=${key%%'"'*}
+            printf '%s\n' '{"ok":true,"result":{"init":true}}'
+            continue ;;
+    esac
     if [ -f "$root/required-key" ] && [ "$key" != "$(cat "$root/required-key")" ]; then
         printf '%s\n' '{"ok":false,"error":"invalid test credential"}'
         continue
@@ -313,7 +315,7 @@ async fn frozen_registry_execution_and_factor_definition_replay_and_symbol_drift
     let raw = fs::read_to_string(&registry).unwrap();
     let config = raw.replacen(
         "[sources.bars]",
-        &format!("[sources.bars]\napi_key = '{old_key}'\nlayout = 'original'"),
+        &format!("[sources.bars]\napi_key = '{old_key}'\nlayout = 'original'\nprimary_key = 'security_id'"),
         1,
     );
     fs::write(&registry, &config).unwrap();
@@ -364,6 +366,7 @@ async fn frozen_registry_execution_and_factor_definition_replay_and_symbol_drift
     );
     assert_eq!(evidence["source_snapshot"]["api_key"], "<redacted>");
     assert_eq!(evidence["source_snapshot"]["layout"], "original");
+    assert_eq!(evidence["source_snapshot"]["primary_key"], "security_id");
     assert_eq!(evidence["redacted_keys"], json!(["api_key"]));
     assert_eq!(
         evidence["universe_snapshot"]["symbols"],
@@ -436,6 +439,28 @@ async fn frozen_registry_execution_and_factor_definition_replay_and_symbol_drift
             .unwrap()
             .contains(&new_key)
     );
+
+    let mut legacy_evidence = evidence.clone();
+    let mut legacy_run: BacktestRunSummary = serde_json::from_value(run.clone()).unwrap();
+    legacy_run.run_id = "legacy-primary-key".into();
+    legacy_evidence["run_id"] = json!(legacy_run.run_id);
+    legacy_evidence["source_snapshot"]["primary_key"] = json!("<redacted>");
+    legacy_evidence["redacted_keys"] = json!(["api_key", "primary_key"]);
+    let stored: Value =
+        serde_json::from_str(&f.state.store.get_run_replay_json(id).unwrap().unwrap()).unwrap();
+    f.state.store.save_run_with_evidence(
+        &mut legacy_run,
+        &f.state.store.get_equity_curve(id).unwrap(),
+        &[],
+        None,
+        &serde_json::to_vec(&legacy_evidence).unwrap(),
+        &stored["replay_inputs"],
+    ).unwrap();
+    let legacy_replay = f.post(
+        "/api/v1/runs/legacy-primary-key/replay", json!({}), StatusCode::CREATED,
+    ).await;
+    assert_eq!(legacy_replay["reproduced"], true);
+    assert_eq!(legacy_replay["restored_redacted_keys"], json!(["api_key", "primary_key"]));
 
     f.write_bars(0.3);
     let drift = f.post(&replay_url, json!({}), StatusCode::CREATED).await;

@@ -56,6 +56,8 @@ qb source register my_source \
 
 On first use the engine starts `<adapter> serve --path <path> --market … [--key value]…`. This process receives line-delimited JSON on stdin and sends Arrow IPC streams on stdout for reads. If the adapter exits unexpectedly, the engine reports the request failure and can restart it on a later read.
 
+Configure credentials in `registry.toml`. Each time the engine starts a credentialed source's `serve` process, it sends `{"op":"init","args":{…}}` over stdin before the first operation. Current SDKs merge these arguments before constructing the adapter. Handwritten adapters must merge `args`, giving the init values precedence over matching command-line arguments, and respond with `{"ok":true,"result":{"init":true}}`. Tables and arrays retain their JSON structure. Sources without credentials keep the existing startup protocol. The standalone `test` command leaves stdin unread. To test a source with credentials, register it in `registry.toml`, authorize the workspace locally, and run `qb source test <id>`. See [credential initialization and diagnostic redaction](../02-contract-and-agent-protocol.md#适配器凭据初始化).
+
 ## 6. Write an event source with the Rust SDK
 
 Return `SourceKind::Events` in `describe` and set `kind = "events"` in the source registry entry. Use `frequency = "events"` or omit it. Declare numeric and categorical event columns rather than an OHLCV schema. The trait still requires `read`; implement event reads in `read_events(&self, req: &ReadRequest, sink: &mut EventSink) -> Result<()>`.

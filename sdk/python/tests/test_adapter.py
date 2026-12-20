@@ -660,5 +660,80 @@ class EventAdapterTests(unittest.TestCase):
                 self.assertEqual(out.getvalue(), b"RESULT: PASS\n" if status == 0 else b"RESULT: FAIL\n")
 
 
+class CredentialInitTests(unittest.TestCase):
+    def test_serve_init_precedes_construction_and_overrides_argv(self):
+        script = textwrap.dedent("""
+            import json
+            from quant_bench import Adapter, SourceDescription, run
+
+            class Source(Adapter):
+                def describe(self):
+                    return SourceDescription(
+                        "US", "1d", "UTC", "USD", "raw",
+                        ["open", "high", "low", "close", "volume"], "by_time",
+                    )
+
+                def instruments(self):
+                    return []
+
+                def read(self, request, sink):
+                    pass
+
+            def make(args):
+                assert args.get("apiKey") == 'fixture "多行"\\nvalue '
+                assert args.get("empty") == ""
+                assert args.get("layout") == "long"
+                assert json.loads(args.get("settings")) == {"chain": [1, True, {"mode": "fixture"}]}
+                return Source()
+
+            run(make)
+        """)
+        requests = (
+            json.dumps({"op": "init", "args": {
+                "apiKey": 'fixture "多行"\nvalue ',
+                "empty": "",
+                "settings": {"chain": [1, True, {"mode": "fixture"}]},
+            }}) + '\n{"op":"describe"}\n'
+        ).encode()
+        with tempfile.TemporaryDirectory(prefix="qb-init-sdk-") as directory:
+            helper = Path(directory) / "adapter.py"
+            helper.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(helper), "serve", "--path", ".",
+                 "--apiKey", "placeholder", "--layout", "long"],
+                input=requests, capture_output=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, b"")
+            init, description = map(json.loads, result.stdout.splitlines())
+            self.assertEqual(init, {"ok": True, "result": {"init": True}})
+            self.assertEqual(description["result"]["frequency"], "1d")
+
+    def test_test_command_finishes_without_reading_an_open_stdin_pipe(self):
+        with tempfile.TemporaryDirectory(prefix="qb-test-open-stdin-") as directory:
+            qb = Path(directory) / "qb"
+            qb.write_text(
+                '#!/bin/sh\n[ "$*" = "source test python_adapter" ] || exit 12\n'
+                "printf 'RESULT: PASS\\n'\n",
+                encoding="utf-8",
+            )
+            qb.chmod(0o700)
+            unread = b"unread fixture bytes"
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+                writer.write(unread)
+                writer.flush()
+                result = subprocess.run(
+                    [sys.executable, str(SAMPLE), "test", "--path", directory],
+                    stdin=reader, env={**os.environ, "QB_BIN": str(qb)},
+                    capture_output=True, timeout=15,
+                )
+                writer.close()
+                self.assertEqual(reader.read(), unread)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(result.stdout, b"RESULT: PASS\n")
+            self.assertEqual(result.stderr, b"")
+
+
 if __name__ == "__main__":
     unittest.main()
