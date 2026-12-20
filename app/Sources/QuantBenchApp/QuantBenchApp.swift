@@ -1161,7 +1161,7 @@ final class AppState: ObservableObject {
     /// Latest date any registered source has (for relative windows); falls back to today.
     private var workspaceDataEnd: String {
         let ends = (sources.isEmpty ? workspace?.sources ?? [] : sources).compactMap { $0.coverage?.dateRange.last }
-        return ends.max() ?? QB.dateParser.string(from: Date())
+        return ends.max() ?? QB.localToday()
     }
 
     func loadChart() async {

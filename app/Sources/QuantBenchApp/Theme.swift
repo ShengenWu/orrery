@@ -155,6 +155,19 @@ enum QB {
         return formatter
     }()
 
+    private static let localDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    static func localToday(now: Date = Date()) -> String {
+        localDateFormatter.string(from: now)
+    }
+
     private static let barTime = Date.ISO8601FormatStyle()
     private static let fractionalBarTime = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let utc = TimeZone(secondsFromGMT: 0)!
