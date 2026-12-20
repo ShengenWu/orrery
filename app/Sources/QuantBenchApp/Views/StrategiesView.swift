@@ -339,7 +339,7 @@ private struct BacktestComposer: View {
     /// Last date of the chosen source, else today.
     private var dataEnd: String {
         sourceOptions.first(where: { $0.id == sourceId })?.coverage?.dateRange.last
-            ?? QB.dateParser.string(from: Date())
+            ?? QB.localToday()
     }
 
     private func dayBefore(_ s: String) -> String? {

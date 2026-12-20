@@ -4,6 +4,23 @@ import Testing
 @testable import QuantBenchApp
 
 @Suite struct BarTimeTests {
+    @Test func dateFormatterPreservesParsedDate() throws {
+        let date = try #require(QB.date("2024-02-29"))
+        #expect(QB.dateParser.string(from: date) == "2024-02-29")
+    }
+
+    @Test func localTodayMatchesCurrentCalendar() throws {
+        let instants = [Date(),
+            try #require(utc.date(from: DateComponents(year: 2024, month: 3, day: 1, hour: 0, minute: 1))),
+            try #require(utc.date(from: DateComponents(year: 2024, month: 3, day: 1, hour: 23, minute: 59)))]
+        for instant in instants {
+            let components = Calendar.current.dateComponents(in: .current, from: instant)
+            let expected = String(format: "%04d-%02d-%02d", try #require(components.year),
+                                  try #require(components.month), try #require(components.day))
+            #expect(QB.localToday(now: instant) == expected)
+        }
+    }
+
     @Test func parsesNativeDateAtNoonUTC() throws {
         let input = "2024-02-29"
         #expect(input.isContiguousUTF8)
@@ -31,12 +48,11 @@ import Testing
         #expect(input.utf8.count == 10)
         // This is the storage probe used by parseBarTime to select its fallback.
         try #require(input.utf8.withContiguousStorageIfAvailable { _ in true } == nil)
-        var local = utc
-        local.timeZone = .current
-        let midnight = try #require(local.date(from: DateComponents(year: 2024, month: 2, day: 29)))
+        let expected = try #require(utc.date(from: DateComponents(year: 2024, month: 2, day: 29, hour: 12)))
 
-        // The QB.dateParser fallback returns local midnight. A separate pre-R4 PR will align it with the fast path's noon UTC.
-        #expect(QB.parseBarTime(input) == midnight)
+        let parsed = try #require(QB.parseBarTime(input))
+        #expect(parsed == expected)
+        #expect(parsed == QB.parseBarTime(raw))
         #expect(QB.formatBarTime(input, timezone: nil) == raw)
     }
 
