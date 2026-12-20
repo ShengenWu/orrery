@@ -8,6 +8,7 @@
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
 DerivedData/
+/dist/
 
 # Local runtime & workspace state
 .quant-bench/

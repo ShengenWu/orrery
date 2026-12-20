@@ -67,10 +67,9 @@ qb backtest --workspace . --spec specs/03_research_oos_momentum.json
 
 先核对策略目录，再对工作区执行 `qb workspace trust`。在实际运行策略的 Python 3.11+ 环境中安装 SDK，安装时会引入 PyArrow。引擎只继承指定的宿主变量，`PYTHONPATH` 会被清除，单靠它无法导入 SDK。若使用 venv，把 `QB_PYTHON` 指向该环境的解释器，且应在启动 daemon 前设置。已运行的 daemon 若使用了其他解释器，请重启它或停止后直接用 CLI 运行。
 
-以下命令从仓库根目录执行。使用 venv 时，请先激活该环境。
+发布版用户在运行策略的环境中执行 `pip install quant_bench-0.1.0-py3-none-any.whl`。源码开发时，在仓库根目录执行 `pip install -e sdk/python`。以下命令从仓库根目录执行。使用 venv 时，请先激活该环境。
 
 ```sh
-python3 -m pip install -e sdk/python
 export QB_PYTHON="$(command -v python3)"
 cd examples/demo-workspace
 qb workspace trust

@@ -1,10 +1,12 @@
 # Quant-Bench Python SDK
 
-Use Python 3.11 or newer. Install from the repository root.
+Use Python 3.11 or newer. Download the SDK wheel from the matching Quant-Bench release and install it in your Python environment.
 
 ```sh
-pip install -e sdk/python
+pip install quant_bench-0.1.0-py3-none-any.whl
 ```
+
+For source development, run `pip install -e sdk/python` from the repository root.
 
 Start the engine with `qb serve --workspace /path/to/research`. The client discovers the workspace's loopback daemon using `[storage].state_dir` in `quant-bench.toml`.
 

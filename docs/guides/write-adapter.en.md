@@ -70,10 +70,9 @@ The engine aligns visibility to the target bar's end using `available_at` or `ev
 
 The Python SDK supports `bars` and `events`. The default `kind` is `"bars"`. Bars adapters implement `read` using `BarSink`. See the [SDK implementation](../../sdk/python/src/quant_bench/adapter.py) and the [synthetic bars adapter](../../sdk/python/examples/sample_adapter.py).
 
-From the repository root, with `qb` on `PATH` and an active Python 3.11+ environment:
+In your Python 3.11+ environment, install the release wheel with `pip install quant_bench-0.1.0-py3-none-any.whl`. For source development, run `pip install -e sdk/python` from the repository root. Run the source checkout's sample from that root with `qb` on `PATH`.
 
 ```sh
-python3 -m pip install -e sdk/python
 python3 sdk/python/examples/sample_adapter.py test --path examples/demo-workspace/data --frequency 4h
 ```
 
