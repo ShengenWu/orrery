@@ -72,9 +72,9 @@ qb source register my_source \
 
 引擎按 `available_at` 或 `event_time + delay` 计算可见时刻，与目标 bar 的结束时间对齐。修订单独保留一行，并记录自己的可见时间。同一个 `cargo run --release -- test --path …` 走 SDK 的 `self_test`，调用 `read_events` 并校验 Arrow 事件流。[事件源契约](../02-contract-and-agent-protocol.md#事件型数据源m73b)
 
-## 7. 用 Python SDK 编写行情适配器
+## 7. 用 Python SDK 编写适配器
 
-v1 Python 适配器 SDK 仅支持 `bars`，`events` 接入留待后续。目前事件源可用 Rust SDK 或直接输出 Arrow IPC 实现。参见 [SDK 实现](../../sdk/python/src/quant_bench/adapter.py)和[合成行情适配器](../../sdk/python/examples/sample_adapter.py)。
+Python SDK 支持 `bars` 和 `events`。默认 `kind` 为 `"bars"`，行情适配器在 `read` 中使用 `BarSink`。参见 [SDK 实现](../../sdk/python/src/quant_bench/adapter.py)和[合成行情适配器](../../sdk/python/examples/sample_adapter.py)。
 
 确保 `qb` 在 `PATH` 中，并在已激活的 Python 3.11+ 环境从仓库根目录执行：
 
@@ -84,6 +84,57 @@ python3 sdk/python/examples/sample_adapter.py test --path examples/demo-workspac
 ```
 
 示例自行生成测试行情。测试使用临时注册表调用 `qb source test`，通过 `PATH` 或 `QB_BIN` 查找 `qb`。
+
+### 事件源
+
+在注册表和 `SourceDescription` 中设置 `kind = "events"`。`frequency` 可用 `"events"` 或空字符串。在 `read_events` 中按请求投影构造 PyArrow 批次，并调用 `EventSink.write_batch`。`sink.schema` 提供事件键和投影字段的类型。以下示例使用同一 `event_time` 给出首次发布和后续修订。
+
+```python
+from datetime import datetime, timezone
+
+import pyarrow as pa
+
+from quant_bench import Adapter, EventSink, InstrumentEntry, ReadRequest, SourceDescription, run
+
+
+class Earnings(Adapter):
+    def __init__(self, args):
+        self.symbol = "US:AAPL"
+
+    def describe(self):
+        return SourceDescription(
+            "US", "events", "UTC", "USD", "raw", ["eps"], "by_symbol",
+            ["rating"], kind="events",
+        )
+
+    def instruments(self):
+        return [InstrumentEntry(self.symbol, "2024-01-02", "2024-01-04")]
+
+    def read(self, req, sink):
+        raise NotImplementedError
+
+    def read_events(self, req: ReadRequest, sink: EventSink) -> None:
+        event_time = datetime(2024, 1, 2, 15, tzinfo=timezone.utc)
+        releases = [
+            (datetime(2024, 1, 3, 21, tzinfo=timezone.utc), 2.0, "initial"),
+            (datetime(2024, 1, 4, 20, tzinfo=timezone.utc), 1.8, "revised"),
+        ]
+        schema = sink.schema
+        columns = {field.name: [] for field in schema}
+        for available_at, eps, rating in releases:
+            if req.wants_symbol(self.symbol) and req.wants_date(available_at.date().isoformat()):
+                row = dict(symbol=self.symbol, event_time=event_time,
+                           available_at=available_at, eps=eps, rating=rating)
+                for name in columns:
+                    columns[name].append(row[name])
+        sink.write_batch(pa.RecordBatch.from_arrays(list(columns.values()), schema=schema))
+
+
+if __name__ == "__main__":
+    run(Earnings)
+```
+
+显式 `available_at` 每行必填且不早于 `event_time`，请求日期按 `available_at` 的 UTC 日期过滤。注册表设有正 `delay`（如 `delay = "1d"`）时，可以在取用 `sink.schema` 前调用 `sink.omit_available_at()` 省略整列，并改按 `event_time` 的 UTC 日期过滤。将示例存为 `earnings.py` 后运行 `python3 earnings.py test --path .`。对省略整列的版本，自测时传入 `--delay 1d`。
 
 ## 8. 使用工作区本地注册表
 

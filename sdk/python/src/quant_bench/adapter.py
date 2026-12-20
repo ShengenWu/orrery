@@ -21,12 +21,18 @@ from pathlib import Path
 from typing import BinaryIO, NoReturn, TextIO
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 REQUIRED_FIELDS = ("open", "high", "low", "close", "volume")
 OPTIONAL_FIELDS = ("vwap", "amount", "dividend", "split_ratio")
 FLUSH_ROWS = 65_536
 
 _DATE_FREQUENCIES = ("1d", "1w")
+_EVENT_TIMESTAMP = pa.timestamp("ms", tz="UTC")
+_EVENT_RESERVED_FIELDS = frozenset(
+    (*REQUIRED_FIELDS, *OPTIONAL_FIELDS, "symbol", "ts", "ret", "adv20",
+     "event_time", "available_at", "member")
+)
 _RFC3339 = re.compile(
     r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})"
 )
@@ -58,6 +64,17 @@ class SourceDescription(_JsonRecord):
     natural_order: str
     categorical_fields: list[str] = field(default_factory=list, metadata={"omit_empty": True})
     memberships: list[str] = field(default_factory=list)
+    kind: str = "bars"
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("bars", "events"):
+            raise ValueError(f"kind must be 'bars' or 'events', got {self.kind!r}")
+
+    def to_dict(self) -> dict:
+        result = super().to_dict()
+        if self.kind == "bars":
+            del result["kind"]  # The wire protocol defaults to bars.
+        return result
 
 
 @dataclass
@@ -168,7 +185,12 @@ def bar_schema_with_categories(
 
 
 def resolve_fields(desc: SourceDescription, req: ReadRequest) -> list[str]:
-    """Return requested fields in output order. An empty request selects numeric fields."""
+    """Return requested fields in output order, including categories by default for events."""
+    if desc.kind == "events":
+        if not req.fields:
+            return [*desc.fields, *desc.categorical_fields]
+        if len(set(req.fields)) != len(req.fields):
+            raise AdapterError("duplicate requested event field")
     for name in req.fields:
         if name not in desc.fields and name not in desc.categorical_fields:
             raise AdapterError(f"field {name!r} is not provided by this source")
@@ -260,6 +282,112 @@ class BarSink:
         return self._batches
 
 
+class EventSink:
+    """Collect Arrow event batches in request projection order."""
+
+    def __init__(self, desc: SourceDescription, req: ReadRequest | None = None) -> None:
+        if desc.kind != "events":
+            raise AdapterError("EventSink requires kind='events'")
+        if desc.frequency not in ("events", ""):
+            raise AdapterError("event frequency must be 'events' or empty")
+        names = desc.fields + desc.categorical_fields
+        if not names:
+            raise AdapterError("declare at least one event field")
+        if len(set(names)) != len(names):
+            raise AdapterError("event fields must be unique across both field declarations")
+        for name in names:
+            if not name or name in _EVENT_RESERVED_FIELDS or name.endswith("_count"):
+                raise AdapterError(f"invalid event field name {name!r}")
+
+        self._request = req if req is not None else ReadRequest()
+        self.fields = tuple(resolve_fields(desc, self._request))
+        self._market = desc.market
+        self._values = [
+            pa.field(name, pa.string() if name in desc.categorical_fields else pa.float64())
+            for name in self.fields
+        ]
+        self._explicit_availability: bool | None = None
+        self._batches: list[pa.RecordBatch] = []
+
+    @property
+    def schema(self) -> pa.Schema:
+        """Return the projected schema. Before the first batch it includes available_at."""
+        return self._schema(self._explicit_availability is not False)
+
+    def _schema(self, explicit_availability: bool) -> pa.Schema:
+        keys = [
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("event_time", _EVENT_TIMESTAMP, nullable=False),
+        ]
+        if explicit_availability:
+            keys.append(pa.field("available_at", _EVENT_TIMESTAMP, nullable=False))
+        return pa.schema([*keys, *self._values])
+
+    def omit_available_at(self) -> None:
+        """Use event_time and the registry delay, including when a read emits no batches."""
+        if self._explicit_availability is True:
+            raise AdapterError("cannot omit available_at after emitting explicit availability")
+        self._explicit_availability = False
+
+    def write_batch(self, batch: pa.RecordBatch) -> None:
+        """Validate and append an event batch with the read's availability layout."""
+        if not isinstance(batch, pa.RecordBatch):
+            raise AdapterError("read_events must write PyArrow RecordBatch objects")
+        names = batch.schema.names
+        actual_names = set(names)
+        if len(actual_names) != len(names):
+            raise AdapterError("event batch contains duplicate columns")
+        explicit = "available_at" in actual_names
+        if self._explicit_availability is not None and explicit != self._explicit_availability:
+            raise AdapterError("available_at must be supplied or omitted for the entire read")
+
+        schema = self._schema(explicit)
+        expected_names = set(schema.names)
+        for name in names:
+            if name not in expected_names:
+                raise AdapterError(f"unexpected event column {name!r}")
+        batch.validate(full=True)
+        columns = []
+        for spec in schema:
+            if spec.name not in actual_names:
+                raise AdapterError(f"missing event column {spec.name!r}")
+            column = batch.column(spec.name)
+            if column.type != spec.type:
+                raise AdapterError(
+                    f"event column {spec.name!r} must have type {spec.type}, got {column.type}"
+                )
+            if not spec.nullable and column.null_count:
+                raise AdapterError(f"event column {spec.name!r} must be non-null")
+            columns.append(column)
+
+        if batch.num_rows:
+            symbol, event_time = columns[:2]
+            pattern = rf"^{re.escape(self._market)}:[\s\S]"
+            if not pc.all(pc.match_substring_regex(symbol, pattern)).as_py():
+                raise AdapterError(f"event symbol must be a global id {self._market}:CODE")
+            if explicit and pc.any(pc.less(columns[2], event_time)).as_py():
+                raise AdapterError("available_at must be at or after event_time")
+            self._validate_request(
+                symbol, columns[2] if explicit else event_time,
+                "available_at" if explicit else "event_time",
+            )
+            self._batches.append(pa.RecordBatch.from_arrays(columns, schema=schema))
+        self._explicit_availability = explicit
+
+    def _validate_request(self, symbol: pa.Array, visible: pa.Array, time_column: str) -> None:
+        req = self._request
+        if req.symbols is not None:
+            requested = pa.array(req.symbols, type=pa.string())
+            if not pc.all(pc.is_in(symbol, value_set=requested)).as_py():
+                raise AdapterError("event stream returned an unrequested symbol")
+        epoch = date(1970, 1, 1)
+        for bound, compare, offset in ((req.start, pc.less, 0), (req.end, pc.greater_equal, 1)):
+            if bound is not None:
+                limit = ((date.fromisoformat(bound) - epoch).days + offset) * 86_400_000
+                if pc.any(compare(visible.cast(pa.int64()), limit)).as_py():
+                    raise AdapterError(f"{time_column} is outside the requested UTC date range")
+
+
 class Adapter(ABC):
     @abstractmethod
     def describe(self) -> SourceDescription:
@@ -272,6 +400,10 @@ class Adapter(ABC):
     @abstractmethod
     def read(self, req: ReadRequest, sink: BarSink) -> Iterable[pa.RecordBatch] | None:
         """Read only the requested data, emitting each symbol in increasing time order."""
+
+    def read_events(self, req: ReadRequest, sink: EventSink) -> None:
+        """Read requested events by UTC date of available_at or event_time with delay."""
+        raise NotImplementedError("event source adapters must implement read_events")
 
     def membership(self, name: str) -> list[MembershipRow]:
         raise AdapterError(f"this adapter does not provide membership {name!r}")
@@ -332,6 +464,10 @@ def _read_request(request: dict) -> ReadRequest:
 def _collect(
     adapter: Adapter, desc: SourceDescription, req: ReadRequest
 ) -> tuple[pa.Schema, list[pa.RecordBatch]]:
+    if desc.kind == "events":
+        events = EventSink(desc, req)
+        adapter.read_events(req, events)
+        return events.schema, events._batches
     sink = BarSink(desc.frequency, resolve_fields(desc, req), desc.categorical_fields)
     returned = adapter.read(req, sink)
     if returned is not None:
@@ -434,6 +570,8 @@ def _test_source(
             if key in ("name", "adapter", "field_aggregations", "bars_per_year"):
                 raise AdapterError(f"--{key} is reserved by the source registry")
             source[key] = value
+        if desc.kind == "events":
+            source["kind"] = desc.kind
         registry = root / "registry.toml"
         entries = "".join(
             f"{_toml_string(key)} = {_toml_string(value)}\n" for key, value in source.items()

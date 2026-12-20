@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -18,12 +20,14 @@ from quant_bench import (
     AdapterArgs,
     AdapterError,
     Bar,
+    EventSink,
     InstrumentEntry,
     MembershipRow,
     ReadRequest,
     SourceDescription,
     bar_schema_with_categories,
     resolve_fields,
+    run,
     serve,
 )
 
@@ -464,6 +468,196 @@ class AdapterTests(unittest.TestCase):
             )
             self.assertEqual(missing.returncode, 2)
             self.assertIn(b"qb not found", missing.stderr)
+
+
+class EventAdapterTests(unittest.TestCase):
+    timestamp = pa.timestamp("ms", tz="UTC")
+    event_time = 1704153600000
+
+    def description(self, **overrides):
+        return SourceDescription(**{
+            "market": "US", "frequency": "events", "timezone": "UTC", "currency": "USD",
+            "adjustment": "raw", "fields": ["eps"], "categorical_fields": ["rating"],
+            "natural_order": "by_symbol", "kind": "events", **overrides,
+        })
+
+    def batch(self, *, omit=(), **overrides):
+        columns = {
+            "symbol": pa.array([SYMBOL, SYMBOL]),
+            "event_time": pa.array([self.event_time] * 2, type=self.timestamp),
+            "available_at": pa.array([self.event_time, self.event_time + 1], type=self.timestamp),
+            "eps": pa.array([1.0, None]),
+            "rating": pa.array([None, "revised"]),
+        }
+        columns.update(overrides)
+        return pa.record_batch([v for k, v in columns.items() if k not in omit],
+                               names=[k for k in columns if k not in omit])
+
+    def source(self, read_events=None, **description):
+        testcase = self
+
+        class EventSource(Adapter):
+            def describe(self):
+                return testcase.description(**description)
+
+            def instruments(self):
+                return [InstrumentEntry(SYMBOL, DAY, DAY)]
+
+            def read(self, req, sink):
+                raise AssertionError("event sources must dispatch to read_events")
+
+        if read_events is not None:
+            EventSource.read_events = read_events
+        return EventSource()
+
+    def test_kind_and_event_declarations(self):
+        with self.assertRaisesRegex(ValueError, "kind"):
+            self.description(kind="invalid")
+        self.assertEqual(TestSource().describe().kind, "bars")
+        self.assertNotIn("kind", TestSource().describe().to_dict())
+        self.assertEqual(self.description().to_dict()["kind"], "events")
+
+        cases = (
+            ({"kind": "bars"}, "kind"),
+            ({"frequency": "1d"}, "frequency"),
+            ({"fields": [], "categorical_fields": []}, "at least one"),
+            ({"fields": ["rating"]}, "unique"),
+            ({"categorical_fields": ["rating", "rating"]}, "unique"),
+        )
+        for overrides, message in cases:
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(AdapterError, message):
+                EventSink(self.description(**overrides))
+        for name in ("", "symbol", "ts", "ret", "adv20", "open", "high", "low", "close",
+                     "volume", "vwap", "amount", "dividend", "split_ratio", "event_time",
+                     "available_at", "member", "eps_count"):
+            for column in ("fields", "categorical_fields"):
+                with self.subTest(name=name, column=column), self.assertRaisesRegex(
+                    AdapterError, "invalid event field name"
+                ):
+                    EventSink(self.description(**{column: [name]}))
+        sink = EventSink(self.description(frequency="", fields=[]))
+        self.assertEqual(sink.fields, ("rating",))
+
+    def test_batches_reject_missing_extra_duplicate_null_and_wrong_types(self):
+        event = self.event_time
+        cases = (
+            (self.batch(symbol=pa.array([SYMBOL, None])), "'symbol' must be non-null"),
+            (self.batch(symbol=pa.array([SYMBOL, ""])), "global id"),
+            (self.batch(symbol=pa.array([1, 2])), "'symbol' must have type"),
+            (self.batch(event_time=pa.array([event, None], type=self.timestamp)),
+             "'event_time' must be non-null"),
+            (self.batch(event_time=pa.array([event, event], type=pa.timestamp("us", tz="UTC"))),
+             "'event_time' must have type"),
+            (self.batch(available_at=pa.array([event, None], type=self.timestamp)),
+             "'available_at' must be non-null"),
+            (self.batch(available_at=pa.array([event, event], type=pa.timestamp("ms"))),
+             "'available_at' must have type"),
+            (self.batch(available_at=pa.array([event, event - 1], type=self.timestamp)),
+             "available_at must be at or after event_time"),
+            (self.batch(eps=pa.array(["1", "2"])), "'eps' must have type"),
+            (self.batch(rating=pa.array([1, 2])), "'rating' must have type"),
+            (self.batch(omit=("event_time",)), "missing event column 'event_time'"),
+            (self.batch(omit=("eps",)), "missing event column 'eps'"),
+            (self.batch(other=pa.array([1.0, 2.0])), "unexpected event column 'other'"),
+        )
+        for batch, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(AdapterError, message):
+                EventSink(self.description()).write_batch(batch)
+        batch = self.batch()
+        duplicate = batch.add_column(1, "symbol", batch.column(0))
+        with self.assertRaisesRegex(AdapterError, "duplicate columns"):
+            EventSink(self.description()).write_batch(duplicate)
+
+    def test_availability_layout_is_consistent_including_empty_batches(self):
+        for omitted in (False, True):
+            with self.subTest(omitted=omitted):
+                sink = EventSink(self.description())
+                explicit = self.batch()
+                delayed = self.batch(omit=("available_at",))
+                first, second = (delayed, explicit) if omitted else (explicit, delayed)
+                sink.write_batch(first.slice(0, 0))
+                with self.assertRaisesRegex(AdapterError, "for the entire read"):
+                    sink.write_batch(second)
+                sink.write_batch(first)
+                self.assertEqual("available_at" in sink.schema.names, not omitted)
+
+    def test_requested_utc_dates_follow_the_availability_layout(self):
+        next_day = self.event_time + 86_400_000
+        batch = self.batch(available_at=pa.array([next_day] * 2, type=self.timestamp))
+        delayed = batch.select(["symbol", "event_time", "eps", "rating"])
+        day_of_event = ReadRequest(start=DAY, end=DAY)
+        day_of_release = ReadRequest(start="2024-01-03", end="2024-01-03")
+        EventSink(self.description(), day_of_release).write_batch(batch)
+        EventSink(self.description(), day_of_event).write_batch(delayed)
+        with self.assertRaisesRegex(AdapterError, "available_at is outside"):
+            EventSink(self.description(), day_of_event).write_batch(batch)
+        with self.assertRaisesRegex(AdapterError, "event_time is outside"):
+            EventSink(self.description(), day_of_release).write_batch(delayed)
+        with self.assertRaisesRegex(AdapterError, "unrequested symbol"):
+            EventSink(self.description(), ReadRequest(symbols=[])).write_batch(batch)
+
+    def test_serve_routes_and_projects_explicit_and_delayed_events(self):
+        for omitted in (False, True):
+            with self.subTest(omitted=omitted):
+                def read_events(adapter, req, sink):
+                    visible = ["symbol", "event_time"]
+                    if omitted:
+                        sink.omit_available_at()
+                    else:
+                        visible.append("available_at")
+                    if req.wants_symbol(SYMBOL):
+                        sink.write_batch(self.batch().select([*visible, *reversed(sink.fields)]))
+
+                output = exchange(
+                    self.source(read_events), {"op": "describe"}, {"op": "read"},
+                    {"op": "read", "symbols": [], "fields": ["rating"]},
+                )
+                self.assertEqual(json.loads(output.readline())["result"]["kind"], "events")
+                self.assertEqual(json.loads(output.readline()), STREAM_HEADER)
+                with pa.ipc.open_stream(output) as reader:
+                    table = reader.read_all()
+                layout = ["symbol", "event_time"] + ([] if omitted else ["available_at"])
+                self.assertEqual(table.schema.names, layout + ["eps", "rating"])
+                self.assertEqual(table["eps"].to_pylist(), [1.0, None])
+                self.assertEqual(table["rating"].to_pylist(), [None, "revised"])
+                self.assertEqual(json.loads(output.readline()), STREAM_HEADER)
+                with pa.ipc.open_stream(output) as reader:
+                    self.assertEqual(reader.schema.names, layout + ["rating"])
+                    self.assertEqual(reader.read_all().num_rows, 0)
+
+    def test_serve_rejects_missing_read_events_and_invalid_projection(self):
+        for fields, message in (([], "must implement read_events"),
+                                (["eps", "eps"], "duplicate requested event field"),
+                                (["unknown"], "not provided")):
+            with self.subTest(fields=fields):
+                output = exchange(self.source(), {"op": "read", "fields": fields})
+                response = json.loads(output.readline())
+                self.assertFalse(response["ok"])
+                self.assertIn(message, response["error"])
+                self.assertEqual(output.read(), b"")
+
+    def test_self_test_registers_event_kind_and_optional_delay(self):
+        for delay, status in ((None, 0), ("1d", 0), ("0d", 1)):
+            with self.subTest(delay=delay):
+                def qb_test(command, *, env, stdout):
+                    self.assertEqual(command, ["mock-qb", "source", "test", "python_adapter"])
+                    registry = Path(env["QB_REGISTRY"])
+                    entry = tomllib.loads(registry.read_text())["sources"]["python_adapter"]
+                    self.assertEqual(entry["kind"], "events")
+                    self.assertEqual(entry["frequency"], "events")
+                    self.assertEqual(entry.get("delay"), delay)
+                    message = b"RESULT: PASS\n" if status == 0 else b"RESULT: FAIL\n"
+                    stdout.write(message)
+                    return subprocess.CompletedProcess(command, status)
+
+                out = io.BytesIO()
+                argv = ["test", "--path", "."] + ([] if delay is None else ["--delay", delay])
+                with patch("quant_bench.adapter._protocol_stdout", return_value=nullcontext(out)), \
+                     patch("quant_bench.adapter.subprocess.run", side_effect=qb_test), \
+                     patch.dict(os.environ, {"QB_BIN": "mock-qb"}), self.assertRaises(SystemExit) as exc:
+                    run(lambda args: self.source(), argv)
+                self.assertEqual(exc.exception.code, status)
+                self.assertEqual(out.getvalue(), b"RESULT: PASS\n" if status == 0 else b"RESULT: FAIL\n")
 
 
 if __name__ == "__main__":
