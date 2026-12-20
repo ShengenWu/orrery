@@ -72,8 +72,34 @@ pub struct SourceEntry {
 const REDACTED: &str = "<redacted>";
 
 fn secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    ["token", "secret", "password", "key"].iter().any(|part| key.contains(part))
+    const WORDS: &[&str] = &[
+        "token", "secret", "password", "passwd", "pwd", "passphrase",
+        "credential", "credentials", "apikey",
+    ];
+    const KEY_PREFIXES: &[&str] = &[
+        "api", "secret", "access", "private", "auth", "app", "client",
+        "signing", "encryption", "master",
+    ];
+    let mut words = Vec::new();
+    for part in key.split(['_', '-', '.', ' ']).filter(|part| !part.is_empty()) {
+        let mut chars = part.char_indices().peekable();
+        let mut start = 0;
+        let mut previous = None::<char>;
+        while let Some((index, current)) = chars.next() {
+            if current.is_uppercase() && previous.is_some_and(|previous| {
+                previous.is_lowercase() || previous.is_numeric()
+                    || (previous.is_uppercase() && chars.peek().is_some_and(|(_, next)| next.is_lowercase()))
+            }) {
+                words.push(part[start..index].to_lowercase());
+                start = index;
+            }
+            previous = Some(current);
+        }
+        words.push(part[start..].to_lowercase());
+    }
+    words == ["key"]
+        || words.iter().any(|word| WORDS.contains(&word.as_str()))
+        || words.windows(2).any(|pair| pair[1] == "key" && KEY_PREFIXES.contains(&pair[0].as_str()))
 }
 
 fn pointer_key(key: &str) -> String {
@@ -132,11 +158,10 @@ pub fn restore_redacted_entry(
     let current = current.context("the frozen source needs credentials from the current registry")?;
     let mut args = serde_json::to_value(&entry.adapter_args)?;
     let current_args = serde_json::to_value(&current.adapter_args)?;
-    let (_, keys) = redact_source_entry(&entry);
-    let mut requested = redacted_keys.to_vec();
-    requested.sort_unstable();
-    requested.dedup();
-    ensure!(keys == requested, "invalid redacted adapter argument list");
+    // The evidence may have been created under an older key classification rule.
+    let mut keys = redacted_keys.to_vec();
+    keys.sort_unstable();
+    keys.dedup();
     for key in &keys {
         let pointer = if key.starts_with('/') { key.clone() } else { format!("/{}", pointer_key(key)) };
         let slot = args.pointer_mut(&pointer).context("invalid redacted adapter argument")?;
@@ -726,6 +751,25 @@ symbols = ["US:AAA", "US:BBB"]
     }
 
     #[test]
+    fn classifies_credential_keys_by_word() {
+        for key in [
+            "key", "KEY", "APIKey", "apiKey", "APIKEY", "API_TOKEN", "oauthToken",
+            "clientSecret", "db_password", "ssh-passphrase", "user.passwd", "proxy pwd",
+            "serviceCredentials", "login_credential", "service.access_key", "private-key",
+            "auth.key", "app key", "clientKey", "signing_key", "encryptionKey", "MASTER_KEY",
+        ] {
+            assert!(secret_key(key), "{key}");
+        }
+        for key in [
+            "primary_key", "sort_key", "keyword", "monkey", "key_column", "primaryKey",
+            "SORT_KEY", "primary-key", "sort.key", "key column", "keyCount", "monkeyType",
+            "tokenizer", "passwordless", "secretary", "client/key", "access_keyed",
+        ] {
+            assert!(!secret_key(key), "{key}");
+        }
+    }
+
+    #[test]
     fn freeze_and_restore_only_the_listed_adapter_credentials() {
         let secret = "original-test-value";
         let replacement = "replacement-test-value";
@@ -734,12 +778,12 @@ symbols = ["US:AAA", "US:BBB"]
             "currency": "USD", "adjustment": "raw", "path": "/data", "adapter": "standard",
             "field_aggregations": {"new_key_price":"last"},
             "api_key": secret, "API_TOKEN": secret, "db_password": secret, "clientSecret": secret,
-            "ordinary": {"client/Key": secret, "retries": 3, "endpoints": [{"oauthToken": secret}]},
+            "ordinary": {"client/label~.Secret": secret, "retries": 3, "endpoints": [{"oauthToken": secret}]},
             "layout": "long",
         })).unwrap();
         let (snapshot, keys) = redact_source_entry(&source);
         assert_eq!(keys, [
-            "/ordinary/client~1Key", "/ordinary/endpoints/0/oauthToken",
+            "/ordinary/client~1label~0.Secret", "/ordinary/endpoints/0/oauthToken",
             "API_TOKEN", "api_key", "clientSecret", "db_password",
         ]);
         assert!(!snapshot.to_string().contains(secret));
@@ -751,7 +795,7 @@ symbols = ["US:AAA", "US:BBB"]
         for key in ["API_TOKEN", "api_key", "db_password", "clientSecret"] {
             current[key] = serde_json::json!(replacement);
         }
-        current["ordinary"]["client/Key"] = serde_json::json!(replacement);
+        current["ordinary"]["client/label~.Secret"] = serde_json::json!(replacement);
         current["ordinary"]["endpoints"][0]["oauthToken"] = serde_json::json!(replacement);
         current["ordinary"]["retries"] = serde_json::json!(99);
         current["path"] = serde_json::json!("/different");
@@ -764,7 +808,7 @@ symbols = ["US:AAA", "US:BBB"]
         assert_eq!(restored.adapter_args["layout"].as_str(), Some("long"));
         assert!(!restored.adapter_args.contains_key("additional_key"));
         assert_eq!(restored.adapter_args["ordinary"]["retries"].as_integer(), Some(3));
-        assert_eq!(restored.adapter_args["ordinary"]["client/Key"].as_str(), Some(replacement));
+        assert_eq!(restored.adapter_args["ordinary"]["client/label~.Secret"].as_str(), Some(replacement));
         assert_eq!(restored.adapter_args["ordinary"]["endpoints"][0]["oauthToken"].as_str(), Some(replacement));
         for key in ["API_TOKEN", "api_key", "db_password", "clientSecret"] {
             assert_eq!(restored.adapter_args[key].as_str(), Some(replacement));
