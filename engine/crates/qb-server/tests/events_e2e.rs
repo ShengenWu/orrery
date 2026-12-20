@@ -237,6 +237,11 @@ const ADAPTER: &str = r#"#!/bin/sh
 root=$3
 while IFS= read -r request; do
     case "$request" in
+        *'"op":"init"'*)
+            printf '%s\n' "$request" > "$root/init.json"
+            printf '%s\n' "$@" > "$root/argv"
+            printf '%s\n' '{"ok":true,"result":{"init":true}}'
+            ;;
         *'"op":"describe"'*)
             printf '%s\n' describe >> "$root/probes"
             if [ -f "$root/unreachable" ]; then
@@ -933,6 +938,11 @@ async fn replay_uses_only_redacted_frozen_events_and_tracks_coarse_panel_drift()
     let raw = f.state.store.get_run_replay_json(id).unwrap().unwrap();
     assert!(raw.contains("\"event_sources\":{\"earnings\":"));
     assert!(raw.contains("<redacted>") && !raw.contains(FIXTURE_TOKEN));
+    let init: Value = serde_json::from_slice(&fs::read(f.root.join("earnings/init.json")).unwrap()).unwrap();
+    assert_eq!(init["op"], "init");
+    assert!(init["args"]["api_key"] == FIXTURE_TOKEN);
+    let argv = fs::read_to_string(f.root.join("earnings/argv")).unwrap();
+    assert!(!argv.contains("--api_key") && !argv.contains(FIXTURE_TOKEN));
     assert!(!raw.contains("\"unreachable\""));
     let old = f.get(&format!("/api/v1/runs/{id}/evidence")).await;
     assert_eq!(old["datasets"].as_array().unwrap().len(), 1);

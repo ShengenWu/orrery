@@ -660,5 +660,57 @@ class EventAdapterTests(unittest.TestCase):
                 self.assertEqual(out.getvalue(), b"RESULT: PASS\n" if status == 0 else b"RESULT: FAIL\n")
 
 
+class CredentialInitTests(unittest.TestCase):
+    def test_init_precedes_construction_and_overrides_argv(self):
+        script = textwrap.dedent("""
+            import json
+            from quant_bench import Adapter, SourceDescription, run
+
+            class Source(Adapter):
+                def describe(self):
+                    return SourceDescription(
+                        "US", "1d", "UTC", "USD", "raw",
+                        ["open", "high", "low", "close", "volume"], "by_time",
+                    )
+
+                def instruments(self):
+                    return []
+
+                def read(self, request, sink):
+                    pass
+
+            def make(args):
+                assert args.get("apiKey") == 'fixture "多行"\\nvalue '
+                assert args.get("empty") == ""
+                assert args.get("layout") == "long"
+                assert json.loads(args.get("settings")) == {"chain": [1, True, {"mode": "fixture"}]}
+                return Source()
+
+            run(make)
+        """)
+        requests = (
+            json.dumps({"op": "init", "args": {
+                "apiKey": 'fixture "多行"\nvalue ',
+                "empty": "",
+                "settings": {"chain": [1, True, {"mode": "fixture"}]},
+            }}) + '\n{"op":"describe"}\n'
+        ).encode()
+        with tempfile.TemporaryDirectory(prefix="qb-init-sdk-") as directory:
+            helper = Path(directory) / "adapter.py"
+            helper.write_text(script, encoding="utf-8")
+            for command in ("serve", "test"):
+                with self.subTest(command=command):
+                    result = subprocess.run(
+                        [sys.executable, str(helper), command, "--path", ".",
+                         "--apiKey", "placeholder", "--layout", "long"],
+                        input=requests, capture_output=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(result.stderr, b"")
+                    init, description = map(json.loads, result.stdout.splitlines())
+                    self.assertEqual(init, {"ok": True, "result": {"init": True}})
+                    self.assertEqual(description["result"]["frequency"], "1d")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -44,12 +44,14 @@ impl Fixture {
             &adapter,
             r#"#!/bin/sh
 root=$3
-shift 3
-while [ "$#" -gt 1 ]; do
-    if [ "$1" = "--api_key" ]; then key=$2; fi
-    shift 2
-done
 while IFS= read -r request; do
+    case "$request" in
+        *'"op":"init"'*)
+            key=${request#*'"api_key":"'}
+            key=${key%%'"'*}
+            printf '%s\n' '{"ok":true,"result":{"init":true}}'
+            continue ;;
+    esac
     if [ -f "$root/required-key" ] && [ "$key" != "$(cat "$root/required-key")" ]; then
         printf '%s\n' '{"ok":false,"error":"invalid test credential"}'
         continue

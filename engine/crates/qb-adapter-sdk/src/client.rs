@@ -571,6 +571,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn init_timeout_reaps_the_owned_process_after_a_blocked_write_or_read() {
+        for adapter_reads_init in [false, true] {
+            let mut command = Command::new("/bin/sh");
+            let script = if adapter_reads_init {
+                "IFS= read -r request; exec /bin/sleep 30"
+            } else {
+                "exec /bin/sleep 30"
+            };
+            command.args(["-c", script]);
+            let length = if adapter_reads_init { 32 } else { 1024 * 1024 };
+            let init = [("api_key".into(), Value::String("x".repeat(length)))].into_iter().collect();
+            let (mut adapter, control) = AdapterProcess::spawn_controlled(command, init).unwrap();
+            let pid = control.state.lock().unwrap().child.as_ref().unwrap().id();
+            let error = adapter.initialize(Duration::from_millis(200)).unwrap_err();
+            assert!(error.is::<CredentialInitError>());
+            assert!(control.try_reap().unwrap());
+            let status = Command::new("/bin/ps")
+                .args(["-o", "pid=", "-p", &pid.to_string()])
+                .output().unwrap();
+            assert!(!status.status.success(), "timed-out adapter PID {pid} is still present");
+        }
+    }
+
+    #[test]
     fn reaped_adapter_never_signals_its_old_group() {
         for summarize_stderr in [false, true] {
             let (mut adapter, control) = AdapterProcess::spawn_revocable(

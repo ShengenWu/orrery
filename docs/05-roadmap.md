@@ -133,7 +133,7 @@
 - [ ] 风险模型与风格归因。
 - [ ] 引擎内置二次规划优化器（v1 由子进程模板提供）。
 - [ ] 模拟盘与实盘对照回测、因子衰减监控。
-- [ ] 带凭据数据源在转发或保存 `stderr_tail` 前将已知秘密值替换为 `<redacted>`（替代丢弃 stderr），并移除非 Unix 直接 `bail`。
-- [ ] 适配器凭据参数从命令行 `--key value` 改为环境变量或 stdin 初始化消息，避免本机进程列表（`ps`）泄漏。
-- [ ] 凭据键匹配 `secret_key` 从子串 `"key"` 收窄为单词边界或后缀匹配，避免误伤 `primary_key`、`keyword` 等字段。
+- [x] 带凭据数据源在转发或保存 `stderr_tail` 前将已知秘密值替换为 `<redacted>`（替代丢弃 stderr），并移除非 Unix 直接 `bail`。
+- [x] 适配器凭据参数从命令行 `--key value` 改为环境变量或 stdin 初始化消息，避免本机进程列表（`ps`）泄漏。
+- [x] 凭据键匹配 `secret_key` 从子串 `"key"` 收窄为单词边界或后缀匹配，避免误伤 `primary_key`、`keyword` 等字段。
 - [x] Python 适配器 SDK（`sdk/python/`）补充 `SourceDescription.kind = "events"` 与事件流输出支持（v1 仅支持 `bars`）。

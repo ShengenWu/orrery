@@ -30,6 +30,14 @@
 
 `shortable` 默认在 US 和 HK 为 `true`，在 CN、CRYPTO 及其他市场为 `false`。适配器可覆盖该值。标的列表不可用或缺少相应字段时，账户使用市场预设。
 
+#### 适配器凭据初始化
+
+引擎在每次启动或重启适配器后检查注册表参数。普通参数仍通过 `--key value` 传递。顶层参数本身或任一子孙键命中凭据规则时，整个顶层参数移入进程收到的第一行 stdin 请求 `{"op":"init","args":{…}}`。字符串原样传递，表和数组保留 JSON 结构。进程命令行和环境变量均不携带这些值。授信预览中的对应顶层参数显示为 `<redacted>`。没有凭据参数时，首包沿用原有请求。
+
+使用新版 Rust 或 Python SDK 的适配器会在构造前合并 `init.args`，同名 stdin 参数覆盖命令行参数，结构化值可从字符串参数映射中按 JSON 解析。手写协议适配器须在首个业务请求前接受 `init` 并返回 `{"ok":true,"result":{"init":true}}`。拒绝、无效确认或超时将数据源标为 `unavailable`，错误为“适配器不支持凭据初始化，请升级 qb-adapter-sdk / quant_bench SDK”。
+
+引擎收集并去重本次 `init` 的所有字符串叶子。诊断流以原始字节匹配，长值优先，匹配项替换为 `<redacted>` 后才解码 UTF-8。截断时丢弃不完整的行，防止保留跨越截断边界的秘密残片。若任一字符串短于 4 字节（包括空字符串），子进程 stderr 整体扣留，诊断仅记录 `stderr withheld: credential shorter than 4 bytes`。协议错误中回显的 stdout 和适配器返回的错误文本同样经过脱敏。
+
 #### 工作区本地注册表
 
 工作区可在 `quant-bench.toml` 同级放置可选的 `registry.toml`。引擎按 ID 整条替换 `[sources]`、`[universes]` 和 `[markets]` 中的同名全局条目，其余条目从全局继承。两层可以互相引用数据源，引用在合并后校验。内置全市场池由生效的数据源生成。全局和本地路径指向同一文件时，该文件按全局层处理。
@@ -444,6 +452,8 @@ v2 的 `execution_overrides.accounting` 取 `"shares"` 或 `"weights"`，缺省�
 
 ### 2.1 MCP Tools 清单（同时镜像为 `qb` CLI 子命令与 HTTP REST）
 
+MCP 的 `test_adapter` 不接受凭据参数。带凭据的数据源请在 `registry.toml` 登记，人工授信后运行 `qb source test <id>`。
+
 | 分类 | MCP Tool 名 | 作用 |
 |---|---|---|
 | **数据** | `list_sources` / `list_universes` / `list_instruments` | 列出已注册的数据源、标的池，按关键字搜索标的 |
@@ -618,7 +628,7 @@ Finding 的每个 `run_ids` 和 `eval_ids` 引用都必须存在且归属于该 
 - `POST /api/v1/runs/{id}/replay` 接收 [ReplayRequest](../spec/ReplayRequest.schema.json)，按原策略、因子定义、窗口、基准和实际执行配置重建数据，并保存父级为原运行的新运行。重放使用新读取的数据，返回 [ReplayResult](../spec/ReplayResult.schema.json)，逐标列出面板差异，比较净值、日收益和摘要指标。证据校验失败或 Artifact 文件发生漂移时返回 HTTP 409。传入 `{"allow_artifact_drift":true}` 可使用仍可读取的新版 Artifact，结果列出发生漂移的因子和警告。
 - 子进程运行在 `RunEvidence.subprocess` 保存 [`SubprocessSnapshot`](../spec/SubprocessSnapshot.schema.json)，包括本地 ID、代码与配置 SHA-256、可选代码版本、已排序的依赖清单及其 SHA-256，以及实际使用的合并参数。Python 清单包含解释器版本。重放再次校验工作区信任，并分别比较代码、配置与依赖。漂移默认返回 HTTP 409，列出 `strategy_drift` 中的 `code`、`config` 或 `deps`。HTTP 或 MCP `replay_run` 传入 `allow_strategy_drift: true` 后可重放并在结果中查看漂移和警告。
 - REST 与 MCP 的重放均支持独立的 `allow_dataset_drift`，默认值为 `false`。已冻结的 Dataset 发生内容哈希变化时默认返回 HTTP 409。传入 `{"allow_dataset_drift":true}` 可使用完整且仍提供所需字段的新版本，响应在 `drifted_datasets` 中列出相应 ID，并给出警告。Dataset 缺失、损坏或不可读时均返回 HTTP 409。`mismatched_symbols` 汇总主面板与已记录的粗面板中发生哈希变化的标的。
-- 数据源快照仅在适配器参数中脱敏。参数键名（含嵌套对象）中包含 `token`、`secret`、`password` 或 `key` 时，不区分大小写，将值替换为 `"<redacted>"`。顶层参数以键名记录，嵌套参数以 JSON Pointer 记录。重放只从当前同名数据源补回列出的参数，缺失时返回错误。其他配置取自原运行。
+- 数据源快照在适配器参数中识别凭据键。键名按下划线、连字符、点、空格和驼峰边界切分，再转小写。任一词为 `token`、`secret`、`password`、`passwd`、`pwd`、`passphrase`、`credential`、`credentials` 或 `apikey` 时脱敏。单独的 `key`，以及紧邻 `api`、`secret`、`access`、`private`、`auth`、`app`、`client`、`signing`、`encryption` 或 `master` 的后置 `key` 同样脱敏。新运行保留 `primary_key`、`sort_key`、`keyword` 等普通参数。脱敏值替换为 `"<redacted>"`，顶层参数以键名记录，嵌套参数以 JSON Pointer 记录。重放按证据自身的 `redacted_keys` 从当前同名数据源补回原来列出的参数（包括旧证据中的 `primary_key`），缺失时返回错误。其他配置取自原运行。
 - 重放继承原运行的课题，以本次请求的身份保存，并标记 `purpose = replay`。Agent 必须具备原课题，有样本外窗口时在读取行情、Artifact 或 Dataset 内容前原子扣减该课题额度，并记录访问。预检通过数据源声明及 Dataset 元数据校验面板字段，普通请求引用未知字段时返回 HTTP 400 并保留额度。重放计入样本外访问记录，工作区和课题族试验次数保持不变。
 
 摘要的 [execution_assumptions](../spec/ExecutionAssumptionsSummary.schema.json) 提供实际周期、核算模式、成交价、信号延迟、基础费率和执行配置标记。证据保存 [完整执行假设](../spec/ExecutionAssumptionsFull.schema.json)，含账户、融资、冲击、参与率与解析后的市场约束。两处均披露按本次配置及数据触发的已知局限。

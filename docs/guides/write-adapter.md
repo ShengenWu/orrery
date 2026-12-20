@@ -64,6 +64,8 @@ qb source register my_source \
 
 引擎首次用到数据源时启动 `<adapter> serve --path <path> --market … [--key value]…`，进程常驻；请求是 stdin 上的一行 JSON，数据以 Arrow IPC 流写回 stdout。适配器崩溃只影响它自己，引擎会报错并在下次请求时重启它。
 
+在 `registry.toml` 中填写凭据。每次启动带凭据的数据源时，引擎在首个业务请求前通过 stdin 发送 `{"op":"init","args":{…}}`。新版 SDK 会在适配器构造前合并参数。手写协议适配器须接收该行，将 `args` 合并到启动参数（同名键以 `init` 为准），并回复 `{"ok":true,"result":{"init":true}}`。表和数组以 JSON 传递。无凭据的数据源沿用原启动协议。详见 [凭据初始化与诊断脱敏](../02-contract-and-agent-protocol.md#适配器凭据初始化)。
+
 ## 6. 用 Rust SDK 编写事件源
 
 在 `describe` 中返回 `SourceKind::Events`，并在注册表条目中设置 `kind = "events"`。可填写 `frequency = "events"` 或省略该项。声明事件的数值和分类列。Trait 仍要求实现 `read`，事件读取在 `read_events(&self, req: &ReadRequest, sink: &mut EventSink) -> Result<()>` 中完成。

@@ -9,6 +9,7 @@ use chrono::NaiveDate;
 use qb_adapter_sdk::client::AdapterProcess;
 use qb_adapter_sdk::validate::{validate_batches, validate_description};
 use qb_adapter_sdk::{NaturalOrder, ReadRequest, bar_schema_with_categories, days_since_epoch};
+use serde_json::json;
 
 fn python_with_pyarrow() -> Option<PathBuf> {
     let python = env::var_os("QB_PYTHON")
@@ -69,11 +70,12 @@ fn python_adapter_matches_rust_protocol() {
     let date = NaiveDate::from_ymd_opt(2024, 1, 3).unwrap();
 
     for (frequency, daily, bars_per_day) in [("1d", true, 1), ("4h", false, 2)] {
-        let mut adapter = AdapterProcess::spawn(
+        let mut adapter = AdapterProcess::spawn_with_credentials(
             Path::new("/usr/bin/env"),
             &leading,
             path.to_str().unwrap(),
-            &[("frequency".into(), frequency.into())],
+            &[("frequency".into(), "1d".into())],
+            if daily { Default::default() } else { json!({"frequency":frequency}).as_object().unwrap().clone() },
         )
         .unwrap();
         let desc = adapter.describe().unwrap();
