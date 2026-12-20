@@ -78,10 +78,9 @@ qb source register my_source \
 
 Python SDK 支持 `bars` 和 `events`。默认 `kind` 为 `"bars"`，行情适配器在 `read` 中使用 `BarSink`。参见 [SDK 实现](../../sdk/python/src/quant_bench/adapter.py)和[合成行情适配器](../../sdk/python/examples/sample_adapter.py)。
 
-确保 `qb` 在 `PATH` 中，并在已激活的 Python 3.11+ 环境从仓库根目录执行：
+在 Python 3.11+ 环境中执行 `pip install quant_bench-0.1.0-py3-none-any.whl` 安装发布版 SDK。源码开发时，在仓库根目录运行 `pip install -e sdk/python`。确保 `qb` 在 `PATH` 中，再从仓库根目录运行源码示例。
 
 ```sh
-python3 -m pip install -e sdk/python
 python3 sdk/python/examples/sample_adapter.py test --path examples/demo-workspace/data --frequency 4h
 ```
 

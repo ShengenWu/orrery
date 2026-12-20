@@ -49,10 +49,9 @@ For failed formal runs, inspect `<state_dir>/runs/failed/<run_id>/` for partial 
 
 ## Run the demo
 
-From the repository root, install the SDK in the Python environment that will run the strategy:
+In the Python environment that will run the strategy, install the release wheel with `pip install quant_bench-0.1.0-py3-none-any.whl`. For source development, install with `pip install -e sdk/python` from the repository root. The example starts at the repository root.
 
 ```sh
-python3 -m pip install -e sdk/python
 cd examples/demo-workspace
 qb workspace trust
 qb backtest --workspace . --spec specs/04_subprocess_momentum.json
