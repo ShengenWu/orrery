@@ -35,6 +35,7 @@ import Testing
         local.timeZone = .current
         let midnight = try #require(local.date(from: DateComponents(year: 2024, month: 2, day: 29)))
 
+        // The QB.dateParser fallback returns local midnight. A separate pre-R4 PR will align it with the fast path's noon UTC.
         #expect(QB.parseBarTime(input) == midnight)
         #expect(QB.formatBarTime(input, timezone: nil) == raw)
     }

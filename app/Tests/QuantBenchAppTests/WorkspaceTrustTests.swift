@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import Testing
 @testable import QuantBenchApp
@@ -43,9 +44,10 @@ import Testing
     @Test func declinesOnlyForSameWorkspacePathAndRegistryDigest() async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
-        let suiteName = "QuantBenchAppTests.\(UUID().uuidString)"
+        let suiteName = "QuantBenchAppTests.trust.decline"
         let preferences = try #require(UserDefaults(suiteName: suiteName))
-        defer { preferences.removePersistentDomain(forName: suiteName) }
+        preferences.removePersistentDomain(forName: suiteName)
+        defer { removeTestPreferences(preferences, suiteName: suiteName) }
         let state = makeState(in: directory.url, preferences: preferences, environment: [:])
 
         #expect(state.engineMode == .managed)
@@ -92,10 +94,10 @@ import Testing
     @Test func externalEngineUsesConfiguredURLAndDoesNotOpenReview() async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
-        let suiteName = "QuantBenchAppTests.\(UUID().uuidString)"
-        let preferences = try #require(UserDefaults(suiteName: suiteName))
-        defer { preferences.removePersistentDomain(forName: suiteName) }
-        preferences.set("https://preferred.invalid", forKey: "engineURL")
+        let suiteName = "QuantBenchAppTests.trust.external"
+        let preferences = try #require(ExternalEngineTestDefaults(suiteName: suiteName))
+        preferences.removePersistentDomain(forName: suiteName)
+        defer { removeTestPreferences(preferences, suiteName: suiteName) }
 
         let fromPreferences = makeState(in: directory.url, preferences: preferences,
                                         environment: ["QB_ENGINE_URL": "file:///unsupported"])
@@ -119,6 +121,21 @@ import Testing
         #expect(fromEnvironment.trustReview == nil)
     }
 
+    private func removeTestPreferences(_ preferences: UserDefaults, suiteName: String) {
+        preferences.removePersistentDomain(forName: suiteName)
+        _ = CFPreferencesAppSynchronize(suiteName as CFString)
+        let file = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Preferences", isDirectory: true)
+            .appendingPathComponent("\(suiteName).plist")
+        do {
+            try FileManager.default.removeItem(at: file)
+        } catch CocoaError.fileNoSuchFile {
+            return
+        } catch {
+            Issue.record("Could not remove test preferences \(file.lastPathComponent): \(error)")
+        }
+    }
+
     @MainActor
     private func makeState(in directory: URL, preferences: UserDefaults, environment: [String: String]) -> AppState {
         let configuration = URLSessionConfiguration.ephemeral
@@ -130,6 +147,13 @@ import Testing
                                                             symlinkURL: directory.appendingPathComponent("bin/qb")),
                         client: EngineClient(configuration: configuration), defaultWorkspaceURL: directory,
                         environment: environment, detectMCPStatuses: { [] })
+    }
+}
+
+private final class ExternalEngineTestDefaults: UserDefaults {
+    // Keep the fixture in memory so cfprefsd cannot rewrite its plist after teardown.
+    override func string(forKey defaultName: String) -> String? {
+        defaultName == "engineURL" ? "https://preferred.invalid" : super.string(forKey: defaultName)
     }
 }
 
