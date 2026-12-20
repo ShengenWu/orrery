@@ -80,9 +80,9 @@ Dataset 与原生分类列一样为池内和池外标的保留有效标签。选
 
 #### 事件型数据源（M7.3b）
 
-注册表与适配器 `describe` 均声明 `kind = "events"`，`frequency` 可为 `"events"` 或省略。缺省 `kind` 为 `"bars"`。事件源与 Bars 源共用健康检查和工作区信任规则。行情面板、回测、因子评估、相关性及 `POST /api/v1/bars` 的主源必须是 Bars 源。Rust 适配器 SDK 通过 `read_events` 和 `EventSink` 输出事件源。v1 的 Python 适配器 SDK（`sdk/python/`）仅支持 `bars`，`events` 由 Rust SDK 或直接输出 Arrow IPC 的适配器提供。
+注册表与适配器 `describe` 均声明 `kind = "events"`，`frequency` 可为 `"events"` 或省略。缺省 `kind` 为 `"bars"`。事件源与 Bars 源共用健康检查和工作区信任规则。行情面板、回测、因子评估、相关性及 `POST /api/v1/bars` 的主源必须是 Bars 源。Rust 和 Python 适配器 SDK 均通过 `read_events` 和 `EventSink` 输出事件源。
 
-- 每批 Arrow IPC 包含非空 `symbol: Utf8` 和 `event_time: Timestamp(Millisecond, UTC)`。`available_at` 存在时必须为同一时间戳型且整列非空。只有整列缺失且注册表显式配置了正整数 `delay`（`m`、`h`、`d`、`w`）时，才用带溢出检查的 `event_time + delay` 计算可见时刻。适配器按 `available_at` 的 UTC 日期执行包含首尾的读请求。由 `delay` 合成的源按 `event_time` 的 UTC 日期执行请求，引擎相应提前读起点并按毫秒过滤。
+- 每批 Arrow IPC 包含非空 `symbol: Utf8` 和 `event_time: Timestamp(Millisecond, UTC)`。`available_at` 存在时必须为同一时间戳型，每行均非空且不早于 `event_time`。只有整列缺失且注册表显式配置了正整数 `delay`（`m`、`h`、`d`、`w`）时，才用带溢出检查的 `event_time + delay` 计算可见时刻。适配器按 `available_at` 的 UTC 日期执行包含首尾的读请求。由 `delay` 合成的源按 `event_time` 的 UTC 日期执行请求，引擎相应提前读起点并按毫秒过滤。
 - `fields` 声明可空的 `Float64` 数值，`categorical_fields` 声明可空的 `Utf8` 分类，两者合计至少一列。事件列名及其派生的 `<field>_count` 在生效的源和工作区 Dataset 之间全局唯一。事件字段保留标准 bar 字段、`symbol`、`ts`、`event_time`、`available_at`、`member` 和 `_count` 后缀。DSL 直接按字段名引用，既有主源字段和 Dataset 保有解析优先级。纯 Bars 请求无需探测事件源。
 - 同一标的在 `(bar_ends[t-1], bar_ends[t]]` 内到达的行归入 `t`，第 0 根 bar 的计数区间为 `[bars[0], bar_ends[0]]`。最后一根 bar 之后的可见时间超出窗口。同桶按 `(available_at, event_time, 流内行序)` 升序；修订保留为单独观测，原先可见的历史结果保持不变。`tf` 按目标周期的 bar 结束时间重新对齐。
 - 数值聚合跳过 null 和非有限值，支持 `last`（默认）、`first`、`sum`、`mean`、`max`、`min`。分类取最后一个非 null 值，可用于分组运算和选股。每个数值字段及显式请求计数的分类字段对应一个 `Float64` `<field>_count`，无有效值时为 `0.0`。

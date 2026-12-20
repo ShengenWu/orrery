@@ -64,9 +64,9 @@ Send each symbol, `event_time` and `available_at` in UTC epoch milliseconds, and
 
 The engine aligns visibility to the target bar's end using `available_at` or `event_time + delay`. Retain revisions as separate rows with their own availability timestamps. The same `cargo run --release -- test --path …` command calls the SDK's `self_test`, which exercises `read_events` and validates the Arrow event output. [Event-source contract](../02-contract-and-agent-protocol.md#事件型数据源m73b)
 
-## 7. Write a Python bars adapter
+## 7. Write a Python adapter
 
-The v1 Python adapter SDK supports `bars`. Use the Rust SDK or emit Arrow IPC directly for `events`. See the [SDK implementation](../../sdk/python/src/quant_bench/adapter.py) and the [synthetic sample adapter](../../sdk/python/examples/sample_adapter.py).
+The Python SDK supports `bars` and `events`. The default `kind` is `"bars"`. Bars adapters implement `read` using `BarSink`. See the [SDK implementation](../../sdk/python/src/quant_bench/adapter.py) and the [synthetic bars adapter](../../sdk/python/examples/sample_adapter.py).
 
 From the repository root, with `qb` on `PATH` and an active Python 3.11+ environment:
 
@@ -76,6 +76,57 @@ python3 sdk/python/examples/sample_adapter.py test --path examples/demo-workspac
 ```
 
 The sample produces its own bars. The test uses a temporary registry and invokes `qb source test`. It finds `qb` on `PATH` or via `QB_BIN`.
+
+### Event sources
+
+Set `kind = "events"` in the registry and in `SourceDescription`. Set `frequency` to `"events"` or leave it empty. Build projected PyArrow batches in `read_events` and emit them with `EventSink.write_batch`. `sink.schema` supplies the event key and field types for the request. This example emits an initial release and a revision with the same `event_time`.
+
+```python
+from datetime import datetime, timezone
+
+import pyarrow as pa
+
+from quant_bench import Adapter, EventSink, InstrumentEntry, ReadRequest, SourceDescription, run
+
+
+class Earnings(Adapter):
+    def __init__(self, args):
+        self.symbol = "US:AAPL"
+
+    def describe(self):
+        return SourceDescription(
+            "US", "events", "UTC", "USD", "raw", ["eps"], "by_symbol",
+            ["rating"], kind="events",
+        )
+
+    def instruments(self):
+        return [InstrumentEntry(self.symbol, "2024-01-02", "2024-01-04")]
+
+    def read(self, req, sink):
+        raise NotImplementedError
+
+    def read_events(self, req: ReadRequest, sink: EventSink) -> None:
+        event_time = datetime(2024, 1, 2, 15, tzinfo=timezone.utc)
+        releases = [
+            (datetime(2024, 1, 3, 21, tzinfo=timezone.utc), 2.0, "initial"),
+            (datetime(2024, 1, 4, 20, tzinfo=timezone.utc), 1.8, "revised"),
+        ]
+        schema = sink.schema
+        columns = {field.name: [] for field in schema}
+        for available_at, eps, rating in releases:
+            if req.wants_symbol(self.symbol) and req.wants_date(available_at.date().isoformat()):
+                row = dict(symbol=self.symbol, event_time=event_time,
+                           available_at=available_at, eps=eps, rating=rating)
+                for name in columns:
+                    columns[name].append(row[name])
+        sink.write_batch(pa.RecordBatch.from_arrays(list(columns.values()), schema=schema))
+
+
+if __name__ == "__main__":
+    run(Earnings)
+```
+
+With explicit availability, every `available_at` must be present and at or after `event_time`. Filter by the UTC date of `available_at`. With a positive registry `delay`, such as `delay = "1d"`, call `sink.omit_available_at()` before reading `sink.schema` to omit the entire column, then filter by the UTC date of `event_time`. Save the example as `earnings.py` and run `python3 earnings.py test --path .`. For the version that omits the column, pass `--delay 1d` to the self-test.
 
 ## 8. Use a workspace-local registry
 
