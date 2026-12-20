@@ -148,6 +148,9 @@ enum QB {
     static let dateParser: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = utc
+        formatter.isLenient = false
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter
     }()
@@ -175,7 +178,7 @@ enum QB {
                   bytes[20..<zone].allSatisfy({ (48...57).contains($0) }) else { return nil }
             return try? fractionalBarTime.parse(s)
         }) { return parsed }
-        if s.utf8.count == 10 { return dateParser.date(from: s) }
+        if s.utf8.count == 10 { return dateParser.date(from: s)?.addingTimeInterval(12 * 60 * 60) }
         return (try? barTime.parse(s)) ?? (try? fractionalBarTime.parse(s))
     }
 
