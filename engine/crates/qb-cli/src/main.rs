@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 mod strategy_scaffold;
 
 #[derive(Parser)]
-#[command(name = "qb", about = "quant-bench: Agent-native quantitative research engine CLI")]
+#[command(name = "qb", about = "quant-bench: Agent-native quantitative research engine CLI", version = env!("QB_CLI_VERSION"))]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -1446,6 +1446,24 @@ mod tests {
     use axum::{Json, Router};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn version_flag_exits_successfully() {
+        let version = Cli::try_parse_from(["qb", "--version"]).err().unwrap();
+        assert_eq!(version.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(version.exit_code(), 0);
+        let output = version.to_string();
+        assert_eq!(output.trim_end(), format!("qb {}", env!("QB_CLI_VERSION")));
+        let semver = env!("CARGO_PKG_VERSION");
+        assert!(output.starts_with(&format!("qb {semver}")));
+        if let Some((_, suffix)) = output.trim_end().split_once(" (") {
+            let sha = suffix.strip_suffix(')').unwrap();
+            assert!((8..=40).contains(&sha.len()));
+            assert!(sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        } else {
+            assert_eq!(output.trim_end(), format!("qb {semver}"));
+        }
+    }
 
     #[test]
     fn backtest_rejects_launch_keys_before_typed_parsing() {

@@ -9,10 +9,37 @@ BUNDLE="${QB_BUNDLE_OUT:-$APP_DIR/.build/QuantBench.app}"
 SIGN_IDENTITY="${QB_SIGN_IDENTITY:--}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/engine/target}"
 
-CARGO_ARGS=(--locked --target aarch64-apple-darwin --manifest-path "$REPO_DIR/engine/Cargo.toml" --bin qb)
+CARGO_MANIFEST="$REPO_DIR/engine/Cargo.toml"
+VERSION="$(awk '
+  /^[[:space:]]*\[/ { workspace_package = ($0 ~ /^[[:space:]]*\[workspace\.package\][[:space:]]*(#.*)?$/) }
+  workspace_package && /^[[:space:]]*version[[:space:]]*=/ {
+    if ($0 ~ /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"[[:space:]]*(#.*)?$/) {
+      split($0, fields, "\""); print fields[2]
+    }
+    exit
+  }
+' "$CARGO_MANIFEST")"
+if [ -z "$VERSION" ]; then
+  echo "Expected a numeric [workspace.package].version in $CARGO_MANIFEST" >&2
+  exit 1
+fi
+
+LICENSE_FILES=(LICENSE NOTICE THIRD_PARTY_LICENSES)
+for license in "${LICENSE_FILES[@]}"; do
+  if [ ! -f "$REPO_DIR/$license" ]; then
+    echo "Missing bundle license file $license" >&2
+    exit 1
+  fi
+done
+
+CARGO_ARGS=(--locked --target aarch64-apple-darwin --manifest-path "$CARGO_MANIFEST" --bin qb)
 if [ "$CONFIG" = release ]; then
   CARGO_ARGS+=(--release)
 fi
+if [ "${QB_CARGO_OFFLINE:-0}" = 1 ]; then
+  CARGO_ARGS+=(--offline)
+fi
+# Cargo inherits QB_GIT_SHA when the caller builds from a Git archive.
 cargo build "${CARGO_ARGS[@]}"
 
 SWIFT_ARGS=(-c "$CONFIG" --arch arm64 --package-path "$APP_DIR")
@@ -28,6 +55,9 @@ mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 cp "$BUILD_DIR/QuantBenchApp" "$BUNDLE/Contents/MacOS/QuantBenchApp"
 cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/$CONFIG/qb" "$BUNDLE/Contents/MacOS/qb"
 cp -R "$BUILD_DIR/QuantBenchApp_QuantBenchApp.bundle" "$BUNDLE/Contents/Resources/"
+for license in "${LICENSE_FILES[@]}"; do
+  cp "$REPO_DIR/$license" "$BUNDLE/Contents/Resources/"
+done
 
 # App icon: Icon Composer document (layered SVG, Liquid Glass rendered by the system).
 ICON_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/quantbench-icon.XXXXXX")"
@@ -38,7 +68,7 @@ xcrun actool "$APP_DIR/Icon/AppIcon.icon" \
   --app-icon AppIcon \
   --output-partial-info-plist "$ICON_TEMP/AppIcon-partial.plist" > /dev/null
 
-cat > "$BUNDLE/Contents/Info.plist" << 'EOF'
+cat > "$BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -58,7 +88,7 @@ cat > "$BUNDLE/Contents/Info.plist" << 'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>$VERSION</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
@@ -81,8 +111,17 @@ for executable in QuantBenchApp qb; do
   fi
 done
 
-codesign --force --options runtime --sign "$SIGN_IDENTITY" "$BUNDLE/Contents/MacOS/qb"
-codesign --force --options runtime --sign "$SIGN_IDENTITY" "$BUNDLE"
+SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [ "$SIGN_IDENTITY" != - ]; then
+  SIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
+fi
+find "$BUNDLE/Contents" -type f -print0 > "$ICON_TEMP/bundle-files"
+while IFS= read -r -d '' item; do
+  if [[ "$(file -b "$item")" == Mach-O* ]]; then
+    codesign "${SIGN_ARGS[@]}" "$item"
+  fi
+done < "$ICON_TEMP/bundle-files"
+codesign "${SIGN_ARGS[@]}" "$BUNDLE"
 codesign --verify --strict "$BUNDLE"
 
 if [ "${QB_NO_LAUNCH:-0}" = 1 ]; then
