@@ -947,6 +947,15 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             return Ok(Value::String(out));
         }
         "test_adapter" => {
+            if let Some(adapter_args) = args.get("adapter_args").and_then(Value::as_object) {
+                let keys = qb_schema::secrets::secret_top_level_keys(adapter_args);
+                if !keys.is_empty() {
+                    bail!(
+                        "test_adapter does not accept credential parameters ({}); register the source in registry.toml, trust the workspace, and run qb source test <id>",
+                        keys.join(", "),
+                    );
+                }
+            }
             let check_workspace = || async {
                 let workspace = get("/api/v1/workspace").send().await?.error_for_status()?
                     .json::<qb_schema::WorkspaceInfo>().await?;
@@ -1303,6 +1312,71 @@ fn slice_chart_bundle(bundle: &mut Value, start: Option<&str>, end: Option<&str>
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_adapter_rejects_credentials_before_workspace_or_process_access() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /api/v1/workspace "));
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let body = json!({
+                "name":"fixture", "root_dir":"/sample", "base_currency":"USD",
+                "registry_path":"/sample/registry.toml", "sources":[], "universes":[], "markets":[],
+                "trust":{"trusted":true,"has_local_registry":false}
+            }).to_string();
+            socket.get_mut().write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await.unwrap();
+        });
+        let top = "synthetic-mcp-direct";
+        let nested = "synthetic-mcp-nested";
+        let sibling = "synthetic-mcp-sibling";
+        let mut messages = String::new();
+        for (id, args) in [
+            json!({"api_key":top}),
+            json!({"settings":{"endpoints":[{"authToken":nested,"host":sibling}]}}),
+            json!({"layout":"long","primary_key":"row_id"}),
+        ].into_iter().enumerate() {
+            messages.push_str(&json!({
+                "id":id,"method":"tools/call","params":{"name":"test_adapter","arguments":{
+                    "adapter":"/bin/echo","path":"/sample","adapter_args":args
+                }}
+            }).to_string());
+            messages.push('\n');
+        }
+        let mut output = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5),
+            run_mcp(messages.as_bytes(), &mut output, &|| std::future::ready(Ok(base.clone()))),
+        ).await.unwrap().unwrap();
+        server.await.unwrap();
+        let text = str::from_utf8(&output).unwrap();
+        assert!([top, nested, sibling].iter().all(|value| !text.contains(value)));
+        let responses: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(responses.len(), 3);
+        for (index, key) in ["api_key", "settings"].into_iter().enumerate() {
+            let result = &responses[index]["result"];
+            assert_eq!(result["isError"], true);
+            let error = result["content"][0]["text"].as_str().unwrap();
+            assert!(error.contains(&format!("credential parameters ({key})")));
+            assert!(error.contains("qb source test <id>"));
+        }
+        assert_eq!(responses[2]["result"]["isError"], false);
+        assert_eq!(responses[2]["result"]["content"][0]["text"],
+            "test --path /sample --layout long --primary_key row_id\n");
+    }
 
     #[tokio::test]
     async fn stdio_answers_local_requests_and_stays_alive_without_an_engine() {

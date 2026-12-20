@@ -1,7 +1,7 @@
 //! Workspace trust is local to this user and binds the exact registry bytes.
 
 use crate::registry::{
-    Registry, SourceEntry, normalize_absolute_path, redact_source_entry, same_registry_path,
+    Registry, SourceEntry, normalize_absolute_path, same_registry_path,
 };
 use crate::sources::SourceDisabledError;
 use anyhow::{Context, Result, bail, ensure};
@@ -256,26 +256,14 @@ fn custom_adapter_command(id: &str, entry: &SourceEntry) -> CustomAdapterCommand
     let executable = entry.cargo_adapter_executable().ok().flatten();
     let adapter_path =
         executable.map_or_else(|| entry.adapter.clone(), |path| path.display().to_string());
-    let (redacted, keys) = redact_source_entry(entry);
-    let mut args = entry.clone();
-    if !keys.is_empty() {
-        for (key, value) in &mut args.adapter_args {
-            if let Some(safe) = redacted
-                .get(key)
-                .filter(|safe| serde_json::to_value(&*value).as_ref().ok() != Some(*safe))
-            {
-                *value = serde_json::from_value(safe.clone())
-                    .unwrap_or_else(|_| toml::Value::String("<redacted>".into()));
-            }
-        }
-    }
+    let (args, init) = entry.process_parameters();
     let mut argv = vec![
         adapter_path.clone(),
         "serve".into(),
         "--path".into(),
         entry.path.clone(),
     ];
-    for (key, value) in args.process_args() {
+    for (key, value) in args.into_iter().chain(init.into_iter().map(|(key, _)| (key, "<redacted>".into()))) {
         argv.extend([format!("--{key}"), value]);
     }
     CustomAdapterCommand {

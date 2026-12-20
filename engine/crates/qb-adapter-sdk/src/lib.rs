@@ -39,7 +39,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -653,12 +653,12 @@ pub trait Adapter {
     }
 }
 
-/// Command-line arguments passed to an adapter.
+/// Arguments passed to an adapter.
 #[derive(Debug, Clone, Default)]
 pub struct AdapterArgs {
     /// Raw data location (`path` in the registry).
     pub path: PathBuf,
-    /// Extra `--key value` pairs (`adapter_args` in the registry).
+    /// Extra registry parameters from argv and the optional stdin init message.
     pub extra: HashMap<String, String>,
 }
 
@@ -706,15 +706,24 @@ pub fn run<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(make: F) {
 /// Like [`run`], with explicit arguments (`serve|test --path … [--key value]…`).
 pub fn run_with_args<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(argv: &[String], make: F) {
     let result = (|| -> Result<i32> {
-        let (cmd, args, opts) = AdapterArgs::parse_from(argv)?;
+        let (cmd, mut args, _) = AdapterArgs::parse_from(argv)?;
+        ensure!(matches!(cmd.as_str(), "serve" | "test"), "unknown command '{}': expected serve or test", cmd);
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut out = stdout.lock();
+        let (first, initialized) = if cmd == "serve" || !stdin.is_terminal() {
+            receive_init(&mut reader, &mut out, &mut args)?
+        } else {
+            (None, false)
+        };
         let adapter = make(&args).context("failed to construct adapter")?;
-        match cmd.as_str() {
-            "serve" => {
-                serve(&adapter)?;
-                Ok(0)
-            }
-            "test" => Ok(if validate::self_test(&adapter, &opts)? { 0 } else { 1 }),
-            other => bail!("unknown command '{}': expected serve or test", other),
+        if cmd == "serve" || initialized {
+            serve_requests(&adapter, &mut reader, &mut out, first)?;
+            Ok(0)
+        } else {
+            drop(out);
+            Ok(if validate::self_test(&adapter, &args.extra)? { 0 } else { 1 })
         }
     })();
     match result {
@@ -723,6 +732,38 @@ pub fn run_with_args<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(argv: &[S
             eprintln!("adapter error: {:#}", e);
             std::process::exit(2);
         }
+    }
+}
+
+/// Read an optional init before constructing the adapter. Preserve a legacy first request.
+fn receive_init(
+    reader: &mut impl BufRead, out: &mut impl Write, args: &mut AdapterArgs,
+) -> Result<(Option<String>, bool)> {
+    let mut line = String::new();
+    loop {
+        if reader.read_line(&mut line)? == 0 {
+            return Ok((None, false));
+        }
+        if !line.trim().is_empty() {
+            break;
+        }
+        line.clear();
+    }
+    if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line)
+        && message["op"] == "init"
+    {
+        let Some(values) = message["args"].as_object() else {
+            respond(out, Err(anyhow!("init args must be an object")))?;
+            bail!("invalid adapter init");
+        };
+        args.extra.extend(values.iter().map(|(key, value)| {
+            let argument = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+            (key.clone(), argument)
+        }));
+        write_json(out, &serde_json::json!({"ok": true, "result": {"init": true}}))?;
+        Ok((None, true))
+    } else {
+        Ok((Some(line), false))
     }
 }
 
@@ -792,17 +833,25 @@ pub fn serve<A: Adapter + ?Sized>(adapter: &A) -> Result<()> {
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    serve_requests(adapter, &mut reader, &mut out, None)
+}
+
+fn serve_requests<A: Adapter + ?Sized>(
+    adapter: &A, reader: &mut impl BufRead, mut out: &mut impl Write, first: Option<String>,
+) -> Result<()> {
     let desc = adapter.describe()?;
-    let mut line = String::new();
+    let mut line = first.unwrap_or_default();
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if line.is_empty() && reader.read_line(&mut line)? == 0 {
             return Ok(());
         }
         if line.trim().is_empty() {
+            line.clear();
             continue;
         }
-        let req: Request = match serde_json::from_str(line.trim()) {
+        let parsed = serde_json::from_str(line.trim());
+        line.clear();
+        let req: Request = match parsed {
             Ok(r) => r,
             Err(e) => {
                 write_json(&mut out, &serde_json::json!({"ok": false, "error": format!("bad request: {}", e)}))?;

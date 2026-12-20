@@ -10,7 +10,7 @@
 //! adjustment = "split"
 //! path = "/data/alpaca/daily_clean"   # raw data, read in place
 //! adapter = "/adapters/alpaca_csv"     # `standard`, an adapter executable, or its cargo project dir
-//! # any other key is passed to the adapter as `--key value` (e.g. `layout = "long"` for `standard`)
+//! # extra keys use `--key value` or the credential init message
 //!
 //! [universes.us_etf_38]
 //! market = "US"
@@ -23,7 +23,7 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use qb_adapter_sdk::SourceKind;
-use qb_schema::{ExecutionConfig, MarketInfo, UniverseInfo, default_benchmark};
+use qb_schema::{ExecutionConfig, MarketInfo, UniverseInfo, default_benchmark, secrets::{is_secret_key, secret_top_level_keys}};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -64,50 +64,19 @@ pub struct SourceEntry {
     pub field_aggregations: BTreeMap<String, FieldAgg>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bars_per_year: BTreeMap<qb_schema::Timeframe, f64>,
-    /// Everything else is passed to the adapter as `--key value`.
+    /// Extra adapter parameters, including credentials sent via stdin.
     #[serde(flatten)]
     pub adapter_args: BTreeMap<String, toml::Value>,
 }
 
 const REDACTED: &str = "<redacted>";
 
-fn secret_key(key: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "token", "secret", "password", "passwd", "pwd", "passphrase",
-        "credential", "credentials", "apikey",
-    ];
-    const KEY_PREFIXES: &[&str] = &[
-        "api", "secret", "access", "private", "auth", "app", "client",
-        "signing", "encryption", "master",
-    ];
-    let mut words = Vec::new();
-    for part in key.split(['_', '-', '.', ' ']).filter(|part| !part.is_empty()) {
-        let mut chars = part.char_indices().peekable();
-        let mut start = 0;
-        let mut previous = None::<char>;
-        while let Some((index, current)) = chars.next() {
-            if current.is_uppercase() && previous.is_some_and(|previous| {
-                previous.is_lowercase() || previous.is_numeric()
-                    || (previous.is_uppercase() && chars.peek().is_some_and(|(_, next)| next.is_lowercase()))
-            }) {
-                words.push(part[start..index].to_lowercase());
-                start = index;
-            }
-            previous = Some(current);
-        }
-        words.push(part[start..].to_lowercase());
-    }
-    words == ["key"]
-        || words.iter().any(|word| WORDS.contains(&word.as_str()))
-        || words.windows(2).any(|pair| pair[1] == "key" && KEY_PREFIXES.contains(&pair[0].as_str()))
-}
-
 fn pointer_key(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
 fn redact_arg(key: &str, value: &mut Value, pointer: &str, root: bool, keys: &mut Vec<String>) {
-    if secret_key(key) {
+    if is_secret_key(key) {
         *value = Value::String(REDACTED.into());
         keys.push(if root && !key.starts_with('/') { key.into() } else { pointer.into() });
     } else {
@@ -607,6 +576,12 @@ impl SourceEntry {
 
     /// `--key value` pairs for the adapter process: the source's own metadata plus its extra keys.
     pub fn process_args(&self) -> Vec<(String, String)> {
+        self.process_parameters().0
+    }
+
+    /// Build argv and the init object together so a credential-bearing top-level argument
+    /// travels as one value, including any ordinary fields in the same table or array.
+    pub(crate) fn process_parameters(&self) -> (Vec<(String, String)>, serde_json::Map<String, Value>) {
         let mut out = vec![
             ("market".to_string(), self.market.clone()),
             ("frequency".to_string(), self.frequency.clone()),
@@ -614,14 +589,24 @@ impl SourceEntry {
             ("currency".to_string(), self.currency.clone()),
             ("adjustment".to_string(), self.adjustment.clone()),
         ];
-        for (k, v) in &self.adapter_args {
+        let mut parameters = self.adapter_args.iter()
+            .map(|(key, value)| (key.clone(), serde_json::to_value(value).expect("adapter argument serializes to JSON")))
+            .collect::<serde_json::Map<_, _>>();
+        let init = secret_top_level_keys(&parameters).into_iter()
+            .map(|key| {
+                let value = parameters.remove(&key).expect("credential key came from parameters");
+                (key, value)
+            })
+            .collect();
+        for k in parameters.keys() {
+            let v = &self.adapter_args[k];
             let val = match v {
                 toml::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
             out.push((k.clone(), val));
         }
-        out
+        (out, init)
     }
 
     /// Resolve the adapter into (executable, leading args).
@@ -748,25 +733,6 @@ symbols = ["US:AAA", "US:BBB"]
         assert_eq!(effective.universes["two"], global.universes["two"]);
         assert!(effective.universes.contains_key("hk_all"));
         assert!(!effective.universes.contains_key("us_all"));
-    }
-
-    #[test]
-    fn classifies_credential_keys_by_word() {
-        for key in [
-            "key", "KEY", "APIKey", "apiKey", "APIKEY", "API_TOKEN", "oauthToken",
-            "clientSecret", "db_password", "ssh-passphrase", "user.passwd", "proxy pwd",
-            "serviceCredentials", "login_credential", "service.access_key", "private-key",
-            "auth.key", "app key", "clientKey", "signing_key", "encryptionKey", "MASTER_KEY",
-        ] {
-            assert!(secret_key(key), "{key}");
-        }
-        for key in [
-            "primary_key", "sort_key", "keyword", "monkey", "key_column", "primaryKey",
-            "SORT_KEY", "primary-key", "sort.key", "key column", "keyCount", "monkeyType",
-            "tokenizer", "passwordless", "secretary", "client/key", "access_keyed",
-        ] {
-            assert!(!secret_key(key), "{key}");
-        }
     }
 
     #[test]

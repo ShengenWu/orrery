@@ -5,13 +5,13 @@ use crate::disk_cache::{CacheStats, ReadCache};
 use crate::events;
 use crate::hash::panel_snapshot_hash;
 use crate::panel::{MarketPanel, PanelBuilder, bar_window_bound, bar_window_bounds};
-use crate::registry::{Registry, SourceEntry, UniverseEntry, UniverseKind, redact_source_entry, restore_redacted_entry, same_registry_path};
+use crate::registry::{Registry, SourceEntry, UniverseEntry, UniverseKind, restore_redacted_entry, same_registry_path};
 use crate::resample::{IncompleteBar, NativeFrequency, discard_incomplete_bar, input_window_start, resample};
 use crate::sessions::Exchange;
 use crate::trust::{ExecutionOrigin, canonical_workspace_path, ensure_adapter_execution_allowed, workspace_trust_info};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::RecordBatch;
-use qb_adapter_sdk::client::{AdapterProcess, AdapterProcessControl, DescribeTimeout, PreparedDescriptionProbe};
+use qb_adapter_sdk::client::{AdapterProcess, AdapterProcessControl, CredentialInitError, CredentialRedactor, PreparedDescriptionProbe};
 use qb_adapter_sdk::validate::{Issue, StreamValidator, validate_description};
 use qb_adapter_sdk::{InstrumentEntry, MembershipRow, ReadRequest, SourceDescription, SourceKind};
 use qb_schema::{
@@ -24,7 +24,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Issue rules that mean the adapter is broken (the read is rejected). Others are data-quality warnings.
@@ -70,7 +70,8 @@ pub fn builder_for_source(
 struct SourceHandle {
     entry: SourceEntry,
     execution: AdapterExecution,
-    has_credentials: bool,
+    redactor: CredentialRedactor,
+    credential_init_failed: AtomicBool,
     process: Mutex<Option<AdapterProcess>>,
     desc: Mutex<Option<SourceDescription>>,
     instruments: Mutex<Option<Arc<Vec<InstrumentEntry>>>>,
@@ -206,11 +207,12 @@ impl AdapterExecution {
 
 impl SourceHandle {
     fn new(entry: SourceEntry, execution: AdapterExecution) -> Self {
-        let has_credentials = !redact_source_entry(&entry).1.is_empty();
+        let redactor = CredentialRedactor::new(&entry.process_parameters().1);
         Self {
             entry,
             execution,
-            has_credentials,
+            redactor,
+            credential_init_failed: AtomicBool::new(false),
             process: Mutex::new(None),
             desc: Mutex::new(None),
             instruments: Mutex::new(None),
@@ -233,29 +235,19 @@ impl SourceHandle {
             if !alive {
                 let (exe, lead) = self.entry.adapter_command().with_context(|| format!("source '{}'", id))?;
                 tracing::info!("starting adapter for source '{}': {}", id, exe.display());
-                let args = self.entry.process_args();
-                let (exe, lead) = if self.has_credentials {
-                    // The adapter client forwards child stderr verbatim. For credential-bearing
-                    // sources, redirect it before exec. Arguments remain separate from shell code.
-                    #[cfg(unix)]
-                    {
-                        let mut argv = vec!["-c".into(), "exec \"$0\" \"$@\" 2>/dev/null".into(), exe.to_string_lossy().into_owned()];
-                        argv.extend(lead);
-                        (PathBuf::from("/bin/sh"), argv)
-                    }
-                    #[cfg(not(unix))]
-                    bail!("source '{id}': credential-bearing adapters require a Unix process launcher");
-                } else {
-                    (exe, lead)
-                };
-                let process = if let Some(grant) = self.execution.revocable_grant(&self.entry) {
+                let (args, init) = self.entry.process_parameters();
+                let mut process = if let Some(grant) = self.execution.revocable_grant(&self.entry) {
                     self.execution.spawn_revocable(id, &self.entry, grant, || {
-                        AdapterProcess::spawn_revocable(&exe, &lead, &self.entry.path, &args)
+                        AdapterProcess::spawn_revocable_with_credentials(&exe, &lead, &self.entry.path, &args, init)
                     })?
                 } else {
                     self.execution.authorize(id, &self.entry)?;
-                    AdapterProcess::spawn(&exe, &lead, &self.entry.path, &args)?
+                    AdapterProcess::spawn_with_credentials(&exe, &lead, &self.entry.path, &args, init)?
                 };
+                let initialized = process.initialize(adapter_probe_timeout());
+                self.execution.authorize(id, &self.entry)?;
+                self.credential_init_failed.store(initialized.is_err(), Ordering::Relaxed);
+                initialized.map_err(|error| credential_init_status(id, error))?;
                 *guard = Some(process);
             }
             let res = f(guard.as_mut().unwrap());
@@ -270,15 +262,10 @@ impl SourceHandle {
                     return Ok(v);
                 }
                 Err(e) => {
-                    let dead = !guard.as_mut().map(|p| p.is_alive()).unwrap_or(false);
                     let msg = format!("{:#}", e);
                     // A protocol error leaves the pipe in an unknown state: drop the process either way.
-                    let protocol_broken = dead || msg.contains("not a protocol message") || msg.contains("exited unexpectedly") || msg.contains("Broken pipe");
-                    let msg = if self.has_credentials {
-                        "credential-bearing adapter request failed".into()
-                    } else {
-                        msg
-                    };
+                    let protocol_broken = msg.contains("not a protocol message") || msg.contains("exited unexpectedly")
+                        || msg.contains("Broken pipe") || !guard.as_mut().map(|p| p.is_alive()).unwrap_or(false);
                     if protocol_broken {
                         *guard = None;
                     }
@@ -915,31 +902,41 @@ impl std::fmt::Display for SourceDisabledError {
 
 impl std::error::Error for SourceDisabledError {}
 
+fn adapter_probe_timeout() -> Duration {
+    Duration::from_millis(std::env::var("QB_ADAPTER_PROBE_TIMEOUT_MS").ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&millis| millis > 0)
+        .unwrap_or(5_000))
+}
+
+fn credential_init_status(id: &str, error: anyhow::Error) -> anyhow::Error {
+    if error.is::<CredentialInitError>() {
+        SourceDisabledError {
+            source_id: id.into(),
+            status: SourceStatus::Unavailable,
+            detail: error.to_string(),
+        }.into()
+    } else {
+        error
+    }
+}
+
 fn probe_description(id: &str, entry: &SourceEntry, execution: &AdapterExecution) -> Result<SourceDescription> {
     execution.authorize(id, entry)?;
     let (exe, args) = entry.adapter_command().with_context(|| format!("source '{id}'"))?;
-    let timeout = std::env::var("QB_ADAPTER_PROBE_TIMEOUT_MS").ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|&millis| millis > 0)
-        .unwrap_or(5_000);
-    let timeout = Duration::from_millis(timeout);
-    let extra = entry.process_args();
-    let result = if let Some(grant) = execution.revocable_grant(entry) {
-        let probe = PreparedDescriptionProbe::new(&exe, &args, &entry.path, &extra)?;
-        let mut probe = execution.spawn_revocable(id, entry, grant, || probe.spawn())?;
-        probe.describe(timeout)
+    let (extra, init) = entry.process_parameters();
+    let redactor = CredentialRedactor::new(&init);
+    let prepared = PreparedDescriptionProbe::new(&exe, &args, &entry.path, &extra)?.with_credentials(init);
+    let mut probe = if let Some(grant) = execution.revocable_grant(entry) {
+        execution.spawn_revocable(id, entry, grant, || prepared.spawn())?
     } else {
-        AdapterProcess::probe_description(&exe, &args, &entry.path, &extra, timeout)
+        prepared.spawn()?.0
     };
+    let result = probe.describe(adapter_probe_timeout());
     execution.authorize(id, entry)?;
-    let description = result.map_err(|error| {
-        if error.is::<DescribeTimeout>() || redact_source_entry(entry).1.is_empty() {
-            error
-        } else {
-            anyhow!("credential-bearing adapter request failed")
-        }
-    })?;
-    validate_declared_description(id, entry, &description)?;
+    let description = result.map_err(|error| credential_init_status(id, error))?;
+    validate_declared_description(id, entry, &description)
+        .map_err(|error| anyhow!("{}", redactor.clean(error.to_string().as_bytes())))?;
     Ok(description)
 }
 
@@ -991,7 +988,7 @@ impl PendingSourceRegistration<'_> {
         }
         let handle = health.map_or(Ok(()), |health| health.check(self.id))
             .map(|()| Arc::new(SourceHandle::new(self.entry.clone(), self.execution.clone())));
-        self.report = Some(validate_source_handle(self.id, handle, None));
+        self.report = Some(validation_report(self.id, handle, None));
     }
 
     fn skip(&mut self) {
@@ -1490,7 +1487,7 @@ impl DataManager {
         execution.authorize(id, entry)?;
         if self.workspace_root.is_some() && entry.adapter != "standard" && !self.is_workspace_trusted() {
             // An unchanged global entry may be sampled without republishing the registry.
-            let report = validate_source_handle(id, Ok(Arc::new(SourceHandle::new(entry.clone(), execution))), None);
+            let report = validation_report(id, Ok(Arc::new(SourceHandle::new(entry.clone(), execution))), None);
             return Ok(SourceRegistration { report, warnings: Vec::new(), skipped: false });
         }
         self.register_global_source(&base, id, entry, primary, force, execution)
@@ -1876,7 +1873,8 @@ impl SourceHandle {
             return Ok(d);
         }
         let d = self.call(id, |p| p.describe())?;
-        validate_declared_description(id, &self.entry, &d)?;
+        validate_declared_description(id, &self.entry, &d)
+            .map_err(|error| anyhow!("{}", self.redactor.clean(error.to_string().as_bytes())))?;
         *self.desc.lock().unwrap() = Some(d.clone());
         Ok(d)
     }
@@ -1908,14 +1906,24 @@ impl SourceHandle {
         let batches = self.call(id, |p| p.read(req))?;
         if desc.kind == SourceKind::Events {
             events::validate_batches(&batches, &desc, req, self.entry.delay_ms()?)
-                .with_context(|| format!("source '{id}': invalid event stream"))?;
+                .map_err(|error| anyhow!("source '{id}': invalid event stream: {}",
+                    self.redactor.clean(format!("{error:#}").as_bytes())))?;
             return Ok((batches, Vec::new()));
         }
         let mut v = StreamValidator::default();
         for b in &batches {
             v.check_batch(&desc, req, b);
         }
-        let (fatal, warn): (Vec<Issue>, Vec<Issue>) = v.issues.into_iter().partition(|i| FATAL_RULES.contains(&i.rule.as_str()));
+        let (fatal, warn): (Vec<Issue>, Vec<Issue>) = v.issues.into_iter()
+            .map(|mut issue| {
+                for value in [&mut issue.symbol, &mut issue.ts, &mut issue.column].into_iter().flatten() {
+                    *value = self.redactor.clean(value.as_bytes());
+                }
+                issue.expected = self.redactor.clean(issue.expected.as_bytes());
+                issue.actual = self.redactor.clean(issue.actual.as_bytes());
+                issue
+            })
+            .partition(|i| FATAL_RULES.contains(&i.rule.as_str()));
         if !fatal.is_empty() {
             let lines: Vec<String> = fatal.iter().take(5).map(|i| format!("  - {}", i)).collect();
             bail!(
@@ -2262,6 +2270,10 @@ impl DataManager {
         }
         if info.error.is_none() {
             info.error = h.last_error.lock().unwrap().clone();
+        }
+        if h.credential_init_failed.load(Ordering::Relaxed) {
+            info.status = SourceStatus::Unavailable;
+            info.status_detail = Some(CredentialInitError.to_string());
         }
         Ok(info)
     }
@@ -2820,6 +2832,7 @@ impl DataManager {
         let report = validate_source_handle(id, Ok(handle.clone()), symbols);
         handle.execution.authorize(id, &handle.entry)?;
         self.require_active_source(id)?;
+        let report = report?;
         if let Some(description) = &report.description
             && self.registry.read().unwrap().effective.sources.values().any(|entry| entry.kind == SourceKind::Events)
         {
@@ -2837,34 +2850,50 @@ impl DataManager {
     /// Sample a specific entry with a private handle, leaving the effective source and its caches alone.
     #[cfg(test)]
     fn validate_source_entry(&self, id: &str, entry: &SourceEntry, symbols: Option<&[String]>) -> ValidationReport {
-        validate_source_handle(id, Ok(Arc::new(SourceHandle::new(entry.clone(), AdapterExecution::GLOBAL))), symbols)
+        validation_report(id, Ok(Arc::new(SourceHandle::new(entry.clone(), AdapterExecution::GLOBAL))), symbols)
     }
 }
 
-fn validate_source_handle(id: &str, handle: Result<Arc<SourceHandle>>, symbols: Option<&[String]>) -> ValidationReport {
+fn validation_report(id: &str, handle: Result<Arc<SourceHandle>>, symbols: Option<&[String]>) -> ValidationReport {
+    validate_source_handle(id, handle, symbols).unwrap_or_else(|error| {
+        let mut report = ValidationReport::new(id);
+        report.errors.push(error.to_string());
+        report
+    })
+}
+
+fn push_validation_error(report: &mut ValidationReport, check: &str, error: anyhow::Error) -> Result<()> {
+    if error.is::<SourceDisabledError>() {
+        return Err(error);
+    }
+    report.errors.push(format!("{check}: {error:#}"));
+    Ok(())
+}
+
+fn validate_source_handle(id: &str, handle: Result<Arc<SourceHandle>>, symbols: Option<&[String]>) -> Result<ValidationReport> {
     let mut r = ValidationReport::new(id);
     let (handle, desc) = match handle.and_then(|handle| handle.describe(id).map(|desc| (handle, desc))) {
         Ok(described) => described,
         Err(e) => {
-            r.errors.push(format!("describe: {:#}", e));
-            return r;
+            push_validation_error(&mut r, "describe", e)?;
+            return Ok(r);
         }
     };
     for i in validate_description(&desc) {
-        r.errors.push(i.to_string());
+        r.errors.push(handle.redactor.clean(i.to_string().as_bytes()));
     }
     r.description = Some(desc.clone());
     let list = match handle.instruments(id) {
         Ok(l) => l,
         Err(e) => {
-            r.errors.push(format!("instruments: {:#}", e));
-            return r;
+            push_validation_error(&mut r, "instruments", e)?;
+            return Ok(r);
         }
     };
     r.instruments = list.len();
     if list.is_empty() {
         r.errors.push("instruments: the adapter lists no instruments".into());
-        return r;
+        return Ok(r);
     }
     let picks: Vec<String> = match symbols {
         Some(s) if !s.is_empty() => s.to_vec(),
@@ -2890,6 +2919,7 @@ fn validate_source_handle(id: &str, handle: Result<Arc<SourceHandle>>, symbols: 
         }
     }
     for (what, req) in reads {
+        let what = handle.redactor.clean(what.as_bytes());
         let t = std::time::Instant::now();
         match handle.read(id, &req) {
             Ok((batches, warns)) => {
@@ -2906,16 +2936,17 @@ fn validate_source_handle(id: &str, handle: Result<Arc<SourceHandle>>, symbols: 
                     r.warnings.push(format!("{}: … {} more data-quality warnings", what, warns.len() - 5));
                 }
             }
-            Err(e) => r.errors.push(format!("{}: {:#}", what, e)),
+            Err(e) => push_validation_error(&mut r, &what, e)?,
         }
     }
     for m in &desc.memberships {
         if let Err(e) = handle.membership(id, m) {
-            r.errors.push(format!("membership '{}': {:#}", m, e));
+            let name = handle.redactor.clean(m.as_bytes());
+            push_validation_error(&mut r, &format!("membership '{name}'"), e)?;
         }
     }
     r.ok = r.errors.is_empty();
-    r
+    Ok(r)
 }
 
 #[cfg(test)]

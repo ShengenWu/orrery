@@ -4,14 +4,15 @@ use crate::{InstrumentEntry, MembershipRow, ReadRequest, Request, SourceDescript
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
-use std::fs::{File, OpenOptions};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
-use std::collections::VecDeque;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -28,9 +29,9 @@ impl std::error::Error for DescribeTimeout {}
 /// A running adapter process (`<exe> serve --path <raw> [--key value]...`).
 pub struct AdapterProcess {
     child: AdapterChild,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    /// Last lines the adapter wrote to stderr (also forwarded to the engine's stderr).
+    io: Option<ProtocolIo>,
+    init: Map<String, Value>,
+    redactor: Arc<CredentialRedactor>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -64,7 +65,7 @@ impl AdapterProcessControl {
         }
         let Some(child) = state.child.as_mut() else { return Ok(false) };
         #[cfg(unix)]
-        kill_process_group(child.id())?;
+        kill_process_group(child.id()).or_else(|error| child.kill().map_err(|_| error))?;
         #[cfg(not(unix))]
         child.kill()?;
         state.signalled = true;
@@ -92,157 +93,248 @@ impl AdapterProcessControl {
 
     fn stop_and_reap(self: &Arc<Self>) {
         let _ = self.terminate();
-        if matches!(self.try_reap(), Ok(false)) {
-            let control = self.clone();
-            // Keep the PID protected until the child can be reaped without blocking its controller.
-            std::thread::spawn(move || {
-                while matches!(control.try_reap(), Ok(false)) {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            });
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while self.reap_pending() {
+            if Instant::now() >= deadline {
+                let control = self.clone();
+                // Keep ownership until the kernel reports exit, even if it is unusually slow.
+                std::thread::spawn(move || {
+                    while control.reap_pending() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn reap_pending(&self) -> bool {
+        match self.try_reap() {
+            Ok(reaped) => !reaped,
+            Err(error) => error.kind() == ErrorKind::Interrupted,
         }
     }
 }
 
-/// Prepare the files and command before entering the workspace's spawn lock.
+/// The adapter did not acknowledge its stdin credential initialization.
+#[derive(Debug)]
+pub struct CredentialInitError;
+
+impl fmt::Display for CredentialInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("适配器不支持凭据初始化，请升级 qb-adapter-sdk / quant_bench SDK")
+    }
+}
+
+impl std::error::Error for CredentialInitError {}
+
+struct ProtocolIo {
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+#[derive(Serialize)]
+struct InitRequest {
+    op: &'static str,
+    args: Map<String, Value>,
+}
+
+impl ProtocolIo {
+    fn exchange(&mut self, request: &impl Serialize) -> Result<Option<Vec<u8>>> {
+        let mut line = serde_json::to_vec(request)?;
+        line.push(b'\n');
+        self.stdin.write_all(&line)?;
+        self.stdin.flush()?;
+        let mut header = Vec::new();
+        if self.stdout.read_until(b'\n', &mut header)? == 0 || !header.ends_with(b"\n") {
+            return Ok(None);
+        }
+        Ok(Some(header))
+    }
+}
+
+/// Prepare the command before entering the workspace's spawn lock.
 pub struct PreparedDescriptionProbe {
-    output: ProbeOutput,
-    reader: File,
     command: Command,
+    init: Map<String, Value>,
 }
 
 impl PreparedDescriptionProbe {
     pub fn new(exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)]) -> Result<Self> {
-        // A descendant may inherit stdout. A regular file can be read up to the
-        // current end without waiting for every writer to close.
-        let (output, reader, writer) = ProbeOutput::open()?;
-        let mut command = adapter_command(exe, leading_args, raw_path, extra);
-        command.stdin(Stdio::piped()).stdout(writer).stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        Ok(Self { output, reader, command })
+        Ok(Self { command: adapter_command(exe, leading_args, raw_path, extra), init: Map::new() })
     }
 
-    /// Start a probe and return its control before sending or waiting for a description.
-    pub fn spawn(mut self) -> Result<(DescriptionProbe, Arc<AdapterProcessControl>)> {
-        let mut child = self.command.spawn()
-            .with_context(|| format!("failed to start adapter {}", self.command.get_program().to_string_lossy()))?;
-        let stdin = child.stdin.take().expect("adapter probe uses piped stdin");
-        let control = AdapterProcessControl::new(child);
-        let probe = DescriptionProbe { _output: self.output, reader: self.reader, stdin, control: control.clone() };
-        Ok((probe, control))
+    pub fn with_credentials(mut self, init: Map<String, Value>) -> Self {
+        self.init = init;
+        self
+    }
+
+    /// Start a probe and return its control before sending any requests.
+    pub fn spawn(self) -> Result<(DescriptionProbe, Arc<AdapterProcessControl>)> {
+        let (process, control) = AdapterProcess::spawn_controlled(self.command, self.init)?;
+        Ok((DescriptionProbe(process), control))
     }
 }
 
-pub struct DescriptionProbe {
-    _output: ProbeOutput,
-    reader: File,
-    stdin: ChildStdin,
-    control: Arc<AdapterProcessControl>,
-}
+pub struct DescriptionProbe(AdapterProcess);
 
 impl DescriptionProbe {
     pub fn describe(&mut self, timeout: Duration) -> Result<SourceDescription> {
-        read_description(&mut self.reader, &mut self.stdin, timeout, |inspect| {
-            let state = self.control.state.lock().unwrap();
-            let child = state.child.as_ref().filter(|_| !state.signalled)
-                .context("adapter description probe was stopped")?;
-            // Status inspection does not reap the PID. Close out the process
-            // group before reaping, including on a normal describe response.
-            let pid = child.id();
-            drop(state);
-            #[cfg(unix)]
-            return Ok(inspect && probe_has_exited(pid));
-            #[cfg(not(unix))]
-            {
-                let _ = (inspect, pid);
-                self.control.try_reap().map_err(Into::into)
-            }
-        })
-    }
-}
-
-impl Drop for DescriptionProbe {
-    fn drop(&mut self) {
-        self.control.stop_and_reap();
+        self.0.initialize(timeout)?;
+        let result = self.0.exchange_with_timeout(Request::Describe, timeout);
+        let response = self.0.protocol_response(result)?;
+        self.0.decode(response)
     }
 }
 
 impl AdapterProcess {
     pub fn spawn(exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)]) -> Result<Self> {
-        Self::spawn_inner(exe, leading_args, raw_path, extra, false)
+        Self::spawn_with_credentials(exe, leading_args, raw_path, extra, Map::new())
+    }
+
+    pub fn spawn_with_credentials(
+        exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)], init: Map<String, Value>,
+    ) -> Result<Self> {
+        let controlled = !init.is_empty();
+        Self::spawn_inner(adapter_command(exe, leading_args, raw_path, extra), init, controlled)
     }
 
     /// Launch a workspace adapter with independent termination control and, on Unix, its own process group.
     pub fn spawn_revocable(
         exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)],
     ) -> Result<(Self, Arc<AdapterProcessControl>)> {
-        let process = Self::spawn_inner(exe, leading_args, raw_path, extra, true)?;
+        Self::spawn_revocable_with_credentials(exe, leading_args, raw_path, extra, Map::new())
+    }
+
+    pub fn spawn_revocable_with_credentials(
+        exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)], init: Map<String, Value>,
+    ) -> Result<(Self, Arc<AdapterProcessControl>)> {
+        Self::spawn_controlled(adapter_command(exe, leading_args, raw_path, extra), init)
+    }
+
+    fn spawn_controlled(command: Command, init: Map<String, Value>) -> Result<(Self, Arc<AdapterProcessControl>)> {
+        let process = Self::spawn_inner(command, init, true)?;
         let AdapterChild::Revocable(control) = &process.child else { unreachable!() };
         let control = control.clone();
         Ok((process, control))
     }
 
-    fn spawn_inner(
-        exe: &Path, leading_args: &[String], raw_path: &str, extra: &[(String, String)], revocable: bool,
-    ) -> Result<Self> {
-        let mut command = adapter_command(exe, leading_args, raw_path, extra);
+    fn spawn_inner(mut command: Command, init: Map<String, Value>, controlled: bool) -> Result<Self> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
-        if revocable {
+        if controlled {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
         let mut child = command.spawn()
-            .with_context(|| format!("failed to start adapter {}", exe.display()))?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("adapter stdin unavailable"))?;
-        let stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("adapter stdout unavailable"))?);
-        let stderr = child.stderr.take().ok_or_else(|| anyhow!("adapter stderr unavailable"))?;
+            .with_context(|| format!("failed to start adapter {}", command.get_program().to_string_lossy()))?;
+        let stdin = child.stdin.take().expect("adapter uses piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("adapter uses piped stdout"));
+        let stderr = child.stderr.take().expect("adapter uses piped stderr");
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let redactor = Arc::new(CredentialRedactor::new(&init));
+        let name = Path::new(command.get_program()).file_name()
+            .map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let tail = stderr_tail.clone();
-        let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("[adapter {}] {}", name, line);
-                let mut t = tail.lock().unwrap();
-                if t.len() >= 20 {
-                    t.pop_front();
-                }
-                t.push_back(line);
-            }
-        });
-        let child = if revocable {
+        let filter = redactor.clone();
+        std::thread::spawn(move || drain_stderr(stderr, &name, &filter, &tail));
+        let child = if controlled {
             AdapterChild::Revocable(AdapterProcessControl::new(child))
         } else {
             AdapterChild::Direct(child)
         };
-        Ok(Self { child, stdin, stdout, stderr_tail })
+        Ok(Self { child, io: Some(ProtocolIo { stdin, stdout }), init, redactor, stderr_tail })
+    }
+
+    /// Complete init before the first request. The deadline covers writes as well as reads.
+    pub fn initialize(&mut self, timeout: Duration) -> Result<()> {
+        if self.init.is_empty() {
+            return Ok(());
+        }
+        let request = InitRequest { op: "init", args: std::mem::take(&mut self.init) };
+        let acknowledged = self.exchange_with_timeout(request, timeout).ok().flatten()
+            .and_then(|header| serde_json::from_slice::<Value>(&header).ok())
+            .is_some_and(|value| value["ok"] == true && value["result"]["init"] == true);
+        if !acknowledged {
+            self.io = None;
+            self.stop();
+            bail!(CredentialInitError);
+        }
+        Ok(())
+    }
+
+    fn exchange_with_timeout(
+        &mut self, request: impl Serialize + Send + 'static, timeout: Duration,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut io = self.io.take().context("adapter protocol connection unavailable")?;
+        let (send, recv) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = io.exchange(&request);
+            let _ = send.send((io, result));
+        });
+        match recv.recv_timeout(timeout) {
+            Ok((io, result)) => {
+                self.io = Some(io);
+                result
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.stop();
+                Err(DescribeTimeout(timeout).into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn stop(&mut self) {
+        match &mut self.child {
+            AdapterChild::Direct(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            AdapterChild::Revocable(control) => control.stop_and_reap(),
+        }
     }
 
     fn stderr_summary(&mut self) -> String {
         // Give the reader thread a moment to collect the final lines of a crashing process.
-        let _ = self.is_alive();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Keep ownership of a credential process's group until termination, even if its leader exited.
+        std::thread::sleep(Duration::from_millis(50));
         let t = self.stderr_tail.lock().unwrap();
         if t.is_empty() { "no stderr output".to_string() } else { t.iter().cloned().collect::<Vec<_>>().join(" | ") }
     }
 
-    fn send(&mut self, req: &Request) -> Result<serde_json::Value> {
-        let line = serde_json::to_string(req)?;
-        let wrote = self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.write_all(b"\n")).and_then(|_| self.stdin.flush());
-        let mut header = String::new();
-        if wrote.is_err() || self.stdout.read_line(&mut header)? == 0 {
-            bail!("adapter exited unexpectedly: {}", self.stderr_summary());
-        }
-        response(&header)
+    fn protocol_response(&mut self, result: Result<Option<Vec<u8>>>) -> Result<Value> {
+        let header = match result {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                self.stop();
+                bail!("adapter exited unexpectedly: {}", self.stderr_summary());
+            }
+            Err(error) if error.is::<DescribeTimeout>() => return Err(error),
+            Err(error) => {
+                self.stop();
+                bail!("adapter exited unexpectedly: {}; {}", error, self.stderr_summary());
+            }
+        };
+        response(&header, &self.redactor)
+    }
+
+    fn send(&mut self, req: &Request) -> Result<Value> {
+        self.initialize(Duration::from_secs(5))?;
+        let result = self.io.as_mut().context("adapter protocol connection unavailable")?
+            .exchange(req);
+        self.protocol_response(result)
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(&self, response: Value) -> Result<T> {
+        serde_json::from_value(response.get("result").cloned().unwrap_or_default())
+            .map_err(|error| anyhow!("{}", self.redactor.clean(error.to_string().as_bytes())))
     }
 
     fn json<T: serde::de::DeserializeOwned>(&mut self, req: &Request) -> Result<T> {
-        let v = self.send(req)?;
-        Ok(serde_json::from_value(v.get("result").cloned().unwrap_or_default())?)
+        let response = self.send(req)?;
+        self.decode(response)
     }
 
     pub fn describe(&mut self) -> Result<SourceDescription> {
@@ -257,25 +349,7 @@ impl AdapterProcess {
         extra: &[(String, String)],
         timeout: Duration,
     ) -> Result<SourceDescription> {
-        let PreparedDescriptionProbe { output: _output, mut reader, mut command } =
-            PreparedDescriptionProbe::new(exe, leading_args, raw_path, extra)?;
-        let mut child = command.spawn()
-            .with_context(|| format!("failed to start adapter {}", exe.display()))?;
-        let result = child.stdin.take().context("adapter stdin unavailable")
-            .and_then(|mut stdin| read_description(&mut reader, &mut stdin, timeout, |inspect| {
-                #[cfg(unix)]
-                return Ok(inspect && probe_has_exited(child.id()));
-                #[cfg(not(unix))]
-                {
-                    let _ = inspect;
-                    Ok(child.try_wait()?.is_some())
-                }
-            }));
-        stop_probe(&mut child);
-        let waited = child.wait();
-        let description = result?;
-        waited?;
-        Ok(description)
+        PreparedDescriptionProbe::new(exe, leading_args, raw_path, extra)?.spawn()?.0.describe(timeout)
     }
 
     pub fn instruments(&mut self) -> Result<Vec<InstrumentEntry>> {
@@ -291,12 +365,11 @@ impl AdapterProcess {
         if v.get("stream").and_then(|b| b.as_bool()) != Some(true) {
             bail!("adapter did not start a data stream");
         }
-        let reader = StreamReader::try_new(&mut self.stdout, None)?;
-        let mut out = Vec::new();
-        for b in reader {
-            out.push(b?);
-        }
-        Ok(out)
+        let redactor = &self.redactor;
+        let sanitize = |error: arrow_schema::ArrowError| anyhow!("{}", redactor.clean(error.to_string().as_bytes()));
+        let io = self.io.as_mut().context("adapter protocol connection unavailable")?;
+        let reader = StreamReader::try_new(&mut io.stdout, None).map_err(sanitize)?;
+        reader.map(|batch| batch.map_err(sanitize)).collect()
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -305,62 +378,6 @@ impl AdapterProcess {
             AdapterChild::Revocable(control) => matches!(control.try_reap(), Ok(false)),
         }
     }
-}
-
-fn read_description(
-    reader: &mut File, stdin: &mut ChildStdin, timeout: Duration, mut exited: impl FnMut(bool) -> Result<bool>,
-) -> Result<SourceDescription> {
-    let deadline = Instant::now().checked_add(timeout).context("adapter describe timeout is too large")?;
-    writeln!(stdin, "{}", serde_json::to_string(&Request::Describe)?)?;
-    stdin.flush()?;
-    let mut line = Vec::new();
-    let mut chunk = [0; 4096];
-    let mut inspect_at = Instant::now() + Duration::from_millis(100);
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            bail!(DescribeTimeout(timeout));
-        }
-        let inspect = now >= inspect_at;
-        if inspect {
-            inspect_at = now + Duration::from_millis(100);
-        }
-        let exited = exited(inspect)?;
-        let count = reader.read(&mut chunk)?;
-        if let Some(end) = chunk[..count].iter().position(|&byte| byte == b'\n') {
-            line.extend_from_slice(&chunk[..end]);
-            let message = response(std::str::from_utf8(&line)?)?;
-            return Ok(serde_json::from_value(message.get("result").cloned().unwrap_or_default())?);
-        }
-        if count != 0 {
-            line.extend_from_slice(&chunk[..count]);
-        } else if exited {
-            bail!("adapter exited without a complete describe response");
-        } else {
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
-        }
-    }
-}
-
-#[cfg(unix)]
-fn probe_has_exited(pid: u32) -> bool {
-    Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii().starts_with(b"Z"))
-}
-
-fn stop_probe(child: &mut Child) {
-    #[cfg(unix)]
-    if kill_process_group(child.id()).is_ok() {
-        return;
-    }
-    // Preserve direct-child cleanup on non-Unix or if group signalling fails.
-    let _ = child.kill();
 }
 
 #[cfg(unix)]
@@ -387,63 +404,166 @@ fn adapter_command(exe: &Path, leading_args: &[String], raw_path: &str, extra: &
     cmd
 }
 
-fn response(header: &str) -> Result<serde_json::Value> {
-    let value: serde_json::Value = serde_json::from_str(header.trim()).with_context(|| {
-        format!(
-            "adapter wrote something that is not a protocol message to stdout: {:?}. Adapters must log with eprintln!, never println!",
-            header.chars().take(120).collect::<String>()
-        )
+fn response(header: &[u8], redactor: &CredentialRedactor) -> Result<Value> {
+    let value: Value = serde_json::from_slice(header.trim_ascii()).map_err(|_| {
+        let sample: String = redactor.clean_echo(header).chars().take(120).collect();
+        anyhow!("adapter wrote something that is not a protocol message to stdout: {sample:?}. Adapters must log with eprintln!, never println!")
     })?;
-    if value.get("ok").and_then(|ok| ok.as_bool()) != Some(true) {
-        bail!("{}", value.get("error").and_then(|error| error.as_str()).unwrap_or("adapter returned an error"));
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        let error = value.get("error").and_then(Value::as_str).unwrap_or("adapter returned an error");
+        bail!("{}", redactor.clean(error.as_bytes()));
     }
     Ok(value)
 }
 
-struct ProbeOutput(PathBuf);
+const WITHHELD: &str = "stderr withheld: credential shorter than 4 bytes";
+const REDACTED: &[u8] = b"<redacted>";
+const STDERR_LINE_LIMIT: usize = 8 * 1024;
 
-impl ProbeOutput {
-    fn open() -> Result<(Self, File, File)> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let number = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("qb-describe-{}-{number}", std::process::id()));
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&path) {
-                Ok(writer) => {
-                    let output = Self(path);
-                    let reader = File::open(&output.0)?;
-                    return Ok((output, reader, writer));
-                }
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("create adapter describe output"),
+pub struct CredentialRedactor {
+    withhold: bool,
+    secrets: Vec<Vec<u8>>,
+    echo_secrets: Vec<Vec<u8>>,
+}
+
+impl CredentialRedactor {
+    pub fn new(init: &Map<String, Value>) -> Self {
+        fn collect(value: &Value, secrets: &mut Vec<Vec<u8>>) {
+            match value {
+                Value::String(secret) => secrets.push(secret.as_bytes().to_vec()),
+                Value::Array(items) => items.iter().for_each(|item| collect(item, secrets)),
+                Value::Object(fields) => fields.values().for_each(|item| collect(item, secrets)),
+                _ => {}
             }
         }
+        fn longest_first(secrets: &mut Vec<Vec<u8>>) {
+            secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+            secrets.dedup();
+        }
+        let mut secrets = Vec::new();
+        init.values().for_each(|value| collect(value, &mut secrets));
+        let withhold = secrets.iter().any(|secret| secret.len() < 4);
+        let mut echo_secrets = secrets.clone();
+        for secret in &secrets {
+            let encoded = serde_json::to_string(&str::from_utf8(secret).expect("JSON string")).unwrap();
+            echo_secrets.push(encoded.as_bytes()[1..encoded.len() - 1].to_vec());
+        }
+        longest_first(&mut secrets);
+        longest_first(&mut echo_secrets);
+        Self { withhold, secrets, echo_secrets }
+    }
+
+    pub fn clean(&self, bytes: &[u8]) -> String {
+        self.clean_with(bytes, &self.echo_secrets)
+    }
+
+    fn clean_echo(&self, bytes: &[u8]) -> String {
+        // A malformed protocol line may show a fragment of a multiline secret.
+        if self.secrets.iter().any(|secret| secret.contains(&b'\n')) {
+            return "<redacted>".into();
+        }
+        self.clean(bytes)
+    }
+
+    fn clean_with(&self, bytes: &[u8], secrets: &[Vec<u8>]) -> String {
+        if self.withhold {
+            return "<redacted>".into();
+        }
+        let mut output = Vec::new();
+        scrub_prefix(bytes, bytes.len(), secrets, &mut output);
+        String::from_utf8_lossy(&output).into_owned()
     }
 }
 
-impl Drop for ProbeOutput {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// Match the longest complete secret at each position. The caller may retain an
+/// undecidable suffix for the next read, including a match spanning a newline.
+fn scrub_prefix(bytes: &[u8], through: usize, secrets: &[Vec<u8>], output: &mut Vec<u8>) -> usize {
+    let mut cursor = 0;
+    while cursor < through {
+        if let Some(secret) = secrets.iter().find(|secret| bytes[cursor..].starts_with(secret)) {
+            output.extend_from_slice(REDACTED);
+            cursor += secret.len();
+        } else {
+            output.push(bytes[cursor]);
+            cursor += 1;
+        }
+    }
+    cursor
+}
+
+fn drain_stderr(
+    mut stderr: impl Read, name: &str, redactor: &CredentialRedactor, tail: &Mutex<VecDeque<String>>,
+) {
+    let record = |line: String| {
+        eprintln!("[adapter {name}] {line}");
+        let mut tail = tail.lock().unwrap();
+        if tail.len() >= 20 {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    };
+    if redactor.withhold {
+        record(WITHHELD.into());
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        return;
+    }
+
+    let overlap = redactor.secrets.first().map_or(0, |secret| secret.len() - 1);
+    let mut pending = Vec::new();
+    let mut filtered = Vec::new();
+    let mut line = Vec::new();
+    let mut discarded = false;
+    let mut chunk = [0; 4096];
+    loop {
+        let count = match stderr.read(&mut chunk) {
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => 0,
+        };
+        pending.extend_from_slice(&chunk[..count]);
+        let through = if count == 0 { pending.len() } else { pending.len().saturating_sub(overlap) };
+        filtered.clear();
+        let consumed = scrub_prefix(&pending, through, &redactor.secrets, &mut filtered);
+        pending.drain(..consumed);
+        for &byte in &filtered {
+            if byte == b'\n' {
+                if !discarded {
+                    record(String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned());
+                }
+                line.clear();
+                discarded = false;
+            } else if line.len() == STDERR_LINE_LIMIT {
+                // Discard the whole truncated line, including its suffix up through the next newline.
+                line.clear();
+                discarded = true;
+            } else if !discarded {
+                line.push(byte);
+            }
+        }
+        if count == 0 {
+            if !line.is_empty() && !discarded {
+                record(String::from_utf8_lossy(&line).into_owned());
+            }
+            break;
+        }
     }
 }
 
 impl Drop for AdapterProcess {
     fn drop(&mut self) {
-        match &mut self.child {
-            AdapterChild::Direct(child) => {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            AdapterChild::Revocable(control) => control.stop_and_reap(),
-        }
+        self.stop();
     }
+}
+
+#[cfg(all(test, unix))]
+fn probe_has_exited(pid: u32) -> bool {
+    Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii().starts_with(b"Z"))
 }
 
 #[cfg(all(test, unix))]
@@ -465,9 +585,8 @@ mod tests {
             }
             if summarize_stderr {
                 adapter.stderr_summary();
-            } else {
-                assert!(!adapter.is_alive());
             }
+            assert!(!adapter.is_alive());
             assert!(control.state.lock().unwrap().child.is_none());
             assert!(!control.terminate().unwrap(), "a reaped group must receive no signal");
             drop(adapter);
