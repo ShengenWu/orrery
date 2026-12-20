@@ -527,7 +527,7 @@ def _serve(adapter: Adapter, stdin: Iterable[bytes | str], stdout: BinaryIO) -> 
 
 def _receive_init(
     stdin: BinaryIO | TextIO, stdout: BinaryIO, args: AdapterArgs
-) -> tuple[Iterable[bytes | str], bool]:
+) -> Iterable[bytes | str]:
     for line in stdin:
         if not line.strip():
             continue
@@ -536,7 +536,7 @@ def _receive_init(
         except (ValueError, UnicodeError):
             request = None
         if not isinstance(request, dict) or request.get("op") != "init":
-            return chain((line,), stdin), False
+            return chain((line,), stdin)
         values = request.get("args")
         if not isinstance(values, dict):
             stdout.write(_json_line({"ok": False, "error": "init args must be an object"}))
@@ -550,8 +550,8 @@ def _receive_init(
         })
         stdout.write(_json_line({"ok": True, "result": {"init": True}}))
         stdout.flush()
-        return stdin, True
-    return stdin, False
+        return stdin
+    return stdin
 
 
 def serve(
@@ -621,13 +621,11 @@ def run(make: Callable[[AdapterArgs], Adapter], argv: Sequence[str] | None = Non
     try:
         with _protocol_stdout() as out:
             command, args = AdapterArgs.parse_from(sys.argv[1:] if argv is None else argv)
-            stdin = sys.stdin.buffer
-            requests: Iterable[bytes | str] = stdin
-            initialized = False
-            if command == "serve" or not sys.stdin.isatty():
-                requests, initialized = _receive_init(stdin, out, args)
             qb = None
-            if command == "test" and not initialized:
+            requests: Iterable[bytes | str] = ()
+            if command == "serve":
+                requests = _receive_init(sys.stdin.buffer, out, args)
+            else:
                 qb = os.environ.get("QB_BIN") or shutil.which("qb")
                 if not qb:
                     raise AdapterError("qb not found; set QB_BIN or install qb on PATH")

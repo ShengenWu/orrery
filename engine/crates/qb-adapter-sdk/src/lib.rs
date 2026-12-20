@@ -39,7 +39,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -706,25 +706,21 @@ pub fn run<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(make: F) {
 /// Like [`run`], with explicit arguments (`serve|test --path … [--key value]…`).
 pub fn run_with_args<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(argv: &[String], make: F) {
     let result = (|| -> Result<i32> {
-        let (cmd, mut args, _) = AdapterArgs::parse_from(argv)?;
+        let (cmd, mut args, test_opts) = AdapterArgs::parse_from(argv)?;
         ensure!(matches!(cmd.as_str(), "serve" | "test"), "unknown command '{}': expected serve or test", cmd);
+        if cmd == "test" {
+            let adapter = make(&args).context("failed to construct adapter")?;
+            return Ok(if validate::self_test(&adapter, &test_opts)? { 0 } else { 1 });
+        }
+
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         let mut reader = BufReader::new(stdin.lock());
         let mut out = stdout.lock();
-        let (first, initialized) = if cmd == "serve" || !stdin.is_terminal() {
-            receive_init(&mut reader, &mut out, &mut args)?
-        } else {
-            (None, false)
-        };
+        let first = receive_init(&mut reader, &mut out, &mut args)?;
         let adapter = make(&args).context("failed to construct adapter")?;
-        if cmd == "serve" || initialized {
-            serve_requests(&adapter, &mut reader, &mut out, first)?;
-            Ok(0)
-        } else {
-            drop(out);
-            Ok(if validate::self_test(&adapter, &args.extra)? { 0 } else { 1 })
-        }
+        serve_requests(&adapter, &mut reader, &mut out, first)?;
+        Ok(0)
     })();
     match result {
         Ok(code) => std::process::exit(code),
@@ -735,14 +731,14 @@ pub fn run_with_args<A: Adapter, F: FnOnce(&AdapterArgs) -> Result<A>>(argv: &[S
     }
 }
 
-/// Read an optional init before constructing the adapter. Preserve a legacy first request.
+/// Read an optional serve init before constructing the adapter. Preserve a legacy first request.
 fn receive_init(
     reader: &mut impl BufRead, out: &mut impl Write, args: &mut AdapterArgs,
-) -> Result<(Option<String>, bool)> {
+) -> Result<Option<String>> {
     let mut line = String::new();
     loop {
         if reader.read_line(&mut line)? == 0 {
-            return Ok((None, false));
+            return Ok(None);
         }
         if !line.trim().is_empty() {
             break;
@@ -761,9 +757,9 @@ fn receive_init(
             (key.clone(), argument)
         }));
         write_json(out, &serde_json::json!({"ok": true, "result": {"init": true}}))?;
-        Ok((None, true))
+        Ok(None)
     } else {
-        Ok((Some(line), false))
+        Ok(Some(line))
     }
 }
 

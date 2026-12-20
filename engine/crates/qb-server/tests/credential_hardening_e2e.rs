@@ -16,7 +16,7 @@ use std::{
     convert::Infallible,
     fs,
     future::poll_fn,
-    io::Write,
+    io::{Read, Write, pipe},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Output, Stdio},
@@ -51,14 +51,15 @@ for line in sys.stdin.buffer:
     if op == "init":
         assert credentials is None
         credentials = request["args"]
-        token = credentials["api_key"]
+        if mode != "numeric":
+            token = credentials["api_key"]
         settings = credentials.get("settings")
         if settings:
             endpoints = settings["endpoints"]
             longer = endpoints[0]["authToken"]
             sibling = endpoints[0]["host"]
             unicode_secret = endpoints[1]["secret"]
-            assert endpoints[1]["retry"] == 2
+            assert endpoints[1]["timeout_ms"] == 1200
             assert settings["use_tls"] is True
             argv = subprocess.check_output(
                 ["/bin/ps", "-o", "args=", "-p", str(os.getpid())],
@@ -80,6 +81,14 @@ for line in sys.stdin.buffer:
         reply({"ok": True, "result": {"init": True}})
         continue
     assert credentials is not None or mode == "public"
+    if mode == "numeric":
+        pin = credentials["credential_pin"]
+        assert type(pin) is int
+        flags = [credentials["credential_enabled"], credentials["credential_disabled"]]
+        assert flags[0] is True and flags[1] is False
+        flags_json = json.dumps(flags, separators=(",", ":"))
+        os.write(2, f"pin={pin} flags={flags_json}\n".encode())
+        raise SystemExit(1)
     if mode in ("stderr", "short"):
         os.write(2, ("prefix " + token + "\n" + token + " suffix\n").encode())
         if mode == "stderr":
@@ -172,7 +181,7 @@ impl Drop for Fixture {
 fn nested_credentials() -> String {
     format!(
         "api_key = '{TOKEN}'\nsettings = {{ use_tls = true, endpoints = [\
-        {{ authToken = '{LONGER}', host = '{SIBLING}' }}, {{ secret = '合成凭据', retry = 2 }}] }}"
+        {{ authToken = '{LONGER}', host = '{SIBLING}' }}, {{ secret = '合成凭据', timeout_ms = 1200 }}] }}"
     )
 }
 
@@ -320,6 +329,32 @@ fn stderr_withholds_everything_for_empty_and_short_secrets() {
     }
 }
 
+#[test]
+fn stderr_masks_numeric_credentials_and_leaves_booleans_visible() {
+    for (pin, expected) in [
+        (123456, "pin=<redacted> flags=[true,false]"),
+        (42, WITHHELD),
+    ] {
+        let f = Fixture::new(
+            "numeric",
+            &format!("credential_pin = {pin}\ncredential_enabled = true\ncredential_disabled = false"),
+        );
+        let result = f
+            .qb()
+            .args(["source", "test", "fixture", "--json"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        for text in [&result.stderr, &result.stdout] {
+            let output = str::from_utf8(text).unwrap();
+            assert!(output.contains(expected));
+            assert!(!output.contains(&format!("pin={pin}")));
+            assert_eq!(output.contains(WITHHELD), pin == 42);
+            assert_eq!(output.contains("flags=["), pin != 42);
+        }
+    }
+}
+
 #[tokio::test]
 async fn malformed_stdout_and_read_errors_are_redacted_in_http() {
     let f = Fixture::new("echo", &nested_credentials());
@@ -391,45 +426,68 @@ fn init_timeout_reports_unavailable_in_cli_even_if_the_child_does_not_read_stdin
     assert!(start.elapsed() < Duration::from_secs(10));
 }
 
-#[test]
-fn rust_sdk_merges_init_before_factory_in_both_entry_points() {
+fn standard_adapter_fixture(entry: &str, layout: &str) -> (Fixture, Command) {
     let f = Fixture::new("public", "");
     fs::write(
         f.root.join("bars.csv"),
         "symbol,ts,open,high,low,close,volume\nUS:A,2024-01-02,1,2,1,2,100\n",
     )
     .unwrap();
-    for entry in ["serve", "test"] {
-        let mut cmd = f.qb();
-        cmd.args(["adapter-standard", entry, "--path"])
-            .arg(&f.root)
-            .args([
-                "--market",
-                "US",
-                "--frequency",
-                "1d",
-                "--timezone",
-                "UTC",
-                "--currency",
-                "USD",
-                "--adjustment",
-                "raw",
-                "--layout",
-                "invalid-placeholder",
-            ]);
-        let result = with_stdin(
-            cmd,
-            "{\"op\":\"init\",\"args\":{\"layout\":\"long\",\"api_key\":\"\",\"nested\":[{\"token\":\"synthetic\"}]}}\n\
-             {\"op\":\"describe\"}\n",
-        );
-        assert!(result.status.success());
-        let mut lines = str::from_utf8(&result.stdout).unwrap().lines();
-        let init: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-        assert_eq!(init, json!({"ok":true,"result":{"init":true}}));
-        let description: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-        assert_eq!(description["result"]["natural_order"], "by_time");
-        assert!(result.stderr.is_empty());
+    let mut cmd = f.qb();
+    cmd.args(["adapter-standard", entry, "--path"])
+        .arg(&f.root)
+        .args([
+            "--market", "US", "--frequency", "1d", "--timezone", "UTC", "--currency", "USD",
+            "--adjustment", "raw", "--layout", layout,
+        ]);
+    (f, cmd)
+}
+
+#[test]
+fn rust_sdk_serve_merges_init_before_factory() {
+    let (_fixture, cmd) = standard_adapter_fixture("serve", "invalid-placeholder");
+    let result = with_stdin(
+        cmd,
+        "{\"op\":\"init\",\"args\":{\"layout\":\"long\",\"api_key\":\"\",\"nested\":[{\"token\":\"synthetic\"}]}}\n\
+         {\"op\":\"describe\"}\n",
+    );
+    assert!(result.status.success());
+    let mut lines = str::from_utf8(&result.stdout).unwrap().lines();
+    let init: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(init, json!({"ok":true,"result":{"init":true}}));
+    let description: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(description["result"]["natural_order"], "by_time");
+    assert!(result.stderr.is_empty());
+}
+
+#[test]
+fn rust_sdk_test_finishes_without_reading_an_open_stdin_pipe() {
+    let (_fixture, mut cmd) = standard_adapter_fixture("test", "long");
+    let (mut reader, mut writer) = pipe().unwrap();
+    let unread = b"unread fixture bytes";
+    writer.write_all(unread).unwrap();
+    let mut child = cmd
+        .stdin(Stdio::from(reader.try_clone().unwrap()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("adapter test did not exit while stdin stayed open");
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    let output = child.wait_with_output().unwrap();
+    drop(writer);
+    let mut remaining = Vec::new();
+    reader.read_to_end(&mut remaining).unwrap();
+    assert_eq!(remaining, unread);
+    assert!(output.status.success(), "{}", str::from_utf8(&output.stderr).unwrap());
+    assert!(str::from_utf8(&output.stderr).unwrap().contains("RESULT: PASS"));
 }
 
 #[tokio::test]

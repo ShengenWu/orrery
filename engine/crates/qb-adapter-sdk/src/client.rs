@@ -431,6 +431,7 @@ impl CredentialRedactor {
         fn collect(value: &Value, secrets: &mut Vec<Vec<u8>>) {
             match value {
                 Value::String(secret) => secrets.push(secret.as_bytes().to_vec()),
+                Value::Number(secret) => secrets.push(secret.to_string().into_bytes()),
                 Value::Array(items) => items.iter().for_each(|item| collect(item, secrets)),
                 Value::Object(fields) => fields.values().for_each(|item| collect(item, secrets)),
                 _ => {}
