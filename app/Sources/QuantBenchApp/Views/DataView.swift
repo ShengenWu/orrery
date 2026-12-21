@@ -651,13 +651,18 @@ private struct RegisterSourceSheet: View {
             "adapter": adapterKind == .standard ? "standard" : adapterPath,
         ]
         if adapterKind == .standard { body["layout"] = layout }
+        let generation = appState.workspaceGeneration
         do {
             let r = try await appState.client.registerSource(body)
+            guard appState.isCurrentGeneration(generation) else { return }
             report = r
             errorMsg = nil
             if r.ok {
+                appState.factorDataDidChange()
                 await appState.refreshAll()
+                guard appState.isCurrentGeneration(generation) else { return }
                 await appState.loadSources()
+                guard appState.isCurrentGeneration(generation) else { return }
                 onRegistered(trimmedId)
                 appState.statusBanner = "已注册数据源 \(name.isEmpty ? trimmedId : name)（\(r.instruments) 个标的）"
                 isPresented = false
@@ -775,9 +780,13 @@ private struct RegisterUniverseSheet: View {
             }
         }
 
+        let generation = appState.workspaceGeneration
         do {
             let info = try await appState.client.registerUniverse(body)
+            guard appState.isCurrentGeneration(generation) else { return }
+            appState.factorDataDidChange()
             await appState.refreshAll()
+            guard appState.isCurrentGeneration(generation) else { return }
             onRegistered(info.id)
             appState.statusBanner = "已创建标的池 \(info.name)"
             isPresented = false

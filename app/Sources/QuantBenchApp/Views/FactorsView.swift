@@ -6,7 +6,6 @@ import SwiftUI
 struct FactorsView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
-    @State private var cachedEvalKey: String = ""
     @State private var cachedMonthlyIc: [MonthIc] = []
     @State private var cachedQuantileSeries: [QuantilePt] = []
 
@@ -81,6 +80,12 @@ struct FactorsView: View {
         }
         .onAppear { refreshCachedEval() }
         .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
+        .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
+            Task { await appState.syncUiContext() }
+        }
+        .onChange(of: appState.selectedFactorId) { _, _ in
+            Task { await appState.syncUiContext() }
+        }
     }
 
     private var comparing: Bool { appState.compareFactorIds.count >= 2 }
@@ -282,14 +287,10 @@ struct FactorsView: View {
 
     private func refreshCachedEval() {
         guard let ev = appState.factorEval else {
-            cachedEvalKey = ""
             cachedMonthlyIc = []
             cachedQuantileSeries = []
             return
         }
-        let key = "\(ev.factorId)|\(ev.universeId)|\(ev.sourceId)|\(ev.window.joined())|\(ev.icSeries.count)"
-        guard key != cachedEvalKey else { return }
-        cachedEvalKey = key
         cachedMonthlyIc = monthlyIc(ev)
 
         var qPts: [QuantilePt] = []
@@ -642,11 +643,15 @@ private struct NewFactorSheet: View {
             description: "",
             createdBy: "human:ui"
         )
+        let generation = appState.workspaceGeneration
         do {
             _ = try await appState.client.registerFactor(spec)
+            guard appState.isCurrentGeneration(generation) else { return }
+            appState.factorDataDidChange()
             isPresented = false
             errorMsg = nil
             await appState.refreshAll()
+            guard appState.isCurrentGeneration(generation) else { return }
             await appState.evaluateSelectedFactor(factorId: spec.id)
         } catch {
             errorMsg = error.localizedDescription
