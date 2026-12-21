@@ -63,7 +63,7 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.7), value: appState.agentWorking)
-        .navigationTitle(appState.introFinished ? appState.selectedTab.title : "")
+        .navigationTitle(appState.introFinished ? "Orrery · \(appState.selectedTab.title)" : "Orrery")
         .inspector(isPresented: Binding(
             get: { showInspector && appState.selectedTab == .chart },
             set: { showInspector = $0 }
@@ -188,13 +188,14 @@ struct ContentView: View {
     }
 }
 
-/// Self-contained floating rail + bottom-left Agent ring + beakless card + launch `Q` morph intro.
+/// Floating rail, Agent ring and card, and the launch wordmark.
 private struct FloatingRailOverlay: View {
     @EnvironmentObject var appState: AppState
     let openSettingsAt: (SettingsTab?) -> Void
     @State private var hovered: RailItem?
     @State private var showAgentCard = false
     @State private var introCompleted = false
+    @State private var landingPulseToken: Int?
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -252,14 +253,19 @@ private struct FloatingRailOverlay: View {
                     }
 
                     if !introCompleted {
-                        LaunchQIntroOverlay(
+                        LaunchWordmarkIntro(
                             targetCenter: agentCenter,
                             isLit: appState.hasConfiguredAgentMCP || appState.agentWorking,
                             isReady: appState.initialLoadDone,
-                            onLanding: {
+                            onFinished: { landed in
+                                introCompleted = true
+                                if landed {
+                                    let token = appState.gazePulseToken + 1
+                                    landingPulseToken = token
+                                    appState.gazePulseToken = token
+                                }
                                 withAnimation(.easeOut(duration: 0.4)) { appState.introFinished = true }
-                            },
-                            onFinished: { introCompleted = true }
+                            }
                         )
                     }
                 }
@@ -329,7 +335,7 @@ private struct FloatingRailOverlay: View {
     }
 
     private var agentOrb: some View {
-        AgentRingButton(isHovered: hovered == .agent, showCard: $showAgentCard)
+        AgentRingButton(isHovered: hovered == .agent, landingPulseToken: landingPulseToken, showCard: $showAgentCard)
             .accessibilityLabel(title(of: .agent))
             .onHover { inside in hover(.agent, inside) }
             .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.agent: $0] }

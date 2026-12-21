@@ -421,7 +421,7 @@ if __name__ == "__main__":
 
 const PROTOCOL_README: &str = r#"## Run with the strategy host
 
-Use a Python environment with Quant-Bench's SDK installed. The host runs
+Use a Python environment with the Orrery SDK installed. The host runs
 `python strategy.py` with the generated directory as the working directory
 or with a path to the script in the command. The worker expects the v1 JSON
 handshake, incremental Arrow IPC bar streams and an end message on stdin.

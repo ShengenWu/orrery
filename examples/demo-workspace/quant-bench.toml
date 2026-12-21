@@ -1,5 +1,5 @@
 [workspace]
-name = "Quant-Bench Demo"
+name = "Orrery Demo"
 base_currency = "USD"
 default_universe = "demo_us_8"
 

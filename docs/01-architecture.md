@@ -1,13 +1,13 @@
 # 01. 系统架构设计
 
-本文定义 `quant-bench` 的总体架构、模块边界、进程模型与技术选型决策。
+本文定义 Orrery 的总体架构、模块边界、进程模型与技术选型决策。
 
 ---
 
 ## 1. 设计原则
 
 1. **Contract-First（契约先行）**
-   UI、Agent、外部计算脚本不直接耦合内部实现，所有交互均通过强类型契约（JSON Schema + Parquet 表规范）完成。`quant-bench` 的前端壳子与 Agent 协议可独立复用，替换后端引擎只需实现同一契约。
+   UI、Agent、外部计算脚本不直接耦合内部实现，所有交互均通过强类型契约（JSON Schema + Parquet 表规范）完成。Orrery 的前端壳子与 Agent 协议可独立复用，替换后端引擎只需实现同一契约。
 2. **Agent 与人类平等（Agent-Native）**
    不是“先做 UI，再补几个脚本接口”，而是 UI 和 Agent 共享同一套控制面（Control Plane）与共享视口状态（Shared Viewport）。
 3. **热路径用 Rust，探索态兼容 Python**
@@ -54,7 +54,7 @@
 ## 3. 进程与运行模型
 
 ### 3.1 单二进制 Daemon 模式
-- macOS Release `QuantBench.app` 仅支持 Apple Silicon（`arm64`）。Rust 引擎是 `Contents/MacOS/qb` 中的独立可执行文件。App 每次启动时更新稳定符号链接 `~/Library/Application Support/quant-bench/bin/qb`，供 Agent 配置使用。
+- macOS Release `Orrery.app` 仅支持 Apple Silicon（`arm64`）。Rust 引擎是 `Contents/MacOS/qb` 中的独立可执行文件。App 每次启动时更新稳定符号链接 `~/Library/Application Support/quant-bench/bin/qb`，供 Agent 配置使用。
 - App 使用 `~/Library/Application Support/quant-bench/workspaces/default` 作为默认工作区。「打开工作区…」可记住另一个目录，重启后切换。显式配置外部引擎地址时，App 直接连接该地址。本地模式下，App 先复用匹配当前工作区的现有引擎，再在需要时运行内置的 `qb serve --workspace <dir> --init-if-missing --exit-on-stdin-eof`。引擎负责创建目录和最小 `quant-bench.toml`，并保留已有配置。
 - `qb serve` 监听回环地址 `127.0.0.1`。省略 `--port` 时首选 `17321`，占用时回退到 `0` 由系统分配。显式端口按原值绑定。监听器绑定后先发布工作区状态目录中的 `daemon.json`（默认为 `<workspace>/.quant-bench/daemon.json`），再向标准输出刷新单行握手 `{"event":"listening","port":N}`。App 据此连接 REST 与 WebSocket。
 - App 退出时只关闭自己托管的引擎，关闭其标准输入并发送 `SIGTERM`。`SIGTERM`、`SIGINT` 和启用 `--exit-on-stdin-eof` 时的标准输入 EOF 都会关闭 WebSocket、停止接收新请求，并给在途 HTTP 请求最多 5 秒完成，随后清理 `daemon.json`。App 托管引擎的标准错误追加写入 `~/Library/Logs/QuantBench/engine.log`。
@@ -64,7 +64,7 @@
 
 数据层的完整定义见 [06-data-model.md](06-data-model.md)。要点：
 
-- **数据源采用注册制**：全局注册表 `~/Library/Application Support/quant-bench/registry.toml` 声明每个数据源的位置、适配器、市场、频率、复权口径，以及由数据源组成的标的池。数据留在原处，`quant-bench` 不复制。
+- **数据源采用注册制**：全局注册表 `~/Library/Application Support/quant-bench/registry.toml` 声明每个数据源的位置、适配器、市场、频率、复权口径，以及由数据源组成的标的池。数据留在原处，Orrery 不复制。
 - **数据只存一份**：原始数据已是标准格式时用内置适配器读取；否则由用户（或其 Agent）编写 Rust 适配器注册进来，引擎读取时实时转换为标准格式（独立常驻进程，Arrow IPC 通信，内存缓存）。
 - **一个研究项目就是一个 Workspace**（例如 `alpha-usmart`），其 `quant-bench.toml` 只引用注册表中的数据源与标的池，并存放本项目的因子、策略与运行记录：
 

@@ -1,6 +1,6 @@
 # 02. 核心契约与 Agent-Native 协议
 
-本文定义 `quant-bench` 的**单一事实源契约**（Core Schemas）以及 **Agent-Native 交互协议**（MCP / CLI / UI 双向联动）。
+本文定义 Orrery 的**单一事实源契约**（Core Schemas）以及 **Agent-Native 交互协议**（MCP / CLI / UI 双向联动）。
 
 核心原则：**所有 Schema 由 Rust 结构体定义并通过 `schemars` 自动导出 JSON Schema，Swift 客户端与 MCP Tool 定义严格与之对齐。**
 

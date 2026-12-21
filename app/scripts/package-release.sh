@@ -138,12 +138,12 @@ for manifest, table in (("engine/Cargo.toml", ("workspace", "package")),
 PY
 "$PYTHON" scripts/generate-third-party-licenses.py --check
 
-APP_NAME="QuantBench-$VERSION-macos-arm64"
+APP_NAME="Orrery-$VERSION-macos-arm64"
 CLI_NAME="qb-$VERSION-macos-arm64"
 WHEEL="quant_bench-$VERSION-py3-none-any.whl"
 APP_DIR="$WORK/$APP_NAME"
 CLI_DIR="$WORK/$CLI_NAME"
-BUNDLE="$APP_DIR/QuantBench.app"
+BUNDLE="$APP_DIR/Orrery.app"
 APP_EXECUTABLE="$BUNDLE/Contents/MacOS/QuantBenchApp"
 APP_QB="$BUNDLE/Contents/MacOS/qb"
 CLI_QB="$CLI_DIR/qb"
@@ -163,7 +163,10 @@ check_arch() {
 }
 
 check_plist() {
-  local plist="$1/Contents/Info.plist" bundle_version minimum
+  local plist="$1/Contents/Info.plist" bundle_version minimum key
+  for key in CFBundleName CFBundleDisplayName; do
+    [ "$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist")" = Orrery ] || fail "expected $key to be Orrery"
+  done
   bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
   minimum="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")"
   [ "$bundle_version" = "$VERSION" ] || fail "bundle version $bundle_version does not match tag version $VERSION"
@@ -214,16 +217,16 @@ for license in LICENSE NOTICE THIRD_PARTY_LICENSES; do
 done
 
 cat > "$APP_DIR/INSTALL.txt" <<EOF
-Quant-Bench $VERSION for Apple Silicon (arm64), macOS 26.0 or newer
+Orrery $VERSION for Apple Silicon (arm64), macOS 26.0 or newer
 
-1. Extract the archives. Open QuantBench.app from the app archive, or put
-   the qb executable from the CLI archive on your PATH.
+1. Extract the archives. Drag Orrery.app into Applications and open it there,
+   or put the qb executable from the CLI archive on your PATH.
 2. For this build the signing mode is $SIGN_MODE and notarization mode is $NOTARY_MODE.
    If Gatekeeper blocks an ad-hoc build, open System Settings →
-   Privacy & Security → Open Anyway after attempting to open it.
+   Privacy & Security → Open Anyway after attempting to open Orrery.app.
    For the downloaded and verified app or CLI, you can also remove
    quarantine from that item alone:
-     xattr -dr com.apple.quarantine /path/to/QuantBench.app
+     xattr -dr com.apple.quarantine /Applications/Orrery.app
      xattr -dr com.apple.quarantine /path/to/qb
    Notarized builds can open without these steps. The app has a stapled
    ticket. Gatekeeper checks the standalone qb ticket online.
@@ -234,13 +237,13 @@ Quant-Bench $VERSION for Apple Silicon (arm64), macOS 26.0 or newer
    this release in the Python 3.11+ environment you will use:
      pip install $WHEEL
 
-Quant-Bench $VERSION 需要 Apple 芯片（arm64）以及 macOS 26.0 或更高版本
+Orrery $VERSION 需要 Apple 芯片（arm64）以及 macOS 26.0 或更高版本
 
-1. 解压发行包。打开 App 压缩包里的 QuantBench.app，或把 CLI 压缩包中的 qb 加入 PATH。
+1. 解压发行包。将 Orrery.app 拖入「应用程序」后打开，或把 CLI 压缩包中的 qb 加入 PATH。
 2. 此版本签名模式为 ${SIGN_MODE}，公证模式为 ${NOTARY_MODE}。
-   如果 Gatekeeper 拦截 ad-hoc 版，请先尝试打开，再前往「系统设置 → 隐私与安全性 → 仍要打开」。
+   如果 Gatekeeper 拦截 ad-hoc 版，请先尝试打开 Orrery.app，再前往「系统设置 → 隐私与安全性 → 仍要打开」。
    确认下载的文件来源后，也可仅对对应 App 或 CLI 文件移除隔离标记：
-     xattr -dr com.apple.quarantine /path/to/QuantBench.app
+     xattr -dr com.apple.quarantine /Applications/Orrery.app
      xattr -dr com.apple.quarantine /path/to/qb
    公证版可直接打开。App 随附公证票据，独立 qb 的公证票据通过在线校验。
 3. 快速体验：在 App 内用 Command-O 打开解压后的 demo-workspace，或在 App 压缩包
@@ -273,7 +276,7 @@ ditto -x -k "$PRODUCTS_DIR/$APP_NAME.zip" "$EXTRACT_DIR"
 tar -xzf "$PRODUCTS_DIR/$CLI_NAME.tar.gz" -C "$EXTRACT_DIR"
 EXTRACT_APP="$EXTRACT_DIR/$APP_NAME"
 EXTRACT_CLI="$EXTRACT_DIR/$CLI_NAME"
-EXTRACT_BUNDLE="$EXTRACT_APP/QuantBench.app"
+EXTRACT_BUNDLE="$EXTRACT_APP/Orrery.app"
 EXTRACT_QB="$EXTRACT_CLI/qb"
 for license in LICENSE NOTICE THIRD_PARTY_LICENSES; do
   cmp "$license" "$EXTRACT_APP/$license"

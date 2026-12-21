@@ -1,4 +1,4 @@
-//! Built-in adapter for data that is already in the quant-bench standard format
+//! Built-in adapter for data that is already in the Orrery standard format
 //! (`docs/06-data-model.md` §4): Parquet or CSV, `long` or `per_symbol` layout.
 //!
 //! Registry adapter args: `layout`, `market`, `frequency`, `timezone`, `currency`, `adjustment`.

@@ -1,6 +1,6 @@
 [package]
 name = "qb-adapter-sdk"
-description = "SDK for quant-bench data adapters: read raw data on demand and stream it to the engine in the standard format."
+description = "SDK for Orrery data adapters: read raw data on demand and stream it to the engine in the standard format."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,4 +1,4 @@
-"""Python client for the Quant-Bench engine."""
+"""Python client for the Orrery engine."""
 
 from .client import QuantBench, QuantBenchError
 from .adapter import (

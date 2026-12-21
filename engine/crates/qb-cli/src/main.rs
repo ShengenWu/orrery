@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 mod strategy_scaffold;
 
 #[derive(Parser)]
-#[command(name = "qb", about = "quant-bench: Agent-native quantitative research engine CLI", version = env!("QB_CLI_VERSION"))]
+#[command(name = "qb", about = "Orrery: Agent-native quantitative research engine CLI", version = env!("QB_CLI_VERSION"))]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -886,9 +886,9 @@ struct LocalDaemon {
 
 async fn resolve_workspace_engine(workspace: &Path) -> Result<String> {
     let absolute = fs::canonicalize(workspace)
-        .with_context(|| format!("workspace not found: {}; open it in QuantBench to start the engine", workspace.display()))?;
+        .with_context(|| format!("workspace not found: {}; open it in Orrery to start the engine", workspace.display()))?;
     LocalDaemon::for_workspace(&absolute).await?.map(|daemon| daemon.base)
-        .ok_or_else(|| anyhow!("no running engine for {}; open it in QuantBench or run qb serve", absolute.display()))
+        .ok_or_else(|| anyhow!("no running engine for {}; open it in Orrery or run qb serve", absolute.display()))
 }
 
 impl LocalDaemon {
@@ -932,7 +932,7 @@ impl LocalDaemon {
     }
 
     async fn post(&self, path: &str, body: serde_json::Value) -> Result<BacktestRunSummary> {
-        eprintln!("Forwarding to quant-bench daemon at {}", self.base);
+        eprintln!("Forwarding to Orrery engine at {}", self.base);
         let response = self.client.post(format!("{}{path}", self.base)).json(&body).send().await?;
         Ok(Self::check_status(response).await?.json().await?)
     }

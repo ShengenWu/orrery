@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$APP_DIR/.." && pwd)"
 CONFIG="${QB_BUILD_CONFIG:-release}"
-BUNDLE="${QB_BUNDLE_OUT:-$APP_DIR/.build/QuantBench.app}"
+BUNDLE="${QB_BUNDLE_OUT:-$APP_DIR/.build/Orrery.app}"
 SIGN_IDENTITY="${QB_SIGN_IDENTITY:--}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/engine/target}"
 
@@ -82,9 +82,9 @@ cat > "$BUNDLE/Contents/Info.plist" << EOF
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>quant-bench</string>
+  <string>Orrery</string>
   <key>CFBundleDisplayName</key>
-  <string>quant-bench</string>
+  <string>Orrery</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

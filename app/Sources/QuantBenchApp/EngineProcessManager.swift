@@ -264,7 +264,7 @@ final class EngineProcessManager {
     }
 
     private static let cancelled = EngineStartError(message: "引擎启动已取消")
-    private static let inUse = EngineStartError(message: "该工作区已被其他 Quant-Bench 引擎打开")
+    private static let inUse = EngineStartError(message: "该工作区已被其他 Orrery 引擎打开")
     private static let missingBinary = EngineStartError(message: "未找到内置引擎")
 
     nonisolated static func canonical(_ workspace: URL) -> URL {
@@ -342,7 +342,7 @@ final class EngineProcessManager {
             let line = Self.lastLogLine(at: engineLogURL)
             let message = startupFailure?.message ?? "引擎提前退出（退出码 \(status)）"
             let reason: String
-            if let line, line.contains("in use by another quant-bench process") {
+            if let line, line.contains("is in use by another "), line.contains("process; stop `qb serve` first") {
                 reason = "\(Self.inUse.message)：\(line)"
             } else {
                 reason = line.map { "\(message)：\($0)" } ?? message

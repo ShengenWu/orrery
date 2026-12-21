@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quant-bench"
 version = "0.1.0"
-description = "Python client for the Quant-Bench engine"
+description = "Python client for the Orrery engine"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 readme = "README.md"

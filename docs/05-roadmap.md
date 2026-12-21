@@ -56,7 +56,7 @@
 - [x] 全市场 `< 400ms` 性能优化：DSL 标量广播 + AST 公共子表达式消除（CSE）+ $O(T \cdot N)$ 行主序流式滑窗；回测 `trigger_reasons` 延迟格式化；因子矩阵 LRU 缓存。
 - [x] 存储扩展：`StandardAdapter` Parquet RowGroup 谓词下推与轻量索引；`qb-store` 净值与成交迁移为 Parquet 列式落盘。
 - [x] 因子纵深：支持分类字段（Parquet 适配、面板字典编码与 v2 缓存）、`let` 绑定、`group_demean / group_zscore / group_rank` 与 `cs_neutralize` 行业市值中性化。
-- [x] **Python 桥（`quant-bench-py`）**：`POST /api/v1/panel` Arrow IPC 流式读取引擎面板（同一数据源、标的池、时间窗与 PIT 规则）；分析结果一键保存为 `Factor` / `Run`。
+- [x] **Python 桥（`quant-bench`）**：`POST /api/v1/panel` Arrow IPC 流式读取引擎面板（同一数据源、标的池、时间窗与 PIT 规则）；分析结果一键保存为 `Factor` / `Run`。
 - [x] **分阶段 StrategySpec（一）**：`filters` 筛选链（双重排序）与 `TopNBuffer { entry_n, keep_n }` 换手缓冲。
 - 原 M4「日内分钟线聚合因子与冲击成本」、「分红与总回报口径」并入 M5；原 M5「分阶段 StrategySpec（二）」（M5.3a，`overlay` 与 `exit`）**暂停**，并入 M6.5。
 

@@ -427,7 +427,7 @@ fn holds_process_lock_and_releases_it_at_drop() {
     let dir = TempDir::new();
     let first = Store::open(dir.path()).unwrap();
     let error = open_error(dir.path()).to_string();
-    assert!(error.contains("another quant-bench process"));
+    assert!(error.contains("another Orrery process"));
     assert!(error.contains("stop `qb serve` first or use HTTP/MCP"));
     // A child between fork and exec, or any duplicate File, can briefly
     // retain the open file description after the Store closes its own fd.

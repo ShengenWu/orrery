@@ -83,8 +83,9 @@ struct AgentGazeDot: View {
 struct AgentRingButton: View {
     @EnvironmentObject var appState: AppState
     let isHovered: Bool
+    let landingPulseToken: Int?
     @Binding var showCard: Bool
-    @State private var gazeRipple = false
+    @State private var rippleToken = 0
 
     private var isLit: Bool {
         appState.hasConfiguredAgentMCP || appState.agentWorking
@@ -102,13 +103,16 @@ struct AgentRingButton: View {
                     .fill(.white.opacity(isHovered || showCard ? 0.09 : 0.0))
                     .frame(width: 28, height: 28)
 
-                if gazeRipple {
-                    Circle()
-                        .stroke(AgentGlow.staticGradient, lineWidth: 1.5)
-                        .frame(width: 18, height: 18)
-                        .scaleEffect(gazeRipple ? 1.8 : 1.0)
-                        .opacity(gazeRipple ? 0 : 0.8)
-                }
+                Circle()
+                    .stroke(AgentGlow.staticGradient, lineWidth: 1.5)
+                    .frame(width: 18, height: 18)
+                    .keyframeAnimator(initialValue: 1.0, trigger: rippleToken) { ring, progress in
+                        ring.scaleEffect(1 + 0.8 * progress)
+                            .opacity(0.8 * (1 - progress))
+                    } keyframes: { _ in
+                        MoveKeyframe(0.0)
+                        LinearKeyframe(1.0, duration: 0.55, timingCurve: .easeOut)
+                    }
 
                 if appState.agentWorking {
                     TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { ctx in
@@ -152,16 +156,8 @@ struct AgentRingButton: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .onChange(of: appState.gazePulseToken) { _, _ in
-            guard isLit else { return }
-            gazeRipple = false
-            withAnimation(.easeOut(duration: 0.55)) {
-                gazeRipple = true
-            }
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(600))
-                gazeRipple = false
-            }
+        .onChange(of: appState.gazePulseToken) { _, token in
+            if isLit || token == landingPulseToken { rippleToken += 1 }
         }
     }
 }
@@ -360,251 +356,272 @@ struct AgentFloatingCard: View {
     }
 }
 
-/// Launch: the app icon's `Q` is written at the centre and waits there while the workspace loads;
-/// then its ring lands as the Agent ring in the rail and the page fades in beneath it.
-struct LaunchQIntroOverlay: View {
+/// Writes the Orrery wordmark while the workspace opens, then lands its O on the Agent ring.
+struct LaunchWordmarkIntro: View {
     let targetCenter: CGPoint?
     let isLit: Bool
     let isReady: Bool
-    let onLanding: () -> Void
-    let onFinished: () -> Void
+    let onFinished: (_ landed: Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var written = 0.0
+    @State private var startedAt = Date.now
+    @State private var readyAt: TimeInterval?
     @State private var landing = 0.0
     @State private var veil = 1.0
-    @State private var appeared = Date()
-    @State private var didLand = false
 
-    private static let minHold: TimeInterval = 1.1
-    private static let maxHold: TimeInterval = 3.0
+    private static let writeDuration = 0.9
+    private static let orbitDuration = 1.6
+    private static let minHold = 0.5
+    private static let maxHold = 3.0
+    private static let retractDuration = 0.3
+    private static let reducedHold = 0.4
+    private static let reducedEnd = 0.6
+    private static let startAngle = 40.0
+
+    struct Frame: Equatable {
+        var written = 1.0
+        var share = 1.0
+        var cometAngle = 40.0
+        var trailLength = 50.0
+        var opacity = 1.0
+        var isFlying = false
+    }
 
     var body: some View {
         GeometryReader { geo in
-            let centre = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
-            let dest = targetCenter ?? CGPoint(x: 44, y: geo.size.height - 32)
-            ZStack {
-                Color(nsColor: .windowBackgroundColor)
-                    .opacity(veil)
-                    .ignoresSafeArea()
-                TimelineView(.animation) { ctx in
-                    let spin = ctx.date.timeIntervalSince(appeared) * 120
-                    Color.clear.modifier(QMark(
-                        written: written, landing: landing,
-                        from: centre, to: dest, lit: isLit, spin: spin
-                    ))
+            let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+            let destination = targetCenter ?? CGPoint(x: 44, y: geo.size.height - 32)
+            TimelineView(.animation) { timeline in
+                let elapsed = max(0, timeline.date.timeIntervalSince(startedAt))
+                let frame = Self.frame(at: elapsed, readyAt: readyAt, reduceMotion: reduceMotion)
+                ZStack {
+                    Color(nsColor: .windowBackgroundColor)
+                        .ignoresSafeArea()
+                        .opacity(veil)
+                    WordmarkMark(
+                        frame: frame, landing: landing,
+                        center: center, destination: destination, lit: isLit,
+                        spin: (reduceMotion ? Self.writeDuration + Self.orbitDuration : elapsed) * 120
+                    )
+                }
+                .opacity(frame.opacity)
+                .onChange(of: frame.isFlying) { _, flying in
+                    if flying { fly() }
+                }
+                .onChange(of: frame.opacity == 0) { _, faded in
+                    if faded { onFinished(false) }
                 }
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onAppear {
-            if reduceMotion { return finish() }
-            appeared = Date()
-            withAnimation(.easeInOut(duration: 1.0)) { written = 1 }
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(Self.maxHold))
-                land()
-            }
-            if isReady { landWhenHeld() }
-        }
-        .onChange(of: isReady) { _, ready in
-            if ready { landWhenHeld() }
+        .onAppear { startedAt = .now }
+        .onChange(of: isReady, initial: true) { _, ready in
+            readyAt = ready ? max(0, Date.now.timeIntervalSince(startedAt)) : nil
         }
     }
 
-    private func landWhenHeld() {
-        let wait = max(0, Self.minHold - Date().timeIntervalSince(appeared))
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(wait))
-            land()
+    static func frame(at elapsed: TimeInterval, readyAt: TimeInterval?, reduceMotion: Bool) -> Frame {
+        if reduceMotion {
+            let fade = (elapsed - reducedHold) / (reducedEnd - reducedHold)
+            return Frame(opacity: 1 - easeInOut(fade))
         }
+
+        let orbitEnd = writeDuration + orbitDuration
+        if elapsed < writeDuration {
+            let written = easeInOut(elapsed / writeDuration)
+            return Frame(written: written, share: 0,
+                         cometAngle: startAngle + 360 * written, trailLength: min(50, 360 * written))
+        }
+        if elapsed < orbitEnd {
+            let t = (elapsed - writeDuration) / orbitDuration
+            let progress = (1 - cos(.pi * t)) / 2
+            return Frame(share: progress, cometAngle: startAngle + 360 + 360 * progress,
+                         trailLength: 50 + 25 * sin(.pi * progress))
+        }
+
+        let earliestDeparture = orbitEnd + minHold
+        let latestDeparture = orbitEnd + maxHold
+        let departure = min(latestDeparture, max(earliestDeparture, readyAt ?? latestDeparture))
+        let retract = (elapsed - departure) / retractDuration
+        return Frame(share: 1 - easeInOut(retract),
+                     cometAngle: startAngle + 720 + 40 * (elapsed - orbitEnd),
+                     isFlying: elapsed >= departure + retractDuration)
     }
 
-    private func land() {
-        guard !didLand else { return }
-        didLand = true
-        onLanding()
+    private static func easeInOut(_ progress: Double) -> Double {
+        let t = min(1, max(0, progress))
+        return t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t)
+    }
+
+    private func fly() {
         withAnimation(.easeOut(duration: 0.4)) { veil = 0 }
         withAnimation(.spring(response: 0.62, dampingFraction: 0.84)) {
             landing = 1
         } completion: {
-            finish()
+            onFinished(true)
         }
-    }
-
-    private func finish() {
-        if !didLand { onLanding() }
-        didLand = true
-        onFinished()
     }
 }
 
-/// The `Q` mark at a point between the centre (`landing` 0, icon proportions) and the rail's
-/// Agent ring (`landing` 1, drawn exactly as the resting ring).
-private struct QMark: ViewModifier, Animatable {
-    var written: Double
+private struct WordmarkMark: View, Animatable {
+    let frame: LaunchWordmarkIntro.Frame
     var landing: Double
-    let from: CGPoint
-    let to: CGPoint
+    let center: CGPoint
+    let destination: CGPoint
     let lit: Bool
     let spin: Double
 
-    var animatableData: AnimatablePair<Double, Double> {
-        get { AnimatablePair(written, landing) }
-        set { written = newValue.first; landing = newValue.second }
+    var animatableData: Double {
+        get { landing }
+        set { landing = newValue }
     }
 
-    // Centre: ring of light 120 pt across; rail: the Agent ring, midline 15.8.
-    private static let bigDiameter = 120.0
-    private static let smallDiameter = 15.8
+    // Icon track proportions at the centre, Agent ring midline at the destination.
+    private static let ringRadius = 46.0
+    private static let trackWidth = ringRadius * 82 / 244
+    private static let agentRadius = 7.9
+    private static let agentWidth = 2.2
 
-    func body(content: Content) -> some View {
-        Canvas { ctx, _ in
-            let l = landing
-            let lc = min(1, max(0, l))
-            let pos = CGPoint(x: from.x + (to.x - from.x) * l, y: from.y + (to.y - from.y) * l)
-            // Even shrink: interpolate the size on a log scale.
-            let d = Self.bigDiameter * pow(Self.smallDiameter / Self.bigDiameter, l)
-            let r = d / 2
-            func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * lc }
+    var body: some View {
+        Canvas { context, size in
+            let progress = min(1, max(0, landing))
+            let radius = Self.ringRadius * pow(Self.agentRadius / Self.ringRadius, progress)
+            let trackWidth = Self.trackWidth + (Self.agentWidth - Self.trackWidth) * progress
 
-            // Written as one stroke of light: the ring, then the swash.
-            let ringDone = min(1, written / 0.72)
-            let tailDone = max(0, (written - 0.72) / 0.28)
-            let startAngle = 121.0  // where the swash begins, so the pen runs on into it
-            let headAngle = startAngle + 360 * ringDone
+            let word = context.resolve(
+                Text("rrery")
+                    .font(.system(size: Self.ringRadius / 0.43 * 1.38, weight: .semibold))
+                    .tracking(-3)
+                    .foregroundStyle(Color.primary)
+            )
+            let textSize = word.measure(in: CGSize(width: CGFloat.infinity, height: CGFloat.infinity))
+            let gap = Self.ringRadius * 0.12
+            let finalOx = center.x - (gap + textSize.width) / 2
+            let ox = center.x + (finalOx - center.x) * frame.share
+            let position = CGPoint(x: ox + (destination.x - ox) * landing,
+                                   y: center.y + (destination.y - center.y) * landing)
 
-            var ring = Path()
-            ring.addArc(center: pos, radius: r, startAngle: .degrees(startAngle),
-                        endAngle: .degrees(headAngle), clockwise: false)
-
-            // Colour flows while waiting and turns back to the resting angle as it lands.
-            let angle = Angle.degrees(spin.truncatingRemainder(dividingBy: 360) * (1 - lc))
-            let rainbow = GraphicsContext.Shading.conicGradient(
-                Gradient(colors: AgentGlow.colors), center: pos, angle: angle)
-            let breathe = 0.5 + 0.5 * sin(spin / 120 * 2.6)
-            let round = StrokeStyle(lineWidth: 1, lineCap: .round)
-
-            let fade = lc * lc
-            let lightAlpha = lit ? 1.0 : 1 - fade
-            var light = ctx
-            light.blendMode = .plusLighter
-
-            // 0. Far bloom that lights the window around the ring.
-            var bloom = light
-            bloom.opacity = lightAlpha * mix(0.38 + 0.14 * breathe, 0)
-            bloom.addFilter(.blur(radius: mix(44, 4)))
-            bloom.stroke(ring, with: rainbow, style: { var s = round; s.lineWidth = mix(34, 2); return s }())
-
-            // 1. Wide haze, the same material as the window glow while an Agent works.
-            var haze = light
-            haze.opacity = lightAlpha * mix(0.75 + 0.2 * breathe, 0.28)
-            haze.addFilter(.blur(radius: mix(16, 2.6)))
-            haze.stroke(ring, with: rainbow, style: { var s = round; s.lineWidth = mix(16, 2.2); return s }())
-
-            // 2. Inner glow hugging the line.
-            var glow = light
-            glow.opacity = lightAlpha * mix(1, 0)
-            glow.addFilter(.blur(radius: mix(5, 1)))
-            glow.stroke(ring, with: rainbow, style: { var s = round; s.lineWidth = mix(7, 2.2); return s }())
-
-            // 3. Thin bright edge; lands as the rail ring's 2.2 pt line.
-            var edge = ctx
-            edge.opacity = lightAlpha * (lit ? mix(1, 0.86) : 1)
-            edge.stroke(ring, with: rainbow, style: { var s = round; s.lineWidth = mix(2.6, 2.2); return s }())
-
-            if !lit && fade > 0 {
-                var mono = ctx
-                mono.opacity = 0.26 * fade
-                mono.stroke(Path(ellipseIn: CGRect(x: pos.x - r, y: pos.y - r, width: d, height: d)),
-                            with: .foreground, lineWidth: 2.0)
+            if frame.share > 0 {
+                let edge = position.x + radius + trackWidth / 2 + gap * 0.3
+                var text = context
+                let revealWidth = (textSize.width + gap * 1.5) * frame.share
+                text.clip(to: Path(CGRect(x: edge, y: 0, width: revealWidth, height: size.height)))
+                text.opacity = min(1, frame.share * 2.5)
+                let x = edge + gap * 0.7 - (1 - frame.share) * textSize.width * 0.35
+                let y = position.y + Self.ringRadius * 0.98 - word.firstBaseline(in: textSize)
+                text.draw(word, at: CGPoint(x: x, y: y), anchor: .topLeading)
             }
 
-            // Pen tip while the ring is being written: a white spark with a short bright trail.
-            if ringDone > 0 && ringDone < 1 {
-                var trail = Path()
-                trail.addArc(center: pos, radius: r, startAngle: .degrees(max(startAngle, headAngle - 50)),
-                             endAngle: .degrees(headAngle), clockwise: false)
-                var tctx = light
-                tctx.opacity = 0.8
-                tctx.addFilter(.blur(radius: 1.5))
-                tctx.stroke(trail, with: .linearGradient(
-                    Gradient(colors: [.white.opacity(0), .white]),
-                    startPoint: Self.point(pos, r, max(startAngle, headAngle - 50)),
-                    endPoint: Self.point(pos, r, headAngle)), style: { var s = round; s.lineWidth = 2.4; return s }())
-                Self.spark(light, at: Self.point(pos, r, headAngle), size: 5)
+            if frame.written > 0 {
+                drawRing(in: context, center: position, radius: radius, progress: progress)
             }
 
-            // Tail: a calligraphic swash under the ring, gone within the first part of the flight.
-            let tailAlpha = 1 - min(1, lc / 0.25)
-            if tailDone > 0 && tailAlpha > 0 {
-                let maxW = mix(5.5, 1)
-                let (shape, spine, tip) = Self.swash(center: pos, radius: r, upTo: tailDone, maxWidth: maxW)
-                var swashHaze = light
-                swashHaze.opacity = 0.55 * tailAlpha
-                swashHaze.addFilter(.blur(radius: 12))
-                swashHaze.stroke(spine, with: .color(.white), style: { var s = round; s.lineWidth = 14; return s }())
-                var swashGlow = light
-                swashGlow.opacity = 0.9 * tailAlpha
-                swashGlow.addFilter(.blur(radius: 3))
-                swashGlow.fill(shape, with: .color(.white))
-                var swashCore = ctx
-                swashCore.opacity = 0.97 * tailAlpha
-                swashCore.fill(shape, with: .color(.white))
-                if tailDone < 1 { Self.spark(light, at: tip, size: 4) }
+            let cometOpacity = 1 - min(1, progress / 0.35)
+            if cometOpacity > 0 {
+                drawComet(in: context, center: position, radius: radius,
+                          width: trackWidth * 1.5, opacity: cometOpacity)
             }
         }
     }
 
-    /// The swash as a filled, tapered stroke (thin entry, full body, hairline exit), its centre line, and the pen tip.
-    private static func swash(center c: CGPoint, radius r: Double, upTo done: Double, maxWidth: Double)
-        -> (Path, Path, CGPoint) {
-        // Cubic in ring radii: enters inside the ring's lower left, dips under the bowl, flicks out to the right.
-        let p0 = CGPoint(x: c.x - 0.30 * r, y: c.y + 0.50 * r)
-        let p1 = CGPoint(x: c.x - 0.05 * r, y: c.y + 1.45 * r)
-        let p2 = CGPoint(x: c.x + 0.80 * r, y: c.y + 0.70 * r)
-        let p3 = CGPoint(x: c.x + 1.65 * r, y: c.y + 1.30 * r)
-        func at(_ t: Double) -> CGPoint {
-            let u = 1 - t
-            let a = u * u * u, b = 3 * u * u * t, cc = 3 * u * t * t, d = t * t * t
-            return CGPoint(x: a * p0.x + b * p1.x + cc * p2.x + d * p3.x,
-                           y: a * p0.y + b * p1.y + cc * p2.y + d * p3.y)
+    private func drawRing(in context: GraphicsContext, center: CGPoint, radius: Double, progress: Double) {
+        let bounds = CGRect(x: center.x - radius, y: center.y - radius,
+                            width: radius * 2, height: radius * 2)
+        let ring: Path
+        if frame.written == 1 {
+            ring = Path(ellipseIn: bounds)
+        } else {
+            ring = Self.arc(center: center, radius: radius, from: 40, to: 40 + 360 * frame.written)
         }
-        let n = 56
-        let steps = max(2, Int(Double(n) * done))
-        var left: [CGPoint] = [], right: [CGPoint] = []
-        var spine = Path()
-        for k in 0...steps {
-            let t = done * Double(k) / Double(steps)
-            let p = at(t)
-            let q = at(min(1, t + 0.002)), o = at(max(0, t - 0.002))
-            var nx = -(q.y - o.y), ny = q.x - o.x
-            let len = max(1e-6, (nx * nx + ny * ny).squareRoot())
-            nx /= len; ny /= len
-            let w = maxWidth * max(0.18, pow(sin(.pi * min(1, t * 1.08)), 0.65)) / 2
-            left.append(CGPoint(x: p.x + nx * w, y: p.y + ny * w))
-            right.append(CGPoint(x: p.x - nx * w, y: p.y - ny * w))
-            if k == 0 { spine.move(to: p) } else { spine.addLine(to: p) }
+
+        // Colour flows while waiting and turns back to the resting angle as it lands.
+        let angle = Angle.degrees(spin.truncatingRemainder(dividingBy: 360) * (1 - progress))
+        let rainbow = GraphicsContext.Shading.conicGradient(
+            Gradient(colors: AgentGlow.colors), center: center, angle: angle)
+        let breathe = 0.5 + 0.5 * sin(spin / 120 * 2.6)
+        func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * progress }
+
+        let fade = progress * progress
+        let lightAlpha = lit ? 1.0 : 1 - fade
+        var light = context
+        light.blendMode = .plusLighter
+
+        // Far bloom, wide haze, inner glow, and thin edge use the existing Agent light.
+        var bloom = light
+        bloom.opacity = lightAlpha * mix(0.38 + 0.14 * breathe, 0)
+        bloom.addFilter(.blur(radius: mix(44, 4)))
+        bloom.stroke(ring, with: rainbow, style: StrokeStyle(lineWidth: mix(34, 2), lineCap: .round))
+
+        var haze = light
+        haze.opacity = lightAlpha * mix(0.75 + 0.2 * breathe, 0.28)
+        haze.addFilter(.blur(radius: mix(16, 2.6)))
+        haze.stroke(ring, with: rainbow, style: StrokeStyle(lineWidth: mix(16, 2.2), lineCap: .round))
+
+        var glow = light
+        glow.opacity = lightAlpha * mix(1, 0)
+        glow.addFilter(.blur(radius: mix(5, 1)))
+        glow.stroke(ring, with: rainbow, style: StrokeStyle(lineWidth: mix(7, 2.2), lineCap: .round))
+
+        var edge = context
+        edge.opacity = lightAlpha * (lit ? mix(1, 0.86) : 1)
+        edge.stroke(ring, with: rainbow, style: StrokeStyle(lineWidth: mix(2.6, 2.2), lineCap: .round))
+
+        if !lit && fade > 0 {
+            var mono = context
+            mono.opacity = 0.26 * fade
+            mono.stroke(Path(ellipseIn: bounds), with: .foreground, lineWidth: 2.0)
         }
-        var shape = Path()
-        shape.addLines(left + right.reversed())
-        shape.closeSubpath()
-        return (shape, spine, at(done))
     }
 
-    private static func point(_ c: CGPoint, _ radius: Double, _ degrees: Double) -> CGPoint {
-        let a = degrees * .pi / 180
-        return CGPoint(x: c.x + radius * cos(a), y: c.y + radius * sin(a))
+    private func drawComet(in context: GraphicsContext, center: CGPoint, radius: Double,
+                           width: Double, opacity: Double) {
+        let head = frame.cometAngle.truncatingRemainder(dividingBy: 360)
+        let degrees = head * .pi / 180
+        let tip = CGPoint(x: center.x + radius * cos(degrees), y: center.y + radius * sin(degrees))
+
+        if frame.trailLength > 0 {
+            let tail = head - frame.trailLength
+            let segments = 24
+            for (blur, strokeWidth, strength) in [(0.45, 1.0, 0.32), (0.06, 0.42, 1.0)] {
+                var pass = context
+                pass.addFilter(.blur(radius: width * blur))
+                pass.drawLayer { layer in
+                    for segment in 0..<segments {
+                        let start = Double(segment) / Double(segments)
+                        let end = Double(segment + 1) / Double(segments)
+                        let k = pow(end, 1.8)
+                        let trail = Self.arc(center: center, radius: radius,
+                                             from: tail + frame.trailLength * start,
+                                             to: tail + frame.trailLength * end + 0.002 * 180 / .pi)
+                        layer.opacity = opacity * strength * k
+                        layer.stroke(trail, with: .color(.white),
+                                     style: StrokeStyle(lineWidth: width * strokeWidth * (0.35 + 0.65 * k),
+                                                        lineCap: .round))
+                    }
+                }
+            }
+        }
+
+        var halo = context
+        halo.opacity = opacity * 0.75
+        halo.addFilter(.blur(radius: width * 0.3))
+        halo.fill(Self.dot(at: tip, radius: width * 0.42), with: .color(.white))
+
+        var core = context
+        core.opacity = opacity
+        core.fill(Self.dot(at: tip, radius: width * 0.2), with: .color(.white))
     }
 
-    private static func spark(_ ctx: GraphicsContext, at p: CGPoint, size: Double) {
-        var halo = ctx
-        halo.opacity = 0.7
-        halo.addFilter(.blur(radius: size * 1.6))
-        halo.fill(Path(ellipseIn: CGRect(x: p.x - size * 1.5, y: p.y - size * 1.5, width: size * 3, height: size * 3)),
-                  with: .color(.white))
-        ctx.fill(Path(ellipseIn: CGRect(x: p.x - size / 2, y: p.y - size / 2, width: size, height: size)),
-                 with: .color(.white))
+    private static func arc(center: CGPoint, radius: Double, from: Double, to: Double) -> Path {
+        Path { path in
+            path.addArc(center: center, radius: radius, startAngle: .degrees(from),
+                        endAngle: .degrees(to), clockwise: false)
+        }
+    }
+
+    private static func dot(at center: CGPoint, radius: Double) -> Path {
+        Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
+                               width: radius * 2, height: radius * 2))
     }
 }

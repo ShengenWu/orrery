@@ -1,4 +1,4 @@
-"""Python workers for the Quant-Bench v1 strategy subprocess protocol."""
+"""Python workers for the Orrery v1 strategy subprocess protocol."""
 
 from __future__ import annotations
 

@@ -2,7 +2,7 @@
 
 本文回答两个问题：
 
-1. `quant-bench` 怎样才算真正的 Agent Native，而不是「Agent + 一个看板」；
+1. Orrery 怎样才算真正的 Agent Native，而不是「Agent + 一个看板」；
 2. 跳出产品视角，从科研角度看「量化 + Agent」需要哪些 Agent 原生的基础设施，哪些已有研究，哪些仍是空白。
 
 产品设计见 [09](09-agent-native-research-coverage.md)，开源框架调研见 [10](10-open-source-landscape.md)。

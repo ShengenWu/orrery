@@ -37,7 +37,7 @@ struct QuantBenchApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("quant-bench") {
+        WindowGroup("Orrery") {
             ContentView()
                 .environmentObject(appState)
                 .preferredColorScheme(currentAppearance.preferredColorScheme)

@@ -1,6 +1,6 @@
 # 04. macOS 原生 UI 与 K 线桥接设计
 
-本文定义 `quant-bench` 的 macOS 原生应用（SwiftUI, macOS 26+）视觉语言、空间布局与 TradingView Lightweight Charts 离线桥接协议。Agent 原生临场感与零小字交互细节的扩展设计见 [07-agent-ux-and-interactive-bench.md](07-agent-ux-and-interactive-bench.md)。
+本文定义 Orrery 的 macOS 原生应用（SwiftUI, macOS 26+）视觉语言、空间布局与 TradingView Lightweight Charts 离线桥接协议。Agent 原生临场感与零小字交互细节的扩展设计见 [07-agent-ux-and-interactive-bench.md](07-agent-ux-and-interactive-bench.md)。
 
 ---
 

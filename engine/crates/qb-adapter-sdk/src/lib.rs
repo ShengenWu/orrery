@@ -1,4 +1,4 @@
-//! quant-bench data adapter SDK.
+//! Orrery data adapter SDK.
 //!
 //! An adapter reads one data source's raw files **on demand** and streams them to the engine in the
 //! standard format (see `docs/06-data-model.md`). Raw data stays where it is; nothing is copied.
