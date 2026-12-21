@@ -210,7 +210,7 @@ private struct FloatingRailOverlay: View {
             }
             .padding(.leading, ContentView.railInset)
             .padding(.top, ContentView.railInset)
-            .padding(.bottom, 16)
+            .padding(.bottom, AgentRingButton.hitTargetCenterFromWindowBottom - AgentRingButton.hitTargetSize / 2)
 
             if showAgentCard {
                 Color.black.opacity(0.001)
@@ -338,7 +338,6 @@ private struct FloatingRailOverlay: View {
         AgentRingButton(isHovered: hovered == .agent, landingPulseToken: landingPulseToken, showCard: $showAgentCard)
             .accessibilityLabel(title(of: .agent))
             .onHover { inside in hover(.agent, inside) }
-            .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.agent: $0] }
             .frame(width: ContentView.railWidth)
     }
 

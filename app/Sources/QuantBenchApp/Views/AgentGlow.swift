@@ -81,6 +81,12 @@ struct AgentGazeDot: View {
 /// - Calm luminous 18pt iridescent ring when at least one Coding Agent has `quant-bench` MCP added;
 /// - Smoothly turning 18pt ring while an Agent is actively calling MCP tools.
 struct AgentRingButton: View {
+    static let hitTargetSize: CGFloat = 32
+    // Keep the full hit target clear of the window resize area.
+    static let hitTargetCenterFromWindowBottom: CGFloat = 32
+    // Match the measured effective radius of the macOS 26 window corner.
+    static let centerFromWindowBottom: CGFloat = 26
+
     @EnvironmentObject var appState: AppState
     let isHovered: Bool
     let landingPulseToken: Int?
@@ -151,7 +157,9 @@ struct AgentRingButton: View {
                         .frame(width: 18, height: 18)
                 }
             }
-            .frame(width: 32, height: 32)
+            .frame(width: Self.hitTargetSize, height: Self.hitTargetSize)
+            .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.agent: $0] }
+            .offset(y: Self.hitTargetCenterFromWindowBottom - Self.centerFromWindowBottom)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -390,7 +398,7 @@ struct LaunchWordmarkIntro: View {
     var body: some View {
         GeometryReader { geo in
             let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
-            let destination = targetCenter ?? CGPoint(x: 44, y: geo.size.height - 32)
+            let destination = targetCenter ?? CGPoint(x: 44, y: geo.size.height - AgentRingButton.centerFromWindowBottom)
             TimelineView(.animation) { timeline in
                 let elapsed = max(0, timeline.date.timeIntervalSince(startedAt))
                 let frame = Self.frame(at: elapsed, readyAt: readyAt, reduceMotion: reduceMotion)
@@ -499,8 +507,8 @@ private struct WordmarkMark: View, Animatable {
             let gap = Self.ringRadius * 0.12
             let finalOx = center.x - (gap + textSize.width) / 2
             let ox = center.x + (finalOx - center.x) * frame.share
-            let position = CGPoint(x: ox + (destination.x - ox) * landing,
-                                   y: center.y + (destination.y - center.y) * landing)
+            let position = CGPoint(x: ox + (destination.x - ox) * progress,
+                                   y: center.y + (destination.y - center.y) * progress)
 
             if frame.share > 0 {
                 let edge = position.x + radius + trackWidth / 2 + gap * 0.3
