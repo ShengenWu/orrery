@@ -6,12 +6,9 @@
     {
       "layers" : [
         {
-          "fill" : {
-            "solid" : "extended-srgb:1.00000,1.00000,1.00000,0.96000"
-          },
           "glass" : true,
-          "image-name" : "q-tail.svg",
-          "name" : "q-tail"
+          "image-name" : "comet.svg",
+          "name" : "comet"
         }
       ],
       "shadow" : {
@@ -27,8 +24,8 @@
     {
       "layers" : [
         {
-          "image-name" : "q-ring.png",
-          "name" : "q-ring"
+          "image-name" : "orbit-ring.png",
+          "name" : "orbit-ring"
         }
       ],
       "shadow" : {
