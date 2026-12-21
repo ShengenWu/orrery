@@ -160,6 +160,7 @@ final class AppState: ObservableObject {
 
     @Published private(set) var engineMode: EngineMode = .managed
     @Published private(set) var engineStartError: String?
+    @Published var showTranslocationNotice = false
     @Published private(set) var workspaceURL: URL
     @Published private(set) var workspaceGeneration: UInt64 = 0
     @Published private(set) var isSwitchingWorkspace = false
@@ -666,6 +667,7 @@ final class AppState: ObservableObject {
     func bootstrap() async {
         guard !didBootstrap, !isShuttingDown else { return }
         didBootstrap = true
+        showTranslocationNotice = engineManager.isTranslocated
         let generation = workspaceGeneration
         engineManager.syncStableQbSymlink()
         refreshAgentMCPStatuses()

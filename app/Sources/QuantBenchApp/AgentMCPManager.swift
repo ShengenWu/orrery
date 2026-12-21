@@ -104,6 +104,7 @@ struct AgentMCPStatus: Identifiable, Equatable {
 
 enum AgentMCPManager {
     static let serverKey = "quant-bench"
+    static let moveToApplications = "请先把 Orrery 移到『应用程序』再接入 Agent"
 
     /// Resolve an absolute path to the `qb` executable so GUI-spawned Coding Agents never hit PATH issues.
     static func resolveQbBinary() -> String {
@@ -146,6 +147,9 @@ enum AgentMCPManager {
 
     /// Write `quant-bench` MCP configuration into the chosen Coding Agent's config file, preserving all other entries.
     static func install(_ kind: CodingAgentKind, workspacePath: String?, engineURL: String) throws {
+        guard !EngineProcessManager.isTranslocated(Bundle.main.bundleURL) else {
+            throw NSError(domain: "QuantBenchMCP", code: 2, userInfo: [NSLocalizedDescriptionKey: moveToApplications])
+        }
         let command = commandPath(workspacePath: workspacePath)
         let args = arguments(workspacePath: workspacePath, engineURL: engineURL)
         let url = kind.primaryConfigURL

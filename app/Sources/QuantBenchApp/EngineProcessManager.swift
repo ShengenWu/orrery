@@ -30,6 +30,7 @@ final class EngineProcessManager {
     private let binaryURL: URL?
     let engineLogURL: URL
     private let symlinkURL: URL
+    let isTranslocated: Bool
     private var managedProcess: ManagedEngineChild?
     private var managedWorkspace: URL?
     private var managedConnection: EngineConnection?
@@ -43,10 +44,15 @@ final class EngineProcessManager {
     var onManagedExit: ((Int32) -> Void)?
 
     init(binaryURL: URL? = nil, logURL: URL = EngineProcessManager.logURL,
-         symlinkURL: URL = EngineProcessManager.stableSymlinkURL) {
+         symlinkURL: URL = EngineProcessManager.stableSymlinkURL, bundleURL: URL = Bundle.main.bundleURL) {
         self.binaryURL = binaryURL
         self.engineLogURL = logURL
         self.symlinkURL = symlinkURL
+        isTranslocated = Self.isTranslocated(bundleURL)
+    }
+
+    nonisolated static func isTranslocated(_ url: URL) -> Bool {
+        canonical(url).path.contains("/AppTranslocation/")
     }
 
     private var resolvedBinary: URL? { binaryURL ?? Self.resolveQbBinary() }
@@ -86,7 +92,7 @@ final class EngineProcessManager {
     }
 
     func syncStableQbSymlink() {
-        guard let target = resolvedBinary else { return }
+        guard !isTranslocated, let target = resolvedBinary else { return }
         _ = Self.syncStableQbSymlink(target: target, link: symlinkURL)
     }
 
@@ -131,13 +137,18 @@ final class EngineProcessManager {
     }
 
     nonisolated static func syncStableQbSymlink() -> String {
+        guard !isTranslocated(Bundle.main.bundleURL) else { return mcpQbCommandPath() }
         guard let target = resolveQbBinary() else { return mcpQbCommandPath() }
         return syncStableQbSymlink(target: target, link: stableSymlinkURL)
     }
 
     private nonisolated static func syncStableQbSymlink(target: URL, link: URL) -> String {
+        guard !isTranslocated(target) else { return target.path }
         let fm = FileManager.default
-        if (try? fm.destinationOfSymbolicLink(atPath: link.path)) == target.path { return link.path }
+        // Read the link itself so even a dangling translocation from a previous launch is replaced.
+        let destination = try? fm.destinationOfSymbolicLink(atPath: link.path)
+        if destination == target.path { return link.path }
+        if destination == nil, fm.fileExists(atPath: link.path) { return target.path }
         let directory = link.deletingLastPathComponent()
         let temporary = directory.appendingPathComponent(".qb.tmp-\(UUID().uuidString)")
         do {

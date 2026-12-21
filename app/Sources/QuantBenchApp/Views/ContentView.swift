@@ -160,6 +160,17 @@ struct ContentView: View {
                 WorkspaceTrustSheet(review: review)
             }
         }
+        .alert("Orrery 正在隔离路径中运行", isPresented: Binding(
+            get: { appState.showTranslocationNotice && appState.introFinished && !appState.showTrustSheet },
+            set: { appState.showTranslocationNotice = $0 }
+        )) {
+            Button("在访达中显示") {
+                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+            }
+            Button("稍后", role: .cancel) {}
+        } message: {
+            Text(AgentMCPManager.moveToApplications)
+        }
         .alert("取消在途任务并切换工作区？", isPresented: Binding(
             get: { appState.pendingWorkspaceSwitch != nil },
             set: { if !$0 { appState.pendingWorkspaceSwitch = nil } }
