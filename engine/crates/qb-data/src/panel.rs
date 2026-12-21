@@ -97,25 +97,39 @@ pub struct MarketPanel {
     pub categorical: BTreeMap<String, CategoricalColumn>,
 }
 
-/// Fields every panel derives from bars; any other name is a source field (see `MarketPanel::extra`).
+/// A built-in panel field and the raw source fields requested to compute it.
+pub struct BarFieldDoc {
+    pub name: &'static str,
+    pub requires: &'static [&'static str],
+    pub summary: &'static str,
+}
+
+pub const BAR_FIELDS: &[BarFieldDoc] = &[
+    BarFieldDoc { name: "open", requires: &["open"], summary: "开盘价。" },
+    BarFieldDoc { name: "high", requires: &["high"], summary: "最高价。" },
+    BarFieldDoc { name: "low", requires: &["low"], summary: "最低价。" },
+    BarFieldDoc { name: "close", requires: &["close"], summary: "收盘价。" },
+    BarFieldDoc { name: "volume", requires: &["volume"], summary: "成交量。" },
+    BarFieldDoc { name: "vwap", requires: &["vwap"], summary: "成交量加权均价。" },
+    BarFieldDoc { name: "dividend", requires: &["dividend"], summary: "该根 K 线对应的每股现金分红。" },
+    BarFieldDoc {
+        name: "ret", requires: &["close"],
+        summary: "收盘到收盘的总收益率，即（本根收盘价 + 本根每股分红）÷ 上根收盘价 − 1。",
+    },
+    BarFieldDoc {
+        name: "adv20", requires: &["close", "volume"],
+        summary: "最近 20 根 K 线的平均成交额，以收盘价乘以成交量估算，至少需要 10 个有效值。",
+    },
+];
+
+/// Built-in fields from bars; any other name is a source field (see `MarketPanel::extra`).
 pub fn is_bar_field(name: &str) -> bool {
     field_requirements(name).is_some()
 }
 
 /// Fields a DSL expression may read, and the raw fields each one needs.
 pub fn field_requirements(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "open" => &["open"],
-        "high" => &["high"],
-        "low" => &["low"],
-        "close" => &["close"],
-        "volume" => &["volume"],
-        "vwap" => &["vwap"],
-        "dividend" => &["dividend"],
-        "ret" => &["close"],
-        "adv20" => &["close", "volume"],
-        _ => return None,
-    })
+    BAR_FIELDS.iter().find(|field| field.name == name).map(|field| field.requires)
 }
 
 impl MarketPanel {

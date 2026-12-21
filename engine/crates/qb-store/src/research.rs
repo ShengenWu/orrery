@@ -16,11 +16,20 @@ pub struct OosBudgetExceeded;
 
 impl std::fmt::Display for OosBudgetExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("样本外额度不足，需要人工批准")
+        f.write_str("样本外额度不足，需要人工批准：在 Orrery「设置 → 研究」中批准，或运行 qb hypothesis grant-oos <id> --reason '...'")
     }
 }
 
 impl std::error::Error for OosBudgetExceeded {}
+
+#[cfg(test)]
+#[test]
+fn oos_budget_error_points_to_human_approval() {
+    assert_eq!(
+        OosBudgetExceeded.to_string(),
+        "样本外额度不足，需要人工批准：在 Orrery「设置 → 研究」中批准，或运行 qb hypothesis grant-oos <id> --reason '...'",
+    );
+}
 
 #[derive(Clone, Copy)]
 pub enum OosAccessKind {

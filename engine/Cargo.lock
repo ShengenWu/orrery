@@ -1351,6 +1351,7 @@ dependencies = [
  "qb-mcp",
  "qb-schema",
  "qb-server",
+ "qb-store",
  "reqwest",
  "serde_json",
  "tokio",
@@ -1406,6 +1407,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "qb-dsl",
  "qb-schema",
  "reqwest",
  "serde",
