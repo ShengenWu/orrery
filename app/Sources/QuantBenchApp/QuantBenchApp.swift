@@ -41,7 +41,7 @@ struct QuantBenchApp: App {
             ContentView()
                 .environmentObject(appState)
                 .preferredColorScheme(currentAppearance.preferredColorScheme)
-                .frame(minWidth: 1180, minHeight: 740)
+                .frame(minWidth: ContentView.minimumWindowWidth, minHeight: 740)
                 .onAppear { appDelegate.onWillTerminate = { appState.shutdownEngine() } }
                 .task {
                     await appState.bootstrap()
@@ -118,10 +118,29 @@ struct WorkspaceTrustReview: Equatable {
     var key: Key { Key(path: path, sha256: info.registrySha256) }
 }
 
+struct FactorEvaluationScope: Hashable {
+    let workspaceGeneration: UInt64
+    let dataRevision: UInt64
+    let universeId: String?
+    let sourceId: String
+    let window: [String]?
+}
+
+struct FactorEvaluationKey: Hashable {
+    let scope: FactorEvaluationScope
+    let factorId: String
+    let forwardDays = 5
+    let quantiles = 5
+}
+
 @MainActor
 final class AppState: ObservableObject {
+    private static let factorEvaluationCacheCapacity = 32
     private var factorEvalGen: UInt64 = 0
     private var factorCorrGen: UInt64 = 0
+    private(set) var dataRevision: UInt64 = 0
+    /// Most recently displayed results come first.
+    private(set) var cachedFactorEvaluations: [(key: FactorEvaluationKey, result: FactorEvaluation)] = []
     let client: EngineClient
     let engineManager: EngineProcessManager
     private let preferences: UserDefaults
@@ -174,6 +193,10 @@ final class AppState: ObservableObject {
     private var agentIdle: Task<Void, Never>?
     @Published var allowAgentControl = true
     @Published var statusBanner: String?
+    @Published private(set) var agentToast: AgentToast?
+    @Published var showAgentCard = false {
+        didSet { if showAgentCard { agentToast = nil } }
+    }
     @Published var showNewFactor = false
     @Published var showComposer = false
     @Published var showRegisterSource = false
@@ -254,6 +277,14 @@ final class AppState: ObservableObject {
     private var uiContextSyncTask: Task<Void, Never>?
 
     @Published var recentAgentLog: [String] = []
+    private static let agentFocusLogPrefix = "Focus: "
+
+    var recentAgentFocusMessages: [String] {
+        recentAgentLog.lazy
+            .filter { $0.hasPrefix(Self.agentFocusLogPrefix) }
+            .prefix(3)
+            .map { String($0.dropFirst(Self.agentFocusLogPrefix.count)) }
+    }
 
     init(preferences: UserDefaults = .standard, recentStore: RecentWorkspacesStore = RecentWorkspacesStore(),
          engineManager: EngineProcessManager? = nil, client: EngineClient? = nil,
@@ -432,6 +463,7 @@ final class AppState: ObservableObject {
     }
 
     private func resetWorkspaceState() {
+        cachedFactorEvaluations.removeAll()
         workspace = nil
         workspaceTrust = nil
         trustReview = nil
@@ -474,6 +506,8 @@ final class AppState: ObservableObject {
         brushedRange = nil
         recentAgentLog = []
         recentAgentActions = []
+        agentToast = nil
+        showAgentCard = false
         agentCalls = 0
         agentWorking = false
         agentTool = nil
@@ -684,6 +718,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyConnection(_ connection: EngineConnection) {
+        if workspace != nil { factorDataDidChange() }
         client.connect(to: connection.baseURL)
         engineMode = connection.mode
         engineStartError = nil
@@ -781,6 +816,11 @@ final class AppState: ObservableObject {
 
             let priorEval = evalSourceId ?? defaultEvalSourceId
             let priorChart = chartSourceId ?? defaultChartSourceId
+            if let workspace, workspace.universes != ws.universes || workspace.sources != ws.sources
+                || workspace.defaultUniverse != ws.defaultUniverse || workspace.markets != ws.markets
+                || factors != fetchedFactors {
+                factorDataDidChange()
+            }
             self.workspace = ws
             syncWorkspaceTrust(ws)
             sourceLoadGeneration &+= 1
@@ -804,9 +844,7 @@ final class AppState: ObservableObject {
             // Load only what the active tab immediately shows; other tabs load lazily when visited.
             switch selectedTab {
             case .factors:
-                if let fid = selectedFactorId {
-                    await evaluateSelectedFactor(factorId: fid)
-                }
+                await refreshFactorPage()
             case .strategies:
                 if let rid = selectedRunId {
                     await loadEquity(runId: rid)
@@ -888,18 +926,16 @@ final class AppState: ObservableObject {
         let generation = workspaceGeneration
         let sourceGeneration = sourceLoadGeneration
         isLoadingSources = true
-        defer {
-            if workspaceGeneration == generation, sourceLoadGeneration == sourceGeneration {
-                isLoadingSources = false
-            }
-        }
-        if let list = try? await client.fetchSources(probe: true),
-           isCurrentGeneration(generation), sourceLoadGeneration == sourceGeneration {
-            applySources(list)
-        }
+        let list = try? await client.fetchSources(probe: true)
+        guard workspaceGeneration == generation, sourceLoadGeneration == sourceGeneration else { return }
+        isLoadingSources = false
+        guard let list, isCurrentGeneration(generation) else { return }
+        applySources(list)
+        if selectedTab == .factors { await refreshFactorPage() }
     }
 
     private func applySources(_ list: [SourceInfo]) {
+        if list != sources { factorDataDidChange() }
         let priorEval = evalSourceId ?? defaultEvalSourceId
         let priorChart = chartSourceId ?? defaultChartSourceId
         sources = list
@@ -935,6 +971,7 @@ final class AppState: ObservableObject {
         do {
             try await client.reloadRegistry()
             guard isCurrentGeneration(generation) else { return }
+            factorDataDidChange()
             await refreshAll()
             if isCurrentGeneration(generation), selectedTab != .data { await loadSources() }
         } catch {
@@ -1034,33 +1071,74 @@ final class AppState: ObservableObject {
         return active
     }
 
+    func factorDataDidChange() {
+        dataRevision &+= 1
+        factorEval = nil
+        factorEvalError = nil
+        isEvaluating = false
+        factorCorr = nil
+        factorCorrError = nil
+        isCorrelating = false
+    }
+
+    private var factorEvaluationScope: FactorEvaluationScope? {
+        guard let sourceId = evalSourceId ?? defaultEvalSourceId else { return nil }
+        return FactorEvaluationScope(workspaceGeneration: workspaceGeneration, dataRevision: dataRevision,
+                                     universeId: effectiveEvalUniverse?.id, sourceId: sourceId,
+                                     window: evalWindow.range(endingAt: workspaceDataEnd))
+    }
+
+    private func refreshFactorPage() async {
+        if compareFactorIds.count >= 2 {
+            await correlateFactors(compareFactorIds)
+        } else if let selectedFactorId {
+            await evaluateSelectedFactor(factorId: selectedFactorId)
+        }
+    }
+
     func evaluateSelectedFactor(factorId: String) async {
         guard canUseWorkspace else { return }
         let generation = workspaceGeneration
         if selectedFactorId != factorId { selectedFactorId = factorId }
         factorEvalGen &+= 1
         let gen = factorEvalGen
-        guard let sourceId = evalSourceId ?? defaultEvalSourceId else {
+        guard let scope = factorEvaluationScope else {
             factorEval = nil
             factorEvalError = nil
             isEvaluating = false
             return
         }
+        let key = FactorEvaluationKey(scope: scope, factorId: factorId)
+        factorEvalError = nil
+        if let index = cachedFactorEvaluations.firstIndex(where: { $0.key == key }) {
+            let hit = cachedFactorEvaluations.remove(at: index)
+            cachedFactorEvaluations.insert(hit, at: 0)
+            factorEval = hit.result
+            isEvaluating = false
+            return
+        }
+        factorEval = nil
         isEvaluating = true
         defer { if workspaceGeneration == generation, factorEvalGen == gen { isEvaluating = false } }
         do {
             let result = try await client.evaluateFactor(
                 id: factorId,
-                universeId: evalUniverseId,
-                sourceId: sourceId,
-                window: evalWindow.range(endingAt: workspaceDataEnd)
+                universeId: scope.universeId,
+                sourceId: scope.sourceId,
+                window: scope.window,
+                forwardDays: key.forwardDays,
+                quantiles: key.quantiles
             )
-            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId else { return }
+            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId,
+                  factorEvaluationScope == scope else { return }
+            cachedFactorEvaluations.insert((key, result), at: 0)
+            if cachedFactorEvaluations.count > Self.factorEvaluationCacheCapacity {
+                cachedFactorEvaluations.removeLast()
+            }
             factorEval = result
-            factorEvalError = nil
         } catch {
-            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId else { return }
-            factorEval = nil
+            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId,
+                  factorEvaluationScope == scope else { return }
             factorEvalError = error.localizedDescription
         }
         await syncUiContext()
@@ -1072,29 +1150,32 @@ final class AppState: ObservableObject {
         if compareFactorIds != ids { compareFactorIds = ids }
         factorCorrGen &+= 1
         let gen = factorCorrGen
-        guard let sourceId = evalSourceId ?? defaultEvalSourceId else {
+        guard let scope = factorEvaluationScope else {
             factorCorr = nil
             factorCorrError = nil
             isCorrelating = false
             return
         }
+        factorCorr = nil
+        factorCorrError = nil
         isCorrelating = true
         defer { if workspaceGeneration == generation, factorCorrGen == gen { isCorrelating = false } }
         do {
             let r = try await client.factorCorrelation(
                 ids: ids,
-                universeId: evalUniverseId,
-                sourceId: sourceId,
-                window: evalWindow.range(endingAt: workspaceDataEnd)
+                universeId: scope.universeId,
+                sourceId: scope.sourceId,
+                window: scope.window
             )
-            guard isCurrentGeneration(generation), factorCorrGen == gen, compareFactorIds == ids else { return }
+            guard isCurrentGeneration(generation), factorCorrGen == gen, compareFactorIds == ids,
+                  factorEvaluationScope == scope else { return }
             factorCorr = r
-            factorCorrError = nil
         } catch {
-            guard isCurrentGeneration(generation), factorCorrGen == gen, compareFactorIds == ids else { return }
-            factorCorr = nil
+            guard isCurrentGeneration(generation), factorCorrGen == gen, compareFactorIds == ids,
+                  factorEvaluationScope == scope else { return }
             factorCorrError = error.localizedDescription
         }
+        await syncUiContext()
     }
 
     func compareRuns(_ ids: [String]) async {
@@ -1250,7 +1331,8 @@ final class AppState: ObservableObject {
             let ctx = UiContext(
                 activeTab: self.selectedTab.rawValue,
                 sourceId: self.chartRequest?.sourceId,
-                universeId: self.selectedRun?.universeId ?? self.effectiveEvalUniverse?.id,
+                universeId: self.selectedTab == .factors ? self.effectiveEvalUniverse?.id
+                    : self.selectedRun?.universeId ?? self.effectiveEvalUniverse?.id,
                 activeRunId: self.selectedRunId,
                 activeFactorId: self.selectedFactorId,
                 instrumentId: self.selectedSymbol,
@@ -1334,6 +1416,7 @@ final class AppState: ObservableObject {
               let type = obj["type"] as? String else { return }
         switch type {
         case "factor_registered":
+            factorDataDidChange()
             let fObj = obj["factor"] as? [String: Any]
             let fid = (fObj?["id"] as? String) ?? ""
             let fname = (fObj?["name"] as? String) ?? fid
@@ -1401,6 +1484,23 @@ final class AppState: ObservableObject {
         }
     }
 
+    func recordAgentFocusMessage(_ message: String, at now: ContinuousClock.Instant = .now) {
+        recentAgentLog.insert(Self.agentFocusLogPrefix + message, at: 0)
+        guard !showAgentCard else { return }
+        agentToast = AgentToast(message: message, isHovered: agentToast?.isPaused == true, at: now)
+    }
+
+    func setAgentToastHovered(_ hovered: Bool, at now: ContinuousClock.Instant = .now) {
+        guard var toast = agentToast else { return }
+        toast.setHovered(hovered, at: now)
+        agentToast = toast.hasExpired(at: now) ? nil : toast
+    }
+
+    func expireAgentToast(_ toast: AgentToast, at now: ContinuousClock.Instant = .now) {
+        guard agentToast == toast, toast.hasExpired(at: now) else { return }
+        agentToast = nil
+    }
+
     private func applyFocusCommand(_ cmd: UiFocusCommand) {
         if let tabStr = cmd.tab, let tab = SidebarTab(agentName: tabStr) {
             selectedTab = tab
@@ -1424,8 +1524,7 @@ final class AppState: ObservableObject {
             workspaceTask { _ in await self.compareRuns(ids) }
         }
         if let msg = cmd.message {
-            statusBanner = "Agent: \(msg)"
-            recentAgentLog.insert("Focus: \(msg)", at: 0)
+            recordAgentFocusMessage(msg)
         }
         // Zoom after the new data is in, so the chart's fit-to-data does not undo it.
         workspaceTask { generation in
@@ -1433,6 +1532,39 @@ final class AppState: ObservableObject {
             if self.isCurrentGeneration(generation), let range = cmd.visibleRange, range.count == 2 {
                 self.chartFocusRange = range
             }
+        }
+    }
+}
+
+struct AgentToast: Hashable {
+    static let lifetime: Duration = .seconds(6)
+
+    let id = UUID()
+    let message: String
+    private(set) var remaining = Self.lifetime
+    private(set) var deadline: ContinuousClock.Instant?
+
+    init(message: String, isHovered: Bool, at now: ContinuousClock.Instant) {
+        self.message = message
+        deadline = isHovered ? nil : now.advanced(by: remaining)
+    }
+
+    var isPaused: Bool { deadline == nil }
+
+    func isVisible(introCompleted: Bool, cardOpen: Bool) -> Bool {
+        introCompleted && !cardOpen
+    }
+
+    func hasExpired(at now: ContinuousClock.Instant) -> Bool {
+        deadline.map { now >= $0 } ?? (remaining == .zero)
+    }
+
+    mutating func setHovered(_ hovered: Bool, at now: ContinuousClock.Instant) {
+        if hovered, let deadline {
+            remaining = max(.zero, now.duration(to: deadline))
+            self.deadline = nil
+        } else if !hovered, deadline == nil {
+            deadline = now.advanced(by: remaining)
         }
     }
 }

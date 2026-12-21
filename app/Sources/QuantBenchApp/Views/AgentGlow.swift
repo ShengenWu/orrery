@@ -81,11 +81,30 @@ struct AgentGazeDot: View {
 /// - Calm luminous 18pt iridescent ring when at least one Coding Agent has `quant-bench` MCP added;
 /// - Smoothly turning 18pt ring while an Agent is actively calling MCP tools.
 struct AgentRingButton: View {
-    static let hitTargetSize: CGFloat = 32
-    // Keep the full hit target clear of the window resize area.
-    static let hitTargetCenterFromWindowBottom: CGFloat = 32
+    nonisolated static let hitTargetSize: CGFloat = 32
+    nonisolated static let hitTargetCenterFromWindowLeft: CGFloat = 32
+    nonisolated static let hitTargetCenterFromWindowBottom: CGFloat = 32
+    nonisolated static let visibleDiameter: CGFloat = 18
     // Match the measured effective radius of the macOS 26 window corner.
-    static let centerFromWindowBottom: CGFloat = 26
+    nonisolated static let centerFromWindowLeft: CGFloat = 26
+    nonisolated static let centerFromWindowBottom: CGFloat = 26
+
+    nonisolated static let hitTargetLeading = hitTargetCenterFromWindowLeft - hitTargetSize / 2
+    nonisolated static let hitTargetBottom = hitTargetCenterFromWindowBottom - hitTargetSize / 2
+    nonisolated static let hitTargetTrailing = hitTargetCenterFromWindowLeft + hitTargetSize / 2
+    nonisolated static let cardLeading = centerFromWindowLeft + 26
+    private nonisolated static let visibleOffset = CGSize(
+        width: centerFromWindowLeft - hitTargetCenterFromWindowLeft,
+        height: hitTargetCenterFromWindowBottom - centerFromWindowBottom
+    )
+
+    nonisolated static func visibleCenter(in hitTarget: CGRect) -> CGPoint {
+        CGPoint(x: hitTarget.midX + visibleOffset.width, y: hitTarget.midY + visibleOffset.height)
+    }
+
+    nonisolated static func landingCenter(windowHeight: CGFloat) -> CGPoint {
+        CGPoint(x: centerFromWindowLeft, y: windowHeight - centerFromWindowBottom)
+    }
 
     @EnvironmentObject var appState: AppState
     let isHovered: Bool
@@ -110,8 +129,8 @@ struct AgentRingButton: View {
                     .frame(width: 28, height: 28)
 
                 Circle()
-                    .stroke(AgentGlow.staticGradient, lineWidth: 1.5)
-                    .frame(width: 18, height: 18)
+                    .strokeBorder(AgentGlow.staticGradient, lineWidth: 1.5)
+                    .frame(width: Self.visibleDiameter, height: Self.visibleDiameter)
                     .keyframeAnimator(initialValue: 1.0, trigger: rippleToken) { ring, progress in
                         ring.scaleEffect(1 + 0.8 * progress)
                             .opacity(0.8 * (1 - progress))
@@ -136,8 +155,9 @@ struct AgentRingButton: View {
                                 .opacity(0.62)
                             Circle()
                                 .strokeBorder(grad, lineWidth: 2.3)
-                                .frame(width: 18, height: 18)
+                                .frame(width: Self.visibleDiameter, height: Self.visibleDiameter)
                         }
+                        .clipShape(Circle())
                     }
                 } else if isLit {
                     ZStack {
@@ -148,25 +168,39 @@ struct AgentRingButton: View {
                             .opacity(isHovered || showCard ? 0.50 : 0.28)
                         Circle()
                             .strokeBorder(AgentGlow.staticGradient, lineWidth: 2.2)
-                            .frame(width: 18, height: 18)
+                            .frame(width: Self.visibleDiameter, height: Self.visibleDiameter)
                             .opacity(isHovered || showCard ? 1.0 : 0.86)
                     }
+                    .clipShape(Circle())
                 } else {
                     Circle()
                         .strokeBorder(Color.primary.opacity(isHovered || showCard ? 0.52 : 0.26), lineWidth: 2.0)
-                        .frame(width: 18, height: 18)
+                        .frame(width: Self.visibleDiameter, height: Self.visibleDiameter)
                 }
             }
+            .offset(Self.visibleOffset)
             .frame(width: Self.hitTargetSize, height: Self.hitTargetSize)
             .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.agent: $0] }
-            .offset(y: Self.hitTargetCenterFromWindowBottom - Self.centerFromWindowBottom)
-            .contentShape(Circle())
+            .contentShape(.interaction, AgentRingHitShape(), eoFill: false)
         }
         .buttonStyle(.plain)
         .fixedSize()
         .onChange(of: appState.gazePulseToken) { _, token in
             if isLit || token == landingPulseToken { rippleToken += 1 }
         }
+    }
+}
+
+struct AgentRingHitShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let center = AgentRingButton.visibleCenter(in: rect)
+        let diameter = AgentRingButton.visibleDiameter
+        var path = Path()
+        // Both ellipses wind in the same direction, so nonzero winding fills their union.
+        path.addEllipse(in: rect)
+        path.addEllipse(in: CGRect(x: center.x - diameter / 2, y: center.y - diameter / 2,
+                                   width: diameter, height: diameter))
+        return path
     }
 }
 
@@ -204,6 +238,14 @@ struct AgentFloatingCard: View {
 
             if !appState.recentAgentActions.isEmpty {
                 actionTrailRows
+            }
+
+            ForEach(Array(appState.recentAgentFocusMessages.enumerated()), id: \.offset) { _, message in
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(16)
@@ -398,7 +440,7 @@ struct LaunchWordmarkIntro: View {
     var body: some View {
         GeometryReader { geo in
             let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
-            let destination = targetCenter ?? CGPoint(x: 44, y: geo.size.height - AgentRingButton.centerFromWindowBottom)
+            let destination = targetCenter ?? AgentRingButton.landingCenter(windowHeight: geo.size.height)
             TimelineView(.animation) { timeline in
                 let elapsed = max(0, timeline.date.timeIntervalSince(startedAt))
                 let frame = Self.frame(at: elapsed, readyAt: readyAt, reduceMotion: reduceMotion)

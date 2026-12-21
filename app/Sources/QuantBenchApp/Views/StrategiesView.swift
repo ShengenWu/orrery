@@ -42,7 +42,7 @@ struct StrategiesView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        ResizableSidebar(.strategies) {
             VStack(alignment: .leading, spacing: 0) {
                 if appState.runs.contains(where: { $0.sweepId != nil }) {
                     Toggle("显示扫描子运行", isOn: $showSweepRuns)
@@ -77,10 +77,7 @@ struct StrategiesView: View {
                 }
             }
             .onChange(of: appState.workspaceGeneration) { _, _ in showSweepRuns = false }
-            .frame(width: 300)
-
-            Divider()
-
+        } detail: {
             if comparing {
                 RunCompareView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

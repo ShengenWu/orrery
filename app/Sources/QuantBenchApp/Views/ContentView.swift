@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var showInspector = false
     @State private var chartVisited = false
 
+    static let minimumWindowWidth: CGFloat = 1180
     /// Rail is 64 wide, inset 12: content starts after it and never changes width.
     static let railWidth: CGFloat = 64
     static let railInset: CGFloat = 12
@@ -32,22 +33,25 @@ struct ContentView: View {
                 if !appState.isWorkspaceHandoff { page.id(appState.workspaceGeneration) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: StatusBanner.insetEdge, spacing: 0) {
+                if let banner = appState.statusBanner {
+                    StatusBanner(
+                        text: banner,
+                        actionTitle: appState.engineStartError == nil ? nil : "打开日志",
+                        onAction: appState.engineStartError == nil ? nil : { appState.openEngineLog() }
+                    ) {
+                        withAnimation(.snappy) { appState.statusBanner = nil }
+                    }
+                    .frame(maxWidth: StatusBanner.maximumWidth)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: .infinity)
+                }
+            }
             .padding(.leading, Self.contentLeading)
 
             FloatingRailOverlay(openSettingsAt: openSettings(at:))
-
-            if let banner = appState.statusBanner {
-                StatusBanner(
-                    text: banner,
-                    actionTitle: appState.engineStartError == nil ? nil : "打开日志",
-                    onAction: appState.engineStartError == nil ? nil : { appState.openEngineLog() }
-                ) {
-                    withAnimation(.snappy) { appState.statusBanner = nil }
-                }
-                .padding(.top, 10)
-                .frame(maxWidth: .infinity)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
         }
         .disabled(appState.isSwitchingWorkspace)
         .overlay {
@@ -136,8 +140,14 @@ struct ContentView: View {
                 guard appState.isCurrentGeneration(generation) else { return }
                 if newTab == .chart, appState.replayBundle == nil {
                     await appState.loadChart()
-                } else if newTab == .factors, appState.factorEval == nil, let fid = appState.selectedFactorId {
-                    await appState.evaluateSelectedFactor(factorId: fid)
+                } else if newTab == .factors {
+                    if appState.compareFactorIds.count >= 2 {
+                        if appState.factorCorr == nil, !appState.isCorrelating {
+                            await appState.correlateFactors(appState.compareFactorIds)
+                        }
+                    } else if appState.factorEval == nil, !appState.isEvaluating, let fid = appState.selectedFactorId {
+                        await appState.evaluateSelectedFactor(factorId: fid)
+                    }
                 }
                 if appState.isCurrentGeneration(generation) { await appState.syncUiContext() }
             }
@@ -193,39 +203,53 @@ private struct FloatingRailOverlay: View {
     @EnvironmentObject var appState: AppState
     let openSettingsAt: (SettingsTab?) -> Void
     @State private var hovered: RailItem?
-    @State private var showAgentCard = false
     @State private var introCompleted = false
     @State private var landingPulseToken: Int?
 
     var body: some View {
+        let toast = appState.agentToast
+        let showToast = toast?.isVisible(introCompleted: introCompleted, cardOpen: appState.showAgentCard) == true
+
         ZStack(alignment: .topLeading) {
             Color.clear
                 .allowsHitTesting(false)
 
-            VStack(spacing: 0) {
+            if let toast, showToast {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .overlay(alignment: .bottomLeading) {
+                        AgentToastBubble(message: toast.message)
+                            .onHover { appState.setAgentToastHovered($0) }
+                            .padding(.leading, AgentToastBubble.leading)
+                            .alignmentGuide(.bottom) { $0.height / 2 + AgentToastBubble.centerFromBottom }
+                    }
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
                 rail
+                    .padding(.leading, ContentView.railInset)
                 Spacer(minLength: 16)
                 agentOrb
+                    .padding(.leading, AgentRingButton.hitTargetLeading)
                     .opacity(introCompleted ? 1 : 0)
             }
-            .padding(.leading, ContentView.railInset)
             .padding(.top, ContentView.railInset)
-            .padding(.bottom, AgentRingButton.hitTargetCenterFromWindowBottom - AgentRingButton.hitTargetSize / 2)
+            .padding(.bottom, AgentRingButton.hitTargetBottom)
 
-            if showAgentCard {
+            if appState.showAgentCard {
                 Color.black.opacity(0.001)
                     .ignoresSafeArea()
                     .onTapGesture {
                         withAnimation(.snappy(duration: 0.16)) {
-                            showAgentCard = false
+                            appState.showAgentCard = false
                         }
                     }
 
                 VStack {
                     Spacer()
                     HStack {
-                        AgentFloatingCard(isPresented: $showAgentCard)
-                            .padding(.leading, ContentView.railInset + ContentView.railWidth - 6)
+                        AgentFloatingCard(isPresented: $appState.showAgentCard)
+                            .padding(.leading, AgentRingButton.cardLeading)
                             .padding(.bottom, 14)
                         Spacer()
                     }
@@ -236,18 +260,19 @@ private struct FloatingRailOverlay: View {
         .overlayPreferenceValue(RailAnchorKey.self) { anchors in
             GeometryReader { proxy in
                 let agentCenter: CGPoint? = anchors[.agent].map { a in
-                    let r = proxy[a]
-                    return CGPoint(x: r.midX, y: r.midY)
+                    AgentRingButton.visibleCenter(in: proxy[a])
                 }
 
                 ZStack(alignment: .topLeading) {
                     Color.clear
 
-                    if let item = hovered, !showAgentCard, introCompleted, let anchor = anchors[item] {
+                    if let item = hovered, !appState.showAgentCard, introCompleted,
+                       item != .agent || !showToast, let anchor = anchors[item] {
                         let rect = proxy[anchor]
+                        let centerY = item == .agent ? agentCenter?.y ?? rect.midY : rect.midY
                         RailTooltip(title: title(of: item), shortcut: shortcut(of: item))
                             .fixedSize()
-                            .alignmentGuide(.top) { d in d.height / 2 - rect.midY }
+                            .alignmentGuide(.top) { d in d.height / 2 - centerY }
                             .alignmentGuide(.leading) { _ in -(rect.maxX + ContentView.railInset + 6) }
                             .transition(.opacity)
                     }
@@ -272,13 +297,20 @@ private struct FloatingRailOverlay: View {
                 .allowsHitTesting(false)
             }
         }
+        .task(id: toast) {
+            guard let toast, let deadline = toast.deadline else { return }
+            do {
+                try await ContinuousClock().sleep(until: deadline)
+                appState.expireAgentToast(toast)
+            } catch { return }
+        }
         .onChange(of: appState.selectedTab) { _, _ in
             hovered = nil
-            showAgentCard = false
+            appState.showAgentCard = false
         }
         .onChange(of: appState.workspaceGeneration) { _, _ in
             hovered = nil
-            showAgentCard = false
+            appState.showAgentCard = false
         }
     }
 
@@ -335,10 +367,9 @@ private struct FloatingRailOverlay: View {
     }
 
     private var agentOrb: some View {
-        AgentRingButton(isHovered: hovered == .agent, landingPulseToken: landingPulseToken, showCard: $showAgentCard)
+        AgentRingButton(isHovered: hovered == .agent, landingPulseToken: landingPulseToken, showCard: $appState.showAgentCard)
             .accessibilityLabel(title(of: .agent))
             .onHover { inside in hover(.agent, inside) }
-            .frame(width: ContentView.railWidth)
     }
 
     private func hover(_ item: RailItem, _ inside: Bool) {
@@ -457,7 +488,31 @@ private struct RailTooltip: View {
     }
 }
 
+struct AgentToastBubble: View {
+    static let leading = AgentRingButton.hitTargetTrailing + 8
+    static let centerFromBottom = AgentRingButton.centerFromWindowBottom
+    static let maximumWidth: CGFloat = 360
+    static let maximumLines = 2
+
+    let message: String
+
+    var body: some View {
+        Text("Agent: \(message)")
+            .font(.callout)
+            .lineLimit(Self.maximumLines)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .glassEffect(.regular, in: .capsule)
+            .contentShape(Capsule())
+            .frame(maxWidth: Self.maximumWidth, alignment: .leading)
+    }
+}
+
 struct StatusBanner: View {
+    static let maximumWidth: CGFloat = 720
+    static let insetEdge: VerticalEdge = .top
+
     let text: String
     var actionTitle: String? = nil
     var onAction: (() -> Void)? = nil

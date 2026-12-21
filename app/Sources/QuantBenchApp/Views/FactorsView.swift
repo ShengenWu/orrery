@@ -6,7 +6,6 @@ import SwiftUI
 struct FactorsView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
-    @State private var cachedEvalKey: String = ""
     @State private var cachedMonthlyIc: [MonthIc] = []
     @State private var cachedQuantileSeries: [QuantilePt] = []
 
@@ -22,9 +21,11 @@ struct FactorsView: View {
     static let quantileColors: [Color] = (0..<5).map { i in
         Color.accentColor.opacity(0.25 + Double(i) * 0.1875)
     }
+    static let detailHorizontalPadding: CGFloat = 32
+    static let singleRowScopeMinimumWidth: CGFloat = 620
 
     var body: some View {
-        HStack(spacing: 0) {
+        ResizableSidebar(.factors) {
             List(selection: Binding(
                 get: { listSelection },
                 set: { select($0) }
@@ -45,17 +46,14 @@ struct FactorsView: View {
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
-            .frame(width: 280)
-
-            Divider()
-
+        } detail: {
             ScrollView {
                 if comparing {
                     VStack(alignment: .leading, spacing: 24) {
                         scopeControls
                         FactorCompareView()
                     }
-                    .padding(.horizontal, 32)
+                    .padding(.horizontal, Self.detailHorizontalPadding)
                     .padding(.vertical, 28)
                     .frame(maxWidth: 1000, alignment: .leading)
                     .frame(maxWidth: .infinity)
@@ -65,7 +63,7 @@ struct FactorsView: View {
                         Divider()
                         performance(factor)
                     }
-                    .padding(.horizontal, 32)
+                    .padding(.horizontal, Self.detailHorizontalPadding)
                     .padding(.vertical, 28)
                     .frame(maxWidth: 1000, alignment: .leading)
                     .frame(maxWidth: .infinity)
@@ -81,6 +79,12 @@ struct FactorsView: View {
         }
         .onAppear { refreshCachedEval() }
         .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
+        .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
+            Task { await appState.syncUiContext() }
+        }
+        .onChange(of: appState.selectedFactorId) { _, _ in
+            Task { await appState.syncUiContext() }
+        }
     }
 
     private var comparing: Bool { appState.compareFactorIds.count >= 2 }
@@ -176,6 +180,7 @@ struct FactorsView: View {
                 Spacer()
                 if isLoading { ProgressView().controlSize(.small) }
             }
+            .frame(minWidth: Self.singleRowScopeMinimumWidth)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 16) {
@@ -282,14 +287,10 @@ struct FactorsView: View {
 
     private func refreshCachedEval() {
         guard let ev = appState.factorEval else {
-            cachedEvalKey = ""
             cachedMonthlyIc = []
             cachedQuantileSeries = []
             return
         }
-        let key = "\(ev.factorId)|\(ev.universeId)|\(ev.sourceId)|\(ev.window.joined())|\(ev.icSeries.count)"
-        guard key != cachedEvalKey else { return }
-        cachedEvalKey = key
         cachedMonthlyIc = monthlyIc(ev)
 
         var qPts: [QuantilePt] = []
@@ -365,7 +366,7 @@ struct FactorsView: View {
     }
 }
 
-private struct FactorRow: View {
+struct FactorRow: View {
     let factor: FactorSpec
     var isComparing: Bool = false
     var isIncludedInCompare: Bool = false
@@ -390,13 +391,14 @@ private struct FactorRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            if canToggleCompare {
-                HoverCompareToggle(
-                    isIncluded: isComparing && isIncludedInCompare,
-                    isVisible: isHovered || isComparing,
-                    action: onToggleCompare
-                )
-            }
+            HoverCompareToggle(
+                isIncluded: isComparing && isIncludedInCompare,
+                isVisible: canToggleCompare && (isHovered || isComparing),
+                action: onToggleCompare
+            )
+            .opacity(canToggleCompare ? 1 : 0)
+            .allowsHitTesting(canToggleCompare)
+            .accessibilityHidden(!canToggleCompare)
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
@@ -412,12 +414,13 @@ private struct FactorRow: View {
         case "quality": return "质量"
         case "reversal", "mean_reversion": return "反转"
         case "volume", "liquidity": return "量能"
+        case "microstructure": return "微观结构"
         default: return c
         }
     }
 }
 
-private struct NewFactorSheet: View {
+struct NewFactorSheet: View {
     enum SourceMode: String, CaseIterable, Identifiable {
         case dsl = "DSL 公式"
         case artifact = "外部文件"
@@ -450,15 +453,9 @@ private struct NewFactorSheet: View {
         OperatorToken(name: "log", snippet: "log()", usage: "log(x) — 自然对数"),
     ]
 
-    static let categories: [(String, String)] = [
-        ("momentum", "动量"),
-        ("trend", "趋势"),
-        ("volatility", "波动率"),
-        ("value", "价值"),
-        ("quality", "质量"),
-        ("reversal", "反转"),
-        ("volume", "量能"),
-        ("custom", "自定义"),
+    static let categories = [
+        "momentum", "trend", "volatility", "value", "quality",
+        "reversal", "volume", "microstructure", "custom",
     ]
 
     @EnvironmentObject var appState: AppState
@@ -510,8 +507,8 @@ private struct NewFactorSheet: View {
                 TextField("ID", text: $newId, prompt: Text("例如 mom_10"))
                 TextField("名称", text: $newName, prompt: Text("可选，默认同 ID"))
                 Picker("类别", selection: $newCategory) {
-                    ForEach(Self.categories, id: \.0) { id, label in
-                        Text(label).tag(id)
+                    ForEach(Self.categories, id: \.self) { id in
+                        Text(id == "custom" ? "自定义" : FactorRow.categoryName(id)).tag(id)
                     }
                 }
 
@@ -642,11 +639,15 @@ private struct NewFactorSheet: View {
             description: "",
             createdBy: "human:ui"
         )
+        let generation = appState.workspaceGeneration
         do {
             _ = try await appState.client.registerFactor(spec)
+            guard appState.isCurrentGeneration(generation) else { return }
+            appState.factorDataDidChange()
             isPresented = false
             errorMsg = nil
             await appState.refreshAll()
+            guard appState.isCurrentGeneration(generation) else { return }
             await appState.evaluateSelectedFactor(factorId: spec.id)
         } catch {
             errorMsg = error.localizedDescription
