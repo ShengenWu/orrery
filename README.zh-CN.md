@@ -8,13 +8,9 @@
 
 [体验演示](#体验演示) · [从源码构建](#从源码构建) · [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) · [English](README.md) · [开发者](#开发者与底层参考)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/orrery-hero-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/orrery-hero-light.png">
-  <img src="docs/assets/orrery-hero-light.png" alt="Orrery 策略页展示 4 小时海龟突破演示的净值曲线、回撤和绩效指标">
-</picture>
+![Orrery 对比两次使用合成行情的动量回测，样本外区间为 2024 年 7 月至 12 月，滑点分别为 5 和 35 个基点](docs/assets/orrery-research-compare.png)
 
-*所有演示均使用合成行情，图中收益为模拟结果。海龟示例只有一个研究区间，没有单独留出的样本外数据。*
+*所有演示均使用合成行情，图中收益为模拟结果。上图对比了同一套动量策略在 2024 年 7 月至 12 月样本外区间的表现，两次回测的滑点分别为 5 和 35 个基点。*
 
 ## 回到成交发生的 K 线，查看信号依据
 
@@ -26,9 +22,7 @@
 
 ## 改变一个假设，比较两次回测
 
-滑点增加，策略表现会变多少？在「策略」中按住 ⌘ 选中两次已保存的回测，就能叠加净值曲线、对照绩效指标。下图用同一套动量策略和同一段样本外数据，比较 **5 个基点和 35 个基点**两种滑点假设。
-
-![两次合成动量回测在 2024 年 7 月至 12 月的样本外净值曲线，滑点分别为 5 和 35 个基点](docs/assets/orrery-research-compare.png)
+滑点增加，策略表现会变多少？在「策略」中按住 ⌘ 选中两次已保存的回测，就能叠加净值曲线、对照绩效指标。如页首对比图所示，蓝线（滑点 35 个基点）的期末净值低于橙线（滑点 5 个基点）。
 
 按股数记账时，还可以根据市场和账户配置，模拟整手交易、涨跌停和保证金等约束。
 
