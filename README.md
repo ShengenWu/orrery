@@ -1,12 +1,12 @@
-# Quant-Bench
+# Orrery
 
 [中文](README.zh-CN.md)
 
-Quant-Bench is a contract-driven, agent-native quantitative research workbench. A Rust engine serves the same typed contracts to the native macOS 26 SwiftUI app, agents over MCP, the `qb` CLI, and the Python SDK. The app uses Liquid Glass navigation and embeds TradingView Lightweight Charts for offline review of candles, fills, and factors. People and agents share the chart selection and run context. [TradingView](https://www.tradingview.com/)
+Orrery is a contract-driven, agent-native quantitative research workbench. A Rust engine serves the same typed contracts to the native macOS 26 SwiftUI app, agents over MCP, the `qb` CLI, and the Python SDK. The app uses Liquid Glass navigation and embeds TradingView Lightweight Charts for offline review of candles, fills, and factors. People and agents share the chart selection and run context. [TradingView](https://www.tradingview.com/)
 
 ## Download for macOS
 
-Use an Apple Silicon (`arm64`) Mac with macOS 26.0 or newer. Download `QuantBench-0.1.0-macos-arm64.zip` for the app and demo workspace, and `qb-0.1.0-macos-arm64.tar.gz` for the standalone CLI. Extract the archives and open `QuantBench.app` or add `qb` to your `PATH`. [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases)
+Use an Apple Silicon (`arm64`) Mac with macOS 26.0 or newer. Download `Orrery-0.1.0-macos-arm64.zip` for the app and demo workspace, and `qb-0.1.0-macos-arm64.tar.gz` for the standalone CLI. Extract the archives and open `Orrery.app` or add `qb` to your `PATH`. [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases)
 
 If Gatekeeper blocks the verified ad-hoc build, try opening it once, then go to System Settings → Privacy & Security → Open Anyway. The archives include bilingual `INSTALL.txt` instructions for the app and CLI. [Apple’s Gatekeeper instructions](https://support.apple.com/en-us/102445)
 
@@ -14,9 +14,9 @@ For Python strategies or adapters, download the matching wheel from the same rel
 
 ## 1-Minute Quickstart
 
-Use the Quant-Bench app or put `qb` on your `PATH`. The [demo workspace](examples/demo-workspace) ships with synthetic market data and a ready-to-run 4-hour Turtle strategy.
+Use the Orrery app or put `qb` on your `PATH`. The [demo workspace](examples/demo-workspace) ships with synthetic market data and a ready-to-run 4-hour Turtle strategy.
 
-- **App.** Launch Quant-Bench, press ⌘O (File → Open Workspace), and select `demo-workspace` from the app archive or `examples/demo-workspace` in your source checkout. Pick `demo_us_8` or `demo_crypto_4` to view the data. The app can show the saved runs in the same workspace.
+- **App.** Launch Orrery, press ⌘O (File → Open Workspace), and select `demo-workspace` from the app archive or `examples/demo-workspace` in your source checkout. Pick `demo_us_8` or `demo_crypto_4` to view the data. The app can show the saved runs in the same workspace.
 - **CLI.** Run the backtest from the demo workspace. A standalone `qb backtest` can run without a daemon.
 
 ```sh
@@ -62,7 +62,7 @@ For MCP over stdio, start `qb serve --workspace <dir>` and configure the agent t
 From a clean checkout with the release tag available locally, use the pinned Rust toolchain with `rust-docs` and a populated Cargo cache. Set `QB_PYTHON` if needed to select a Python 3.11+ interpreter with `pip` and setuptools 77 or newer already installed. Choose a new output directory under an existing parent outside the checkout.
 
 ```sh
-./app/scripts/package-release.sh --tag v0.1.0 --out /tmp/quant-bench-v0.1.0
+./app/scripts/package-release.sh --tag v0.1.0 --out /tmp/orrery-v0.1.0
 ```
 
 The script builds from the tagged source, tests the archives and wheel, and writes five local files. The default is ad-hoc signing. For Developer ID signing, set `QB_SIGN_IDENTITY`. To request notarization with that identity, also set `QB_NOTARY_KEYCHAIN_PROFILE` to a configured keychain profile.
@@ -78,4 +78,4 @@ The script builds from the tagged source, tests the archives and wheel, and writ
 
 ## License
 
-Quant-Bench is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+Orrery is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).

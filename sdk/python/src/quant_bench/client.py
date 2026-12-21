@@ -1,4 +1,4 @@
-"""Access a running Quant-Bench engine over HTTP."""
+"""Access a running Orrery engine over HTTP."""
 
 from __future__ import annotations
 

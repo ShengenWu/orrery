@@ -366,7 +366,7 @@ impl Registry {
             fs::create_dir_all(dir)?;
         }
         let body = toml::to_string_pretty(self)?;
-        let header = "# quant-bench data registry: shared by every research project on this machine.\n\
+        let header = "# Orrery data registry: shared by every research project on this machine.\n\
                       # Edit by hand or with `qb source register` / `qb universe register`. See docs/06-data-model.md.\n\n";
         let tmp = path.with_extension("toml.tmp");
         fs::write(&tmp, format!("{}{}", header, body))?;

@@ -1,4 +1,4 @@
-"""Implement a Quant-Bench data source over stdin/stdout and Arrow IPC."""
+"""Implement a Orrery data source over stdin/stdout and Arrow IPC."""
 
 from __future__ import annotations
 

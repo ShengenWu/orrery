@@ -13,7 +13,7 @@ const GUIDES: [(&str, &str, &str); 3] = [
     ("qb://guides/register-source", "注册数据源和标的池", GUIDE_REGISTER_SOURCE),
 ];
 
-const INSTRUCTIONS: &str = "Quant-bench supports agent-native quantitative research. Create a hypothesis before evaluating a factor or running a backtest, and pass its ID as hypothesis_id. Each new hypothesis includes one out-of-sample access by default. Further access requires human approval. Register sources and universes once, and use adapters to read data in place. Choose universe_id, source_id and window when evaluating or backtesting. Read qb://guides/register-source before registering data. For raw data outside the standard format, read qb://guides/write-adapter and use an adapter to read the original data.";
+const INSTRUCTIONS: &str = "Orrery supports agent-native quantitative research. Create a hypothesis before evaluating a factor or running a backtest, and pass its ID as hypothesis_id. Each new hypothesis includes one out-of-sample access by default. Further access requires human approval. Register sources and universes once, and use adapters to read data in place. Choose universe_id, source_id and window when evaluating or backtesting. Read qb://guides/register-source before registering data. For raw data outside the standard format, read qb://guides/write-adapter and use an adapter to read the original data.";
 
 /// Run a lightweight MCP JSON-RPC 2.0 stdio server proxying to a running quant-bench-engine HTTP server.
 pub async fn run_stdio_mcp(base_url: String) -> Result<()> {
@@ -140,7 +140,7 @@ where
         return dispatch_tool(client, "", name, args).await;
     }
     if cached_url.is_none() {
-        *cached_url = Some(resolve().await.context("could not locate the QuantBench engine")?);
+        *cached_url = Some(resolve().await.context("could not locate the Orrery engine")?);
     }
     let base = cached_url.as_deref().unwrap();
     let result = dispatch_tool(client, base, name, args.clone()).await;
@@ -150,15 +150,15 @@ where
     }
 
     let previous = cached_url.take().unwrap();
-    let current = resolve().await.context("lost connection to the QuantBench engine and could not locate it again")?;
+    let current = resolve().await.context("lost connection to the Orrery engine and could not locate it again")?;
     if current == previous {
-        return Err(error).context("could not connect to the QuantBench engine at its current address");
+        return Err(error).context("could not connect to the Orrery engine at its current address");
     }
     let result = dispatch_tool(client, &current, name, args).await;
     if !result.as_ref().is_err_and(|error| is_connect_error(error)) {
         *cached_url = Some(current);
     }
-    result.context("tool call to the QuantBench engine at its new address failed")
+    result.context("tool call to the Orrery engine at its new address failed")
 }
 
 fn is_connect_error(error: &anyhow::Error) -> bool {
@@ -170,7 +170,7 @@ fn prompt_definitions() -> Value {
     json!([
         {
             "name": "register_data_source",
-            "description": "把一份原始数据注册为 quant-bench 数据源（判断能否直接用 standard 适配器，否则写 Rust 适配器），并按需建立标的池。",
+            "description": "把一份原始数据注册为 Orrery 数据源（判断能否直接用 standard 适配器，否则写 Rust 适配器），并按需建立标的池。",
             "arguments": [
                 { "name": "path", "description": "原始数据所在目录", "required": true },
                 { "name": "notes", "description": "关于这份数据的补充说明（市场、频率、复权、来源等）", "required": false }
@@ -186,7 +186,7 @@ fn prompt_definitions() -> Value {
         },
         {
             "name": "import_research",
-            "description": "把一个研究目录里已有的回测结果导入 quant-bench（目标权重交给引擎回放，只有净值的导入净值），不编造没有的数据。",
+            "description": "把一个研究目录里已有的回测结果导入 Orrery（目标权重交给引擎回放，只有净值的导入净值），不编造没有的数据。",
             "arguments": [
                 { "name": "path", "description": "研究目录", "required": true },
                 { "name": "notes", "description": "补充说明（样本内外划分、标的池、口径等）", "required": false }
@@ -199,7 +199,7 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
     let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let text = match name {
         "register_data_source" => format!(
-            "请把这份数据注册到 quant-bench：`{path}`。{notes}\n\n\
+            "请把这份数据注册到 Orrery：`{path}`。{notes}\n\n\
              步骤：\n1. 先用 list_sources 看是否已经注册过同一份数据。\n\
              2. 查看目录里的文件和列（文件组织方式、列名、时间格式、是否复权），对照下面的标准格式判断：已是标准格式就用 adapter=standard；否则按 write_adapter 的流程写 Rust 适配器。不要把数据转换后另存一份。\n\
              3. 用 register_source 注册（会自动抽样校验，失败时按返回的问题逐条修正）。\n\
@@ -211,7 +211,7 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
             fmt = GUIDE_DATA_FORMAT
         ),
         "write_adapter" => format!(
-            "请为 `{path}` 里的原始数据写一个 quant-bench Rust 适配器{dir}。\n\n\
+            "请为 `{path}` 里的原始数据写一个 Orrery Rust 适配器{dir}。\n\n\
              步骤：scaffold_adapter 生成工程 → 读原始文件确定格式 → 实现 describe / instruments / read（必须下推）→ test_adapter 跑抽样校验直到 RESULT: PASS → register_source 注册。\n\n---\n\n{guide}\n\n---\n\n{fmt}",
             path = arg("path"),
             dir = if arg("adapter_dir").is_empty() { String::new() } else { format!("，工程放在 `{}`", arg("adapter_dir")) },
@@ -219,7 +219,7 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
             fmt = GUIDE_DATA_FORMAT
         ),
         "import_research" => format!(
-            "请把研究目录 `{path}` 里的回测结果导入 quant-bench。{notes}\n\n\
+            "请把研究目录 `{path}` 里的回测结果导入 Orrery。{notes}\n\n\
              1. 先读目录里的 report.md / protocol.md / run_manifest.json，弄清：标的范围、样本内与样本外（留出段）的日期、成本口径、组合方式（例如每只标的各自 0/1 仓位再等权）。\n\
              2. 找时间序列文件，按优先级选导入方式：\n\
                 - 有逐日目标仓位表（date + 每个标的一列）→ `import_run` 的 weights 方式，引擎在已注册数据源上回放，得到净值、交易、成本敏感性和 K 线买卖点。每只 0/1 仓位再等权时用 scale = \"equal\"；不在数据源里的列用 exclude 排除并告诉用户。\n\
@@ -1396,7 +1396,7 @@ mod tests {
         let calls = Cell::new(0);
         run_mcp(input.as_bytes(), &mut output, &|| {
             calls.set(calls.get() + 1);
-            std::future::ready(Err(anyhow!("open QuantBench to start the engine")))
+            std::future::ready(Err(anyhow!("open Orrery to start the engine")))
         }).await.unwrap();
         let responses: Vec<Value> = std::str::from_utf8(&output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -1406,7 +1406,7 @@ mod tests {
             assert!(response.get("result").is_some(), "{response}");
         }
         assert_eq!(responses[6]["result"]["isError"], true);
-        assert!(responses[6]["result"]["content"][0]["text"].as_str().unwrap().contains("open QuantBench"));
+        assert!(responses[6]["result"]["content"][0]["text"].as_str().unwrap().contains("open Orrery"));
         let listed = responses[1]["result"]["tools"].as_array().unwrap();
         assert!(listed.iter().any(|tool| tool["name"] == "create_hypothesis"));
         assert!(listed.iter().all(|tool| !tool["name"].as_str().unwrap().contains("grant")));

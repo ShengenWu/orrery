@@ -246,7 +246,7 @@ impl Store {
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => bail!(
-                "workspace {} is in use by another quant-bench process; stop `qb serve` first or use HTTP/MCP",
+                "workspace {} is in use by another Orrery process; stop `qb serve` first or use HTTP/MCP",
                 state_dir.display(),
             ),
             Err(TryLockError::Error(error)) => {

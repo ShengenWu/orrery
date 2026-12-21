@@ -1,6 +1,6 @@
 [package]
 name = "qb-adapter-standard"
-description = "Built-in quant-bench adapter for data already in the standard Parquet / CSV format."
+description = "Built-in Orrery adapter for data already in the standard Parquet / CSV format."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

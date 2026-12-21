@@ -24,7 +24,7 @@ engine/
 ```
 
 将 `qb-schema` 单独拆成独立 crate，确保：
-- 任意第三方引擎（哪怕用 Python/Go/C++ 重写）都可以直接依据 `qb-schema` 导出的 JSON Schema 对接 `quant-bench` 的 macOS 壳子与 Agent 协议。
+- 任意第三方引擎（哪怕用 Python/Go/C++ 重写）都可以直接依据 `qb-schema` 导出的 JSON Schema 对接 Orrery 的 macOS 壳子与 Agent 协议。
 
 ---
 

@@ -1,4 +1,4 @@
-# Quant-Bench Demo
+# Orrery Demo
 
 全部行情和行业标签均为确定性合成数据，可离线读取。前三个策略只使用内置 `standard` 适配器，打开工作区和运行这些策略无须授信或安装 Python。第四个策略需要授信和 Python 环境。
 
@@ -6,7 +6,7 @@
 
 ## 在 macOS App 打开
 
-启动 Quant-Bench，按 ⌘O（文件 → 打开工作区…），选择 `examples/demo-workspace`。在工作区选择 `demo_us_8` 美股池或 `demo_crypto_4` 加密资产池查看合成行情。完成下面的 CLI 回测后，可在 App 打开同一目录查看已保存的运行。切换到 App 接管工作区前，先用 Ctrl-C 结束手动启动的 daemon。
+启动 Orrery，按 ⌘O（文件 → 打开工作区…），选择 `examples/demo-workspace`。在工作区选择 `demo_us_8` 美股池或 `demo_crypto_4` 加密资产池查看合成行情。完成下面的 CLI 回测后，可在 App 打开同一目录查看已保存的运行。切换到 App 接管工作区前，先用 Ctrl-C 结束手动启动的 daemon。
 
 回测编辑器的数据源选择器在打开时预选可用的市场主源。未选中任何源时显示「未选择」，主源停用时须手动选择可用源。
 
