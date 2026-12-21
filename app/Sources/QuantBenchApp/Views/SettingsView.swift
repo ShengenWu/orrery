@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case general, engine
+    case general, engine, research
     var id: String { rawValue }
 }
 
@@ -18,6 +18,9 @@ struct SettingsView: View {
             EngineSettings()
                 .tabItem { Label("工作区", systemImage: "folder") }
                 .tag(SettingsTab.engine.rawValue)
+            ResearchSettings()
+                .tabItem { Label("研究", systemImage: "checkmark.seal") }
+                .tag(SettingsTab.research.rawValue)
         }
         // One size for every tab: switching tabs must not make the window jump.
         .frame(width: 640, height: 460)
