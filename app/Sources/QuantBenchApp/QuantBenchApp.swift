@@ -193,6 +193,10 @@ final class AppState: ObservableObject {
     private var agentIdle: Task<Void, Never>?
     @Published var allowAgentControl = true
     @Published var statusBanner: String?
+    @Published private(set) var agentToast: AgentToast?
+    @Published var showAgentCard = false {
+        didSet { if showAgentCard { agentToast = nil } }
+    }
     @Published var showNewFactor = false
     @Published var showComposer = false
     @Published var showRegisterSource = false
@@ -273,6 +277,14 @@ final class AppState: ObservableObject {
     private var uiContextSyncTask: Task<Void, Never>?
 
     @Published var recentAgentLog: [String] = []
+    private static let agentFocusLogPrefix = "Focus: "
+
+    var recentAgentFocusMessages: [String] {
+        recentAgentLog.lazy
+            .filter { $0.hasPrefix(Self.agentFocusLogPrefix) }
+            .prefix(3)
+            .map { String($0.dropFirst(Self.agentFocusLogPrefix.count)) }
+    }
 
     init(preferences: UserDefaults = .standard, recentStore: RecentWorkspacesStore = RecentWorkspacesStore(),
          engineManager: EngineProcessManager? = nil, client: EngineClient? = nil,
@@ -494,6 +506,8 @@ final class AppState: ObservableObject {
         brushedRange = nil
         recentAgentLog = []
         recentAgentActions = []
+        agentToast = nil
+        showAgentCard = false
         agentCalls = 0
         agentWorking = false
         agentTool = nil
@@ -1470,6 +1484,23 @@ final class AppState: ObservableObject {
         }
     }
 
+    func recordAgentFocusMessage(_ message: String, at now: ContinuousClock.Instant = .now) {
+        recentAgentLog.insert(Self.agentFocusLogPrefix + message, at: 0)
+        guard !showAgentCard else { return }
+        agentToast = AgentToast(message: message, isHovered: agentToast?.isPaused == true, at: now)
+    }
+
+    func setAgentToastHovered(_ hovered: Bool, at now: ContinuousClock.Instant = .now) {
+        guard var toast = agentToast else { return }
+        toast.setHovered(hovered, at: now)
+        agentToast = toast.hasExpired(at: now) ? nil : toast
+    }
+
+    func expireAgentToast(_ toast: AgentToast, at now: ContinuousClock.Instant = .now) {
+        guard agentToast == toast, toast.hasExpired(at: now) else { return }
+        agentToast = nil
+    }
+
     private func applyFocusCommand(_ cmd: UiFocusCommand) {
         if let tabStr = cmd.tab, let tab = SidebarTab(agentName: tabStr) {
             selectedTab = tab
@@ -1493,8 +1524,7 @@ final class AppState: ObservableObject {
             workspaceTask { _ in await self.compareRuns(ids) }
         }
         if let msg = cmd.message {
-            statusBanner = "Agent: \(msg)"
-            recentAgentLog.insert("Focus: \(msg)", at: 0)
+            recordAgentFocusMessage(msg)
         }
         // Zoom after the new data is in, so the chart's fit-to-data does not undo it.
         workspaceTask { generation in
@@ -1502,6 +1532,39 @@ final class AppState: ObservableObject {
             if self.isCurrentGeneration(generation), let range = cmd.visibleRange, range.count == 2 {
                 self.chartFocusRange = range
             }
+        }
+    }
+}
+
+struct AgentToast: Hashable {
+    static let lifetime: Duration = .seconds(6)
+
+    let id = UUID()
+    let message: String
+    private(set) var remaining = Self.lifetime
+    private(set) var deadline: ContinuousClock.Instant?
+
+    init(message: String, isHovered: Bool, at now: ContinuousClock.Instant) {
+        self.message = message
+        deadline = isHovered ? nil : now.advanced(by: remaining)
+    }
+
+    var isPaused: Bool { deadline == nil }
+
+    func isVisible(introCompleted: Bool, cardOpen: Bool) -> Bool {
+        introCompleted && !cardOpen
+    }
+
+    func hasExpired(at now: ContinuousClock.Instant) -> Bool {
+        deadline.map { now >= $0 } ?? (remaining == .zero)
+    }
+
+    mutating func setHovered(_ hovered: Bool, at now: ContinuousClock.Instant) {
+        if hovered, let deadline {
+            remaining = max(.zero, now.duration(to: deadline))
+            self.deadline = nil
+        } else if !hovered, deadline == nil {
+            deadline = now.advanced(by: remaining)
         }
     }
 }

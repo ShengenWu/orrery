@@ -161,21 +161,6 @@ struct OverviewView: View {
                     }
                     .toggleStyle(.button)
                 }
-
-                Button {
-                    Task {
-                        if run.origin?.kind != "equity" {
-                            await appState.loadRunSymbols(runId: run.runId)
-                        }
-                        guard appState.selectedRun?.runId == run.runId else { return }
-                        appState.openChartForRun(run)
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        CandlestickGlyph(size: 14)
-                        Text("K 线")
-                    }
-                }
             }
             HStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {

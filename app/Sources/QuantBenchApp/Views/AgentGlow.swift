@@ -205,6 +205,14 @@ struct AgentFloatingCard: View {
             if !appState.recentAgentActions.isEmpty {
                 actionTrailRows
             }
+
+            ForEach(Array(appState.recentAgentFocusMessages.enumerated()), id: \.offset) { _, message in
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(16)
         .frame(width: 312)
