@@ -6,11 +6,13 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 const GUIDE_DATA_FORMAT: &str = include_str!("../../../../docs/guides/data-format.md");
 const GUIDE_WRITE_ADAPTER: &str = include_str!("../../../../docs/guides/write-adapter.md");
 const GUIDE_REGISTER_SOURCE: &str = include_str!("../../../../docs/guides/register-source.md");
+const FACTOR_DSL_URI: &str = "qb://guides/factor-dsl";
 
-const GUIDES: [(&str, &str, &str); 3] = [
-    ("qb://guides/data-format", "标准数据格式", GUIDE_DATA_FORMAT),
-    ("qb://guides/write-adapter", "编写 Rust 数据适配器", GUIDE_WRITE_ADAPTER),
-    ("qb://guides/register-source", "注册数据源和标的池", GUIDE_REGISTER_SOURCE),
+const GUIDES: [(&str, &str, fn() -> String); 4] = [
+    ("qb://guides/data-format", "标准数据格式", || GUIDE_DATA_FORMAT.into()),
+    ("qb://guides/write-adapter", "编写 Rust 数据适配器", || GUIDE_WRITE_ADAPTER.into()),
+    ("qb://guides/register-source", "注册数据源和标的池", || GUIDE_REGISTER_SOURCE.into()),
+    (FACTOR_DSL_URI, "因子 DSL", qb_dsl::factor_dsl_guide),
 ];
 
 const INSTRUCTIONS: &str = "Orrery supports agent-native quantitative research. Create a hypothesis before evaluating a factor or running a backtest, and pass its ID as hypothesis_id. Each new hypothesis includes one out-of-sample access by default. Further access requires human approval. Register sources and universes once, and use adapters to read data in place. Choose universe_id, source_id and window when evaluating or backtesting. Read qb://guides/register-source before registering data. For raw data outside the standard format, read qb://guides/write-adapter and use an adapter to read the original data.";
@@ -111,7 +113,7 @@ where
             "resources/read" => {
                 let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
                 match GUIDES.iter().find(|(u, _, _)| *u == uri) {
-                    Some((u, _, text)) => ok(json!({ "contents": [{ "uri": u, "mimeType": "text/markdown", "text": text }] })),
+                    Some((u, _, guide)) => ok(json!({ "contents": [{ "uri": u, "mimeType": "text/markdown", "text": guide() }] })),
                     None => fail(-32602, format!("unknown resource '{}'", uri)),
                 }
             }
@@ -386,7 +388,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "register_factor",
-            "description": "Register a DSL factor ({type: \"dsl\", expression}) or a Parquet/CSV artifact ({type: \"artifact\", path, date_col?, symbol_col?, value_col?}). Set parent_factor_id when deriving it from a registered factor. Factors never bind data.",
+            "description": "Register a DSL factor ({type: \"dsl\", expression}) or a Parquet/CSV artifact ({type: \"artifact\", path, date_col?, symbol_col?, value_col?}). Set parent_factor_id when deriving it from a registered factor. Factors never bind data. 写公式前先读 qb://guides/factor-dsl",
             "inputSchema": factor_input_schema
         },
         {
@@ -1492,6 +1494,7 @@ mod tests {
             json!({"id":6,"method":"prompts/get","params":{"name":"register_data_source","arguments":{"path":"/sample"}}}),
             json!({"id":7,"method":"tools/call","params":{"name":"get_workspace"}}),
             json!({"id":8,"method":"tools/list"}),
+            json!({"id":9,"method":"resources/read","params":{"uri":FACTOR_DSL_URI}}),
         ];
         let input = messages.map(|message| message.to_string()).join("\n");
         let mut output = Vec::new();
@@ -1502,7 +1505,7 @@ mod tests {
         }).await.unwrap();
         let responses: Vec<Value> = std::str::from_utf8(&output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(responses.len(), 8);
+        assert_eq!(responses.len(), 9);
         for (i, response) in responses.iter().enumerate() {
             assert_eq!(response["id"], i + 1);
             assert!(response.get("result").is_some(), "{response}");
@@ -1513,6 +1516,12 @@ mod tests {
         assert!(listed.iter().any(|tool| tool["name"] == "create_hypothesis"));
         assert!(listed.iter().all(|tool| !tool["name"].as_str().unwrap().contains("grant")));
         assert!(listed.iter().all(|tool| !tool["name"].as_str().unwrap().contains("trust")));
+        let resources = responses[2]["result"]["resources"].as_array().unwrap();
+        assert!(resources.iter().any(|resource| resource["uri"] == FACTOR_DSL_URI));
+        let contents = &responses[8]["result"]["contents"][0];
+        assert_eq!(contents["uri"], FACTOR_DSL_URI);
+        assert_eq!(contents["mimeType"], "text/markdown");
+        assert_eq!(contents["text"].as_str().unwrap().as_bytes(), qb_dsl::factor_dsl_guide().as_bytes());
         assert_eq!(calls.get(), 1);
     }
 
@@ -1646,6 +1655,7 @@ mod tests {
         assert_eq!(props["max_combinations"]["maximum"], 256);
 
         let rf = arr.iter().find(|t| t["name"] == "register_factor").unwrap();
+        assert!(rf["description"].as_str().unwrap().ends_with("写公式前先读 qb://guides/factor-dsl"));
         let src_props = &rf["inputSchema"]["properties"]["source"]["properties"];
         assert_eq!(src_props["type"]["enum"], json!(["dsl", "artifact"]));
         assert!(rf["inputSchema"]["properties"].get("requires").is_none());
