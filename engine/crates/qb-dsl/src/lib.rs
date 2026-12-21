@@ -5,9 +5,11 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use thiserror::Error;
 
+mod guide;
 mod neutralize;
 mod state;
 
+pub use guide::{OPERATORS, OperatorDoc, OperatorKind, factor_dsl_guide};
 pub use state::{StateVar, StateVars, StatefulExpr, compile_stateful, validate_strategy_expression};
 
 #[derive(Debug, Error)]
@@ -331,6 +333,7 @@ enum CsOp {
     Zscore,
 }
 
+#[derive(Clone, Copy)]
 enum Function {
     UnaryPlus,
     UnaryMath,
@@ -349,26 +352,7 @@ enum Function {
 
 impl Function {
     fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "+" => Self::UnaryPlus,
-            "abs" | "log" | "sign" => Self::UnaryMath,
-            "min" | "max" => Self::BinaryMath,
-            "clip" | "where" => Self::TernaryMath,
-            "ts_delay" | "ts_delta" | "ts_ret" => Self::Lag,
-            "ts_mean" | "ts_sum" | "ts_std" | "ts_min" | "ts_max" | "ts_ema" => Self::Rolling,
-            "ts_rank" => Self::TimeRank,
-            "ts_corr" => Self::TimeCorr,
-            "atr" => Self::Atr,
-            "ref" => Self::Ref,
-            "cs_rank" => Self::CrossSection(CsOp::Rank),
-            "cs_demean" => Self::CrossSection(CsOp::Demean),
-            "cs_zscore" => Self::CrossSection(CsOp::Zscore),
-            "group_rank" => Self::Group(CsOp::Rank),
-            "group_demean" => Self::Group(CsOp::Demean),
-            "group_zscore" => Self::Group(CsOp::Zscore),
-            "cs_neutralize" => Self::Neutralize,
-            _ => return None,
-        })
+        OPERATORS.iter().find(|operator| operator.name == name).map(|operator| operator.function)
     }
 
     fn window_arity(&self) -> Option<usize> {
@@ -744,10 +728,11 @@ impl Parser<'_> {
                     if name == "intraday" {
                         return self.parse_intraday();
                     }
+                    let function = Function::from_name(&name);
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Token::RParen) {
                         loop {
-                            if name == "atr" && let Token::BareDuration(literal) = self.peek() {
+                            if matches!(function, Some(Function::Atr)) && let Token::BareDuration(literal) = self.peek() {
                                 args.push(parse_duration(&name, literal)?);
                                 self.bump();
                                 self.add_nodes(1)?;
@@ -765,7 +750,7 @@ impl Parser<'_> {
                     if !matches!(self.bump(), Token::RParen) {
                         return Err(DslError::Parse(format!("expected ')' after call to '{}'", name)));
                     }
-                    if let Some(arity) = Function::from_name(&name).and_then(|f| f.window_arity())
+                    if let Some(arity) = function.and_then(|f| f.window_arity())
                         && args.len() == arity
                         && let Expr::Str(value) = &args[arity - 1]
                     {
