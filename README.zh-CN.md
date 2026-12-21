@@ -1,88 +1,118 @@
 <p align="center">
-  <img src="docs/assets/orrery-wordmark-intro.gif" width="420" alt="Orrery 字标动图，光点写出圆环，随后显出完整字样">
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-# 在投入真金白银之前，先检验策略在哪些条件下会失效。
+<p align="center">
+  <img src="docs/assets/orrery-banner.png" width="100%" alt="Orrery">
+</p>
 
-为 Apple 芯片 Mac 打造的本地量化研究工作台。检验交易想法、比较回测，并在 K 线中回看成交。接入支持 MCP 的编程助手后，可让助手读取你正在查看的研究上下文。
+<p align="center">
+  <strong>为人与 Coding Agent 打造的原生量化研究台</strong> · macOS 26 · Apple Silicon<br>
+  因子实验室 → 多策略对比 → 成交复盘 → MCP 协同
+</p>
 
-[体验演示](#体验演示) · [从源码构建](#从源码构建) · [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) · [English](README.md) · [开发者](#开发者与底层参考)
+<p align="center">
+  <a href="https://github.com/ShengenWu/quant-bench/releases"><strong>下载 macOS .dmg</strong></a> ·
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#从源码构建">从源码构建</a> ·
+  <a href="#开发者">开发者</a>
+</p>
 
-![Orrery 对比两次使用合成行情的动量回测，样本外区间为 2024 年 7 月至 12 月，滑点分别为 5 和 35 个基点](docs/assets/orrery-research-compare.png)
+<p align="center">
+  <a href="https://github.com/ShengenWu/quant-bench/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292f?logo=github" alt="GitHub Releases"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563eb" alt="Apache-2.0"></a>
+  <a href="#快速上手"><img src="https://img.shields.io/badge/macOS%2026%2B-Apple%20Silicon-31363f?logo=apple" alt="macOS 26+ · Apple Silicon"></a>
+  <a href="#配置-mcp"><img src="https://img.shields.io/badge/MCP-stdio-087f70" alt="MCP · stdio"></a>
+</p>
 
-*所有演示均使用合成行情，图中收益为模拟结果。上图对比了同一套动量策略在 2024 年 7 月至 12 月样本外区间的表现，两次回测的滑点分别为 5 和 35 个基点。*
+## 在标普 500 成分股中检验因子
 
-## 回到成交发生的 K 线，查看信号依据
+日内反转信号能区分未来五个交易日的个股表现吗？在「因子」里选择 **20D Intraday Reversal**，标的池选「标普 500（时点成分）」。先看五组股票的净值曲线如何分化，再从月度 Rank IC 柱状图中找出信号与收益的相关性在哪些月份转为负值。
 
-还在盈利，为什么就平仓了？在 4 小时海龟突破演示中，选中 `CRYPTO:COIN_A` 在 1 月 25 日的平仓记录。图上会高亮这笔成交，表格的「信号依据」一栏显示「止损触发」。这套策略使用跟踪止损，价格从持仓高点回落时，即使这笔交易仍有盈利，也可能触发平仓。
+![20D Intraday Reversal 的五组净值曲线、月度 Rank IC 和分组年化收益，预测期为 5 日，Rank IC 为 +0.009](docs/assets/orrery-us-factors.png)
 
-![在 4 小时 K 线上选中一笔止损成交，再在副图中叠加小时收盘价均值](docs/assets/orrery-chart-replay.gif)
+这次回测中，第一组和第五组的年化收益分别为 **8.9%** 和 **16.3%**。再看中间几组，第四组的 **12.9%** 低于第三组的 **14.1%**，收益没有随分组逐级上升。
 
-成交记录和标记只在原回测周期显示。可用的图表周期和因子副图取决于数据源。图中另加了一个自定义因子，计算每根 4 小时 K 线内各小时收盘价的均值。
+## 在同一段行情里对比策略
 
-## 改变一个假设，比较两次回测
+在「策略」中按住 ⌘ 多选已保存的回测。图中四条曲线都从 1 起步，样本外区间为 2023 年 1 月 1 日至 2026 年 12 月 14 日。动量加低波基线的年化收益为 **+13.87%**，在四组中最高，仍比 SPY 低 **4.44 个百分点**。
 
-滑点增加，策略表现会变多少？在「策略」中按住 ⌘ 选中两次已保存的回测，就能叠加净值曲线、对照绩效指标。如页首对比图所示，蓝线（滑点 35 个基点）的期末净值低于橙线（滑点 5 个基点）。
+![四组标普 500 策略的样本外净值、相对 SPY 的超额收益、最大回撤和换手率](docs/assets/orrery-us-compare.png)
 
-按股数记账时，还可以根据市场和账户配置，模拟整手交易、涨跌停和保证金等约束。
+单独选中一次回测，可以查看 2016–2026 年的完整净值曲线和 SPY 基准线。阴影标出了样本外区间。
 
-想进一步检验结论，可以通过 **MCP 或本地 API** 扫描参数、在样本内做滚动检验，或改变成交假设。查询 Deflated Sharpe 报告时，系统会按假设族和整个工作区已记录的试验数分别校正。对于保存了证据的回测，如果所需输入仍可取得，可以通过同一接口重跑，核对结果能否复现，并查看哪些标的的面板数据发生了变化。
+## 从一笔成交回到当时的信号
 
-## 让编程助手读到你框选的区间
+打开多因子全天候综合策略，在「交易标的明细」中选择 **US:NVDA**，再点 2026 年 6 月 2 日的成交。策略以 **227.18** 的价格卖出部分持仓，权重从 **3% 降至 2%**。高亮的日 K 线上方显示了当时的选股排名，下方副图可对照查看 **60D Price Momentum**。
 
-在 K 线上框选一段日期，点左下角圆环，就能看到可供助手读取的上下文。将 Claude Code、Codex 或其他支持 MCP 的客户端接入同一个运行中的工作区后，助手可以读取当前页面、标的、框选区间和选中成交等结构化信息，协助评估因子、跑回测、记录发现。
+![英伟达日 K 线上的买卖标记、60 日价格动量副图和 63 笔成交中选中的 6 月 2 日卖出记录](docs/assets/orrery-us-chart-replay.png)
 
-![Orrery 的 Agent 配置卡片在客户端列表下方显示 CRYPTO:COIN_A 和框选的日期区间](docs/assets/orrery-agent-card.png)
+成交标记和记录只在原回测周期显示。可用的 K 线周期和因子副图取决于数据源。
 
-每个新假设默认有 **一次样本外回测访问额度**，由各个 Agent 共用。额度用尽后，需由人通过本地 API 增加额度，Agent 才能再次使用留出数据做回测。查看图表或已保存的结果不消耗这项额度。
+## 把框选的行情交给编程助手
 
-## 离线跑演示，审阅工作区代码
+在 K 线上框选一个区间，点击左下角的圆环。卡片下方显示当前标的 **US:NVDA** 和选中的 **2026 年 5 月 5 日至 6 月 16 日**。[配置 MCP](#配置-mcp) 后，Claude Code、Codex 等客户端可以读取当前页面、标的、日期区间和选中成交等结构化信息。
 
-构建完成后，在 Mac 上运行海龟示例无需账号、网络或 Python。接入外部数据源、引擎或 AI 服务时，请核对它们能访问哪些数据、会把数据发往哪里。
+![Coding Agent 接入卡片列出可配置的客户端，下方显示英伟达的标的代码与框选区间](docs/assets/orrery-us-agent-card.png)
 
-工作区自定义适配器和策略子进程需要授信才能执行。你可以在弹窗里核对适配器的启动命令，策略文件需要另行审阅。你也可以在工作区设置中撤销信任。撤销生效时，引擎会停止它管理的相关进程组。
+可以试着问助手 **“这段时间还有哪几笔成交改变了仓位？分别记录了什么信号？”** 助手也能评估因子、跑回测、记录研究结论。每个新假设默认有 **一次样本外回测访问额度**，由各个 Agent 共用。额外次数需由人通过本地 API 授予。查看图表或已保存的结果不消耗额度。
 
-![另一个演示工作区的信任审阅页，列出自定义适配器、数据目录和启动参数，临时路径中的随机标识已遮盖](docs/assets/orrery-trust-sheet.png)
+*以上截图使用本地 Massive 适配器提供的美股历史行情，成交与收益均为回测模拟结果。随包附带的 `demo-workspace` 内置合成数据，无需账号即可离线体验。*
 
-## 体验演示
+## 快速上手
 
-1. **构建 App 和命令行工具。** 在运行 macOS 26 或更新版本的 Apple 芯片 Mac 上[从源码构建 Orrery](#从源码构建)。应用包内已包含 `qb`。
+### 1. 安装 Orrery
 
-2. **进入演示工作区。** 从仓库根目录开始，在同一个终端会话里执行以下命令。
+需要运行 macOS 26 或更高版本的 Apple 芯片 Mac。发行包公开前，请先[从源码构建](#从源码构建)，然后按第 2 步中的源码版说明操作。
 
-   ```sh
-   export PATH="$PWD/app/.build/Orrery.app/Contents/MacOS:$PATH"
-   cd examples/demo-workspace
-   ```
-
-3. **运行 4 小时海龟突破策略，回看一笔成交。** 用自带的合成加密资产行情执行回测。
-
-   ```sh
-   qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
-   ```
-
-   启动仓库中的 `app/.build/Orrery.app`。按 ⌘O，选择刚才的 `examples/demo-workspace` 目录。在「策略」中双击 **Demo · 4-hour Turtle breakout**，进入 K 线后，在「交易记录」里选择一笔成交。
+发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) 下载 `Orrery-0.1.0-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖进「应用程序」，将 `demo-workspace` 复制到「文稿」，再推出磁盘映像。若使用备用的 `Orrery-0.1.0-macos-arm64.zip`，先解压，再复制这两项。
 
 <details>
-<summary>发行包与 macOS 首次打开指引</summary>
+<summary>首次打开、Gatekeeper 和 App 隔离路径</summary>
 
-发行包上线前，请按上面的源码步骤体验。发布后，从 [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) 下载 `Orrery-0.1.0-macos-arm64.dmg`，用 `SHA256SUMS.txt` 校验。打开磁盘映像，将 `Orrery.app` 拖入「应用程序」，将 `demo-workspace` 复制到「文稿」等可写目录，然后推出磁盘映像。如果使用备用 `Orrery-0.1.0-macos-arm64.zip`，请先解压，再按同样方式复制应用和演示工作区。
+请从「应用程序」启动 Orrery。如果 macOS 将 App 放在临时隔离路径中运行（App Translocation），Orrery 会停用添加 Agent 客户端的功能。点提示框中的「打开『应用程序』文件夹」，将下载目录或磁盘映像中的原始 App 拖入，再从「应用程序」重新打开。
 
-将 `/Applications/Orrery.app/Contents/MacOS` 加入 `PATH`，进入复制出的 `demo-workspace`，执行第 3 步的回测命令。从「应用程序」启动 Orrery，按 ⌘O 打开同一目录。详见随附的 `INSTALL.txt`。如果首次打开临时签名（ad-hoc）版本时 macOS 拦截，只在确认来源可信且文件校验通过后，按 [Apple 的指引](https://support.apple.com/zh-cn/102445) 前往「系统设置 → 隐私与安全性 → 仍要打开」。
+若 Gatekeeper 拦截临时签名（ad-hoc）版本，请先核实来源并校验文件。确认可信后，参照 `INSTALL.txt` 与 [Apple 的指引](https://support.apple.com/zh-cn/102445)，前往「系统设置 → 隐私与安全性 → 仍要打开」。
 
 </details>
 
-## 开发者与底层参考
+### 2. 运行 4 小时海龟突破策略
+
+App 内置命令行工具 `qb`。如果已将 App 安装到「应用程序」并把演示工作区复制到「文稿」，请在终端中执行以下命令。
+
+```sh
+export PATH="/Applications/Orrery.app/Contents/MacOS:$PATH"
+cd "$HOME/Documents/demo-workspace"
+```
+
+如果使用源码版，请从仓库根目录开始，改用下面两行。
+
+```sh
+export PATH="$PWD/app/.build/Orrery.app/Contents/MacOS:$PATH"
+cd examples/demo-workspace
+```
+
+接着在同一终端会话中运行回测。这个示例使用合成的加密资产行情，无需安装 Python。
+
+```sh
+qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
+```
+
+### 3. 回看一笔成交
+
+启动已安装的 Orrery 或源码构建出的 `app/.build/Orrery.app`，按 ⌘O 打开第 2 步使用的工作区。在「策略」中双击 **Demo · 4-hour Turtle breakout**，再从「交易记录」中选择一行，查看对应的 K 线和信号依据。
+
+## 开发者
 
 ### 从源码构建
 
-安装带有 macOS 26 SDK 和 Swift 6.2 或更新版本的 Xcode，以及 [rust-toolchain.toml](rust-toolchain.toml) 指定的 Rust `1.100.1`。在仓库根目录执行以下命令，构建 arm64 应用包和内置命令行工具，完成后不会自动启动 App。
+安装带有 macOS 26 SDK 和 Swift 6.2 或更高版本的 Xcode，以及 [rust-toolchain.toml](rust-toolchain.toml) 指定的 Rust `1.100.1`。在仓库根目录运行以下命令，构建 arm64 应用包及内置命令行工具，完成后不会自动启动 App。
 
 ```sh
 QB_NO_LAUNCH=1 ./app/scripts/run-app.sh
 ```
 
-构建完成后可继续[体验演示](#体验演示)。如需独立的命令行工具，下面的命令会生成 `engine/target/release/qb`。发布后，独立命令行工具的压缩包名为 `qb-0.1.0-macos-arm64.tar.gz`。
+构建后可继续[快速上手](#快速上手)。如果只需独立命令行工具，下面的命令会生成 `engine/target/release/qb`。对应的发行包为 `qb-0.1.0-macos-arm64.tar.gz`。
 
 ```sh
 cargo build --locked --release --manifest-path engine/Cargo.toml --bin qb
@@ -90,41 +120,43 @@ cargo build --locked --release --manifest-path engine/Cargo.toml --bin qb
 
 ### 配置 MCP
 
-在 Agent 卡片中复制配置，或为支持的客户端添加配置，再由客户端加载。手动配置时，让客户端通过标准输入输出运行以下命令，将 `qb` 换成可执行文件路径，工作区指向 Orrery 正在打开的目录。
+从 Agent 卡片复制配置，或直接为支持的客户端添加配置，再由客户端加载。手动配置时，让客户端通过标准输入输出运行以下命令。将 `qb` 换成可执行文件的完整路径，工作区指向 Orrery 当前打开的目录。
 
 ```sh
 qb mcp --workspace /path/to/demo-workspace
 ```
 
-切换工作区后请同步更新客户端配置。单独使用 MCP 时，先执行 `qb serve --workspace /path/to/demo-workspace`。外接引擎时用 `qb mcp --engine-url <url>` 指向同一引擎。
+切换工作区后请同步更新客户端配置。单独使用 MCP 时，先运行 `qb serve --workspace /path/to/demo-workspace`。外接引擎时使用 `qb mcp --engine-url <url>`。
 
-人工增加样本外额度时，向本地 API 的 `POST /api/v1/hypotheses/{id}/oos-grants` 提交正整数 `delta` 和非空的 `reason`。另见[工作区信任模型](docs/02-contract-and-agent-protocol.md#工作区信任模型)。
+- **研究工具**支持通过 MCP 或本地 API 扫描参数、在样本内做滚动检验、改变成交假设。Deflated Sharpe 报告会按假设族和整个工作区已记录的试验数分别校正。对于保存了证据且输入仍可取得的回测，可以重跑并核对结果，定位数据发生变化的标的。
+- **样本外额度**由人通过本地 API 增加。向 `POST /api/v1/hypotheses/{id}/oos-grants` 提交正整数 `delta` 和非空的 `reason`。
+- **工作区信任**控制自定义适配器和策略子进程的执行。授信前请核对适配器启动命令并另行审阅策略文件。撤销信任生效后，引擎会停止它管理的相关进程组。接入外部数据源、引擎或 AI 服务时，请核对各自的数据访问范围。详见[工作区信任模型](docs/02-contract-and-agent-protocol.md#工作区信任模型)。
 
 ### 使用 Python SDK
 
-请在实际运行策略或适配器的 Python 3.11+ 环境中安装 SDK 和依赖的 PyArrow。在仓库根目录执行以下命令。
+请在实际运行策略或适配器的 Python 3.11+ 环境中，从仓库根目录安装 SDK 和依赖的 PyArrow。
 
 ```sh
-pip install -e sdk/python
+python -m pip install -e sdk/python
 ```
 
-策略子进程使用虚拟环境时，在启动引擎前将 `QB_PYTHON` 指向该环境的解释器。匹配版本的 wheel 发布后，也可执行 `python -m pip install ./quant_bench-0.1.0-py3-none-any.whl`。
+使用虚拟环境时，在启动引擎前将 `QB_PYTHON` 指向该环境的解释器。匹配版本的 wheel 发布后，也可执行 `python -m pip install ./quant_bench-0.1.0-py3-none-any.whl`。
 
 ### 本地打包发行版
 
-准备干净的工作树、与 Rust 和 Python 版本一致的本地标签、包含 `rust-docs` 的固定 Rust 工具链，以及已缓存的 Cargo 依赖。使用已安装 `pip` 和 setuptools 77 或更新版本的 Python 3.11+，需要时可用 `QB_PYTHON` 指定解释器。在工作树之外选择一个新目录，确保其父目录已存在。
+准备干净的工作树、与 Rust 和 Python 版本一致的本地标签、带有 `rust-docs` 的固定 Rust 工具链，以及已缓存的 Cargo 依赖。使用已安装 `pip` 和 setuptools 77 或更高版本的 Python 3.11+，可用 `QB_PYTHON` 指定解释器。在工作树之外选择一个新目录，确保其父目录已存在。
 
 ```sh
 ./app/scripts/package-release.sh --tag v0.1.0 --out /tmp/orrery-v0.1.0
 ```
 
-脚本从标签构建，默认给 App 和命令行工具做临时签名。脚本以只读方式挂载 DMG，验证应用并在可写副本上运行演示回测，然后卸载映像。输出包括 DMG、备用 ZIP、命令行压缩包、Python wheel、构建信息与校验和。设置 `QB_SIGN_IDENTITY` 可用 Developer ID 签名，包括 DMG。如需公证，再将 `QB_NOTARY_KEYCHAIN_PROFILE` 设为已配置的钥匙串配置名。
+脚本从标签构建，默认给 App 和命令行工具做临时签名。它会以只读方式挂载 DMG、验证应用、在可写副本上运行演示回测，再卸载映像。六份产物包括 DMG、备用 ZIP、命令行压缩包、Python wheel、`BUILDINFO.txt` 和 `SHA256SUMS.txt`。设置 `QB_SIGN_IDENTITY` 可使用 Developer ID 签名，包括 DMG。如需公证，再将 `QB_NOTARY_KEYCHAIN_PROFILE` 设为已配置的钥匙串配置名。
 
 ### 文档导航
 
 | 指南 | 内容 |
 | --- | --- |
-| [演示导览](examples/demo-workspace/README.md) | 合成数据、回测示例与 Python 动量策略 |
+| [演示导览](examples/demo-workspace/README.md) | 合成数据与示例策略 |
 | [编写数据适配器](docs/guides/write-adapter.md) | 接入数据源 |
 | [编写策略](docs/guides/write-strategy.md) | 运行 Python 策略子进程 |
 | [设计与协议文档](docs/) | 引擎、研究对象及 API 契约 |
@@ -135,4 +167,4 @@ pip install -e sdk/python
 
 Orrery 使用 Apache-2.0 许可证。见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 和 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)。
 
-图表使用 [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/)。Copyright © 2025 TradingView, Inc.
+图表使用 [TradingView Lightweight Charts™ v4.2.3](https://www.tradingview.com/lightweight-charts/)。Copyright © 2025 TradingView, Inc.
