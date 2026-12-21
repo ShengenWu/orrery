@@ -42,7 +42,7 @@ qb universe register us_all --market US --type all --source massive_us_daily
 
 ## 4. 设定默认值
 
-- 每个市场的主数据源：注册表 `[markets.US] primary_source = "…"`。请求不指定数据源时使用它；某市场只有一个日线数据源时自动选中。
+- 每个市场的默认数据源：注册表 `[markets.US] primary_source = "…"`。请求不指定数据源时使用它；某市场只有一个日线数据源时自动选中。
 - 研究项目的默认标的池：项目根目录 `quant-bench.toml` 的 `[workspace] default_universe = "…"`。
 
 ## 5. 使用

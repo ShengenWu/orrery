@@ -54,6 +54,8 @@ struct QuantBenchApp: App {
                 Button("打开工作区…") { appState.openWorkspacePanel() }
                     .keyboardShortcut("o", modifiers: .command)
                     .disabled(appState.isExternalEngine || appState.isSwitchingWorkspace)
+                Button("打开示例工作区") { appState.openDemoWorkspace() }
+                    .disabled(!appState.canOpenDemoWorkspace)
                 Menu("最近工作区") {
                     ForEach(appState.recentWorkspaces) { entry in
                         let path = (entry.path as NSString).abbreviatingWithTildeInPath
@@ -131,6 +133,14 @@ struct FactorEvaluationKey: Hashable {
     let factorId: String
     let forwardDays = 5
     let quantiles = 5
+}
+
+struct DisplayedFactorEvaluation {
+    let key: FactorEvaluationKey
+    let result: FactorEvaluation
+    let factorName: String
+    let universeName: String
+    let windowName: String
 }
 
 @MainActor
@@ -232,9 +242,19 @@ final class AppState: ObservableObject {
 
     @Published var factors: [FactorSpec] = []
     @Published var selectedFactorId: String?
-    @Published var factorEval: FactorEvaluation?
-    @Published var factorEvalError: String?
-    @Published var isEvaluating = false
+    @Published private(set) var displayedFactorEvaluation: DisplayedFactorEvaluation?
+    @Published private var activeFactorEvaluation: (key: FactorEvaluationKey, startedAt: ContinuousClock.Instant)?
+    @Published private var failedFactorEvaluation: (key: FactorEvaluationKey, message: String)?
+    var factorEval: FactorEvaluation? { displayedFactorEvaluation?.result }
+    var factorEvalError: String? {
+        guard let failure = failedFactorEvaluation, failure.key == selectedFactorEvaluationKey else { return nil }
+        return failure.message
+    }
+    var factorEvaluationStartedAt: ContinuousClock.Instant? {
+        guard let active = activeFactorEvaluation, active.key == selectedFactorEvaluationKey else { return nil }
+        return active.startedAt
+    }
+    var isEvaluating: Bool { factorEvaluationStartedAt != nil }
     /// Factor evaluation scope: nil means the workspace default universe / the market's primary source.
     @Published var evalUniverseId: String? {
         didSet { if oldValue != evalUniverseId { evalRequiresSource = false } }
@@ -331,6 +351,21 @@ final class AppState: ObservableObject {
         panel.directoryURL = workspaceURL
         guard panel.runModal() == .OK, let chosen = panel.url else { return }
         requestSwitchWorkspace(to: chosen)
+    }
+
+    var canOpenDemoWorkspace: Bool {
+        !isExternalEngine && !isSwitchingWorkspace && !isChangingTrust && !isShuttingDown
+            && pendingWorkspaceSwitch == nil && DemoWorkspace.bundledURL() != nil
+    }
+
+    func openDemoWorkspace() {
+        guard canOpenDemoWorkspace, let bundled = DemoWorkspace.bundledURL() else { return }
+        do {
+            let demo = try DemoWorkspace.prepare(destinationRoot: EngineProcessManager.workspacesRoot, bundledDemoURL: bundled)
+            requestSwitchWorkspace(to: demo)
+        } catch {
+            statusBanner = "打开示例工作区失败：\(error.localizedDescription)"
+        }
     }
 
     func isCurrentWorkspace(_ url: URL) -> Bool {
@@ -480,9 +515,8 @@ final class AppState: ObservableObject {
         isReloadingRegistry = false
         factors = []
         selectedFactorId = nil
-        factorEval = nil
-        factorEvalError = nil
-        isEvaluating = false
+        displayedFactorEvaluation = nil
+        invalidateFactorEvaluation()
         evalUniverseId = nil
         evalSourceId = nil
         evalRequiresSource = false
@@ -966,11 +1000,9 @@ final class AppState: ObservableObject {
         if let priorEval, !sources(forMarket: effectiveEvalUniverse?.market).contains(where: { $0.id == priorEval }) {
             evalSourceId = nil
             evalRequiresSource = true
-            factorEvalGen &+= 1
             factorCorrGen &+= 1
-            factorEval = nil
+            invalidateFactorEvaluation()
             factorCorr = nil
-            isEvaluating = false
             isCorrelating = false
         }
         if let priorChart, !chartSources(forMarket: marketOf(selectedSymbol)).contains(where: { $0.id == priorChart }) {
@@ -1092,12 +1124,16 @@ final class AppState: ObservableObject {
 
     func factorDataDidChange() {
         dataRevision &+= 1
-        factorEval = nil
-        factorEvalError = nil
-        isEvaluating = false
+        invalidateFactorEvaluation()
         factorCorr = nil
         factorCorrError = nil
         isCorrelating = false
+    }
+
+    private func invalidateFactorEvaluation() {
+        factorEvalGen &+= 1
+        activeFactorEvaluation = nil
+        failedFactorEvaluation = nil
     }
 
     private var factorEvaluationScope: FactorEvaluationScope? {
@@ -1105,6 +1141,18 @@ final class AppState: ObservableObject {
         return FactorEvaluationScope(workspaceGeneration: workspaceGeneration, dataRevision: dataRevision,
                                      universeId: effectiveEvalUniverse?.id, sourceId: sourceId,
                                      window: evalWindow.range(endingAt: workspaceDataEnd))
+    }
+
+    var selectedFactorEvaluationKey: FactorEvaluationKey? {
+        guard let id = selectedFactorId, !id.isEmpty, let scope = factorEvaluationScope else { return nil }
+        return FactorEvaluationKey(scope: scope, factorId: id)
+    }
+
+    func warmSelectedFactorIfNeeded() async {
+        guard canUseWorkspace, selectedTab == .factors, compareFactorIds.count < 2,
+              let key = selectedFactorEvaluationKey, activeFactorEvaluation?.key != key else { return }
+        if displayCachedEvaluation(for: key) { return }
+        await evaluateSelectedFactor(factorId: key.factorId)
     }
 
     private func refreshFactorPage() async {
@@ -1116,29 +1164,18 @@ final class AppState: ObservableObject {
     }
 
     func evaluateSelectedFactor(factorId: String) async {
-        guard canUseWorkspace else { return }
-        let generation = workspaceGeneration
+        guard canUseWorkspace, !Task.isCancelled else { return }
         if selectedFactorId != factorId { selectedFactorId = factorId }
-        factorEvalGen &+= 1
+        guard let key = selectedFactorEvaluationKey else { return }
+        guard activeFactorEvaluation?.key != key, !displayCachedEvaluation(for: key) else { return }
+        invalidateFactorEvaluation()
         let gen = factorEvalGen
-        guard let scope = factorEvaluationScope else {
-            factorEval = nil
-            factorEvalError = nil
-            isEvaluating = false
-            return
+        let scope = key.scope
+        let generation = scope.workspaceGeneration
+        activeFactorEvaluation = (key, .now)
+        defer {
+            if workspaceGeneration == generation, factorEvalGen == gen { activeFactorEvaluation = nil }
         }
-        let key = FactorEvaluationKey(scope: scope, factorId: factorId)
-        factorEvalError = nil
-        if let index = cachedFactorEvaluations.firstIndex(where: { $0.key == key }) {
-            let hit = cachedFactorEvaluations.remove(at: index)
-            cachedFactorEvaluations.insert(hit, at: 0)
-            factorEval = hit.result
-            isEvaluating = false
-            return
-        }
-        factorEval = nil
-        isEvaluating = true
-        defer { if workspaceGeneration == generation, factorEvalGen == gen { isEvaluating = false } }
         do {
             let result = try await client.evaluateFactor(
                 id: factorId,
@@ -1148,19 +1185,36 @@ final class AppState: ObservableObject {
                 forwardDays: key.forwardDays,
                 quantiles: key.quantiles
             )
-            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId,
-                  factorEvaluationScope == scope else { return }
+            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorEvaluationKey == key else { return }
             cachedFactorEvaluations.insert((key, result), at: 0)
             if cachedFactorEvaluations.count > Self.factorEvaluationCacheCapacity {
                 cachedFactorEvaluations.removeLast()
             }
-            factorEval = result
+            displayEvaluation(result, for: key)
         } catch {
-            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorId == factorId,
-                  factorEvaluationScope == scope else { return }
-            factorEvalError = error.localizedDescription
+            guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorEvaluationKey == key else { return }
+            failedFactorEvaluation = (key, error.localizedDescription)
         }
+        activeFactorEvaluation = nil
         await syncUiContext()
+    }
+
+    private func displayCachedEvaluation(for key: FactorEvaluationKey) -> Bool {
+        guard let index = cachedFactorEvaluations.firstIndex(where: { $0.key == key }) else { return false }
+        let hit = cachedFactorEvaluations.remove(at: index)
+        cachedFactorEvaluations.insert(hit, at: 0)
+        invalidateFactorEvaluation()
+        displayEvaluation(hit.result, for: key)
+        return true
+    }
+
+    private func displayEvaluation(_ result: FactorEvaluation, for key: FactorEvaluationKey) {
+        displayedFactorEvaluation = DisplayedFactorEvaluation(
+            key: key, result: result,
+            factorName: factors.first { $0.id == key.factorId }?.name ?? key.factorId,
+            universeName: universeName(key.scope.universeId ?? result.universeId),
+            windowName: key.scope.window == nil ? EvalWindow.all.rawValue : evalWindow.rawValue
+        )
     }
 
     func correlateFactors(_ ids: [String]) async {
@@ -1217,7 +1271,7 @@ final class AppState: ObservableObject {
         } else {
             set.insert(id)
         }
-        let ordered = factors.map(\.id).filter(set.contains)
+        let ordered = FactorCategory.groups(factors).flatMap(\.factors).map(\.id).filter(set.contains)
         if ordered.count >= 2 {
             if compareFactorIds != ordered { compareFactorIds = ordered }
             workspaceTask { _ in await self.correlateFactors(ordered) }
@@ -1227,7 +1281,10 @@ final class AppState: ObservableObject {
             if factorCorrError != nil { factorCorrError = nil }
             if let remaining = ordered.first {
                 if selectedFactorId != remaining { selectedFactorId = remaining }
-                workspaceTask { _ in await self.evaluateSelectedFactor(factorId: remaining) }
+                workspaceTask { _ in
+                    guard self.selectedFactorId == remaining else { return }
+                    await self.evaluateSelectedFactor(factorId: remaining)
+                }
             }
         }
     }

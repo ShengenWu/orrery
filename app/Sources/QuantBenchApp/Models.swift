@@ -1,6 +1,40 @@
 import SwiftUI
 import Foundation
 
+struct Hypothesis: Codable, Identifiable {
+    enum Status: String, Codable {
+        case draft, active, supported, rejected, archived
+
+        var label: String {
+            switch self {
+            case .draft: return "草稿"
+            case .active: return "活跃"
+            case .supported: return "获支持"
+            case .rejected: return "已否决"
+            case .archived: return "已归档"
+            }
+        }
+    }
+
+    let id: String
+    let title: String
+    let statement: String
+    let family: String
+    let status: Status
+    let oosBudget: UInt64
+    let oosUsed: UInt64
+    let createdBy: String
+    let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, statement, family, status
+        case oosBudget = "oos_budget"
+        case oosUsed = "oos_used"
+        case createdBy = "created_by"
+        case createdAt = "created_at"
+    }
+}
+
 struct WorkspaceInfo: Codable, Hashable {
     let name: String
     let rootDir: String
@@ -561,7 +595,7 @@ struct FactorSpec: Codable, Identifiable, Hashable {
     let id: String
     let name: String
     let version: String
-    let category: String
+    let category: String?
     let source: FactorSource
     let tags: [String]
     let description: String
@@ -576,6 +610,7 @@ struct FactorSpec: Codable, Identifiable, Hashable {
         case createdBy = "created_by"
     }
 
+    var categoryTag: String { category ?? "custom" }
     var isCrossSectional: Bool { scope != "time_series" }
 }
 

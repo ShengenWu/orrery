@@ -30,18 +30,24 @@ struct FactorsView: View {
                 get: { listSelection },
                 set: { select($0) }
             )) {
-                ForEach(appState.factors) { factor in
-                    FactorRow(
-                        factor: factor,
-                        isComparing: comparing,
-                        isIncludedInCompare: comparing
-                            ? appState.compareFactorIds.contains(factor.id)
-                            : appState.selectedFactorId == factor.id,
-                        canToggleCompare: comparing || appState.selectedFactorId != factor.id
-                    ) {
-                        appState.toggleCompareFactor(factor.id)
+                ForEach(FactorCategory.groups(appState.factors)) { group in
+                    Section {
+                        ForEach(group.factors) { factor in
+                            FactorRow(
+                                factor: factor,
+                                isComparing: comparing,
+                                isIncludedInCompare: comparing
+                                    ? appState.compareFactorIds.contains(factor.id)
+                                    : appState.selectedFactorId == factor.id,
+                                canToggleCompare: comparing || appState.selectedFactorId != factor.id
+                            ) {
+                                appState.toggleCompareFactor(factor.id)
+                            }
+                            .tag(factor.id)
+                        }
+                    } header: {
+                        Text(verbatim: FactorCategory.name(group.tag))
                     }
-                    .tag(factor.id)
                 }
             }
             .listStyle(.sidebar)
@@ -77,7 +83,14 @@ struct FactorsView: View {
         .sheet(isPresented: $appState.showNewFactor) {
             NewFactorSheet(isPresented: $appState.showNewFactor)
         }
-        .onAppear { refreshCachedEval() }
+        .onAppear {
+            refreshCachedEval()
+            let generation = appState.workspaceGeneration
+            Task {
+                guard appState.isCurrentGeneration(generation) else { return }
+                await appState.warmSelectedFactorIfNeeded()
+            }
+        }
         .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
         .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
             Task { await appState.syncUiContext() }
@@ -97,7 +110,7 @@ struct FactorsView: View {
     /// One factor: its evaluation. Several (⌘/⇧-click): their correlation.
     private func select(_ ids: Set<String>) {
         // Keep list order so matrices read the same as the list.
-        let ordered = appState.factors.map(\.id).filter(ids.contains)
+        let ordered = FactorCategory.groups(appState.factors).flatMap(\.factors).map(\.id).filter(ids.contains)
         if ordered.count >= 2 {
             if ordered == appState.compareFactorIds { return }
             appState.compareFactorIds = ordered
@@ -108,9 +121,10 @@ struct FactorsView: View {
             if appState.factorCorr != nil { appState.factorCorr = nil }
             if appState.factorCorrError != nil { appState.factorCorrError = nil }
             if id == appState.selectedFactorId && !wasComparing
+                && appState.displayedFactorEvaluation?.key == appState.selectedFactorEvaluationKey
                 && appState.factorEval != nil && appState.factorEvalError == nil { return }
             if appState.selectedFactorId != id { appState.selectedFactorId = id }
-            Task { await appState.evaluateSelectedFactor(factorId: id) }
+            evaluate(id)
         }
     }
 
@@ -125,21 +139,47 @@ struct FactorsView: View {
         VStack(alignment: .leading, spacing: 16) {
             scopeControls
 
+            if let startedAt = appState.factorEvaluationStartedAt {
+                evaluationProgress(factor, startedAt: startedAt)
+            }
             if let err = appState.factorEvalError {
                 Label(err, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(QB.statusError)
                     .textSelection(.enabled)
-            } else if let ev = appState.factorEval, ev.factorId == factor.id {
-                Group {
-                    keyNumbers(ev)
-                    charts(ev)
-                }
-                .opacity(appState.isEvaluating ? 0.5 : 1)
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 60)
+                Button("重新评估") { evaluate(factor.id) }
             }
+            if let display = appState.displayedFactorEvaluation {
+                let isPrevious = display.key != appState.selectedFactorEvaluationKey
+                if isPrevious {
+                    Text("正在显示：\(display.factorName) · \(display.universeName) · \(display.windowName)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Group {
+                    keyNumbers(display.result)
+                    charts(display.result)
+                }
+                .opacity(isPrevious ? 0.5 : 1)
+            }
+        }
+    }
+
+    private func evaluationProgress(_ factor: FactorSpec, startedAt: ContinuousClock.Instant) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let elapsed = startedAt.duration(to: .now)
+            let name = appState.universeName(appState.effectiveEvalUniverse?.id)
+            VStack(alignment: .leading, spacing: 5) {
+                if elapsed > .seconds(1) {
+                    Text("正在评估 \(factor.name) · \(name)… 已等待 \(elapsed.components.seconds) 秒")
+                } else {
+                    Text("正在评估 \(factor.name) · \(name)…")
+                }
+                if elapsed > .seconds(3) {
+                    Text("首次计算需要读取全部行情，之后再打开会快很多")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
         }
     }
 
@@ -203,7 +243,15 @@ struct FactorsView: View {
             return
         }
         guard let fid = appState.selectedFactorId else { return }
-        Task { await appState.evaluateSelectedFactor(factorId: fid) }
+        evaluate(fid)
+    }
+
+    private func evaluate(_ id: String) {
+        let generation = appState.workspaceGeneration
+        Task {
+            guard appState.isCurrentGeneration(generation), appState.selectedFactorId == id else { return }
+            await appState.evaluateSelectedFactor(factorId: id)
+        }
     }
 
     private func keyNumbers(_ ev: FactorEvaluation) -> some View {
@@ -382,7 +430,7 @@ struct FactorRow: View {
                         .font(.body.weight(.medium))
                         .lineLimit(1)
                     Spacer()
-                    Text(Self.categoryName(factor.category))
+                    Text(verbatim: FactorCategory.name(factor.categoryTag))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -405,19 +453,6 @@ struct FactorRow: View {
         .onHover { isHovered = $0 }
     }
 
-    static func categoryName(_ c: String) -> String {
-        switch c.lowercased() {
-        case "momentum": return "动量"
-        case "trend": return "趋势"
-        case "volatility": return "波动率"
-        case "value": return "价值"
-        case "quality": return "质量"
-        case "reversal", "mean_reversion": return "反转"
-        case "volume", "liquidity": return "量能"
-        case "microstructure": return "微观结构"
-        default: return c
-        }
-    }
 }
 
 struct NewFactorSheet: View {
@@ -453,17 +488,12 @@ struct NewFactorSheet: View {
         OperatorToken(name: "log", snippet: "log()", usage: "log(x) — 自然对数"),
     ]
 
-    static let categories = [
-        "momentum", "trend", "volatility", "value", "quality",
-        "reversal", "volume", "microstructure", "custom",
-    ]
-
     @EnvironmentObject var appState: AppState
     @Binding var isPresented: Bool
     @State private var mode: SourceMode = .dsl
     @State private var newId = ""
     @State private var newName = ""
-    @State private var newCategory = "momentum"
+    @State private var newCategory = ""
     @State private var newExpr = "cs_zscore(ts_ret(close, 10))"
     @State private var filePath = ""
     @State private var dateCol = "date"
@@ -481,10 +511,19 @@ struct NewFactorSheet: View {
     }
 
     private var canSubmit: Bool {
-        guard !isSaving, !newId.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        guard !isSaving, !newId.trimmingCharacters(in: .whitespaces).isEmpty, categoryError == nil else { return false }
         switch mode {
         case .dsl: return !newExpr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .artifact: return !filePath.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+    }
+
+    private var categoryError: String? {
+        do {
+            _ = try FactorCategory.validatedTag(newCategory)
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
@@ -506,9 +545,27 @@ struct NewFactorSheet: View {
             Form {
                 TextField("ID", text: $newId, prompt: Text("例如 mom_10"))
                 TextField("名称", text: $newName, prompt: Text("可选，默认同 ID"))
-                Picker("类别", selection: $newCategory) {
-                    ForEach(Self.categories, id: \.self) { id in
-                        Text(id == "custom" ? "自定义" : FactorRow.categoryName(id)).tag(id)
+                VStack(alignment: .leading, spacing: 5) {
+                    TextField("分类", text: $newCategory, prompt: Text("可选，默认自定义"), axis: .vertical)
+                        .lineLimit(1)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(FactorCategory.presets, id: \.key) { preset in
+                                Button {
+                                    newCategory = preset.key
+                                } label: {
+                                    Text(preset.name)
+                                        .font(.caption)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(.fill.quaternary, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    if let categoryError {
+                        Text(categoryError).font(.caption).foregroundStyle(QB.statusError)
                     }
                 }
 
@@ -613,6 +670,14 @@ struct NewFactorSheet: View {
     }
 
     private func save() async {
+        guard canSubmit else { return }
+        let category: String?
+        do {
+            category = try FactorCategory.validatedTag(newCategory)
+        } catch {
+            errorMsg = error.localizedDescription
+            return
+        }
         isSaving = true
         defer { isSaving = false }
         let trimmedId = newId.trimmingCharacters(in: .whitespaces)
@@ -633,7 +698,7 @@ struct NewFactorSheet: View {
             id: trimmedId,
             name: newName.isEmpty ? trimmedId : newName,
             version: "1.0.0",
-            category: newCategory,
+            category: category,
             source: src,
             tags: ["ui"],
             description: "",
@@ -667,7 +732,7 @@ private struct FactorDefinition: View {
                 Text(factor.name)
                     .font(.largeTitle.weight(.semibold))
                     .textSelection(.enabled)
-                Text(FactorRow.categoryName(factor.category))
+                Text(verbatim: FactorCategory.name(factor.categoryTag))
                     .font(.callout.weight(.medium))
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 9)

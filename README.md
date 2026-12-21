@@ -55,7 +55,7 @@ Brush a range on the chart and click the ring at the bottom left. The card shows
 
 ![The Coding Agent setup card lists clients and the selected NVIDIA date range below the chart](docs/assets/orrery-us-agent-card.png)
 
-Try asking **“Which other fills changed the position during this interval, and what signals did they record?”** Your assistant can also evaluate factors, run backtests and record findings. Agents share **one out-of-sample backtest access per new hypothesis** by default. A person can grant more through the local API. Reading charts or saved results leaves this budget unchanged.
+Try asking **“Which other fills changed the position during this interval, and what signals did they record?”** Your assistant can also evaluate factors, run backtests and record findings. Agents share **one out-of-sample backtest access per new hypothesis** by default. A person can approve additional attempts in **Settings → Research** (设置 → 研究). Reading charts or saved results leaves this budget unchanged.
 
 *These screenshots use historical US equities data from a local Massive adapter. Trades and returns are simulated. The bundled `demo-workspace` uses synthetic data so you can try Orrery offline without an account.*
 
@@ -65,24 +65,24 @@ Try asking **“Which other fills changed the position during this interval, and
 
 Use an Apple Silicon Mac running macOS 26 or later. Until the binaries are public, [build from source](#build-from-source) and use the source instructions in step 2.
 
-For a packaged release, download `Orrery-0.1.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) and verify it against `SHA256SUMS.txt`. Open the disk image, drag `Orrery.app` into **Applications**, copy `demo-workspace` to **Documents** and eject the image. For the fallback `Orrery-0.1.0-macos-arm64.zip`, unzip it and copy the same two items.
+For a packaged release, download `Orrery-0.1.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) and verify it against `SHA256SUMS.txt`. Open the disk image, drag `Orrery.app` onto **Applications** and eject the image. The fallback `Orrery-0.1.0-macos-arm64.zip` contains only the app. Unzip it and move `Orrery.app` into **Applications**.
 
 <details>
 <summary>First launch, Gatekeeper and App Translocation</summary>
 
 Launch Orrery from **Applications**. If macOS runs the app from a temporary location (App Translocation), Orrery disables adding Agent clients. Use the alert to open **Applications**, drag the original app there from the download or disk image, then reopen the installed copy.
 
-If Gatekeeper blocks an ad-hoc signed build, first verify the download and its source. See `INSTALL.txt` and [Apple’s instructions](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac) for **System Settings → Privacy & Security → Open Anyway**.
+If Gatekeeper blocks an ad-hoc signed build, first verify the download and its source. See [Apple’s instructions](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac) for **System Settings → Privacy & Security → Open Anyway**.
 
 </details>
 
 ### 2. Run the four-hour Turtle demo
 
-The app includes `qb`. For the installed app and the copy in Documents, run the following in a shell.
+Launch Orrery and choose **Open Demo Workspace** (打开示例工作区) from the File menu. Orrery opens a writable copy. For the installed app and its demo copy, run:
 
 ```sh
 export PATH="/Applications/Orrery.app/Contents/MacOS:$PATH"
-cd "$HOME/Documents/demo-workspace"
+cd "$HOME/Library/Application Support/quant-bench/workspaces/demo"
 ```
 
 For a source build, start at the repository root and use these two lines instead.
@@ -92,7 +92,7 @@ export PATH="$PWD/app/.build/Orrery.app/Contents/MacOS:$PATH"
 cd examples/demo-workspace
 ```
 
-In the same shell, run the strategy on the synthetic crypto data. This example requires no Python installation.
+The standalone `qb` CLI archive also ships a `demo-workspace` folder. Unpack it into a writable directory, add `qb` to your PATH and enter that folder. In the same shell, run the strategy on the synthetic crypto data. This example requires no Python installation.
 
 ```sh
 qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
@@ -100,7 +100,7 @@ qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
 
 ### 3. Review a trade
 
-Launch the installed app or `app/.build/Orrery.app`. Press ⌘O and open the same workspace you used in step 2. In **Strategies** (策略), double-click **Demo · 4-hour Turtle breakout**. Select a row in **Trades** (交易记录) to see the candle and the recorded signal.
+In Orrery, open the same workspace you used in step 2. Use **Open Demo Workspace** (打开示例工作区) for the app’s copy, or press ⌘O to select a source or CLI copy. In **Strategies** (策略), double-click **Demo · 4-hour Turtle breakout**. Select a row in **Trades** (交易记录) to see the candle and the recorded signal.
 
 ## For Developers
 
@@ -129,7 +129,7 @@ qb mcp --workspace /path/to/demo-workspace
 Update the client when you switch workspaces. Without the app, run `qb serve --workspace /path/to/demo-workspace` first. To use an external engine, point the client at it with `qb mcp --engine-url <url>`.
 
 - **Research tools.** Use MCP or the local API to sweep parameters, run rolling tests within the research period and vary execution assumptions. Deflated Sharpe reports account for trials recorded in the hypothesis family and across the workspace. With saved evidence and available inputs, rerun a backtest to check reproducibility and identify symbols whose data changed.
-- **Holdout access.** To grant additional attempts, a person submits a positive integer `delta` and a nonempty `reason` to `POST /api/v1/hypotheses/{id}/oos-grants` on the local API.
+- **Holdout access.** In **Settings → Research** (设置 → 研究), choose **Approve more…** (批准更多…) on a hypothesis that is not archived and provide a reason. The CLI equivalent is `qb hypothesis grant-oos <id> --reason '…'`.
 - **Workspace trust.** Review the adapter command and inspect strategy files before trusting workspace-defined adapters or strategy subprocesses. Revoking trust stops the related process groups managed by the engine once the change takes effect. Check what external providers, engines and AI services can access. See the [workspace trust model](docs/02-contract-and-agent-protocol.md#工作区信任模型).
 
 ### Use the Python SDK

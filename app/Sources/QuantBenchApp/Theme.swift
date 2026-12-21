@@ -101,19 +101,23 @@ enum QB {
     }
 
     static func tradeDirection(_ trade: TradeRecord) -> String {
-        let before = trade.weightBefore
-        let after = trade.weightAfter
+        let before = abs(trade.weightBefore) < 1e-12 ? 0 : trade.weightBefore
+        let after = abs(trade.weightAfter) < 1e-12 ? 0 : trade.weightAfter
         let direction: String
         switch trade.side {
-        case "buy" where before >= 0 && after > before: direction = "开多"
-        case "buy" where before < 0 && after <= 0 && after > before: direction = "平空"
-        case "sell" where before <= 0 && after < before: direction = "开空"
-        case "sell" where before > 0 && after >= 0 && after < before: direction = "平多"
-        case "buy": direction = "买"
-        case "sell": direction = "卖"
+        case "buy" where before == 0 && after > 0: direction = "开多"
+        case "buy" where before > 0 && after > before: direction = "加多"
+        case "buy" where before < after && after < 0: direction = "减空"
+        case "buy" where before < 0 && after == 0: direction = "平空"
+        case "buy" where before < 0 && after > 0: direction = "买"
+        case "sell" where before > after && after > 0: direction = "减多"
+        case "sell" where before > 0 && after == 0: direction = "平多"
+        case "sell" where before == 0 && after < 0: direction = "开空"
+        case "sell" where after < before && before < 0: direction = "加空"
+        case "sell" where before > 0 && after < 0: direction = "卖"
         default: direction = "—"
         }
-        return trade.partial == true ? "\(direction) · 部分" : direction
+        return trade.partial == true ? "\(direction) · 部分成交" : direction
     }
 
     static func equitySampleIndices(

@@ -43,6 +43,35 @@ final class EngineClient {
         try await get("/api/v1/workspace")
     }
 
+    func fetchHypotheses() async throws -> [Hypothesis] {
+        try await get("/api/v1/hypotheses")
+    }
+
+    func grantOOS(hypothesisId: String, delta: Int, reason: String) async throws {
+        struct Grant: Encodable {
+            let delta: Int
+            let reason: String
+            let granted_by = "app"
+        }
+
+        let pathCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%"))
+        guard !hypothesisId.isEmpty,
+              let segment = hypothesisId.addingPercentEncoding(withAllowedCharacters: pathCharacters),
+              var components = URLComponents(url: baseURL.appendingPathComponent("/api/v1/hypotheses"),
+                                             resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
+        let encodedId = segment == "." || segment == ".." ? segment.replacingOccurrences(of: ".", with: "%2E") : segment
+        components.percentEncodedPath += "/\(encodedId)/oos-grants"
+        guard let url = components.url else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Grant(delta: delta, reason: reason))
+        try await request(req) { data, response in
+            try validate(resp: response, data: data)
+            guard (response as? HTTPURLResponse)?.statusCode == 201 else { throw URLError(.badServerResponse) }
+        }
+    }
+
     func fetchFactors() async throws -> [FactorSpec] {
         try await get("/api/v1/factors")
     }

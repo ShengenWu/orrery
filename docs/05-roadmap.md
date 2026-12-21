@@ -13,7 +13,7 @@
 
 ## M2.5：数据底座重构与研究逻辑解耦（已完成主体）
 详见 [06-data-model.md](06-data-model.md)。
-- [x] 全局注册表 `registry.toml`（数据源、标的池、市场主数据源）与原地零拷贝读取。
+- [x] 全局注册表 `registry.toml`（数据源、标的池、市场默认数据源）与原地零拷贝读取。
 - [x] `qb-adapter-sdk`（独立常驻子进程，`stdin` JSON + `stdout` Arrow IPC）与内置 `standard` 适配器、`qb source scaffold` / `qb source test`。
 - [x] 引擎面板按「数据源 × 标的池 × 时间窗」动态构建（带逐日 `member` 掩码、4 GB 内存 LRU 缓存与磁盘读取缓存 `ReadCache`）。
 - [x] `qb import-run`（REST + CLI + MCP）：支持外部研究逐日目标仓位回放与净值序列导入。

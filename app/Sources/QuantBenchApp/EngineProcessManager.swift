@@ -46,8 +46,9 @@ final class EngineProcessManager {
 
     nonisolated static var stableSymlinkURL: URL { support.appendingPathComponent("bin/qb") }
     nonisolated static var logURL: URL { home.appendingPathComponent("Library/Logs/QuantBench/engine.log") }
+    nonisolated static var workspacesRoot: URL { support.appendingPathComponent("workspaces", isDirectory: true) }
     nonisolated static var defaultWorkspaceURL: URL {
-        support.appendingPathComponent("workspaces/default", isDirectory: true)
+        workspacesRoot.appendingPathComponent("default", isDirectory: true)
     }
 
     private let binaryURL: URL?

@@ -89,6 +89,10 @@ struct StrategiesView: View {
                 } actions: {
                     if appState.runs.isEmpty {
                         Button("新建回测") { appState.showComposer = true }
+                        if appState.factors.isEmpty {
+                            Button("打开示例工作区") { appState.openDemoWorkspace() }
+                                .disabled(!appState.canOpenDemoWorkspace)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

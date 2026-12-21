@@ -176,7 +176,7 @@ struct DataView: View {
                         .font(.largeTitle.weight(.semibold))
                         .textSelection(.enabled)
                     if isPrimary {
-                        Text("主数据源")
+                        Text("默认数据源")
                             .font(.callout.weight(.medium))
                             .foregroundStyle(Color.accentColor)
                             .padding(.horizontal, 9)
@@ -407,7 +407,7 @@ struct DataView: View {
                                 }
                                 .buttonStyle(.link)
                             } else {
-                                Text("市场主数据源")
+                                Text("市场默认数据源")
                             }
                         }
                         GridRow {
@@ -470,9 +470,13 @@ private struct SourceRow: View {
                 if let label = source.status.disabledLabel {
                     Text(label).font(.caption).foregroundStyle(.secondary)
                 } else if isPrimary {
-                    Text("主")
+                    Text("默认")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .overlay(Capsule().strokeBorder(.separator))
+                        .help("该市场的默认数据源：因子和策略未指定数据源时使用")
                 }
             }
             Text("\(source.market) · \(source.frequency)\(source.coverage.map { " · \($0.symbols) 只" } ?? "")")

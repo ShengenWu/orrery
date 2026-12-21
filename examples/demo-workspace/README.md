@@ -2,7 +2,7 @@
 
 全部行情和行业标签均为确定性合成数据，可离线读取。前三个策略只使用内置 `standard` 适配器，打开工作区和运行这些策略无须授信或安装 Python。第四个策略需要授信和 Python 环境。
 
-本地 `registry.toml` 的 `[markets.US]` 与 `[markets.CRYPTO]` 按整条替换语义覆盖全局同名市场条目，包括主数据源和默认基准。
+本地 `registry.toml` 的 `[markets.US]` 与 `[markets.CRYPTO]` 按整条替换语义覆盖全局同名市场条目，包括默认数据源和默认基准。
 
 ## 在 macOS App 打开
 
