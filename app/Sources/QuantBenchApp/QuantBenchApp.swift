@@ -160,6 +160,7 @@ final class AppState: ObservableObject {
 
     @Published private(set) var engineMode: EngineMode = .managed
     @Published private(set) var engineStartError: String?
+    @Published var showTranslocationNotice = false
     @Published private(set) var workspaceURL: URL
     @Published private(set) var workspaceGeneration: UInt64 = 0
     @Published private(set) var isSwitchingWorkspace = false
@@ -192,7 +193,10 @@ final class AppState: ObservableObject {
     private var agentCalls = 0
     private var agentIdle: Task<Void, Never>?
     @Published var allowAgentControl = true
-    @Published var statusBanner: String?
+    @Published private(set) var engineConflict: EngineConflict?
+    @Published var statusBanner: String? {
+        didSet { engineConflict = nil }
+    }
     @Published private(set) var agentToast: AgentToast?
     @Published var showAgentCard = false {
         didSet { if showAgentCard { agentToast = nil } }
@@ -440,6 +444,7 @@ final class AppState: ObservableObject {
                 initialLoadDone = true
             }
             statusBanner = error.message
+            engineConflict = error.conflict
             refreshRecentWorkspaces()
         }
     }
@@ -666,6 +671,7 @@ final class AppState: ObservableObject {
     func bootstrap() async {
         guard !didBootstrap, !isShuttingDown else { return }
         didBootstrap = true
+        showTranslocationNotice = engineManager.isTranslocated
         let generation = workspaceGeneration
         engineManager.syncStableQbSymlink()
         refreshAgentMCPStatuses()
@@ -731,7 +737,20 @@ final class AppState: ObservableObject {
         engineStartError = error.message
         isConnected = false
         statusBanner = error.message
+        engineConflict = error.conflict
         initialLoadDone = true
+    }
+
+    func stopConflictingEngine(_ conflict: EngineConflict) async {
+        guard !isShuttingDown, !isSwitchingWorkspace, engineConflict == conflict else { return }
+        let scoped = accessWorkspace(conflict.workspace)
+        defer { scoped?.stopAccessingSecurityScopedResource() }
+        let pending = "正在核实引擎进程…"
+        statusBanner = pending
+        let sent = await EngineProcessManager.stopConflictingEngine(conflict)
+        guard !isShuttingDown, statusBanner == pending else { return }
+        statusBanner = sent ? "已请求停止引擎，请在进程退出后重新打开工作区。"
+                            : "无法确认或停止该工作区的引擎，请检查进程后重新打开工作区。"
     }
 
     private func attachEvents() {

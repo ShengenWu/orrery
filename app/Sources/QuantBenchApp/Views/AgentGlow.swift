@@ -217,6 +217,12 @@ struct AgentFloatingCard: View {
         VStack(alignment: .leading, spacing: 14) {
             headerRow
 
+            if appState.engineManager.isTranslocated {
+                Text(AgentMCPManager.moveToApplications)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
@@ -319,6 +325,7 @@ struct AgentFloatingCard: View {
                 Button("添加") {
                     install(item.kind)
                 }
+                .disabled(appState.engineManager.isTranslocated)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }

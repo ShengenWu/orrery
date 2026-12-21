@@ -35,10 +35,17 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: StatusBanner.insetEdge, spacing: 0) {
                 if let banner = appState.statusBanner {
+                    let conflict = appState.engineConflict
                     StatusBanner(
                         text: banner,
-                        actionTitle: appState.engineStartError == nil ? nil : "打开日志",
-                        onAction: appState.engineStartError == nil ? nil : { appState.openEngineLog() }
+                        actionTitle: conflict != nil ? "停止该引擎" : (appState.engineStartError == nil ? nil : "打开日志"),
+                        onAction: {
+                            if let conflict {
+                                Task { await appState.stopConflictingEngine(conflict) }
+                            } else {
+                                appState.openEngineLog()
+                            }
+                        }
                     ) {
                         withAnimation(.snappy) { appState.statusBanner = nil }
                     }
@@ -159,6 +166,17 @@ struct ContentView: View {
             if let review = appState.trustReview {
                 WorkspaceTrustSheet(review: review)
             }
+        }
+        .alert("Orrery 正在隔离路径中运行", isPresented: Binding(
+            get: { appState.showTranslocationNotice && appState.introFinished && !appState.showTrustSheet },
+            set: { appState.showTranslocationNotice = $0 }
+        )) {
+            Button("打开『应用程序』文件夹") {
+                NSWorkspace.shared.open(AgentMCPManager.applicationsFolderURL)
+            }
+            Button("稍后", role: .cancel) {}
+        } message: {
+            Text(AgentMCPManager.moveToApplications)
         }
         .alert("取消在途任务并切换工作区？", isPresented: Binding(
             get: { appState.pendingWorkspaceSwitch != nil },
