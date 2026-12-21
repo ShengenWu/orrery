@@ -8,13 +8,9 @@ A native macOS workspace for testing trading ideas, comparing backtests, and rev
 
 [Try the Demo](#try-the-demo) · [Build from Source](#build-from-source) · [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) · [中文](README.zh-CN.md) · [For Developers](#for-developers)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/orrery-hero-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/orrery-hero-light.png">
-  <img src="docs/assets/orrery-hero-light.png" alt="Orrery shows the four-hour Turtle breakout demo with its equity curve, drawdown and performance metrics">
-</picture>
+![Orrery comparing two synthetic momentum backtests with 5 vs. 35 basis points of slippage over July–December 2024](docs/assets/orrery-research-compare.png)
 
-*All examples use synthetic market data. The returns shown are simulated. The Turtle demo uses a single research period with no separate holdout.*
+*All examples use synthetic market data and show simulated returns. The chart compares the same momentum strategy over the July–December 2024 holdout period with 5 and 35 basis points of slippage.*
 
 ## See what triggered a trade
 
@@ -26,9 +22,7 @@ Trade markers and rows appear at the original backtest interval. Available inter
 
 ## Compare two versions of the same idea
 
-How much does slippage matter? In **Strategies** (策略), hold ⌘ and select two saved runs to overlay their equity curves and compare metrics. Here the same momentum strategy trades with **5 vs. 35 basis points of slippage** over the same holdout period.
-
-![Two synthetic momentum backtests diverge as slippage increases from 5 to 35 basis points over July–December 2024](docs/assets/orrery-research-compare.png)
+How much does slippage matter? In **Strategies** (策略), hold ⌘ and select two saved runs to overlay their equity curves and compare metrics. In the chart at the top of this page, the blue curve (35 bp) finishes below the orange curve (5 bp).
 
 With share-based accounting, you can also model lot sizes, price limits and margin where your market and account settings support them.
 
