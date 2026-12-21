@@ -7,7 +7,7 @@ mod research;
 mod subprocess;
 mod sweep;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Datelike, Days, NaiveDate};
 use axum::{
     Json, Router,
@@ -487,10 +487,23 @@ impl EngineState {
     }
 
     pub fn evaluate_factor(&self, factor_id: &str, req: &FactorEvalRequest) -> Result<FactorEvaluation> {
-        self.evaluate_factor_as(factor_id, req, Actor::Human)
+        self.evaluate_factor_as(factor_id, req, Actor::Human, |metrics| {
+            let evaluation = serde_json::from_str::<FactorEvaluation>(&metrics).ok()?;
+            // The default JSON float parser can shift a value by an ULP. Recompute
+            // for typed callers if the stored wire representation cannot round-trip.
+            let encoded = serde_json::to_string(&serde_json::to_value(&evaluation).ok()?).ok()?;
+            (encoded == metrics).then_some(evaluation)
+        }, Ok)
     }
 
-    fn evaluate_factor_as(&self, factor_id: &str, req: &FactorEvalRequest, actor: Actor) -> Result<FactorEvaluation> {
+    fn evaluate_factor_as<T>(
+        &self,
+        factor_id: &str,
+        req: &FactorEvalRequest,
+        actor: Actor,
+        restore: impl Fn(String) -> Option<T>,
+        finish: impl FnOnce(FactorEvaluation) -> Result<T>,
+    ) -> Result<T> {
         research::check_trial(&self.store, actor, req.hypothesis_id.as_deref(), false)?;
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let universe = UniverseSel::Registered(b.universe_id);
@@ -499,43 +512,128 @@ impl EngineState {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
         };
-        let (extra_symbols, param_count, coarse_fields) = match &factor.source {
+        let analysis = match &factor.source {
             qb_schema::FactorSource::Dsl { expression } => {
                 let analysis = qb_dsl::analyze(expression)?;
                 Self::validate_intraday_source(&self.data, &b.source_id, &analysis.intraday_refs)?;
-                (analysis.extra_symbols, Some(analysis.literal_count), analysis.coarse_refs.into_iter().flat_map(|reference| reference.requires).collect::<Vec<_>>())
+                Some(analysis)
             }
-            qb_schema::FactorSource::Artifact { .. } => (Vec::new(), None, Vec::new()),
+            qb_schema::FactorSource::Artifact { .. } => None,
         };
-        let mut inputs = evidence::RunPanels::pin(&self.data, &b.source_id, factor.requires.iter().chain(&coarse_fields), None, false)?;
+        let coarse_fields = analysis.iter().flat_map(|a| &a.coarse_refs).flat_map(|r| &r.requires);
+        let inputs = evidence::RunPanels::pin(
+            &self.data, &b.source_id, factor.requires.iter().chain(coarse_fields), None, false,
+        )?;
         let mut dividend_warning = DividendWarning::default();
         let panel = self.data.factor_panel_with_inputs(
-            &b.source_id, &universe, start.as_deref(), end.as_deref(), &extra_symbols,
+            &b.source_id, &universe, start.as_deref(), end.as_deref(),
+            analysis.as_ref().map_or(&[], |a| a.extra_symbols.as_slice()),
             &factor.requires, req.timeframe, &mut dividend_warning, Some(&inputs.datasets), Some(&inputs.events),
         )?;
         let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
-        let (mat, expr_hash) = match &factor.source {
+        let window = req.window.clone().unwrap_or_else(|| {
+            [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)]
+        });
+        bar_window_bounds(&window[0], &window[1])?;
+        let mut coarse = Vec::new();
+        if let Some(analysis) = &analysis {
+            Self::validate_factor_analysis(&self.data, &panel.source_id, panel.timeframe, analysis)?;
+            coarse = Self::factor_coarse_panels(
+                &self.data, &panel, &universe, request_window, &[], &mut dividend_warning,
+                Some(&inputs), None, analysis.coarse_refs.clone(),
+            )?;
+        }
+        let coarse_refs: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
+        let intraday_matrix = analysis.as_ref()
+            .filter(|analysis| !analysis.intraday_refs.is_empty())
+            .map(|analysis| {
+                // Fine-bar reads are lazy and shared for the same immutable panel build.
+                qb_factor::compute_factor_cached_with_context(
+                    self.data.factor_cache(), &panel, &coarse_refs, &factor, &self.workspace_root,
+                    || Self::compute_intraday(&self.data, &panel, &analysis.intraday_refs, &mut dividend_warning),
+                )
+            }).transpose()?;
+        let (mut expr_hash, definition) = match &factor.source {
             qb_schema::FactorSource::Dsl { expression } => {
                 let normalized = expression.split_whitespace().collect::<Vec<_>>().join(" ");
-                let mat = self.compute_factor_in(
-                    &self.data, &panel, &factor, &universe, request_window, &[], &mut dividend_warning, Some(&mut inputs), None,
-                )?;
-                (mat, qb_schema::sha256_hex(normalized.as_bytes()))
+                // Preserve whitespace inside DSL string literals in the cache key.
+                (qb_schema::sha256_hex(normalized.as_bytes()), serde_json::json!({"dsl": expression}))
             }
-            qb_schema::FactorSource::Artifact { .. } => research::compute_artifact_eval(self, &panel, factor)?,
+            qb_schema::FactorSource::Artifact { path, date_col, symbol_col, value_col } => {
+                let path = self.workspace_root.join(path);
+                let bytes = std::fs::read(&path).with_context(|| format!("read artifact {}", path.display()))?;
+                let parquet = path.extension().and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"));
+                let definition = serde_json::json!({"artifact": [date_col, symbol_col, value_col, parquet]});
+                (qb_schema::sha256_hex(&bytes), definition)
+            }
         };
-        let window = match &req.window {
-            Some(w) => w.clone(),
-            None if panel.n_dates() > 0 => [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)],
-            None => Default::default(),
+        let panel_fingerprint = |panel: &FactorPanel| {
+            serde_json::json!([
+                panel.snapshot_hash().total_sha256,
+                panel.effective_bars_per_year(),
+                panel.universe_snapshot().map(|snapshot| (
+                    &snapshot.kind, &snapshot.market, &snapshot.membership_sha256,
+                )),
+            ])
+        };
+        let intraday_hash = intraday_matrix.as_ref().map(|matrix| {
+            let mut hash = qb_schema::Sha256::new();
+            for value in matrix.iter() {
+                let bits = if value.is_nan() { f64::NAN.to_bits() } else { value.to_bits() };
+                hash.update(&bits.to_le_bytes());
+            }
+            hash.finalize_hex()
+        });
+        let mut scope = serde_json::json!({
+            "version": 1,
+            "factor_id": factor_id,
+            "expr_hash": expr_hash,
+            "definition": definition,
+            "universe_id": panel.universe_id,
+            "source_id": panel.source_id,
+            "timeframe": panel.timeframe,
+            "window": window,
+            "forward_days": req.forward_days,
+            "quantiles": req.quantiles,
+            "hypothesis_id": req.hypothesis_id,
+            "origin": actor,
+            "panel": panel_fingerprint(&panel),
+            "datasets": inputs.datasets.versions().map(|v| (v.id, v.sha256)).collect::<BTreeMap<_, _>>(),
+            "coarse_panels": coarse.iter().map(|(tf, p)| (*tf, panel_fingerprint(p))).collect::<Vec<_>>(),
+            "intraday": intraday_hash,
+        });
+        scope.sort_all_objects();
+        let mut scope_key = qb_schema::sha256_hex(&serde_json::to_vec(&scope)?);
+        let lookup = self.store.cached_factor_eval(&scope_key, req.hypothesis_id.as_deref())?;
+        if let Some(result) = lookup.and_then(&restore) {
+            return Ok(result);
+        }
+
+        let mat = if analysis.is_none() {
+            let (matrix, pinned_hash) = research::compute_artifact_eval(self, &panel, factor)?;
+            // The artifact may have changed between lookup and the snapshot read.
+            // Publish under the digest of the bytes actually used.
+            if pinned_hash != expr_hash {
+                expr_hash = pinned_hash;
+                scope["expr_hash"] = serde_json::json!(expr_hash);
+                scope_key = qb_schema::sha256_hex(&serde_json::to_vec(&scope)?);
+            }
+            matrix
+        } else if let Some(matrix) = intraday_matrix {
+            matrix
+        } else {
+            qb_factor::compute_factor_cached_with_coarse(
+                self.data.factor_cache(), &panel, &coarse_refs, &factor, &self.workspace_root,
+            )?
         };
         let evaluation = qb_factor::evaluate_factor(&panel, &mat, factor_id, req.forward_days, req.quantiles, [&window[0], &window[1]])?;
-        self.store.save_factor_eval(&FactorEvalRecord {
+        let winner = self.store.save_scoped_factor_eval(&FactorEvalRecord {
             eval_id: format!("eval_{}", uuid::Uuid::new_v4().simple()),
             factor_id: factor_id.to_owned(),
             hypothesis_id: req.hypothesis_id.clone(),
             expr_hash,
-            param_count,
+            param_count: analysis.map(|a| a.literal_count),
             source_id: evaluation.source_id.clone(),
             universe_id: evaluation.universe_id.clone(),
             timeframe: panel.timeframe.to_string(),
@@ -544,8 +642,11 @@ impl EngineState {
             origin: actor,
             purpose: RunPurpose::Research,
             created_at: chrono::Utc::now().to_rfc3339(),
-        })?;
-        Ok(evaluation)
+        }, &scope_key)?;
+        if let Some(result) = winner.and_then(restore) {
+            return Ok(result);
+        }
+        finish(evaluation)
     }
 
     pub fn factor_correlation(&self, req: &FactorCorrelationRequest) -> Result<FactorCorrelation> {
@@ -632,7 +733,37 @@ impl EngineState {
         };
         let analysis = qb_dsl::analyze(expression)?;
         Self::validate_factor_analysis(data, &panel.source_id, panel.timeframe, &analysis)?;
-        let coarse_refs = analysis.coarse_refs;
+        let coarse = Self::factor_coarse_panels(
+            data, panel, universe, window, coarse_extra_symbols, dividend_warning,
+            panels.as_deref(), warmup, analysis.coarse_refs,
+        )?;
+        if let Some(panels) = panels.as_mut() {
+            for (timeframe, panel) in &coarse {
+                panels.observe(panel, Some(*timeframe));
+            }
+        }
+        let coarse: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
+        qb_factor::compute_factor_cached_with_context(
+            cache,
+            panel,
+            &coarse,
+            factor,
+            &self.workspace_root,
+            || Self::compute_intraday(data, panel, &analysis.intraday_refs, dividend_warning),
+        )
+    }
+
+    fn factor_coarse_panels(
+        data: &DataManager,
+        panel: &FactorPanel,
+        universe: &UniverseSel,
+        window: Option<[&str; 2]>,
+        coarse_extra_symbols: &[String],
+        dividend_warning: &mut DividendWarning,
+        panels: Option<&evidence::RunPanels>,
+        warmup: Option<&sweep::Warmup>,
+        coarse_refs: Vec<qb_dsl::CoarseRef>,
+    ) -> Result<Vec<(Timeframe, FactorPanel)>> {
         let mut coarse = Vec::with_capacity(coarse_refs.len());
         for mut coarse_ref in coarse_refs {
             let timeframe = coarse_ref.timeframe;
@@ -655,20 +786,9 @@ impl EngineState {
                 panels.as_ref().map(|panels| panels.datasets.as_ref()),
                 panels.as_ref().map(|panels| &panels.events),
             )?;
-            if let Some(panels) = panels.as_deref_mut() {
-                panels.observe(&coarse_panel, Some(timeframe));
-            }
             coarse.push((timeframe, coarse_panel));
         }
-        let coarse: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
-        qb_factor::compute_factor_cached_with_context(
-            cache,
-            panel,
-            &coarse,
-            factor,
-            &self.workspace_root,
-            || Self::compute_intraday(data, panel, &analysis.intraday_refs, dividend_warning),
-        )
+        Ok(coarse)
     }
 
     fn validate_factor_analysis(data: &DataManager, source_id: &str, timeframe: Timeframe, analysis: &qb_dsl::Analysis) -> Result<()> {
@@ -1909,7 +2029,14 @@ async fn evaluate_factor_handler(
         quantiles: if req.quantiles == 0 { 5 } else { req.quantiles },
         ..req
     };
-    Ok(Json(blocking(&st, move |st| st.evaluate_factor_as(&id, &req, actor)).await?))
+    let metrics: Box<RawValue> = blocking(&st, move |st| {
+        st.evaluate_factor_as(
+            &id, &req, actor,
+            |metrics| RawValue::from_string(metrics).ok(),
+            |evaluation| Ok(serde_json::value::to_raw_value(&serde_json::to_value(evaluation)?)?),
+        )
+    }).await?;
+    Ok(Json(metrics))
 }
 
 #[derive(Deserialize)]

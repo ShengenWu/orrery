@@ -437,6 +437,96 @@ async fn asof_uses_final_resampled_bar_coverage_and_honors_null() {
 }
 
 #[tokio::test]
+async fn evaluation_scope_reuses_metrics_without_inflating_global_or_family_trials() {
+    let f = Fixture::new();
+    f.factor("price", "close").await;
+    f.factor(
+        "combined",
+        "group_rank(close, my_sector) + tf('1w', group_demean(close, weekly_sector))",
+    )
+    .await;
+    for (id, field) in [("daily", "my_sector"), ("weekly", "weekly_sector")] {
+        f.upload(
+            id,
+            labels(&[(field, vec!["T", "T", "T", "F", "F", "F", "X"])]),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+    f.post(
+        "/api/v1/hypotheses",
+        None,
+        &json!({"id": "scope", "title": "Scope", "statement": "Check trial reuse", "family": "dataset"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let mut spec = rank_run();
+    spec["hypothesis_id"] = json!("scope");
+    let run = f.post(RUNS, None, &spec, StatusCode::CREATED).await;
+    let dsr = format!("{RUNS}/{}/dsr", run["run_id"].as_str().unwrap());
+    let assert_trials = async |evals: usize| {
+        let rows = f.get("/api/v1/factor-evals", StatusCode::OK).await;
+        assert_eq!(rows.as_array().unwrap().len(), evals);
+        let counts = f.get("/api/v1/trials", StatusCode::OK).await;
+        assert_eq!(counts, json!({"total_trials": evals + 1, "total_runs": 1, "total_evals": evals}));
+        let report = f.get(&dsr, StatusCode::OK).await;
+        assert_eq!(report["global_dsr"]["n_trials"], evals + 1);
+        assert_eq!(report["family_dsr"]["n_trials"], evals + 1);
+    };
+
+    let path = "/api/v1/factors/combined/evaluate";
+    let req = json!({"source_id": "test", "hypothesis_id": "scope", "forward_days": 1, "quantiles": 2});
+    let evaluate = || f.post(path, None, &req, StatusCode::OK);
+    let (first, concurrent) = tokio::join!(evaluate(), evaluate());
+    assert_eq!(first, concurrent);
+    assert_eq!(first["window"], json!(["2024-01-02", "2024-01-22"]));
+    assert_eq!(first, evaluate().await);
+    let mut full_window = req.clone();
+    full_window["window"] = first["window"].clone();
+    assert_eq!(first, f.post(path, None, &full_window, StatusCode::OK).await);
+    assert_trials(1).await;
+
+    let mut window = req.clone();
+    window["window"] = json!(["2024-01-09", "2024-01-22"]);
+    let bounded = f.post(path, None, &window, StatusCode::OK).await;
+    assert_eq!(bounded["window"], window["window"]);
+    assert_trials(2).await;
+
+    let agent = f.post(path, Some("agent"), &req, StatusCode::OK).await;
+    assert_eq!(agent, first);
+    assert_eq!(agent, f.post(path, Some("agent"), &req, StatusCode::OK).await);
+    assert_trials(3).await;
+
+    f.upload(
+        "unused",
+        labels(&[("unreferenced", vec!["U"; SYMBOLS.len()])]),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(first, evaluate().await);
+    assert_trials(3).await;
+
+    // Replace only the weekly archive. Its field is consumed by the coarse panel.
+    f.upload(
+        "weekly",
+        labels(&[("weekly_sector", vec!["T", "T", "T", "T", "T", "T", "X"])]),
+        StatusCode::CREATED,
+    )
+    .await;
+    let new = evaluate().await;
+    assert_ne!(new, first);
+    assert_eq!(new, evaluate().await);
+    assert_trials(4).await;
+
+    let mut invalid = req.clone();
+    invalid["window"] = json!(["2024-01-22", "2024-01-02"]);
+    f.post(path, None, &invalid, StatusCode::BAD_REQUEST).await;
+    f.post("/api/v1/hypotheses/scope/archive", None, &json!({}), StatusCode::OK).await;
+    f.post(path, None, &req, StatusCode::BAD_REQUEST).await;
+    assert_trials(4).await;
+}
+
+#[tokio::test]
 async fn replay_pins_main_and_coarse_datasets_and_records_the_replayed_versions() {
     let f = Fixture::new();
     let initial_daily = labels(&[("my_sector", vec!["T", "T", "T", "F", "F", "F", "X"])]);

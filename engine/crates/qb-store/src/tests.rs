@@ -1332,6 +1332,50 @@ fn research_counts_exclude_other_purposes_and_budget_cannot_overflow() {
 }
 
 #[test]
+fn evaluation_scope_migrates_legacy_rows_without_reusing_them() {
+    use qb_schema::{Actor, FactorEvalRecord, RunPurpose};
+
+    let temp = TempDir::new();
+    let old = FactorEvalRecord {
+        eval_id: "old".into(),
+        factor_id: "factor".into(),
+        hypothesis_id: None,
+        expr_hash: "hash".into(),
+        param_count: None,
+        source_id: "prices".into(),
+        universe_id: "pool".into(),
+        timeframe: "1d".into(),
+        window: None,
+        metrics: json!({"mean_ic": 0.2}),
+        origin: Actor::Human,
+        purpose: RunPurpose::Research,
+        created_at: "2024-01-01".into(),
+    };
+    let store = Store::open(temp.path()).unwrap();
+    store.save_factor_eval(&old).unwrap();
+    store.writer.lock().unwrap().execute_batch(
+        "DROP INDEX idx_evals_scope; ALTER TABLE factor_evals DROP COLUMN scope_key;",
+    ).unwrap();
+    drop(store);
+
+    let store = Store::open(temp.path()).unwrap();
+    assert_eq!(store.cached_factor_eval("scope", None).unwrap(), None);
+    let new = FactorEvalRecord { eval_id: "new".into(), metrics: json!({"mean_ic": 0.3}), ..old };
+    assert_eq!(store.save_scoped_factor_eval(&new, "scope").unwrap(), None);
+    let winner = store.save_scoped_factor_eval(&new, "scope").unwrap().unwrap();
+    assert_eq!(winner, new.metrics.to_string());
+    drop(store);
+
+    let store = Store::open(temp.path()).unwrap();
+    let old_key: Option<String> = store.readers.borrow().query_row(
+        "SELECT scope_key FROM factor_evals WHERE eval_id = 'old'", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(old_key, None);
+    assert_eq!(store.cached_factor_eval("scope", None).unwrap(), Some(winner));
+    assert_eq!(store.trial_counts().unwrap().total_evals, 2);
+}
+
+#[test]
 fn evidence_is_republished_and_rolled_back_with_the_run_generation() {
     let dir = TempDir::new();
     let store = Store::open(dir.path()).unwrap();

@@ -845,6 +845,7 @@ impl DaemonFile {
             "url": format!("http://127.0.0.1:{port}"),
             "workspace": workspace.display().to_string(),
             "pid": pid,
+            "version": concat!("qb ", env!("QB_CLI_VERSION")),
         }))?;
         let temporary = path.with_file_name(format!(".daemon-{pid}.json.tmp"));
         let mut file = fs::File::create_new(&temporary)?;
@@ -1544,6 +1545,16 @@ mod tests {
     #[test]
     fn mcp_workspace_and_explicit_engine_url_conflict() {
         assert!(Cli::try_parse_from(["qb", "mcp", "--workspace", ".", "--engine-url", "http://127.0.0.1"]).is_err());
+    }
+
+    #[test]
+    fn daemon_file_version_matches_cli_output() {
+        let ws = TestWorkspace::new();
+        let path = ws.metadata();
+        let _guard = DaemonFile::publish(path.clone(), &ws.0, 12345).unwrap();
+        let metadata = read_daemon_metadata(&path).unwrap().unwrap();
+        let version = Cli::try_parse_from(["qb", "--version"]).err().unwrap().to_string();
+        assert_eq!(metadata["version"], version.trim_end());
     }
 
     #[test]

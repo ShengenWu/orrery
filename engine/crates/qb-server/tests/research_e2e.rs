@@ -956,13 +956,10 @@ async fn human_oos_uses_only_the_existing_global_run_counter_and_artifacts_hash_
             StatusCode::CREATED,
         )
         .await;
-        f.post(
-            &format!("{FACTORS}/{id}/evaluate"),
-            None,
-            json!({"source_id":"test", "forward_days":1, "quantiles":2}),
-            StatusCode::OK,
-        )
-        .await;
+        let path = format!("{FACTORS}/{id}/evaluate");
+        let req = json!({"source_id":"test", "forward_days":1, "quantiles":2});
+        let first = f.post(&path, None, req.clone(), StatusCode::OK).await;
+        assert_eq!(first, f.post(&path, None, req, StatusCode::OK).await);
         let eval = f.get(&format!("{EVALS}?factor_id={id}")).await;
         assert_eq!(eval[0]["expr_hash"], sha256_hex(csv));
         assert_eq!(eval[0]["origin"], "human");
@@ -971,6 +968,19 @@ async fn human_oos_uses_only_the_existing_global_run_counter_and_artifacts_hash_
         f.get(TRIALS).await,
         json!({"total_trials":3,"total_runs":1,"total_evals":2})
     );
+    let changed = b"date,symbol,value\n2024-01-02,US:A,4\n2024-01-02,US:B,3\n2024-01-02,US:C,2\n2024-01-02,US:D,1\n";
+    fs::write(f.workspace.0.join("factor.csv"), changed).unwrap();
+    f.post(
+        &format!("{FACTORS}/relative/evaluate"),
+        None,
+        json!({"source_id":"test", "forward_days":1, "quantiles":2}),
+        StatusCode::OK,
+    )
+    .await;
+    let evals = f.get(&format!("{EVALS}?factor_id=relative")).await;
+    assert_eq!(evals.as_array().unwrap().len(), 2);
+    assert_eq!(evals[0]["expr_hash"], sha256_hex(changed));
+    assert_eq!(evals[1]["expr_hash"], sha256_hex(csv));
 }
 
 async fn send(

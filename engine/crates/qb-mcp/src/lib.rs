@@ -79,10 +79,28 @@ where
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let result = match dispatch_with_resolver(&client, &mut cached_url, resolve, name, args).await {
                     Ok(Value::String(text)) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
-                    Ok(v) => json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }],
-                        "isError": false
-                    }),
+                    Ok(v) => {
+                        let mut content = vec![json!({
+                            "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()
+                        })];
+                        if v.as_array().is_some_and(Vec::is_empty)
+                            && let Some(object) = list_object(name)
+                        {
+                            let workspace = match cached_url.as_deref() {
+                                Some(base) => dispatch_tool(&client, base, "get_workspace", json!({})).await.ok(),
+                                None => None,
+                            };
+                            let workspace_name = workspace.as_ref()
+                                .and_then(|workspace| workspace["name"].as_str())
+                                .filter(|name| !name.trim().is_empty());
+                            let text = match workspace_name {
+                                Some(name) => format!("当前工作区「{name}」里还没有 {object}。"),
+                                None => format!("当前工作区里还没有 {object}。"),
+                            };
+                            content.push(json!({"type": "text", "text": text}));
+                        }
+                        json!({"content": content, "isError": false})
+                    }
                     Err(e) => json!({ "content": [{ "type": "text", "text": format!("Error: {:#}", e) }], "isError": true }),
                 };
                 ok(result)
@@ -654,8 +672,29 @@ fn tool_definitions() -> Value {
     ]) else {
         unreachable!("research tools are an array");
     };
-    tools.as_array_mut().unwrap().extend(research_tools);
+    let definitions = tools.as_array_mut().unwrap();
+    definitions.extend(research_tools);
+    for tool in definitions {
+        if tool["name"].as_str().and_then(list_object).is_some() {
+            tool["description"] = json!(format!("{} 为空时返回 []。", tool["description"].as_str().unwrap()));
+        }
+    }
     tools
+}
+
+fn list_object(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "list_sources" => "数据源",
+        "list_universes" => "标的池",
+        "list_instruments" => "标的",
+        "list_factors" => "因子",
+        "list_local_strategies" => "本地策略",
+        "list_runs" => "回测记录",
+        "list_sweeps" => "参数扫描",
+        "list_hypotheses" => "研究假设",
+        "list_factor_evals" => "因子评估记录",
+        _ => return None,
+    })
 }
 
 /// Convert a `schemars` draft-07 schema from `qb_schema::export_all_schemas()` into a self-contained,
@@ -1376,6 +1415,69 @@ mod tests {
         assert_eq!(responses[2]["result"]["isError"], false);
         assert_eq!(responses[2]["result"]["content"][0]["text"],
             "test --path /sample --layout long --primary_key row_id\n");
+    }
+
+    #[tokio::test]
+    async fn list_tools_append_a_workspace_hint_only_for_empty_arrays() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (path, status, body) in [
+                ("/api/v1/runs", "200 OK", "[]"),
+                ("/api/v1/workspace", "200 OK", r#"{"name":"研究室"}"#),
+                ("/api/v1/factors", "200 OK", r#"[{"id":"price"}]"#),
+                ("/api/v1/hypotheses", "200 OK", "[]"),
+                ("/api/v1/workspace", "503 Service Unavailable", r#"{"error":"unavailable"}"#),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let input = ["list_runs", "list_factors", "list_hypotheses"].iter().enumerate()
+            .map(|(id, name)| json!({"id": id, "method": "tools/call", "params": {"name": name}}).to_string())
+            .collect::<Vec<_>>().join("\n");
+        let mut output = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), run_mcp(
+            input.as_bytes(), &mut output, &|| std::future::ready(Ok(base.clone())),
+        )).await.unwrap().unwrap();
+        server.await.unwrap();
+        let replies: Vec<Value> = std::str::from_utf8(&output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), 3);
+        for (index, hint) in [
+            (0, "当前工作区「研究室」里还没有 回测记录。"),
+            (2, "当前工作区里还没有 研究假设。"),
+        ] {
+            let result = &replies[index]["result"];
+            assert_eq!(result["isError"], false);
+            assert!(result.get("structuredContent").is_none());
+            assert_eq!(result["content"].as_array().unwrap().len(), 2);
+            assert_eq!(result["content"][0], json!({"type": "text", "text": "[]"}));
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), json!([]));
+            assert_eq!(result["content"][1], json!({"type": "text", "text": hint}));
+        }
+        let result = &replies[1]["result"];
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["text"], serde_json::to_string_pretty(&json!([{"id":"price"}])).unwrap());
+        let tools = tool_definitions();
+        for tool in tools.as_array().unwrap().iter().filter(|t| t["name"].as_str().unwrap().starts_with("list_")) {
+            assert!(tool["description"].as_str().unwrap().ends_with("为空时返回 []。"));
+            assert!(tool.get("outputSchema").is_none());
+        }
     }
 
     #[tokio::test]
