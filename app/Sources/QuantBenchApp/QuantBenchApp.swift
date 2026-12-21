@@ -935,7 +935,7 @@ final class AppState: ObservableObject {
     }
 
     private func applySources(_ list: [SourceInfo]) {
-        factorDataDidChange()
+        if list != sources { factorDataDidChange() }
         let priorEval = evalSourceId ?? defaultEvalSourceId
         let priorChart = chartSourceId ?? defaultChartSourceId
         sources = list

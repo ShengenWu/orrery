@@ -57,6 +57,33 @@ struct FactorEvaluationCacheTests {
         }
     }
 
+    @Test func repeatedSourceProbePreservesEvaluationUntilSourceDetailsChange() async throws {
+        try await withState { state in
+            state.selectedTab = .data
+            await state.loadSources()
+            await state.evaluateSelectedFactor(factorId: "value")
+            let revision = state.dataRevision
+            let displayed = try #require(state.factorEval)
+
+            await state.loadSources()
+            #expect(state.dataRevision == revision)
+            #expect(state.factorEval == displayed)
+            await state.evaluateSelectedFactor(factorId: "value")
+            #expect(FactorFixtureProtocol.count(for: "value") == 1)
+
+            // Change metadata while keeping the source ID and evaluation parameters fixed.
+            FactorFixtureProtocol.fixture.withLock {
+                $0.sources = $0.sources.replacingOccurrences(of: "Daily", with: "Renamed")
+            }
+            await state.loadSources()
+            #expect(state.dataRevision == revision + 1)
+            #expect(state.factorEval == nil)
+            await state.evaluateSelectedFactor(factorId: "value")
+            #expect(FactorFixtureProtocol.count(for: "value") == 2)
+            #expect(state.factorEval?.meanIc == 2)
+        }
+    }
+
     @Test func scopeChangesSelectIndependentEntries() async throws {
         try await withState { state in
             await state.evaluateSelectedFactor(factorId: "value")
@@ -154,6 +181,7 @@ struct FactorEvaluationCacheTests {
 
 private final class FactorFixtureProtocol: URLProtocol {
     struct State {
+        var sources = FactorFixtureProtocol.sources
         var counts: [String: Int] = [:]
         var context: AsyncStream<String>.Continuation?
         var heldEvaluation: AsyncStream<() -> Void>.Continuation?
@@ -202,7 +230,7 @@ private final class FactorFixtureProtocol: URLProtocol {
               "cost_sensitivity":[],"yearly_returns":[]}]
             """)
         case "sources":
-            send(Self.sources)
+            send(Self.fixture.withLock { $0.sources })
         case "evaluate", "correlation", "context":
             respondToPost(url)
         default:
