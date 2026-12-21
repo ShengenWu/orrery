@@ -127,6 +127,23 @@
 
 ## v1 之后
 
+## v0.1.1：流畅度、缓存与 MCP 体验补丁
+- [ ] 页面边框拖拽卡顿。隐藏时固定 ChartReplayView 的 WKWebView frame，JS setVisible(false) 停 autoSize，实时缩放冻结 AgentGlow，ViewThatFits 改宽度阈值，用 xctrace 验收 hitch < 5 ms/s、无单帧 > 33 ms。
+- [ ] PanelCache single-flight 防并发重复建面板。新增 POST /api/v1/panel/warm 复用 FactorEvalRequest，零 Schema 改动，在工作区连接与切换范围后防抖 500 ms 静默只读预热共享行情面板。
+- [ ] 引擎 factor_evals 轻量预键 light_key，目标是重启 App 后全市场命中由约 6.4 s 降至毫秒级，不写新行不增 trial。
+- [ ] MCP 紧凑摘要。evaluate_factor 等默认 include_series: false 避免撑爆上下文，补同源 get_guide(topic)、qb://guides/write-strategy、list_datasets，转义 qb hypothesis list 表格中的制表符与换行。
+- [ ] 引擎报错结构化 error_code 与全链路简繁英三语翻译。
+- [ ] UI 与工程微修。Agent 卡片磨砂底板加深、核对成交时间戳 20:00 vs 00:00 口径、因子页加载指示器占位防折行抖动、中英 README Gatekeeper 支持页链接统一、排查 Rust rust-objcopy @rpath/libLLVM.dylib 告警、后续版本递增 CFBundleVersion。
+
+## v0.2：研究图谱、高并发多 Agent/GP 引擎与量化纵深
+- [ ] Git 式全局研究谱系图 DAG。基于 Hypothesis、Factor.parent_factor_id、Run.parent_run_id 可视化因子派生与策略演化树，含参数/公式 Diff、Verdict 红绿标与失败分支，任意两节点一键进多曲线对比。
+- [ ] 高并发多 Agent / Subagent / GP 批量研究引擎。evaluate_factors_batch 单 Panel 共享复用、Rayon 全核并行、单事务批量落库、按 RankICIR 排序与高相关聚类剪枝、全局 DSR，SQLite WAL 有界批量写队列、前台 UI 优先调度车道、异步批量回测任务池。
+- [ ] 外部 ML 模型（LightGBM / GP / PyTorch）极薄 Python Helper，一行代码将 DataFrame(date, symbol, score) 校验并发布为内容哈希 Parquet Artifact 因子并触发 Rust 引擎回测。
+- [ ] 完整「研究」工作台。在 App 接入已有 findings、sweeps（热力图与 Walk-Forward）、runs/{id}/dsr、evidence/replay 漂移检查、annotations 与 factor_evals 历史。
+- [ ] 组合与因子纵深。绘制已有 gross_exposure/net_exposure 持仓敞口曲线、月度收益热力图与分年表、滚动夏普/超额/IR/跟踪误差/水下回撤期、多持有期（1d/5d/10d/20d）因子 IC 衰减对比。
+- [ ] 零代码数据接入与研究导出。CSV/Parquet 文件夹零代码注册向导、原生 Parquet/Arrow 源加速全市场冷读、一键导出 Tearsheet（HTML/Markdown）与净值/成交/因子 CSV。
+- [ ] 安全、协议与分发基建。Agent / Human OOS 审批身份隔离加固，阻止绕过 MCP 冒充人类，MCP validate_factor 空跑校验、真实分阶段进度事件（/ws/events）与可取消计算、Apple Developer ID 正式签名与公证、GitHub Actions CI、自定义 .dmg 背景与图标坐标排版、仓库改名商标核查。
+
 ## M10：组合构建、归因与实盘对照
 - [ ] 期货换月（推迟至 M10）。
 - [ ] 文本与向量 embedding 作为工作区下带哈希、可追溯的只读研究工件，供 Python 与 M7 子进程读取，不进入 Rust DSL。
