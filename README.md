@@ -66,9 +66,9 @@ Workspace-defined custom adapters and strategy subprocesses require trust. Revie
 <details>
 <summary>Release packages and first launch on macOS</summary>
 
-Until binaries are published, use the source steps above. Once available on [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases), `Orrery-0.1.0-macos-arm64.zip` will include `Orrery.app` and a sibling `demo-workspace` folder. From the extracted directory, add `$PWD/Orrery.app/Contents/MacOS` to your `PATH`, enter `demo-workspace`, and follow step 3 with the extracted app and folder.
+Until binaries are published, use the source steps above. Once available, download `Orrery-0.1.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) and verify it against `SHA256SUMS.txt`. Open the disk image, drag `Orrery.app` into **Applications** and copy `demo-workspace` to a writable folder such as Documents. Eject the image. If you use the fallback `Orrery-0.1.0-macos-arm64.zip`, unzip it first and copy the same two items.
 
-Check the archive against `SHA256SUMS.txt` and read `INSTALL.txt`. If macOS blocks an ad-hoc signed build on first launch, proceed only if you trust the source and have verified the file. Follow [Apple’s instructions](https://support.apple.com/en-us/102445) under **System Settings → Privacy & Security → Open Anyway**.
+Add `/Applications/Orrery.app/Contents/MacOS` to your `PATH`, enter your copy of `demo-workspace` and run the command in step 3. Launch Orrery from **Applications** and open that same folder with ⌘O. See `INSTALL.txt` for details. If macOS blocks an ad-hoc signed build on first launch, proceed only if you trust the source and have verified the file. Follow [Apple’s instructions](https://support.apple.com/en-us/102445) under **System Settings → Privacy & Security → Open Anyway**.
 
 </details>
 
@@ -118,7 +118,7 @@ Use a clean checkout, a local tag matching the Rust and Python versions, the pin
 ./app/scripts/package-release.sh --tag v0.1.0 --out /tmp/orrery-v0.1.0
 ```
 
-The script builds from the tag, tests the packages locally and signs ad hoc by default. Set `QB_SIGN_IDENTITY` for Developer ID signing. To request notarization, also set `QB_NOTARY_KEYCHAIN_PROFILE` to a configured keychain profile.
+The script builds from the tag and signs the app and CLI ad hoc by default. It mounts the DMG read-only, verifies the app and runs the demo on a writable copy, then detaches the image. The output contains the DMG, fallback ZIP, CLI archive, Python wheel, build details and checksums. Set `QB_SIGN_IDENTITY` for Developer ID signing, including the DMG. To request notarization, also set `QB_NOTARY_KEYCHAIN_PROFILE` to a configured keychain profile.
 
 ### Documentation
 

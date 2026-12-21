@@ -72,13 +72,27 @@ export PYTHONDONTWRITEBYTECODE=1
 
 WORK="$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)quantbench-package.XXXXXX")"
 PUBLISH_DIR=
+MOUNT="$WORK/dmg-mount"
+detach_image() {
+  # An interrupted attach can leave a volume mounted before the command returns.
+  # Only detach the private mount point if it is on a different device from WORK.
+  [ -d "$MOUNT" ] || return 0
+  local mounted parent
+  mounted="$(stat -f %d "$MOUNT")" || return 1
+  parent="$(stat -f %d "$WORK")" || return 1
+  [ "$mounted" != "$parent" ] || return 0
+  hdiutil detach "$MOUNT" || hdiutil detach -force "$MOUNT"
+}
 cleanup() {
+  trap '' HUP INT TERM
+  detach_image || fail "could not detach $MOUNT. Keeping the staging directory for inspection."
   if [ -n "$PUBLISH_DIR" ]; then
     rm -rf -- "$PUBLISH_DIR"
   fi
   rm -rf -- "$WORK"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -219,8 +233,10 @@ done
 cat > "$APP_DIR/INSTALL.txt" <<EOF
 Orrery $VERSION for Apple Silicon (arm64), macOS 26.0 or newer
 
-1. Extract the archives. Drag Orrery.app into Applications and open it there,
-   or put the qb executable from the CLI archive on your PATH.
+1. Open the .dmg and drag Orrery.app into Applications. Copy demo-workspace
+   to a writable folder such as Documents, eject the disk image and launch
+   Orrery from Applications. For the .zip fallback, unzip it first and use
+   the same installation steps. For the CLI, put qb on your PATH.
 2. For this build the signing mode is $SIGN_MODE and notarization mode is $NOTARY_MODE.
    If Gatekeeper blocks an ad-hoc build, open System Settings →
    Privacy & Security → Open Anyway after attempting to open Orrery.app.
@@ -230,8 +246,7 @@ Orrery $VERSION for Apple Silicon (arm64), macOS 26.0 or newer
      xattr -dr com.apple.quarantine /path/to/qb
    Notarized builds can open without these steps. The app has a stapled
    ticket. Gatekeeper checks the standalone qb ticket online.
-3. Open the extracted demo-workspace from the app with Command-O, or
-   from the top-level directory of the app archive run:
+3. Open your copy of demo-workspace with Command-O, or from its parent folder run
      qb backtest --workspace demo-workspace --spec demo-workspace/specs/02_rule_turtle_4h.json
 4. For Python strategies or adapters, install the SDK wheel from
    this release in the Python 3.11+ environment you will use:
@@ -239,15 +254,16 @@ Orrery $VERSION for Apple Silicon (arm64), macOS 26.0 or newer
 
 Orrery $VERSION 需要 Apple 芯片（arm64）以及 macOS 26.0 或更高版本
 
-1. 解压发行包。将 Orrery.app 拖入「应用程序」后打开，或把 CLI 压缩包中的 qb 加入 PATH。
+1. 打开 .dmg，将 Orrery.app 拖入「应用程序」，再将 demo-workspace 复制到「文稿」等可写目录。
+   推出磁盘映像，从「应用程序」启动 Orrery。使用备用 .zip 时，先解压再按同样方式安装。
+   如需独立命令行工具，把 CLI 压缩包中的 qb 加入 PATH。
 2. 此版本签名模式为 ${SIGN_MODE}，公证模式为 ${NOTARY_MODE}。
    如果 Gatekeeper 拦截 ad-hoc 版，请先尝试打开 Orrery.app，再前往「系统设置 → 隐私与安全性 → 仍要打开」。
    确认下载的文件来源后，也可仅对对应 App 或 CLI 文件移除隔离标记：
      xattr -dr com.apple.quarantine /Applications/Orrery.app
      xattr -dr com.apple.quarantine /path/to/qb
    公证版可直接打开。App 随附公证票据，独立 qb 的公证票据通过在线校验。
-3. 快速体验：在 App 内用 Command-O 打开解压后的 demo-workspace，或在 App 压缩包
-   解压得到的顶层目录中执行：
+3. 在 App 内用 Command-O 打开复制出的 demo-workspace，或在其上级目录中执行以下命令。
      qb backtest --workspace demo-workspace --spec demo-workspace/specs/02_rule_turtle_4h.json
 4. 运行 Python 策略或适配器前，在将要使用的 Python 3.11+ 环境安装同次发布的 SDK wheel：
      pip install $WHEEL
@@ -256,6 +272,21 @@ cp "$APP_DIR/INSTALL.txt" "$CLI_DIR/INSTALL.txt"
 
 # Ship the bundle and demo files without host AppleDouble metadata.
 ditto -c -k --keepParent --norsrc --qtn "$APP_DIR" "$PRODUCTS_DIR/$APP_NAME.zip"
+# Add the drag target only after archiving the standalone ZIP.
+ln -s /Applications "$APP_DIR/Applications"
+DMG="$PRODUCTS_DIR/$APP_NAME.dmg"
+hdiutil create -volname Orrery -srcfolder "$APP_DIR" -fs APFS -format ULFO -ov "$DMG"
+if [ "$SIGN_IDENTITY" != - ]; then
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+fi
+if [ -n "$NOTARY_PROFILE" ]; then
+  submit_for_notarization "$DMG"
+  xcrun stapler staple "$DMG"
+  xcrun stapler validate "$DMG"
+fi
+if [ "$SIGN_IDENTITY" != - ]; then
+  codesign --verify --strict --verbose=2 "$DMG"
+fi
 COPYFILE_DISABLE=1 tar -czf "$PRODUCTS_DIR/$CLI_NAME.tar.gz" -C "$WORK" "$CLI_NAME"
 PIP_CONFIG_FILE=/dev/null "$PYTHON" -m pip --disable-pip-version-check wheel \
   --no-index --no-cache-dir --no-build-isolation --no-deps --wheel-dir "$PRODUCTS_DIR" ./sdk/python
@@ -269,52 +300,71 @@ PIP_CONFIG_FILE=/dev/null "$PYTHON" -m pip --disable-pip-version-check wheel \
 } > "$PRODUCTS_DIR/BUILDINFO.txt"
 (
   cd "$PRODUCTS_DIR"
-  shasum -a 256 "$APP_NAME.zip" "$CLI_NAME.tar.gz" "$WHEEL" BUILDINFO.txt > SHA256SUMS.txt
+  shasum -a 256 "$APP_NAME.dmg" "$APP_NAME.zip" "$CLI_NAME.tar.gz" "$WHEEL" BUILDINFO.txt > SHA256SUMS.txt
 )
 
 ditto -x -k "$PRODUCTS_DIR/$APP_NAME.zip" "$EXTRACT_DIR"
 tar -xzf "$PRODUCTS_DIR/$CLI_NAME.tar.gz" -C "$EXTRACT_DIR"
 EXTRACT_APP="$EXTRACT_DIR/$APP_NAME"
 EXTRACT_CLI="$EXTRACT_DIR/$CLI_NAME"
-EXTRACT_BUNDLE="$EXTRACT_APP/Orrery.app"
 EXTRACT_QB="$EXTRACT_CLI/qb"
 for license in LICENSE NOTICE THIRD_PARTY_LICENSES; do
-  cmp "$license" "$EXTRACT_APP/$license"
   cmp "$license" "$EXTRACT_CLI/$license"
-  cmp "$license" "$EXTRACT_BUNDLE/Contents/Resources/$license"
 done
-cmp "$APP_DIR/INSTALL.txt" "$EXTRACT_APP/INSTALL.txt"
 cmp "$APP_DIR/INSTALL.txt" "$EXTRACT_CLI/INSTALL.txt"
-diff -qr examples/demo-workspace "$EXTRACT_APP/demo-workspace"
-
-codesign --verify --strict --verbose=2 "$EXTRACT_BUNDLE"
-codesign --verify --strict --verbose=2 "$EXTRACT_BUNDLE/Contents/MacOS/qb"
 codesign --verify --strict --verbose=2 "$EXTRACT_QB"
-if [ -n "$NOTARY_PROFILE" ]; then
-  xcrun stapler validate "$EXTRACT_BUNDLE"
-fi
-if spctl -a -vv "$EXTRACT_BUNDLE" > "$WORK/spctl.log" 2>&1; then
-  cat "$WORK/spctl.log"
-else
-  cat "$WORK/spctl.log"
-  [ -z "$NOTARY_PROFILE" ] && grep -q ': rejected' "$WORK/spctl.log" || fail 'Gatekeeper assessment failed'
-  printf 'Gatekeeper rejection expected for this unnotarized build.\n'
-fi
-check_qb_version "$EXTRACT_BUNDLE/Contents/MacOS/qb"
 check_qb_version "$EXTRACT_QB"
 
-DEMO="$EXTRACT_APP/demo-workspace"
-if ! "$EXTRACT_QB" backtest --workspace "$DEMO" --spec "$DEMO/specs/02_rule_turtle_4h.json" \
-    > "$WORK/backtest.log" 2>&1; then
+check_distribution() {
+  local root="$1" bundle="$1/Orrery.app" license
+  for license in LICENSE NOTICE THIRD_PARTY_LICENSES; do
+    cmp "$license" "$root/$license"
+    cmp "$license" "$bundle/Contents/Resources/$license"
+  done
+  cmp "$APP_DIR/INSTALL.txt" "$root/INSTALL.txt"
+  diff -qr examples/demo-workspace "$root/demo-workspace"
+  check_plist "$bundle"
+  codesign --verify --strict --verbose=2 "$bundle"
+  codesign --verify --strict --verbose=2 "$bundle/Contents/MacOS/qb"
+  check_qb_version "$bundle/Contents/MacOS/qb"
+  if [ -n "$NOTARY_PROFILE" ]; then
+    xcrun stapler validate "$bundle"
+  fi
+  if spctl -a -vv "$bundle" > "$WORK/spctl.log" 2>&1; then
+    cat "$WORK/spctl.log"
+  else
+    cat "$WORK/spctl.log"
+    [ -z "$NOTARY_PROFILE" ] && grep -q ': rejected' "$WORK/spctl.log" || fail 'Gatekeeper assessment failed'
+    printf 'Gatekeeper rejection expected for this unnotarized build.\n'
+  fi
+}
+
+check_demo() {
+  local qb="$1" demo="$2"
+  if ! "$qb" backtest --workspace "$demo" --spec "$demo/specs/02_rule_turtle_4h.json" \
+      > "$WORK/backtest.log" 2>&1; then
+    cat "$WORK/backtest.log"
+    fail '02_rule_turtle_4h.json demo backtest failed'
+  fi
   cat "$WORK/backtest.log"
-  fail '02_rule_turtle_4h.json demo backtest failed'
-fi
-cat "$WORK/backtest.log"
-grep -q '^Run .* completed in ' "$WORK/backtest.log" || fail 'missing demo backtest summary'
-if grep -Eq '(^Error:|(^|[[:space:]])ERROR([[:space:]]|:))' "$WORK/backtest.log"; then
-  fail 'demo backtest logged an error'
-fi
-printf 'Backtest passed: 02_rule_turtle_4h.json\n'
+  grep -q '^Run .* completed in ' "$WORK/backtest.log" || fail 'missing demo backtest summary'
+  if grep -Eq '(^Error:|(^|[[:space:]])ERROR([[:space:]]|:))' "$WORK/backtest.log"; then
+    fail 'demo backtest logged an error'
+  fi
+  printf 'Backtest passed: 02_rule_turtle_4h.json (%s)\n' "$qb"
+}
+
+check_distribution "$EXTRACT_APP"
+check_demo "$EXTRACT_QB" "$EXTRACT_APP/demo-workspace"
+
+mkdir "$MOUNT"
+hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MOUNT" "$DMG"
+[ "$(readlink "$MOUNT/Applications")" = /Applications ] || fail 'invalid Applications link on disk image'
+check_distribution "$MOUNT"
+# The workspace needs to write its run state. Leave the mounted image read-only.
+cp -R "$MOUNT/demo-workspace" "$WORK/dmg-demo"
+check_demo "$MOUNT/Orrery.app/Contents/MacOS/qb" "$WORK/dmg-demo"
+detach_image
 
 (
   cd "$PRODUCTS_DIR"
@@ -343,10 +393,10 @@ with ZipFile(wheel) as archive:
     print(f"Wheel LICENSE matches root LICENSE, SHA-256: {sha256(license_text).hexdigest()}")
 PY
 
-# Stage on the destination volume, then atomically rename the five verified
+# Stage on the destination volume, then atomically rename the six verified
 # files into place as one directory. RENAME_EXCL preserves existing destinations.
 PUBLISH_DIR="$(mktemp -d "$OUT_PARENT/.quantbench-release.XXXXXX")"
-for product in "$APP_NAME.zip" "$CLI_NAME.tar.gz" "$WHEEL" BUILDINFO.txt SHA256SUMS.txt; do
+for product in "$APP_NAME.dmg" "$APP_NAME.zip" "$CLI_NAME.tar.gz" "$WHEEL" BUILDINFO.txt SHA256SUMS.txt; do
   cp "$PRODUCTS_DIR/$product" "$PUBLISH_DIR/"
 done
 (
@@ -367,4 +417,4 @@ if rename(os.fsencode(source), os.fsencode(destination), RENAME_EXCL) != 0:
     sys.exit(f"Could not publish {destination}: {os.strerror(ctypes.get_errno())}")
 PY
 PUBLISH_DIR=
-printf 'Release self-checks passed. Five files written to %s\n' "$OUT"
+printf 'Release self-checks passed. Six files written to %s\n' "$OUT"

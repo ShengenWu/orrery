@@ -66,9 +66,9 @@
 <details>
 <summary>发行包与 macOS 首次打开指引</summary>
 
-发行包上线前，请按上面的源码步骤体验。发布后，[GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) 中的 `Orrery-0.1.0-macos-arm64.zip` 会包含同级的 `Orrery.app` 和 `demo-workspace`。在解压目录中将 `$PWD/Orrery.app/Contents/MacOS` 加入 `PATH`，进入 `demo-workspace`，按第 3 步运行回测并用解压出的 App 打开这个目录。
+发行包上线前，请按上面的源码步骤体验。发布后，从 [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) 下载 `Orrery-0.1.0-macos-arm64.dmg`，用 `SHA256SUMS.txt` 校验。打开磁盘映像，将 `Orrery.app` 拖入「应用程序」，将 `demo-workspace` 复制到「文稿」等可写目录，然后推出磁盘映像。如果使用备用 `Orrery-0.1.0-macos-arm64.zip`，请先解压，再按同样方式复制应用和演示工作区。
 
-请用 `SHA256SUMS.txt` 核对压缩包，并阅读随附的 `INSTALL.txt`。如果首次打开临时签名（ad-hoc）版本时 macOS 拦截，只在确认来源可信且文件校验通过后，按 [Apple 的指引](https://support.apple.com/zh-cn/102445) 前往「系统设置 → 隐私与安全性 → 仍要打开」。
+将 `/Applications/Orrery.app/Contents/MacOS` 加入 `PATH`，进入复制出的 `demo-workspace`，执行第 3 步的回测命令。从「应用程序」启动 Orrery，按 ⌘O 打开同一目录。详见随附的 `INSTALL.txt`。如果首次打开临时签名（ad-hoc）版本时 macOS 拦截，只在确认来源可信且文件校验通过后，按 [Apple 的指引](https://support.apple.com/zh-cn/102445) 前往「系统设置 → 隐私与安全性 → 仍要打开」。
 
 </details>
 
@@ -118,7 +118,7 @@ pip install -e sdk/python
 ./app/scripts/package-release.sh --tag v0.1.0 --out /tmp/orrery-v0.1.0
 ```
 
-脚本从标签构建并在本地自检，默认使用临时签名。使用 Developer ID 签名时设置 `QB_SIGN_IDENTITY`。如需公证，再将 `QB_NOTARY_KEYCHAIN_PROFILE` 设为已配置的钥匙串配置名。
+脚本从标签构建，默认给 App 和命令行工具做临时签名。脚本以只读方式挂载 DMG，验证应用并在可写副本上运行演示回测，然后卸载映像。输出包括 DMG、备用 ZIP、命令行压缩包、Python wheel、构建信息与校验和。设置 `QB_SIGN_IDENTITY` 可用 Developer ID 签名，包括 DMG。如需公证，再将 `QB_NOTARY_KEYCHAIN_PROFILE` 设为已配置的钥匙串配置名。
 
 ### 文档导航
 
