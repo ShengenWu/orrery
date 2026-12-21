@@ -48,9 +48,30 @@ private struct GeneralSettings: View {
                 LabeledContent("K 线图") {
                     Link("TradingView Lightweight Charts™", destination: URL(string: "https://www.tradingview.com/lightweight-charts/")!)
                 }
+                ForEach(BundledLicense.available(), id: \.name) { license in
+                    LabeledContent(license.name) {
+                        Button("查看") {
+                            let workspace = NSWorkspace.shared
+                            guard let editor = workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else { return }
+                            workspace.open([license.url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+                        }
+                        .accessibilityLabel("查看 \(license.name)")
+                    }
+                }
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+struct BundledLicense {
+    let name: String
+    let url: URL
+
+    static func available(in bundle: Bundle = .main) -> [BundledLicense] {
+        ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"].compactMap { name in
+            bundle.url(forResource: name, withExtension: nil).map { BundledLicense(name: name, url: $0) }
+        }
     }
 }
 

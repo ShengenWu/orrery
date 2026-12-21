@@ -54,6 +54,8 @@ struct QuantBenchApp: App {
                 Button("打开工作区…") { appState.openWorkspacePanel() }
                     .keyboardShortcut("o", modifiers: .command)
                     .disabled(appState.isExternalEngine || appState.isSwitchingWorkspace)
+                Button("打开示例工作区") { appState.openDemoWorkspace() }
+                    .disabled(!appState.canOpenDemoWorkspace)
                 Menu("最近工作区") {
                     ForEach(appState.recentWorkspaces) { entry in
                         let path = (entry.path as NSString).abbreviatingWithTildeInPath
@@ -331,6 +333,21 @@ final class AppState: ObservableObject {
         panel.directoryURL = workspaceURL
         guard panel.runModal() == .OK, let chosen = panel.url else { return }
         requestSwitchWorkspace(to: chosen)
+    }
+
+    var canOpenDemoWorkspace: Bool {
+        !isExternalEngine && !isSwitchingWorkspace && !isChangingTrust && !isShuttingDown
+            && pendingWorkspaceSwitch == nil && DemoWorkspace.bundledURL() != nil
+    }
+
+    func openDemoWorkspace() {
+        guard canOpenDemoWorkspace, let bundled = DemoWorkspace.bundledURL() else { return }
+        do {
+            let demo = try DemoWorkspace.prepare(destinationRoot: EngineProcessManager.workspacesRoot, bundledDemoURL: bundled)
+            requestSwitchWorkspace(to: demo)
+        } catch {
+            statusBanner = "打开示例工作区失败：\(error.localizedDescription)"
+        }
     }
 
     func isCurrentWorkspace(_ url: URL) -> Bool {

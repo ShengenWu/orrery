@@ -224,54 +224,38 @@ if [ -n "$NOTARY_PROFILE" ]; then
   submit_for_notarization "$WORK/notary-qb.zip"
 fi
 
-cp -R examples/demo-workspace "$APP_DIR/"
+COPYFILE_DISABLE=1 cp -R examples/demo-workspace "$CLI_DIR/"
 for license in LICENSE NOTICE THIRD_PARTY_LICENSES; do
-  cp "$license" "$APP_DIR/"
   cp "$license" "$CLI_DIR/"
 done
 
-cat > "$APP_DIR/INSTALL.txt" <<EOF
-Orrery $VERSION for Apple Silicon (arm64), macOS 26.0 or newer
+cat > "$CLI_DIR/INSTALL.txt" <<EOF
+qb $VERSION for Apple Silicon (arm64), macOS 26.0 or newer
 
-1. Open the .dmg and drag Orrery.app into Applications. Copy demo-workspace
-   to a writable folder such as Documents, eject the disk image and launch
-   Orrery from Applications. For the .zip fallback, unzip it first and use
-   the same installation steps. For the CLI, put qb on your PATH.
-2. For this build the signing mode is $SIGN_MODE and notarization mode is $NOTARY_MODE.
-   If Gatekeeper blocks an ad-hoc build, open System Settings →
-   Privacy & Security → Open Anyway after attempting to open Orrery.app.
-   For the downloaded and verified app or CLI, you can also remove
-   quarantine from that item alone:
-     xattr -dr com.apple.quarantine /Applications/Orrery.app
-     xattr -dr com.apple.quarantine /path/to/qb
-   Notarized builds can open without these steps. The app has a stapled
-   ticket. Gatekeeper checks the standalone qb ticket online.
-3. Open your copy of demo-workspace with Command-O, or from its parent folder run
+1. Verify the download against SHA256SUMS.txt. Unpack the archive into a
+   writable folder and put qb on your PATH.
+2. This build uses $SIGN_MODE signing and $NOTARY_MODE notarization. If
+   Gatekeeper blocks a verified ad-hoc build, remove quarantine from qb alone:
+     xattr -d com.apple.quarantine /path/to/qb
+3. From the unpacked folder, run the bundled example:
      qb backtest --workspace demo-workspace --spec demo-workspace/specs/02_rule_turtle_4h.json
 4. For Python strategies or adapters, install the SDK wheel from
    this release in the Python 3.11+ environment you will use:
      pip install $WHEEL
 
-Orrery $VERSION 需要 Apple 芯片（arm64）以及 macOS 26.0 或更高版本
+qb $VERSION 需要 Apple 芯片（arm64）以及 macOS 26.0 或更高版本
 
-1. 打开 .dmg，将 Orrery.app 拖入「应用程序」，再将 demo-workspace 复制到「文稿」等可写目录。
-   推出磁盘映像，从「应用程序」启动 Orrery。使用备用 .zip 时，先解压再按同样方式安装。
-   如需独立命令行工具，把 CLI 压缩包中的 qb 加入 PATH。
+1. 用 SHA256SUMS.txt 校验下载文件。将压缩包解压到可写目录，把 qb 加入 PATH。
 2. 此版本签名模式为 ${SIGN_MODE}，公证模式为 ${NOTARY_MODE}。
-   如果 Gatekeeper 拦截 ad-hoc 版，请先尝试打开 Orrery.app，再前往「系统设置 → 隐私与安全性 → 仍要打开」。
-   确认下载的文件来源后，也可仅对对应 App 或 CLI 文件移除隔离标记：
-     xattr -dr com.apple.quarantine /Applications/Orrery.app
-     xattr -dr com.apple.quarantine /path/to/qb
-   公证版可直接打开。App 随附公证票据，独立 qb 的公证票据通过在线校验。
-3. 在 App 内用 Command-O 打开复制出的 demo-workspace，或在其上级目录中执行以下命令。
+   如果 Gatekeeper 拦截已核实来源并校验过的 ad-hoc 版，仅移除 qb 的隔离标记：
+     xattr -d com.apple.quarantine /path/to/qb
+3. 在解压目录中运行随包附带的示例：
      qb backtest --workspace demo-workspace --spec demo-workspace/specs/02_rule_turtle_4h.json
 4. 运行 Python 策略或适配器前，在将要使用的 Python 3.11+ 环境安装同次发布的 SDK wheel：
      pip install $WHEEL
 EOF
-cp "$APP_DIR/INSTALL.txt" "$CLI_DIR/INSTALL.txt"
 
-# Ship the bundle and demo files without host AppleDouble metadata.
-ditto -c -k --keepParent --norsrc --qtn "$APP_DIR" "$PRODUCTS_DIR/$APP_NAME.zip"
+ditto -c -k --keepParent --norsrc --noextattr --noqtn "$BUNDLE" "$PRODUCTS_DIR/$APP_NAME.zip"
 # Add the drag target only after archiving the standalone ZIP.
 ln -s /Applications "$APP_DIR/Applications"
 DMG="$PRODUCTS_DIR/$APP_NAME.dmg"
@@ -303,26 +287,52 @@ PIP_CONFIG_FILE=/dev/null "$PYTHON" -m pip --disable-pip-version-check wheel \
   shasum -a 256 "$APP_NAME.dmg" "$APP_NAME.zip" "$CLI_NAME.tar.gz" "$WHEEL" BUILDINFO.txt > SHA256SUMS.txt
 )
 
-ditto -x -k "$PRODUCTS_DIR/$APP_NAME.zip" "$EXTRACT_DIR"
+ZIP_ROOT="$EXTRACT_DIR/zip"
+mkdir "$ZIP_ROOT"
+"$PYTHON" - "$PRODUCTS_DIR/$APP_NAME.zip" <<'PY'
+import sys
+from zipfile import ZipFile
+
+with ZipFile(sys.argv[1]) as archive:
+    roots = {name.split("/", 1)[0] for name in archive.namelist()}
+if roots != {"Orrery.app"}:
+    sys.exit(f"Unexpected ZIP top-level entries: {sorted(roots)}")
+PY
+ditto -x -k "$PRODUCTS_DIR/$APP_NAME.zip" "$ZIP_ROOT"
 tar -xzf "$PRODUCTS_DIR/$CLI_NAME.tar.gz" -C "$EXTRACT_DIR"
-EXTRACT_APP="$EXTRACT_DIR/$APP_NAME"
 EXTRACT_CLI="$EXTRACT_DIR/$CLI_NAME"
 EXTRACT_QB="$EXTRACT_CLI/qb"
-for license in LICENSE NOTICE THIRD_PARTY_LICENSES; do
-  cmp "$license" "$EXTRACT_CLI/$license"
+for file in LICENSE NOTICE THIRD_PARTY_LICENSES INSTALL.txt; do
+  cmp "$CLI_DIR/$file" "$EXTRACT_CLI/$file"
 done
-cmp "$APP_DIR/INSTALL.txt" "$EXTRACT_CLI/INSTALL.txt"
+diff -qr examples/demo-workspace "$EXTRACT_CLI/demo-workspace"
 codesign --verify --strict --verbose=2 "$EXTRACT_QB"
 check_qb_version "$EXTRACT_QB"
 
 check_distribution() {
-  local root="$1" bundle="$1/Orrery.app" license
+  local root="$1" format="$2" bundle="$1/Orrery.app" license
+  "$PYTHON" - "$root" "$format" <<'PY'
+from pathlib import Path
+import sys
+
+root, kind = Path(sys.argv[1]), sys.argv[2]
+expected = {"Orrery.app"}
+if kind == "DMG":
+    applications = root / "Applications"
+    if not applications.is_symlink() or applications.readlink() != Path("/Applications"):
+        sys.exit("Invalid Applications link on disk image")
+    expected.add("Applications")
+actual = {entry.name for entry in root.iterdir() if kind != "DMG" or not entry.name.startswith(".")}
+bundle = root / "Orrery.app"
+if actual != expected or not bundle.is_dir() or bundle.is_symlink():
+    sys.exit(f"Unexpected {kind} top-level entries: {sorted(actual)}")
+print(f"{kind} top level: {', '.join(sorted(actual))}")
+PY
   for license in LICENSE NOTICE THIRD_PARTY_LICENSES; do
-    cmp "$license" "$root/$license"
-    cmp "$license" "$bundle/Contents/Resources/$license"
+    diff -q "$license" "$bundle/Contents/Resources/$license"
   done
-  cmp "$APP_DIR/INSTALL.txt" "$root/INSTALL.txt"
-  diff -qr examples/demo-workspace "$root/demo-workspace"
+  diff -qr examples/demo-workspace "$bundle/Contents/Resources/demo-workspace"
+  printf "%s: licenses and bundled demo match the source\n" "$format"
   check_plist "$bundle"
   codesign --verify --strict --verbose=2 "$bundle"
   codesign --verify --strict --verbose=2 "$bundle/Contents/MacOS/qb"
@@ -340,7 +350,9 @@ check_distribution() {
 }
 
 check_demo() {
-  local qb="$1" demo="$2"
+  local qb="$1" source="$2" demo="$WORK/$3-demo"
+  COPYFILE_DISABLE=1 cp -R "$source" "$demo"
+  chmod -R u+w "$demo"
   if ! "$qb" backtest --workspace "$demo" --spec "$demo/specs/02_rule_turtle_4h.json" \
       > "$WORK/backtest.log" 2>&1; then
     cat "$WORK/backtest.log"
@@ -354,16 +366,14 @@ check_demo() {
   printf 'Backtest passed: 02_rule_turtle_4h.json (%s)\n' "$qb"
 }
 
-check_distribution "$EXTRACT_APP"
-check_demo "$EXTRACT_QB" "$EXTRACT_APP/demo-workspace"
+check_demo "$EXTRACT_QB" "$EXTRACT_CLI/demo-workspace" CLI
+check_distribution "$ZIP_ROOT" ZIP
+check_demo "$ZIP_ROOT/Orrery.app/Contents/MacOS/qb" "$ZIP_ROOT/Orrery.app/Contents/Resources/demo-workspace" ZIP
 
 mkdir "$MOUNT"
 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MOUNT" "$DMG"
-[ "$(readlink "$MOUNT/Applications")" = /Applications ] || fail 'invalid Applications link on disk image'
-check_distribution "$MOUNT"
-# The workspace needs to write its run state. Leave the mounted image read-only.
-cp -R "$MOUNT/demo-workspace" "$WORK/dmg-demo"
-check_demo "$MOUNT/Orrery.app/Contents/MacOS/qb" "$WORK/dmg-demo"
+check_distribution "$MOUNT" DMG
+check_demo "$MOUNT/Orrery.app/Contents/MacOS/qb" "$MOUNT/Orrery.app/Contents/Resources/demo-workspace" DMG
 detach_image
 
 (

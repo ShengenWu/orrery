@@ -55,7 +55,7 @@
 
 ![Coding Agent 接入卡片列出可配置的客户端，下方显示英伟达的标的代码与框选区间](docs/assets/orrery-us-agent-card.png)
 
-可以试着问助手 **“这段时间还有哪几笔成交改变了仓位？分别记录了什么信号？”** 助手也能评估因子、跑回测、记录研究结论。每个新假设默认有 **一次样本外回测访问额度**，由各个 Agent 共用。额外次数需由人通过本地 API 授予。查看图表或已保存的结果不消耗额度。
+可以试着问助手 **“这段时间还有哪几笔成交改变了仓位？分别记录了什么信号？”** 助手也能评估因子、跑回测、记录研究结论。每个新假设默认有 **一次样本外回测访问额度**，由各个 Agent 共用。额外次数由人在「设置 → 研究」批准。查看图表或已保存的结果不消耗额度。
 
 *以上截图使用本地 Massive 适配器提供的美股历史行情，成交与收益均为回测模拟结果。随包附带的 `demo-workspace` 内置合成数据，无需账号即可离线体验。*
 
@@ -65,24 +65,24 @@
 
 需要运行 macOS 26 或更高版本的 Apple 芯片 Mac。发行包公开前，请先[从源码构建](#从源码构建)，然后按第 2 步中的源码版说明操作。
 
-发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) 下载 `Orrery-0.1.0-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖进「应用程序」，将 `demo-workspace` 复制到「文稿」，再推出磁盘映像。若使用备用的 `Orrery-0.1.0-macos-arm64.zip`，先解压，再复制这两项。
+发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) 下载 `Orrery-0.1.0-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖到「应用程序」，再推出磁盘映像。备用的 `Orrery-0.1.0-macos-arm64.zip` 仅包含 App。解压后将 `Orrery.app` 移入「应用程序」。
 
 <details>
 <summary>首次打开、Gatekeeper 和 App 隔离路径</summary>
 
 请从「应用程序」启动 Orrery。如果 macOS 将 App 放在临时隔离路径中运行（App Translocation），Orrery 会停用添加 Agent 客户端的功能。点提示框中的「打开『应用程序』文件夹」，将下载目录或磁盘映像中的原始 App 拖入，再从「应用程序」重新打开。
 
-若 Gatekeeper 拦截临时签名（ad-hoc）版本，请先核实来源并校验文件。确认可信后，参照 `INSTALL.txt` 与 [Apple 的指引](https://support.apple.com/zh-cn/102445)，前往「系统设置 → 隐私与安全性 → 仍要打开」。
+若 Gatekeeper 拦截临时签名（ad-hoc）版本，请先核实来源并校验文件。确认可信后，参照 [Apple 的指引](https://support.apple.com/zh-cn/102445)，前往「系统设置 → 隐私与安全性 → 仍要打开」。
 
 </details>
 
 ### 2. 运行 4 小时海龟突破策略
 
-App 内置命令行工具 `qb`。如果已将 App 安装到「应用程序」并把演示工作区复制到「文稿」，请在终端中执行以下命令。
+启动 Orrery，在工作区菜单选择「打开示例工作区」。Orrery 会打开一份可写副本。如果使用已安装的 App 和它的示例副本，请在终端中执行以下命令。
 
 ```sh
 export PATH="/Applications/Orrery.app/Contents/MacOS:$PATH"
-cd "$HOME/Documents/demo-workspace"
+cd "$HOME/Library/Application Support/quant-bench/workspaces/demo"
 ```
 
 如果使用源码版，请从仓库根目录开始，改用下面两行。
@@ -92,7 +92,7 @@ export PATH="$PWD/app/.build/Orrery.app/Contents/MacOS:$PATH"
 cd examples/demo-workspace
 ```
 
-接着在同一终端会话中运行回测。这个示例使用合成的加密资产行情，无需安装 Python。
+独立 `qb` CLI 压缩包也附带 `demo-workspace`。将压缩包解压到可写目录，把 `qb` 加入 PATH，然后进入示例目录。接着在同一终端会话中运行回测。这个示例使用合成的加密资产行情，无需安装 Python。
 
 ```sh
 qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
@@ -100,7 +100,7 @@ qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
 
 ### 3. 回看一笔成交
 
-启动已安装的 Orrery 或源码构建出的 `app/.build/Orrery.app`，按 ⌘O 打开第 2 步使用的工作区。在「策略」中双击 **Demo · 4-hour Turtle breakout**，再从「交易记录」中选择一行，查看对应的 K 线和信号依据。
+在 Orrery 中打开第 2 步使用的工作区。选择「打开示例工作区」打开 App 的副本，或按 ⌘O 选择源码或 CLI 包中的示例目录。在「策略」中双击 **Demo · 4-hour Turtle breakout**，再从「交易记录」中选择一行，查看对应的 K 线和信号依据。
 
 ## 开发者
 
@@ -129,7 +129,7 @@ qb mcp --workspace /path/to/demo-workspace
 切换工作区后请同步更新客户端配置。单独使用 MCP 时，先运行 `qb serve --workspace /path/to/demo-workspace`。外接引擎时使用 `qb mcp --engine-url <url>`。
 
 - **研究工具**支持通过 MCP 或本地 API 扫描参数、在样本内做滚动检验、改变成交假设。Deflated Sharpe 报告会按假设族和整个工作区已记录的试验数分别校正。对于保存了证据且输入仍可取得的回测，可以重跑并核对结果，定位数据发生变化的标的。
-- **样本外额度**由人通过本地 API 增加。向 `POST /api/v1/hypotheses/{id}/oos-grants` 提交正整数 `delta` 和非空的 `reason`。
+- **样本外额度**可在「设置 → 研究」中增加。为活跃假设选择「批准更多…」并填写理由。命令行等效操作为 `qb hypothesis grant-oos <id> --reason '…'`，该命令依赖配套的 F1 PR。
 - **工作区信任**控制自定义适配器和策略子进程的执行。授信前请核对适配器启动命令并另行审阅策略文件。撤销信任生效后，引擎会停止它管理的相关进程组。接入外部数据源、引擎或 AI 服务时，请核对各自的数据访问范围。详见[工作区信任模型](docs/02-contract-and-agent-protocol.md#工作区信任模型)。
 
 ### 使用 Python SDK

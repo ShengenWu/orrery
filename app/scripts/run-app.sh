@@ -58,6 +58,7 @@ cp -R "$BUILD_DIR/QuantBenchApp_QuantBenchApp.bundle" "$BUNDLE/Contents/Resource
 for license in "${LICENSE_FILES[@]}"; do
   cp "$REPO_DIR/$license" "$BUNDLE/Contents/Resources/"
 done
+COPYFILE_DISABLE=1 cp -R "$REPO_DIR/examples/demo-workspace" "$BUNDLE/Contents/Resources/"
 
 # App icon: Icon Composer document (layered SVG, Liquid Glass rendered by the system).
 ICON_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/quantbench-icon.XXXXXX")"
@@ -115,6 +116,8 @@ SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
 if [ "$SIGN_IDENTITY" != - ]; then
   SIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
 fi
+find "$BUNDLE" -name '._*' -type f -delete
+xattr -cr "$BUNDLE"
 find "$BUNDLE/Contents" -type f -print0 > "$ICON_TEMP/bundle-files"
 while IFS= read -r -d '' item; do
   if [[ "$(file -b "$item")" == Mach-O* ]]; then
