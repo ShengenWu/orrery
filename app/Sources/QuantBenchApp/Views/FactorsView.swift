@@ -144,32 +144,50 @@ struct FactorsView: View {
         let universe = appState.effectiveEvalUniverse
         let sources = appState.sources(forMarket: universe?.market)
         let primary = appState.defaultEvalSourceId
-        return HStack(spacing: 16) {
-            Picker("标的池", selection: Binding(
-                get: { universe?.id },
-                set: { appState.evalUniverseId = $0; appState.evalSourceId = nil; reevaluate() }
-            )) {
-                ForEach(appState.workspace?.universes ?? []) { u in Text(u.name).tag(Optional(u.id)) }
+        let universePicker = Picker("标的池", selection: Binding(
+            get: { universe?.id },
+            set: { appState.evalUniverseId = $0; appState.evalSourceId = nil; reevaluate() }
+        )) {
+            ForEach(appState.workspace?.universes ?? []) { u in Text(u.name).tag(Optional(u.id)) }
+        }
+        let sourcePicker = Picker("数据源", selection: Binding(
+            get: { appState.evalSourceId },
+            set: { appState.evalSourceId = $0; reevaluate() }
+        )) {
+            Text(appState.sourceName(primary)).tag(String?.none)
+            ForEach(sources.filter { $0.id != primary }) { s in Text(s.name).tag(Optional(s.id)) }
+        }
+        let windowPicker = Picker("时间窗", selection: Binding(
+            get: { appState.evalWindow },
+            set: { appState.evalWindow = $0; reevaluate() }
+        )) {
+            ForEach(EvalWindow.allCases) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .fixedSize()
+        let isLoading = appState.isEvaluating || appState.isCorrelating
+
+        // Keep the fixed-size controls from widening the factor detail scroll view.
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) {
+                universePicker.fixedSize()
+                sourcePicker.fixedSize()
+                windowPicker
+                Spacer()
+                if isLoading { ProgressView().controlSize(.small) }
             }
-            .fixedSize()
-            Picker("数据源", selection: Binding(
-                get: { appState.evalSourceId },
-                set: { appState.evalSourceId = $0; reevaluate() }
-            )) {
-                Text(appState.sourceName(primary)).tag(String?.none)
-                ForEach(sources.filter { $0.id != primary }) { s in Text(s.name).tag(Optional(s.id)) }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 16) {
+                    universePicker
+                    sourcePicker
+                }
+                HStack(spacing: 16) {
+                    windowPicker
+                    Spacer()
+                    if isLoading { ProgressView().controlSize(.small) }
+                }
             }
-            .fixedSize()
-            Picker("时间窗", selection: Binding(
-                get: { appState.evalWindow },
-                set: { appState.evalWindow = $0; reevaluate() }
-            )) {
-                ForEach(EvalWindow.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .fixedSize()
-            Spacer()
-            if appState.isEvaluating || appState.isCorrelating { ProgressView().controlSize(.small) }
         }
     }
 
