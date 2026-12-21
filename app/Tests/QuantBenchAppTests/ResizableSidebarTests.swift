@@ -28,8 +28,8 @@ struct ResizableSidebarTests {
     }
 
     @Test func translatesMicrostructureAndOffersItWhenCreatingFactors() {
-        #expect(FactorRow.categoryName("microstructure") == "微观结构")
-        #expect(NewFactorSheet.categories.contains("microstructure"))
-        #expect(FactorRow.categoryName("ExternalCategory") == "ExternalCategory")
+        #expect(FactorCategory.name("microstructure") == "微观结构")
+        #expect(FactorCategory.presets.contains { $0.key == "microstructure" })
+        #expect(FactorCategory.name("ExternalCategory") == "ExternalCategory")
     }
 }

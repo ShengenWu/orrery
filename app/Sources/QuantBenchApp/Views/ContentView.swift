@@ -351,7 +351,7 @@ private struct FloatingRailOverlay: View {
                 }
 
                 Capsule()
-                    .fill(.white.opacity(0.12))
+                    .fill(Color(nsColor: .separatorColor))
                     .frame(width: 26, height: 1)
                     .padding(.vertical, 2)
 

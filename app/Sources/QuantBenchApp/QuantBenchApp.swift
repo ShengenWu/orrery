@@ -1234,7 +1234,7 @@ final class AppState: ObservableObject {
         } else {
             set.insert(id)
         }
-        let ordered = factors.map(\.id).filter(set.contains)
+        let ordered = FactorCategory.groups(factors).flatMap(\.factors).map(\.id).filter(set.contains)
         if ordered.count >= 2 {
             if compareFactorIds != ordered { compareFactorIds = ordered }
             workspaceTask { _ in await self.correlateFactors(ordered) }

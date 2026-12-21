@@ -561,7 +561,7 @@ struct FactorSpec: Codable, Identifiable, Hashable {
     let id: String
     let name: String
     let version: String
-    let category: String
+    let category: String?
     let source: FactorSource
     let tags: [String]
     let description: String
@@ -576,6 +576,7 @@ struct FactorSpec: Codable, Identifiable, Hashable {
         case createdBy = "created_by"
     }
 
+    var categoryTag: String { category ?? "custom" }
     var isCrossSectional: Bool { scope != "time_series" }
 }
 
