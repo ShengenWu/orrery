@@ -147,7 +147,7 @@ struct DataView: View {
                 }
             case nil:
                 ContentUnavailableView {
-                    Label(sources.isEmpty ? "尚未注册数据源" : "选择一项数据资产", systemImage: "internaldrive")
+                    Label(sources.isEmpty ? String(localized: "尚未注册数据源") : String(localized: "选择一项数据资产"), systemImage: "internaldrive")
                 } actions: {
                     Button("注册数据源") { appState.showRegisterSource = true }
                 }
@@ -172,7 +172,7 @@ struct DataView: View {
         return VStack(alignment: .leading, spacing: 22) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(s.name)
+                    Text(verbatim: s.name)
                         .font(.largeTitle.weight(.semibold))
                         .textSelection(.enabled)
                     if isPrimary {
@@ -184,7 +184,7 @@ struct DataView: View {
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                     }
                     Spacer()
-                    Button(validatingId == s.id ? "校验中…" : "重新校验") {
+                    Button(validatingId == s.id ? String(localized: "校验中…") : String(localized: "重新校验")) {
                         Task { await validate(s.id) }
                     }
                     .disabled(validatingId != nil || !s.isActive)
@@ -196,7 +196,7 @@ struct DataView: View {
                     FactTag(text: s.adjustmentLabel)
                     FactTag(text: "\(s.timezone) · \(s.currency)")
                     Spacer()
-                    Text(s.id)
+                    Text(verbatim: s.id)
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -206,7 +206,7 @@ struct DataView: View {
             if !s.isActive {
                 if !s.conflictingFields.isEmpty {
                     LabeledContent("冲突字段") {
-                        Text(s.conflictingFields.joined(separator: ", "))
+                        Text(verbatim: s.conflictingFields.joined(separator: ", "))
                             .font(.callout.monospaced())
                             .textSelection(.enabled)
                     }
@@ -218,15 +218,15 @@ struct DataView: View {
 
             if let c = s.coverage {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 10)], spacing: 10) {
-                    MetricTile(label: "覆盖标的", value: "\(c.symbols.formatted())")
-                    MetricTile(label: "起始日期", value: c.dateRange.first ?? "—")
-                    MetricTile(label: "最新日期", value: c.dateRange.last ?? "—")
-                    MetricTile(label: "可用字段", value: "\(s.fields.count)")
+                    MetricTile(label: String(localized: "覆盖标的"), value: "\(c.symbols.formatted())")
+                    MetricTile(label: String(localized: "起始日期"), value: c.dateRange.first ?? "—")
+                    MetricTile(label: String(localized: "最新日期"), value: c.dateRange.last ?? "—")
+                    MetricTile(label: String(localized: "可用字段"), value: "\(s.fields.count)")
                 }
             }
 
             if let err = s.error {
-                Panel(title: "读取错误") {
+                Panel(title: String(localized: "读取错误")) {
                     Text(err)
                         .font(.callout.monospaced())
                         .foregroundStyle(QB.statusError)
@@ -234,7 +234,7 @@ struct DataView: View {
                 }
             }
 
-            Panel(title: "行情字段", detail: barFields.isEmpty ? "待探测" : "\(barFields.count) 列") {
+            Panel(title: String(localized: "行情字段"), detail: barFields.isEmpty ? String(localized: "待探测") : String(localized: "\(barFields.count) 列")) {
                 if barFields.isEmpty {
                     Text("—").foregroundStyle(.secondary)
                 } else {
@@ -243,44 +243,44 @@ struct DataView: View {
             }
 
             if !extraFields.isEmpty {
-                Panel(title: "扩展字段", detail: "\(extraFields.count) 列（可在因子公式中直接引用）") {
+                Panel(title: String(localized: "扩展字段"), detail: String(localized: "\(extraFields.count) 列（可在因子公式中直接引用）")) {
                     fieldGrid(extraFields)
                 }
             }
 
-            Panel(title: "位置与适配器") {
+            Panel(title: String(localized: "位置与适配器")) {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                     GridRow {
                         Text("数据路径").foregroundStyle(.secondary)
-                        Text(s.path).font(.callout.monospaced()).textSelection(.enabled)
+                        Text(verbatim: s.path).font(.callout.monospaced()).textSelection(.enabled)
                     }
                     GridRow {
                         Text("适配器").foregroundStyle(.secondary)
-                        Text(s.adapter == "standard" ? "内置标准格式 (standard)" : s.adapter)
+                        Text(s.adapter == "standard" ? String(localized: "内置标准格式 (standard)") : s.adapter)
                             .font(.callout.monospaced())
                             .textSelection(.enabled)
                     }
                     if let order = s.naturalOrder, !order.isEmpty {
                         GridRow {
                             Text("读取顺序").foregroundStyle(.secondary)
-                            Text(order == "by_time" ? "按时间截面分片 (by_time)" : "按标的分片 (by_symbol)")
+                            Text(order == "by_time" ? String(localized: "按时间截面分片 (by_time)") : String(localized: "按标的分片 (by_symbol)"))
                         }
                     }
                     if !s.memberships.isEmpty {
                         GridRow {
                             Text("时点成分表").foregroundStyle(.secondary)
-                            Text(s.memberships.joined(separator: ", ")).font(.callout.monospaced())
+                            Text(verbatim: s.memberships.joined(separator: ", ")).font(.callout.monospaced())
                         }
                     }
                 }
             }
 
             if let r = report, r.sourceId == s.id {
-                Panel(title: r.ok ? "抽样校验通过" : "抽样校验未通过", detail: "\(r.instruments) 个标的") {
+                Panel(title: r.ok ? String(localized: "抽样校验通过") : String(localized: "抽样校验未通过"), detail: String(localized: "\(r.instruments) 个标的")) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(r.samples, id: \.self) { sample in
                             HStack {
-                                Text(sample.what).font(.callout.monospaced())
+                                Text(verbatim: sample.what).font(.callout.monospaced())
                                 Spacer()
                                 Text("\(sample.rows) 行 · \(sample.millis) ms")
                                     .font(.callout.monospacedDigit())
@@ -308,7 +308,7 @@ struct DataView: View {
     private func fieldGrid(_ names: [String]) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], alignment: .leading, spacing: 8) {
             ForEach(names, id: \.self) { f in
-                Text(f)
+                Text(verbatim: f)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
                     .padding(.horizontal, 10)
@@ -323,9 +323,9 @@ struct DataView: View {
     private func sourceStatusBadge(_ s: SourceInfo) -> some View {
         let (color, text): (Color, String) = {
             if let label = s.status.disabledLabel { return (.secondary, label) }
-            if s.error != nil { return (QB.statusError, "无法读取") }
-            if s.coverage != nil { return (QB.statusOk, "可用") }
-            return (.secondary, "待检查")
+            if s.error != nil { return (QB.statusError, String(localized: "无法读取")) }
+            if s.coverage != nil { return (QB.statusOk, String(localized: "可用")) }
+            return (.secondary, String(localized: "待检查"))
         }()
         HStack(spacing: 5) {
             Circle().fill(color).frame(width: 7, height: 7)
@@ -346,7 +346,7 @@ struct DataView: View {
         return VStack(alignment: .leading, spacing: 22) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(u.name)
+                    Text(verbatim: u.name)
                         .font(.largeTitle.weight(.semibold))
                         .textSelection(.enabled)
                     if isDefault {
@@ -358,7 +358,7 @@ struct DataView: View {
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                     }
                     Spacer()
-                    Text(u.id)
+                    Text(verbatim: u.id)
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -374,14 +374,14 @@ struct DataView: View {
             }
 
             if u.kind == "static" {
-                Panel(title: "固定成分标的", detail: "\(u.symbols.count) 只") {
+                Panel(title: String(localized: "固定成分标的"), detail: String(localized: "\(u.symbols.count) 只")) {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 8)], alignment: .leading, spacing: 8) {
                         ForEach(u.symbols, id: \.self) { sym in
                             Button {
                                 appState.openInstrument(sym, sourceId: nil)
                             } label: {
                                 HStack(spacing: 6) {
-                                    Text(sym)
+                                    Text(verbatim: sym)
                                         .font(.callout.monospaced().weight(.medium))
                                         .lineLimit(1)
                                     Spacer(minLength: 2)
@@ -397,7 +397,7 @@ struct DataView: View {
                     }
                 }
             } else if u.kind == "membership" {
-                Panel(title: "时点动态成分") {
+                Panel(title: String(localized: "时点动态成分")) {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                         GridRow {
                             Text("成分数据源").foregroundStyle(.secondary)
@@ -412,12 +412,12 @@ struct DataView: View {
                         }
                         GridRow {
                             Text("成分表名").foregroundStyle(.secondary)
-                            Text(u.membership ?? u.id).font(.callout.monospaced())
+                            Text(verbatim: u.membership ?? u.id).font(.callout.monospaced())
                         }
                     }
                 }
             } else {
-                Panel(title: "全市场动态覆盖") {
+                Panel(title: String(localized: "全市场动态覆盖")) {
                     if let src = u.source {
                         HStack {
                             Text("绑定数据源").foregroundStyle(.secondary)
@@ -462,7 +462,7 @@ private struct SourceRow: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .center, spacing: 6) {
                 Circle().fill(dotColor).frame(width: 7, height: 7)
-                Text(source.name)
+                Text(verbatim: source.name)
                     .font(.body.weight(.medium))
                     .foregroundStyle(source.isActive ? .primary : .secondary)
                     .lineLimit(1)
@@ -479,7 +479,7 @@ private struct SourceRow: View {
                         .help("该市场的默认数据源：因子和策略未指定数据源时使用")
                 }
             }
-            Text("\(source.market) · \(source.frequency)\(source.coverage.map { " · \($0.symbols) 只" } ?? "")")
+            Text("\(source.market) · \(source.frequency)\(source.coverage.map { String(localized: " · \($0.symbols) 只") } ?? "")")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -492,8 +492,8 @@ private extension SourceStatus {
     var disabledLabel: String? {
         switch self {
         case .active: nil
-        case .conflict: "冲突"
-        case .unavailable: "不可用"
+        case .conflict: String(localized: "冲突")
+        case .unavailable: String(localized: "不可用")
         }
     }
 }
@@ -505,7 +505,7 @@ private struct UniverseRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline) {
-                Text(universe.name)
+                Text(verbatim: universe.name)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
                 Spacer()
@@ -515,7 +515,7 @@ private struct UniverseRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text("\(universe.market) · \(universe.kind == "static" ? "\(universe.symbols.count) 只" : universe.kindLabel)")
+            Text("\(universe.market) · \(universe.kind == "static" ? String(localized: "\(universe.symbols.count) 只") : universe.kindLabel)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -548,6 +548,13 @@ private struct RegisterSourceSheet: View {
     enum AdapterKind: String, CaseIterable, Identifiable {
         case standard = "已是标准格式"
         case custom = "自定义适配器"
+
+        var label: String {
+            switch self {
+            case .standard: return String(localized: "已是标准格式")
+            case .custom: return String(localized: "自定义适配器")
+            }
+        }
         var id: String { rawValue }
     }
 
@@ -570,7 +577,7 @@ private struct RegisterSourceSheet: View {
                     Button("选择…") { if let p = pick(directory: true) { path = p } }
                 }
                 Picker("市场", selection: $market) {
-                    ForEach(["US", "CN", "HK", "CRYPTO"], id: \.self) { Text($0).tag($0) }
+                    ForEach(["US", "CN", "HK", "CRYPTO"], id: \.self) { Text(verbatim: $0).tag($0) }
                 }
                 .onChange(of: market) { _, m in
                     if let d = Self.marketDefaults[m] { timezone = d.0; currency = d.1 }
@@ -589,7 +596,7 @@ private struct RegisterSourceSheet: View {
                     Text("全收益（含分红再投）").tag("total_return")
                 }
                 Picker("格式", selection: $adapterKind) {
-                    ForEach(AdapterKind.allCases) { Text($0.rawValue).tag($0) }
+                    ForEach(AdapterKind.allCases) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 if adapterKind == .standard {
@@ -610,7 +617,7 @@ private struct RegisterSourceSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("检查未通过，未注册：").font(.callout.weight(.medium))
                     ForEach(r.errors.prefix(6), id: \.self) { e in
-                        Text("• \(e)").font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
+                        Text(verbatim: "• \(e)").font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
                     }
                 }
             }
@@ -621,7 +628,7 @@ private struct RegisterSourceSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { isPresented = false }.keyboardShortcut(.cancelAction)
-                Button(isSaving ? "检查中…" : "检查并注册") { Task { await save() } }
+                Button(isSaving ? String(localized: "检查中…") : String(localized: "检查并注册")) { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(isSaving || id.isEmpty || path.isEmpty || (adapterKind == .custom && adapterPath.isEmpty))
             }
@@ -667,7 +674,7 @@ private struct RegisterSourceSheet: View {
                 await appState.loadSources()
                 guard appState.isCurrentGeneration(generation) else { return }
                 onRegistered(trimmedId)
-                appState.statusBanner = "已注册数据源 \(name.isEmpty ? trimmedId : name)（\(r.instruments) 个标的）"
+                appState.statusBanner = String(localized: "已注册数据源 \(name.isEmpty ? trimmedId : name)（\(r.instruments) 个标的）")
                 isPresented = false
             }
         } catch {
@@ -705,7 +712,7 @@ private struct RegisterUniverseSheet: View {
                 TextField("ID", text: $id, prompt: Text("例如 us_tech_core"))
                 TextField("名称", text: $name, prompt: Text("例如 美股核心科技池"))
                 Picker("市场", selection: $market) {
-                    ForEach(["US", "CN", "HK", "CRYPTO"], id: \.self) { Text($0).tag($0) }
+                    ForEach(["US", "CN", "HK", "CRYPTO"], id: \.self) { Text(verbatim: $0).tag($0) }
                 }
                 .onChange(of: market) { _, _ in
                     sourceId = marketSources.first?.id ?? ""
@@ -723,7 +730,7 @@ private struct RegisterUniverseSheet: View {
                 } else {
                     Picker("数据源", selection: $sourceId) {
                         ForEach(marketSources) { s in
-                            Text(s.name).tag(s.id)
+                            Text(verbatim: s.name).tag(s.id)
                         }
                     }
                     if kind == "membership" {
@@ -741,7 +748,7 @@ private struct RegisterUniverseSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { isPresented = false }.keyboardShortcut(.cancelAction)
-                Button(isSaving ? "保存中…" : "创建标的池") { Task { await save() } }
+                Button(isSaving ? String(localized: "保存中…") : String(localized: "创建标的池")) { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(isSaving || id.trimmingCharacters(in: .whitespaces).isEmpty || (kind != "static" && sourceId.isEmpty))
             }
@@ -772,7 +779,7 @@ private struct RegisterUniverseSheet: View {
                 }
                 .filter { !$0.isEmpty }
             if parsed.isEmpty {
-                errorMsg = "请至少填写一个标的代码"
+                errorMsg = String(localized: "请至少填写一个标的代码")
                 return
             }
             body["symbols"] = parsed
@@ -791,7 +798,7 @@ private struct RegisterUniverseSheet: View {
             await appState.refreshAll()
             guard appState.isCurrentGeneration(generation) else { return }
             onRegistered(info.id)
-            appState.statusBanner = "已创建标的池 \(info.name)"
+            appState.statusBanner = String(localized: "已创建标的池 \(info.name)")
             isPresented = false
         } catch {
             errorMsg = error.localizedDescription

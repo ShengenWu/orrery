@@ -16,6 +16,13 @@ struct OverviewView: View {
     enum SymbolSort: String, CaseIterable, Identifiable {
         case pnl = "按盈亏"
         case count = "按笔数"
+
+        var label: String {
+            switch self {
+            case .pnl: return String(localized: "按盈亏")
+            case .count: return String(localized: "按笔数")
+            }
+        }
         var id: String { rawValue }
     }
 
@@ -134,7 +141,7 @@ struct OverviewView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
-                Text(run.strategyName)
+                Text(verbatim: run.strategyName)
                     .font(.largeTitle.weight(.semibold))
                     .lineLimit(1)
                     .textSelection(.enabled)
@@ -170,16 +177,16 @@ struct OverviewView: View {
                         if let tf = run.timeframe, tf != "1d" { FactTag(text: tf) }
                         if let w = run.window {
                             if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
-                                FactTag(text: "样本内 \(span(w.inSample, timezone: timezone))")
-                                FactTag(text: "样本外 \(span(w.outOfSample, timezone: timezone))")
+                                FactTag(text: String(localized: "样本内 \(span(w.inSample, timezone: timezone))"))
+                                FactTag(text: String(localized: "样本外 \(span(w.outOfSample, timezone: timezone))"))
                             } else {
-                                FactTag(text: "区间 \(span(w.inSample, timezone: timezone))")
+                                FactTag(text: String(localized: "区间 \(span(w.inSample, timezone: timezone))"))
                             }
                         } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
-                            FactTag(text: "样本外 \(span(run.snoopingGuard.oosWindow, timezone: timezone))")
+                            FactTag(text: String(localized: "样本外 \(span(run.snoopingGuard.oosWindow, timezone: timezone))"))
                         }
                         if let origin = run.origin {
-                            FactTag(text: origin.kind == "equity" ? "导入 · 净值" : "导入 · 目标仓位")
+                            FactTag(text: origin.kind == "equity" ? String(localized: "导入 · 净值") : String(localized: "导入 · 目标仓位"))
                                 .help(origin.report ?? origin.path)
                         }
                         if let parent = parentRun {
@@ -222,7 +229,7 @@ struct OverviewView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(run.verdictReason.isEmpty ? "标记研究结论" : run.verdictReason)
+        .help(run.verdictReason.isEmpty ? String(localized: "标记研究结论") : run.verdictReason)
     }
 
     private func lineageParentChip(run: BacktestRunSummary, parent: BacktestRunSummary) -> some View {
@@ -237,7 +244,7 @@ struct OverviewView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.turn.up.left")
                         .font(.caption2)
-                    Text(parent.strategyName)
+                    Text(verbatim: parent.strategyName)
                         .lineLimit(1)
                 }
             }
@@ -315,22 +322,22 @@ struct OverviewView: View {
         let inSample = run.metrics.inSample
         let benchOos = run.metrics.benchmarkOos
         let excess = oos.cagr - benchOos.cagr
-        let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 }.map { $0.split(separator: ":").last.map(String.init) ?? $0 } ?? "基准"
+        let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 }.map { $0.split(separator: ":").last.map(String.init) ?? $0 } ?? String(localized: "基准")
         let equityOnly = run.origin?.kind == "equity"
 
         return LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
-            MetricTile(label: "样本外年化", value: QB.signedPct(oos.cagr), color: QB.signColor(oos.cagr))
-            MetricTile(label: "\(bench) 同期", value: QB.signedPct(benchOos.cagr))
-            MetricTile(label: "样本外超额", value: QB.signedPct(excess), color: QB.signColor(excess))
-            MetricTile(label: "样本内年化", value: QB.signedPct(inSample.cagr), color: QB.signColor(inSample.cagr))
-            MetricTile(label: "样本外夏普", value: QB.num(oos.sharpe))
-            MetricTile(label: "样本外索提诺", value: QB.num(oos.sortino))
-            MetricTile(label: "样本外卡玛", value: QB.num(oos.calmar))
-            MetricTile(label: "样本外年化波动", value: QB.pct(oos.annualVol, digits: 1))
-            MetricTile(label: "最大回撤", value: QB.pct(run.metrics.full.maxDd), color: QB.loss)
-            MetricTile(label: "年化换手", value: equityOnly ? "—" : String(format: "%.1f×", run.metrics.full.turnoverAnnual))
-            MetricTile(label: "胜率", value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
-            MetricTile(label: "交易次数", value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)")
+            MetricTile(label: String(localized: "样本外年化"), value: QB.signedPct(oos.cagr), color: QB.signColor(oos.cagr))
+            MetricTile(label: String(localized: "\(bench) 同期"), value: QB.signedPct(benchOos.cagr))
+            MetricTile(label: String(localized: "样本外超额"), value: QB.signedPct(excess), color: QB.signColor(excess))
+            MetricTile(label: String(localized: "样本内年化"), value: QB.signedPct(inSample.cagr), color: QB.signColor(inSample.cagr))
+            MetricTile(label: String(localized: "样本外夏普"), value: QB.num(oos.sharpe))
+            MetricTile(label: String(localized: "样本外索提诺"), value: QB.num(oos.sortino))
+            MetricTile(label: String(localized: "样本外卡玛"), value: QB.num(oos.calmar))
+            MetricTile(label: String(localized: "样本外年化波动"), value: QB.pct(oos.annualVol, digits: 1))
+            MetricTile(label: String(localized: "最大回撤"), value: QB.pct(run.metrics.full.maxDd), color: QB.loss)
+            MetricTile(label: String(localized: "年化换手"), value: equityOnly ? "—" : String(format: "%.1f×", run.metrics.full.turnoverAnnual))
+            MetricTile(label: String(localized: "胜率"), value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
+            MetricTile(label: String(localized: "交易次数"), value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)")
         }
     }
 
@@ -399,7 +406,7 @@ struct OverviewView: View {
         let market = appState.workspace?.universe(summary?.universeId)?.market
         let saveSource = appState.backtestSource(summary?.sourceId, market: market)
 
-        return Panel(title: "调参沙盒", detail: hasChanges ? "实时预览中（未落库）" : nil) {
+        return Panel(title: String(localized: "调参沙盒"), detail: hasChanges ? String(localized: "实时预览中（未落库）") : nil) {
             HStack(spacing: 8) {
                 if canPreview && isPreviewing {
                     ProgressView().controlSize(.small)
@@ -410,7 +417,7 @@ struct OverviewView: View {
                     }
                     .controlSize(.small)
 
-                    Button(isSavingSandbox ? "保存中…" : "保存为新运行") {
+                    Button(isSavingSandbox ? String(localized: "保存中…") : String(localized: "保存为新运行")) {
                         Task { await commitSandbox(baseRun: baseRun) }
                     }
                     .buttonStyle(.borderedProminent)
@@ -433,7 +440,7 @@ struct OverviewView: View {
                         ForEach($sandboxSignals) { $sig in
                             let fname = appState.factors.first(where: { $0.id == sig.factorId })?.name ?? sig.factorId
                             HStack(spacing: 12) {
-                                Text(fname)
+                                Text(verbatim: fname)
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1)
                                     .frame(width: 200, alignment: .leading)
@@ -496,7 +503,7 @@ struct OverviewView: View {
             let legacy = baseRun.spec?.portfolio.selection
             if long?["type"]?.string == "top_n" || legacy?.type == "top_n" {
                 let original = long?["n"]?.positiveInt ?? legacy?.n ?? 5
-                Stepper(rank == nil ? "Top \(sandboxTopN)" : "多头 Top \(sandboxTopN)",
+                Stepper(rank == nil ? String(localized: "Top \(sandboxTopN)") : String(localized: "多头 Top \(sandboxTopN)"),
                         value: $sandboxTopN, in: 1...max(50, original))
                     .font(.callout.monospacedDigit())
                     .fixedSize()
@@ -526,7 +533,7 @@ struct OverviewView: View {
         let rebalance = Group {
             if let schedule = baseRun.spec?.portfolio.rebalanceConfig?.schedule,
                let key = schedule.editableBarKey {
-                Stepper(key == "n" ? "每 \(sandboxRebalanceBar) 根调仓" : "调仓 · 第 \(sandboxRebalanceBar) 根",
+                Stepper(key == "n" ? String(localized: "每 \(sandboxRebalanceBar) 根调仓") : String(localized: "调仓 · 第 \(sandboxRebalanceBar) 根"),
                         value: $sandboxRebalanceBar, in: 1...Int(UInt32.max))
                 .font(.callout.monospacedDigit())
                 .fixedSize()
@@ -592,8 +599,8 @@ struct OverviewView: View {
                 return .object(fields)
             }
         }
-        let note = "沙盒调参 · 滑点 \(QB.num(sandboxSlippage, digits: 1)) bp"
-        let stratName = forCommit ? "\(baseRun.strategyName) (调参)" : baseRun.strategyName
+        let note = String(localized: "沙盒调参 · 滑点 \(QB.num(sandboxSlippage, digits: 1)) bp")
+        let stratName = forCommit ? String(localized: "\(baseRun.strategyName) (调参)") : baseRun.strategyName
         let strategy = spec.sandboxStrategy(
             name: stratName, parentRunId: baseRun.runId, changeNote: note, signals: signals,
             topN: sandboxTopN, shortTopN: sandboxShortTopN, weighting: sandboxWeighting,
@@ -629,7 +636,7 @@ struct OverviewView: View {
         let sessionId = previewSessionId
         guard let payload = buildSandboxPayload(baseRun: baseRun, forCommit: false) else {
             isPreviewing = false
-            sandboxError = "至少保留一个非零权重因子"
+            sandboxError = String(localized: "至少保留一个非零权重因子")
             return
         }
         sandboxError = nil
@@ -694,7 +701,7 @@ struct OverviewView: View {
             appState.selectedRunId = saved.runId
             await appState.loadEquity(runId: saved.runId)
             await appState.loadRunSymbols(runId: saved.runId)
-            appState.statusBanner = "已保存沙盒派生运行"
+            appState.statusBanner = String(localized: "已保存沙盒派生运行")
         } catch {
             guard isCurrentPreview(generation, runId: baseRun.runId) else { return }
             sandboxError = error.localizedDescription
@@ -718,11 +725,11 @@ struct OverviewView: View {
     private func detailGrid(run: BacktestRunSummary, points: [DatedEquity]) -> some View {
         Grid(horizontalSpacing: 14, verticalSpacing: 14) {
             GridRow {
-                Panel(title: "回撤") {
+                Panel(title: String(localized: "回撤")) {
                     Chart(points) { p in
-                        AreaMark(x: .value("日期", p.date), y: .value("回撤", p.drawdown))
+                        AreaMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "回撤"), p.drawdown))
                             .foregroundStyle(QB.loss.opacity(0.25))
-                        LineMark(x: .value("日期", p.date), y: .value("回撤", p.drawdown))
+                        LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "回撤"), p.drawdown))
                             .foregroundStyle(QB.loss)
                             .lineStyle(StrokeStyle(lineWidth: 1.2))
                     }
@@ -741,7 +748,7 @@ struct OverviewView: View {
             }
 
             GridRow {
-                Panel(title: "成本 → 样本外年化") {
+                Panel(title: String(localized: "成本 → 样本外年化")) {
                     if run.costSensitivity.isEmpty {
                         Text("—")
                             .font(.title3)
@@ -752,10 +759,10 @@ struct OverviewView: View {
                 }
                 .frame(maxHeight: .infinity, alignment: .top)
 
-                Panel(title: "逐年超额") {
+                Panel(title: String(localized: "逐年超额")) {
                     let rows = Array(run.yearlyReturns.suffix(8))
                     Chart(rows) { row in
-                        BarMark(x: .value("年份", String(row.year)), y: .value("超额", row.excessReturn))
+                        BarMark(x: .value(String(localized: "年份"), String(row.year)), y: .value(String(localized: "超额"), row.excessReturn))
                             .foregroundStyle(QB.signColor(row.excessReturn))
                             .cornerRadius(3)
                     }
@@ -778,7 +785,7 @@ struct OverviewView: View {
         return Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
             GridRow {
                 Text("成本").gridColumnAlignment(.leading)
-                Text("")
+                Text(verbatim: "")
                 Text("年化").gridColumnAlignment(.trailing)
                 Text("夏普").gridColumnAlignment(.trailing)
             }
@@ -817,13 +824,13 @@ struct OverviewView: View {
         let displayedRows = showAllSymbols || rows.count <= 30 ? rows : Array(rows.prefix(30))
 
         return Panel(
-            title: "交易标的明细",
-            detail: summaries == nil ? nil : "\(rows.count) 只标的 · \(totalTrades) 笔交易"
+            title: String(localized: "交易标的明细"),
+            detail: summaries == nil ? nil : String(localized: "\(rows.count) 只标的 · \(totalTrades) 笔交易")
         ) {
             if rows.count > 1 {
                 Picker("排序", selection: $symbolSort) {
                     ForEach(SymbolSort.allCases) { s in
-                        Text(s.rawValue).tag(s)
+                        Text(s.label).tag(s)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -922,20 +929,20 @@ private struct EquityChartSection: View {
         let shown = hovered ?? pts.last
 
         Panel(
-            title: "净值曲线",
+            title: String(localized: "净值曲线"),
             detail: shown.map { point in
                 let label = run.timeframe == "4h" ? QB.formatBarTime(point.label, timezone: timezone) : point.label
-                return "\(label)  策略 \(QB.num(point.equity))  基准 \(QB.num(point.benchmark))"
+                return String(localized: "\(label)  策略 \(QB.num(point.equity))  基准 \(QB.num(point.benchmark))")
             }
         ) {
             HStack(spacing: 14) {
                 if previewPoints != nil {
-                    LegendItem(label: "沙盒预览", color: QB.strategy)
-                    LegendItem(label: "原方案", color: QB.strategy.opacity(0.42), dashed: true)
+                    LegendItem(label: String(localized: "沙盒预览"), color: QB.strategy)
+                    LegendItem(label: String(localized: "原方案"), color: QB.strategy.opacity(0.42), dashed: true)
                 } else {
-                    LegendItem(label: "策略", color: QB.strategy)
+                    LegendItem(label: String(localized: "策略"), color: QB.strategy)
                 }
-                LegendItem(label: "基准", color: QB.benchmark, dashed: true)
+                LegendItem(label: String(localized: "基准"), color: QB.benchmark, dashed: true)
                 if oosStart != nil, run.window?.outOfSample.first?.isEmpty == false {
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 2).fill(.primary.opacity(0.10)).frame(width: 12, height: 10)
@@ -947,28 +954,28 @@ private struct EquityChartSection: View {
             Chart {
                 if let oosStart, let lastDate, run.window?.outOfSample.first?.isEmpty == false {
                     RectangleMark(
-                        xStart: .value("开始", oosStart),
-                        xEnd: .value("结束", lastDate)
+                        xStart: .value(String(localized: "开始"), oosStart),
+                        xEnd: .value(String(localized: "结束"), lastDate)
                     )
                     .foregroundStyle(.primary.opacity(0.06))
                 }
 
                 ForEach(pts) { p in
-                    LineMark(x: .value("日期", p.date), y: .value("净值", p.benchmark), series: .value("系列", "基准"))
+                    LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "净值"), p.benchmark), series: .value(String(localized: "系列"), String(localized: "基准")))
                         .foregroundStyle(QB.benchmark.opacity(0.7))
                         .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
                 }
 
                 if previewPoints != nil {
                     ForEach(basePoints) { p in
-                        LineMark(x: .value("日期", p.date), y: .value("净值", p.equity), series: .value("系列", "原方案"))
+                        LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "净值"), p.equity), series: .value(String(localized: "系列"), String(localized: "原方案")))
                             .foregroundStyle(QB.strategy.opacity(0.38))
                             .lineStyle(StrokeStyle(lineWidth: 1.3, dash: [3, 3]))
                     }
                 }
 
                 ForEach(pts) { p in
-                    LineMark(x: .value("日期", p.date), y: .value("净值", p.equity), series: .value("系列", "策略"))
+                    LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "净值"), p.equity), series: .value(String(localized: "系列"), String(localized: "策略")))
                         .foregroundStyle(QB.strategy)
                         .lineStyle(StrokeStyle(lineWidth: 2))
                 }
@@ -1051,7 +1058,7 @@ private struct TradedSymbolRow: View {
         Button(action: action) {
             HStack(spacing: 12) {
                 HStack(spacing: 6) {
-                    Text(row.symbol)
+                    Text(verbatim: row.symbol)
                         .font(.callout.monospaced().weight(.medium))
                         .lineLimit(1)
                     if abs(row.endingWeight) > 1e-4 {

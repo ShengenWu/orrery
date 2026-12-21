@@ -24,9 +24,9 @@ struct OOSGrantDraft {
             let detail = response.localizedDescription
             let fallback: String
             switch response.code {
-            case 403: fallback = "引擎拒绝了额度审批"
-            case 404: fallback = "找不到该研究假设"
-            default: fallback = "引擎返回错误"
+            case 403: fallback = String(localized: "引擎拒绝了额度审批")
+            case 404: fallback = String(localized: "找不到该研究假设")
+            default: fallback = String(localized: "引擎返回错误")
             }
             return "\(response.code) · \(detail.isEmpty ? fallback : detail)"
         }
@@ -90,7 +90,7 @@ struct ResearchSettings: View {
                     Button("刷新") { refreshRevision &+= 1 }
                 }
             } header: {
-                Text(verbatim: "研究假设与样本外额度")
+                Text("研究假设与样本外额度")
             }
         }
         .formStyle(.grouped)
@@ -157,7 +157,7 @@ struct ResearchSettings: View {
                 Text(verbatim: hypothesis.id)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
-                Text("\(hypothesis.status.label) · 样本外 已用 \(hypothesis.oosUsed) / 额度 \(hypothesis.oosBudget)")
+                Text("\(hypothesis.status.label) · 样本外 已用 \(hypothesis.oosUsed.formatted()) / 额度 \(hypothesis.oosBudget.formatted())")
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -187,7 +187,7 @@ private struct OOSGrantSheet: View {
             Stepper("增加 \(draft.delta) 次", value: $draft.delta, in: OOSGrantDraft.deltaRange)
                 .disabled(isSubmitting)
             if let budget = draft.budget(after: hypothesis.oosBudget) {
-                Text("额度 \(hypothesis.oosBudget) → \(budget)").monospacedDigit()
+                Text("额度 \(hypothesis.oosBudget.formatted()) → \(budget.formatted())").monospacedDigit()
             }
             TextField("理由", text: $draft.reason, axis: .vertical)
                 .textFieldStyle(.roundedBorder)

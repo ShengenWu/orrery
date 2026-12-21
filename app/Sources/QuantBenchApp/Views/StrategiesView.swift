@@ -83,7 +83,7 @@ struct StrategiesView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if appState.selectedRun == nil {
                 ContentUnavailableView {
-                    Label(appState.runs.isEmpty ? "还没有回测" : "选择一次运行", systemImage: "chart.line.uptrend.xyaxis")
+                    Label(appState.runs.isEmpty ? String(localized: "还没有回测") : String(localized: "选择一次运行"), systemImage: "chart.line.uptrend.xyaxis")
                 } description: {
                     EmptyView()
                 } actions: {
@@ -128,7 +128,7 @@ struct StrategiesView: View {
         } else if let p = run.spec?.portfolio {
             parts.append("\(p.selection?.label ?? "—") · \(p.rebalanceLabel)")
         } else if run.origin != nil {
-            parts.append("导入")
+            parts.append(String(localized: "导入"))
         }
         return parts.joined(separator: " · ")
     }
@@ -151,7 +151,7 @@ private struct RunRow: View {
                     if let vColor = verdictDotColor {
                         Circle().fill(vColor).frame(width: 6.5, height: 6.5)
                     }
-                    Text(run.strategyName)
+                    Text(verbatim: run.strategyName)
                         .font(.body.weight(.medium))
                         .lineLimit(1)
                 }
@@ -194,7 +194,7 @@ private struct BacktestComposer: View {
     @Binding var isPresented: Bool
 
     @State private var selectedFactorIds: Set<String> = []
-    @State private var strategyName = "Interactive Combo"
+    @State private var strategyName = String(localized: "Interactive Combo")
     @State private var topN: Int = 5
     @State private var rebalance = "weekly_mon"
     @State private var universeId: String?
@@ -226,7 +226,7 @@ private struct BacktestComposer: View {
                                     if on { selectedFactorIds.insert(f.id) } else { selectedFactorIds.remove(f.id) }
                                 }
                             )) {
-                                Text(f.name)
+                                Text(verbatim: f.name)
                             }
                         }
                     }
@@ -251,21 +251,21 @@ private struct BacktestComposer: View {
                 Picker("数据源", selection: $sourceId) {
                     Text("未选择").tag(String?.none)
                     ForEach(sourceOptions) { s in
-                        Text(s.name).tag(Optional(s.id))
+                        Text(verbatim: s.name).tag(Optional(s.id))
                     }
                 }
 
                 LabeledContent("样本内") {
                     HStack {
-                        TextField("", text: $isStart).frame(width: 100).labelsHidden()
+                        TextField(String(), text: $isStart).frame(width: 100).labelsHidden()
                         Text("至 样本外开始前一天").foregroundStyle(.secondary)
                     }
                 }
                 LabeledContent("样本外") {
                     HStack {
-                        TextField("", text: $oosStart).frame(width: 100).labelsHidden()
+                        TextField(String(), text: $oosStart).frame(width: 100).labelsHidden()
                         Text("至")
-                        TextField("", text: $oosEnd, prompt: Text("数据末尾")).frame(width: 100).labelsHidden()
+                        TextField(String(), text: $oosEnd, prompt: Text("数据末尾")).frame(width: 100).labelsHidden()
                     }
                 }
 
@@ -300,7 +300,7 @@ private struct BacktestComposer: View {
                 Spacer()
                 Button("取消") { isPresented = false }
                     .keyboardShortcut(.cancelAction)
-                Button(isRunning ? "回测中…" : "运行回测") { Task { await run() } }
+                Button(isRunning ? String(localized: "回测中…") : String(localized: "运行回测")) { Task { await run() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(isRunning || selectedFactorIds.isEmpty || strategyName.isEmpty || universeId == nil
                               || !sourceOptions.contains(where: { $0.id == sourceId }))
@@ -318,7 +318,7 @@ private struct BacktestComposer: View {
     private var executionNote: String {
         guard let m = market else { return "" }
         let e = m.execution
-        return "执行规则取 \(m.market) 市场预设：信号滞后 \(e.signalLagBars) 根 K 线、次日开盘成交、佣金 \(QB.num(e.commissionBps)) bp、点差 \(QB.num(e.spreadBps)) bp；基准 \(m.defaultBenchmark)。"
+        return String(localized: "执行规则取 \(m.market) 市场预设：\(e.fillTimingLabel)成交、佣金 \(QB.num(e.commissionBps)) bp、点差 \(QB.num(e.spreadBps)) bp；基准 \(m.defaultBenchmark)。")
     }
 
     /// Start from the selected run, so 新建回测 reads as "change one thing and rerun".
@@ -352,7 +352,7 @@ private struct BacktestComposer: View {
         guard let universeId, let sourceId, sourceOptions.contains(where: { $0.id == sourceId }) else { return }
         let sourceMarket = self.universe?.market
         guard QB.date(isStart) != nil, QB.date(oosStart) != nil, let isEnd = dayBefore(oosStart) else {
-            errorMsg = "日期格式应为 YYYY-MM-DD"
+            errorMsg = String(localized: "日期格式应为 YYYY-MM-DD")
             return
         }
         let end = oosEnd.trimmingCharacters(in: .whitespaces).isEmpty ? dataEnd : oosEnd
@@ -405,7 +405,7 @@ private struct BacktestComposer: View {
             await appState.loadEquity(runId: summary.runId)
             await appState.loadRunSymbols(runId: summary.runId)
             await appState.loadChart()
-            appState.statusBanner = String(format: "回测完成，用时 %.0f ms", ms)
+            appState.statusBanner = String(localized: "回测完成，用时 \(QB.num(ms, digits: 0)) ms")
             isPresented = false
         } catch {
             errorMsg = error.localizedDescription

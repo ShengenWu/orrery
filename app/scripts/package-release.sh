@@ -311,8 +311,11 @@ check_qb_version "$EXTRACT_QB"
 
 check_distribution() {
   local root="$1" format="$2" bundle="$1/Orrery.app" license
-  "$PYTHON" - "$root" "$format" <<'PY'
+  "$PYTHON" - "$root" "$format" app/Localization/Localizable.xcstrings <<'PY'
+import json
 from pathlib import Path
+import plistlib
+import subprocess
 import sys
 
 root, kind = Path(sys.argv[1]), sys.argv[2]
@@ -327,6 +330,42 @@ bundle = root / "Orrery.app"
 if actual != expected or not bundle.is_dir() or bundle.is_symlink():
     sys.exit(f"Unexpected {kind} top-level entries: {sorted(actual)}")
 print(f"{kind} top level: {', '.join(sorted(actual))}")
+
+languages = ["zh-Hans", "zh-Hant", "en"]
+with (bundle / "Contents/Info.plist").open("rb") as file:
+    info = plistlib.load(file)
+if info.get("CFBundleLocalizations") != languages or info.get("CFBundleDevelopmentRegion") != "en":
+    sys.exit(f"{kind}: invalid bundle localization metadata")
+
+catalog_keys = set(json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))["strings"])
+if not catalog_keys:
+    sys.exit("Empty source localization catalog")
+
+def read_table(path):
+    if not path.is_file() or path.is_symlink():
+        sys.exit(f"{kind}: missing regular localization file {path}")
+    data = subprocess.check_output(["/usr/bin/plutil", "-convert", "json", "-o", "-", "--", str(path)])
+    entries = json.loads(data)
+    if not isinstance(entries, dict) or not entries:
+        sys.exit(f"{kind}: invalid or empty localization table {path}")
+    return entries
+
+for language in languages:
+    directory = bundle / "Contents/Resources" / f"{language}.lproj"
+    if not directory.is_dir() or directory.is_symlink():
+        sys.exit(f"{kind}: missing localization directory {directory}")
+    strings = read_table(directory / "Localizable.strings")
+    if any(not isinstance(value, str) or not value.strip() for value in strings.values()):
+        sys.exit(f"{kind}: invalid or empty translation in {language}")
+    keys = set(strings)
+    stringsdict = directory / "Localizable.stringsdict"
+    if stringsdict.exists() or stringsdict.is_symlink():
+        keys.update(read_table(stringsdict))
+    if keys != catalog_keys:
+        missing = sorted(catalog_keys - keys)
+        extra = sorted(keys - catalog_keys)
+        sys.exit(f"{kind}: {language} localization keys differ, missing {missing}, extra {extra}")
+    print(f"{kind}: {language} Localizable has {len(keys)} keys, matching the archived catalog")
 PY
   for license in LICENSE NOTICE THIRD_PARTY_LICENSES; do
     diff -q "$license" "$bundle/Contents/Resources/$license"

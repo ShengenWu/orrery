@@ -60,6 +60,9 @@ for license in "${LICENSE_FILES[@]}"; do
 done
 COPYFILE_DISABLE=1 cp -R "$REPO_DIR/examples/demo-workspace" "$BUNDLE/Contents/Resources/"
 
+xcrun xcstringstool compile "$APP_DIR/Localization/Localizable.xcstrings" \
+  --output-directory "$BUNDLE/Contents/Resources" --serialization-format binary
+
 # App icon: Icon Composer document (layered SVG, Liquid Glass rendered by the system).
 ICON_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/quantbench-icon.XXXXXX")"
 trap 'rm -rf "$ICON_TEMP"' EXIT
@@ -76,6 +79,12 @@ cat > "$BUNDLE/Contents/Info.plist" << EOF
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh-Hans</string>
+    <string>zh-Hant</string>
+    <string>en</string>
+  </array>
   <key>CFBundleExecutable</key>
   <string>QuantBenchApp</string>
   <key>CFBundleIdentifier</key>

@@ -151,7 +151,7 @@ struct FactorsView: View {
             if let display = appState.displayedFactorEvaluation {
                 let isPrevious = display.key != appState.selectedFactorEvaluationKey
                 if isPrevious {
-                    Text("正在显示：\(display.factorName) · \(display.universeName) · \(display.windowName)")
+                    Text("正在显示：\(display.factorName) · \(display.universeName) · \(display.window.label)")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -192,20 +192,20 @@ struct FactorsView: View {
             get: { universe?.id },
             set: { appState.evalUniverseId = $0; appState.evalSourceId = nil; reevaluate() }
         )) {
-            ForEach(appState.workspace?.universes ?? []) { u in Text(u.name).tag(Optional(u.id)) }
+            ForEach(appState.workspace?.universes ?? []) { u in Text(verbatim: u.name).tag(Optional(u.id)) }
         }
         let sourcePicker = Picker("数据源", selection: Binding(
             get: { appState.evalSourceId },
             set: { appState.evalSourceId = $0; reevaluate() }
         )) {
-            Text(appState.sourceName(primary)).tag(String?.none)
-            ForEach(sources.filter { $0.id != primary }) { s in Text(s.name).tag(Optional(s.id)) }
+            Text(verbatim: appState.sourceName(primary)).tag(String?.none)
+            ForEach(sources.filter { $0.id != primary }) { s in Text(verbatim: s.name).tag(Optional(s.id)) }
         }
         let windowPicker = Picker("时间窗", selection: Binding(
             get: { appState.evalWindow },
             set: { appState.evalWindow = $0; reevaluate() }
         )) {
-            ForEach(EvalWindow.allCases) { Text($0.rawValue).tag($0) }
+            ForEach(EvalWindow.allCases) { Text($0.label).tag($0) }
         }
         .pickerStyle(.segmented)
         .fixedSize()
@@ -259,15 +259,15 @@ struct FactorsView: View {
             MetricTile(label: "Rank IC", value: String(format: "%+.3f", ev.meanRankIc), color: QB.signColor(ev.meanRankIc))
             MetricTile(label: "Rank ICIR", value: String(format: "%.2f", ev.rankIcir))
             MetricTile(label: "IC > 0", value: QB.pct(ev.icPositiveRatio, digits: 0))
-            MetricTile(label: "多空年化", value: QB.signedPct(ev.longShortCagr, digits: 1), color: QB.signColor(ev.longShortCagr))
-            MetricTile(label: "日均换手", value: QB.pct(ev.avgDailyTurnover, digits: 1))
-            MetricTile(label: "预测期", value: "\(ev.forwardDays) 日")
+            MetricTile(label: String(localized: "多空年化"), value: QB.signedPct(ev.longShortCagr, digits: 1), color: QB.signColor(ev.longShortCagr))
+            MetricTile(label: String(localized: "日均换手"), value: QB.pct(ev.avgDailyTurnover, digits: 1))
+            MetricTile(label: String(localized: "预测期"), value: String(localized: "\(ev.forwardDays) 日"))
         }
     }
 
     private func charts(_ ev: FactorEvaluation) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            ChartCard(title: "分组净值") {
+            ChartCard(title: String(localized: "分组净值")) {
                 HStack(spacing: 12) {
                     ForEach(0..<5, id: \.self) { i in
                         LegendItem(label: "Q\(i + 1)", color: Self.quantileColors[i])
@@ -278,12 +278,12 @@ struct FactorsView: View {
             }
 
             HStack(alignment: .top, spacing: 14) {
-                ChartCard(title: "月度 Rank IC") {
+                ChartCard(title: String(localized: "月度 Rank IC")) {
                     EmptyView()
                 } content: {
                     icChart(ev)
                 }
-                ChartCard(title: "分组年化") {
+                ChartCard(title: String(localized: "分组年化")) {
                     EmptyView()
                 } content: {
                     quantileBars(ev)
@@ -294,7 +294,7 @@ struct FactorsView: View {
 
     private func quantileBars(_ ev: FactorEvaluation) -> some View {
         Chart(Array(ev.quantileCagr.enumerated()), id: \.offset) { idx, cagr in
-            BarMark(x: .value("分组", "Q\(idx + 1)"), y: .value("年化", cagr))
+            BarMark(x: .value(String(localized: "分组"), "Q\(idx + 1)"), y: .value(String(localized: "年化"), cagr))
                 .foregroundStyle(Self.quantileColors[min(idx, 4)])
                 .cornerRadius(3)
                 .annotation(position: cagr >= 0 ? .top : .bottom) {
@@ -362,10 +362,10 @@ struct FactorsView: View {
     private func icChart(_ ev: FactorEvaluation) -> some View {
         Chart {
             ForEach(cachedMonthlyIc) { m in
-                BarMark(x: .value("月份", m.date, unit: .month), y: .value("IC", m.value))
+                BarMark(x: .value(String(localized: "月份"), m.date, unit: .month), y: .value("IC", m.value))
                     .foregroundStyle(m.value >= 0 ? QB.gain : QB.loss)
             }
-            RuleMark(y: .value("均值", ev.meanRankIc))
+            RuleMark(y: .value(String(localized: "均值"), ev.meanRankIc))
                 .foregroundStyle(.secondary)
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
         }
@@ -389,9 +389,9 @@ struct FactorsView: View {
     private func quantileChart(_ ev: FactorEvaluation) -> some View {
         Chart(cachedQuantileSeries) { p in
             LineMark(
-                x: .value("日期", p.date),
-                y: .value("净值", p.value),
-                series: .value("分组", p.label)
+                x: .value(String(localized: "日期"), p.date),
+                y: .value(String(localized: "净值"), p.value),
+                series: .value(String(localized: "分组"), p.label)
             )
             .foregroundStyle(Self.quantileColors[min(max(p.quantile - 1, 0), 4)])
             .lineStyle(StrokeStyle(lineWidth: p.quantile == 5 || p.quantile == 1 ? 2 : 1.2))
@@ -426,7 +426,7 @@ struct FactorRow: View {
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(factor.name)
+                    Text(verbatim: factor.name)
                         .font(.body.weight(.medium))
                         .lineLimit(1)
                     Spacer()
@@ -434,7 +434,7 @@ struct FactorRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text(factor.id)
+                Text(verbatim: factor.id)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -459,6 +459,13 @@ struct NewFactorSheet: View {
     enum SourceMode: String, CaseIterable, Identifiable {
         case dsl = "DSL 公式"
         case artifact = "外部文件"
+
+        var label: String {
+            switch self {
+            case .dsl: return String(localized: "DSL 公式")
+            case .artifact: return String(localized: "外部文件")
+            }
+        }
         var id: String { rawValue }
     }
 
@@ -470,22 +477,22 @@ struct NewFactorSheet: View {
     }
 
     static let operators: [OperatorToken] = [
-        OperatorToken(name: "cs_zscore", snippet: "cs_zscore()", usage: "cs_zscore(x) — 截面标准化"),
-        OperatorToken(name: "cs_rank", snippet: "cs_rank()", usage: "cs_rank(x) — 截面分位排名 [0, 1]"),
-        OperatorToken(name: "cs_demean", snippet: "cs_demean()", usage: "cs_demean(x) — 截面去均值"),
-        OperatorToken(name: "ts_ret", snippet: "ts_ret(close, 20)", usage: "ts_ret(x, n) — n 期收益率"),
-        OperatorToken(name: "ts_mean", snippet: "ts_mean(close, 20)", usage: "ts_mean(x, n) — 滚动均值"),
-        OperatorToken(name: "ts_ema", snippet: "ts_ema(close, 20)", usage: "ts_ema(x, n) — 指数移动平均"),
-        OperatorToken(name: "ts_std", snippet: "ts_std(ret, 20)", usage: "ts_std(x, n) — 滚动标准差"),
-        OperatorToken(name: "ts_max", snippet: "ts_max(high, 60)", usage: "ts_max(x, n) — 滚动最大值"),
-        OperatorToken(name: "ts_min", snippet: "ts_min(low, 60)", usage: "ts_min(x, n) — 滚动最小值"),
-        OperatorToken(name: "ts_rank", snippet: "ts_rank(close, 20)", usage: "ts_rank(x, n) — 时序分位排名"),
-        OperatorToken(name: "ts_corr", snippet: "ts_corr(close, volume, 20)", usage: "ts_corr(x, y, n) — 滚动相关系数"),
-        OperatorToken(name: "ts_delay", snippet: "ts_delay(close, 1)", usage: "ts_delay(x, n) — 历史滞后 n 期"),
-        OperatorToken(name: "where", snippet: "where(ret > 0, ret, 0)", usage: "where(cond, a, b) — 条件分支"),
-        OperatorToken(name: "clip", snippet: "clip(ret, -0.1, 0.1)", usage: "clip(x, lo, hi) — 区间截断"),
-        OperatorToken(name: "abs", snippet: "abs()", usage: "abs(x) — 绝对值"),
-        OperatorToken(name: "log", snippet: "log()", usage: "log(x) — 自然对数"),
+        OperatorToken(name: "cs_zscore", snippet: "cs_zscore()", usage: String(localized: "cs_zscore(x) — 截面标准化")),
+        OperatorToken(name: "cs_rank", snippet: "cs_rank()", usage: String(localized: "cs_rank(x) — 截面分位排名 [0, 1]")),
+        OperatorToken(name: "cs_demean", snippet: "cs_demean()", usage: String(localized: "cs_demean(x) — 截面去均值")),
+        OperatorToken(name: "ts_ret", snippet: "ts_ret(close, 20)", usage: String(localized: "ts_ret(x, n) — n 期收益率")),
+        OperatorToken(name: "ts_mean", snippet: "ts_mean(close, 20)", usage: String(localized: "ts_mean(x, n) — 滚动均值")),
+        OperatorToken(name: "ts_ema", snippet: "ts_ema(close, 20)", usage: String(localized: "ts_ema(x, n) — 指数移动平均")),
+        OperatorToken(name: "ts_std", snippet: "ts_std(ret, 20)", usage: String(localized: "ts_std(x, n) — 滚动标准差")),
+        OperatorToken(name: "ts_max", snippet: "ts_max(high, 60)", usage: String(localized: "ts_max(x, n) — 滚动最大值")),
+        OperatorToken(name: "ts_min", snippet: "ts_min(low, 60)", usage: String(localized: "ts_min(x, n) — 滚动最小值")),
+        OperatorToken(name: "ts_rank", snippet: "ts_rank(close, 20)", usage: String(localized: "ts_rank(x, n) — 时序分位排名")),
+        OperatorToken(name: "ts_corr", snippet: "ts_corr(close, volume, 20)", usage: String(localized: "ts_corr(x, y, n) — 滚动相关系数")),
+        OperatorToken(name: "ts_delay", snippet: "ts_delay(close, 1)", usage: String(localized: "ts_delay(x, n) — 历史滞后 n 期")),
+        OperatorToken(name: "where", snippet: "where(ret > 0, ret, 0)", usage: String(localized: "where(cond, a, b) — 条件分支")),
+        OperatorToken(name: "clip", snippet: "clip(ret, -0.1, 0.1)", usage: String(localized: "clip(x, lo, hi) — 区间截断")),
+        OperatorToken(name: "abs", snippet: "abs()", usage: String(localized: "abs(x) — 绝对值")),
+        OperatorToken(name: "log", snippet: "log()", usage: String(localized: "log(x) — 自然对数")),
     ]
 
     @EnvironmentObject var appState: AppState
@@ -534,7 +541,7 @@ struct NewFactorSheet: View {
                 Spacer()
                 Picker("来源", selection: $mode) {
                     ForEach(SourceMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
+                        Text(m.label).tag(m)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -594,8 +601,8 @@ struct NewFactorSheet: View {
 
             if mode == .dsl {
                 VStack(alignment: .leading, spacing: 8) {
-                    tokenStrip(title: "字段", items: availableFields.map { ($0, $0, "字段 \($0)") })
-                    tokenStrip(title: "算子", items: Self.operators.map { ($0.name, $0.snippet, $0.usage) })
+                    tokenStrip(title: String(localized: "字段"), items: availableFields.map { ($0, $0, String(localized: "字段 \($0)")) })
+                    tokenStrip(title: String(localized: "算子"), items: Self.operators.map { ($0.name, $0.snippet, $0.usage) })
                 }
             }
 
@@ -610,7 +617,7 @@ struct NewFactorSheet: View {
                 Spacer()
                 Button("取消") { isPresented = false }
                     .keyboardShortcut(.cancelAction)
-                Button(isSaving ? "注册中…" : "注册并评估") { Task { await save() } }
+                Button(isSaving ? String(localized: "注册中…") : String(localized: "注册并评估")) { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSubmit)
             }
@@ -729,7 +736,7 @@ private struct FactorDefinition: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(factor.name)
+                Text(verbatim: factor.name)
                     .font(.largeTitle.weight(.semibold))
                     .textSelection(.enabled)
                 Text(verbatim: FactorCategory.name(factor.categoryTag))
@@ -739,14 +746,14 @@ private struct FactorDefinition: View {
                     .padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
                 Spacer()
-                Text(factor.id)
+                Text(verbatim: factor.id)
                     .font(.callout.monospaced())
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
 
             if let expr = factor.source.expression {
-                Text(expr)
+                Text(verbatim: expr)
                     .font(.system(.title3, design: .monospaced))
                     .lineSpacing(4)
                     .textSelection(.enabled)
@@ -754,7 +761,7 @@ private struct FactorDefinition: View {
                     .padding(16)
                     .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if let path = factor.source.path {
-                Text(path)
+                Text(verbatim: path)
                     .font(.body.monospaced())
                     .textSelection(.enabled)
                     .padding(16)
@@ -763,7 +770,7 @@ private struct FactorDefinition: View {
             }
 
             HStack(spacing: 8) {
-                FactTag(text: factor.isCrossSectional ? "截面" : "时序")
+                FactTag(text: factor.isCrossSectional ? String(localized: "截面") : String(localized: "时序"))
                 ForEach(factor.requires ?? [], id: \.self) { field in
                     FactTag(text: field, mono: true)
                 }

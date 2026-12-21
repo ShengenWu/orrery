@@ -105,7 +105,7 @@ struct AgentMCPStatus: Identifiable, Equatable {
 enum AgentMCPManager {
     static let serverKey = "quant-bench"
     static let applicationsFolderURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
-    static let moveToApplications = "请在访达中找到下载的 Orrery.app（或打开 .dmg），把它拖进『应用程序』，再从那里重新打开"
+    static let moveToApplications = String(localized: "请在访达中找到下载的 Orrery.app（或打开 .dmg），把它拖进『应用程序』，再从那里重新打开")
 
     /// Resolve an absolute path to the `qb` executable so GUI-spawned Coding Agents never hit PATH issues.
     static func resolveQbBinary() -> String {
@@ -173,7 +173,7 @@ enum AgentMCPManager {
                     throw NSError(
                         domain: "QuantBenchMCP",
                         code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: "无法解析 \(url.path)，为保护现有配置未自动修改，请使用右侧复制配置手动粘贴。"]
+                        userInfo: [NSLocalizedDescriptionKey: String(localized: "无法解析 \(url.path)，为保护现有配置未自动修改，请使用右侧复制配置手动粘贴。")]
                     )
                 }
                 root = parsed

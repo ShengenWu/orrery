@@ -32,8 +32,8 @@ struct EngineConflict: Equatable, Sendable {
     let record: DaemonRecord
 
     var message: String {
-        let version = record.version.flatMap { $0.isEmpty ? nil : $0 } ?? "未知/旧版"
-        return "这个工作区已经有另一个版本的引擎在运行（pid \(record.pid)，版本 \(version)）"
+        let version = record.version.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "未知/旧版")
+        return String(localized: "这个工作区已经有另一个版本的引擎在运行（pid \(String(record.pid))，版本 \(version)）")
     }
 }
 
@@ -81,6 +81,7 @@ final class EngineProcessManager {
 
     private var resolvedBinary: URL? { binaryURL ?? Self.resolveQbBinary() }
     var resolvedQbBinary: URL? { resolvedBinary }
+    var managedEnginePID: pid_t? { managedProcess?.pid }
 
     enum WorkspaceTrustAction: Sendable {
         case trust(expectedSha256: String?)
@@ -198,7 +199,7 @@ final class EngineProcessManager {
         let workspace = Self.canonical(workspace)
         if let managedConnection, managedProcess?.isRunning == true {
             guard managedWorkspace == workspace else {
-                return .failure(EngineStartError(message: "已有托管工作区，请使用切换工作区"))
+                return .failure(EngineStartError(message: String(localized: "已有托管工作区，请使用切换工作区")))
             }
             return .success(managedConnection)
         }
@@ -224,7 +225,7 @@ final class EngineProcessManager {
         let config = workspace.appendingPathComponent("quant-bench.toml")
         guard RecentWorkspacesStore.isValidWorkspace(at: workspace) else {
             if initIfMissing, !FileManager.default.fileExists(atPath: config.path) { return nil }
-            return EngineStartError(message: "工作区目录或 quant-bench.toml 不存在")
+            return EngineStartError(message: String(localized: "工作区目录或 quant-bench.toml 不存在"))
         }
         if managedWorkspace == workspace, managedProcess?.isRunning == true, managedConnection != nil {
             return nil
@@ -233,21 +234,21 @@ final class EngineProcessManager {
         do {
             lock = try Self.stateDirectory(in: workspace).appendingPathComponent("state.lock")
         } catch {
-            return EngineStartError(message: "无法读取工作区配置：\(config.path)")
+            return EngineStartError(message: String(localized: "无法读取工作区配置：\(config.path)"))
         }
         let fd = open(lock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ENOENT { return nil }
-            return EngineStartError(message: "无法读取工作区锁：\(lock.path)")
+            return EngineStartError(message: String(localized: "无法读取工作区锁：\(lock.path)"))
         }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            return EngineStartError(message: "工作区锁必须是普通文件：\(lock.path)")
+            return EngineStartError(message: String(localized: "工作区锁必须是普通文件：\(lock.path)"))
         }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             if errno == EWOULDBLOCK || errno == EAGAIN { return Self.inUse }
-            return EngineStartError(message: "无法检查工作区锁：\(lock.path)")
+            return EngineStartError(message: String(localized: "无法检查工作区锁：\(lock.path)"))
         }
         flock(fd, LOCK_UN)
         return nil
@@ -263,7 +264,7 @@ final class EngineProcessManager {
             return .success(managedConnection)
         }
         guard !isStarting else {
-            return .failure(EngineStartError(message: "引擎正在启动，请稍后重试"))
+            return .failure(EngineStartError(message: String(localized: "引擎正在启动，请稍后重试")))
         }
         guard let binary = resolvedBinary else { return .failure(Self.missingBinary) }
         isSwitching = true
@@ -306,9 +307,9 @@ final class EngineProcessManager {
         clearManagedProcess()
     }
 
-    private static let cancelled = EngineStartError(message: "引擎启动已取消")
-    private static let inUse = EngineStartError(message: "该工作区已被其他 Orrery 引擎打开")
-    private static let missingBinary = EngineStartError(message: "未找到内置引擎")
+    private static let cancelled = EngineStartError(message: String(localized: "引擎启动已取消"))
+    private static let inUse = EngineStartError(message: String(localized: "该工作区已被其他 Orrery 引擎打开"))
+    private static let missingBinary = EngineStartError(message: String(localized: "未找到内置引擎"))
 
     nonisolated static func canonical(_ workspace: URL) -> URL {
         workspace.resolvingSymlinksInPath().standardizedFileURL
@@ -320,7 +321,7 @@ final class EngineProcessManager {
         do {
             log = try Self.openStartupLog(at: engineLogURL)
         } catch {
-            return .failure(EngineStartError(message: "无法写入引擎日志：\(error.localizedDescription)"))
+            return .failure(EngineStartError(message: String(localized: "无法写入引擎日志：\(error.localizedDescription)")))
         }
         return await withCheckedContinuation { continuation in
             defer { try? log.close() }
@@ -340,12 +341,12 @@ final class EngineProcessManager {
                 )
                 managedWorkspace = workspace
             } catch {
-                finishStartup(.failure(EngineStartError(message: "无法启动内置引擎：\(error.localizedDescription)")))
+                finishStartup(.failure(EngineStartError(message: String(localized: "无法启动内置引擎：\(error.localizedDescription)"))))
                 return
             }
             startupTimer = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                self?.failStartup("引擎启动超时", from: id)
+                self?.failStartup(String(localized: "引擎启动超时"), from: id)
             }
         }
     }
@@ -383,7 +384,7 @@ final class EngineProcessManager {
         let shouldNotify = startup == nil
         if startup != nil {
             let line = Self.lastLogLine(at: engineLogURL)
-            let message = startupFailure?.message ?? "引擎提前退出（退出码 \(status)）"
+            let message = startupFailure?.message ?? String(localized: "引擎提前退出（退出码 \(Int(status))）")
             let reason: String
             if let line, line.contains("is in use by another "), line.contains("process; stop `qb serve` first") {
                 reason = "\(Self.inUse.message)：\(line)"
@@ -473,10 +474,10 @@ final class EngineProcessManager {
         let base = loopbackURL(record.port)
         guard let root = await probe(base), canonical(root).path == canonical(workspace).path else { return nil }
         guard let binary, let version = await binaryVersion(binary) else {
-            return .failure(EngineStartError(message: "无法核实内置引擎版本，未连接到已有引擎"))
+            return .failure(EngineStartError(message: String(localized: "无法核实内置引擎版本，未连接到已有引擎")))
         }
         guard daemon(in: workspace) == record else {
-            return .failure(EngineStartError(message: "工作区引擎已变化，请重新打开工作区"))
+            return .failure(EngineStartError(message: String(localized: "工作区引擎已变化，请重新打开工作区")))
         }
         guard record.version == version else {
             let conflict = EngineConflict(workspace: canonical(workspace), record: record)
@@ -603,7 +604,7 @@ struct EngineProcessIdentity {
 
 private final class ManagedEngineChild: @unchecked Sendable {
     let id: UUID
-    private let pid: pid_t
+    let pid: pid_t
     private let queue = DispatchQueue(label: "QuantBench.EngineChild", qos: .utility)
     private let stopped = DispatchGroup()
     private let inputFD: Int32
@@ -777,7 +778,7 @@ private final class ManagedEngineChild: @unchecked Sendable {
         guard var line = handshake else { return nil }
         let newline = chunk.firstIndex(of: 0x0a)
         let bytes = chunk.prefix(upTo: newline ?? chunk.endIndex)
-        let invalid = EngineStartError(message: "引擎返回了无效的启动握手")
+        let invalid = EngineStartError(message: String(localized: "引擎返回了无效的启动握手"))
         guard line.count + bytes.count <= 4096 else {
             handshake = nil
             return .failure(invalid)

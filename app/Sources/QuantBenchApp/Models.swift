@@ -7,11 +7,11 @@ struct Hypothesis: Codable, Identifiable {
 
         var label: String {
             switch self {
-            case .draft: return "草稿"
-            case .active: return "活跃"
-            case .supported: return "获支持"
-            case .rejected: return "已否决"
-            case .archived: return "已归档"
+            case .draft: return String(localized: "草稿")
+            case .active: return String(localized: "活跃")
+            case .supported: return String(localized: "获支持")
+            case .rejected: return String(localized: "已否决")
+            case .archived: return String(localized: "已归档")
             }
         }
     }
@@ -98,8 +98,8 @@ struct WorkspaceTrustInfo: Codable, Hashable {
     let customAdapters: [CustomAdapterCommand]
 
     var statusLabel: String {
-        if trusted { return "已信任" }
-        return reason == .registryChanged ? "注册表已变更" : "未信任"
+        if trusted { return String(localized: "已信任") }
+        return reason == .registryChanged ? String(localized: "注册表已变更") : String(localized: "未信任")
     }
 
     enum CodingKeys: String, CodingKey {
@@ -189,9 +189,9 @@ struct SourceInfo: Codable, Identifiable, Hashable {
 
     var adjustmentLabel: String {
         switch adjustment {
-        case "raw": return "不复权"
-        case "split": return "拆股调整"
-        case "total_return": return "全收益"
+        case "raw": return String(localized: "不复权")
+        case "split": return String(localized: "拆股调整")
+        case "total_return": return String(localized: "全收益")
         default: return adjustment
         }
     }
@@ -208,9 +208,9 @@ struct UniverseInfo: Codable, Identifiable, Hashable {
 
     var kindLabel: String {
         switch kind {
-        case "static": return "固定列表"
-        case "membership": return "时点成分"
-        case "all": return "全部标的"
+        case "static": return String(localized: "固定列表")
+        case "membership": return String(localized: "时点成分")
+        case "all": return String(localized: "全部标的")
         default: return kind
         }
     }
@@ -305,9 +305,17 @@ struct ExecutionConfig: Codable, Hashable {
 
     var totalCostBps: Double { commissionBps + slippageBps + spreadBps }
 
+    var fillTimingLabel: String {
+        switch (signalLagBars, fillPrice == "next_close") {
+        case (1, true): return String(localized: "次根收盘")
+        case (1, false): return String(localized: "次根开盘")
+        case (_, true): return String(localized: "滞后 \(signalLagBars) 根收盘")
+        case (_, false): return String(localized: "滞后 \(signalLagBars) 根开盘")
+        }
+    }
+
     var summaryLabel: String {
-        let fill = fillPrice == "next_close" ? "T+\(signalLagBars) 收盘" : "T+\(signalLagBars) 开盘"
-        return "\(fill) · 摩擦 \(QB.num(totalCostBps, digits: 0)) bp"
+        String(localized: "\(fillTimingLabel) · 摩擦 \(QB.num(totalCostBps, digits: 0)) bp")
     }
 }
 
@@ -338,10 +346,10 @@ struct SelectionRuleSpec: Codable, Hashable {
 
     var label: String {
         switch type {
-        case "top_n": return "Top \(n ?? 0)"
-        case "top_n_buffer": return "Top \(entryN ?? 0)（留 \(keepN ?? 0)）"
-        case "top_pct": return "前 \(QB.pct(pct ?? 0, digits: 0))"
-        case "threshold": return "阈值 ≥ \(QB.num(minScore ?? 0))"
+        case "top_n": return String(localized: "Top \(n ?? 0)")
+        case "top_n_buffer": return String(localized: "Top \(entryN ?? 0)（留 \(keepN ?? 0)）")
+        case "top_pct": return String(localized: "前 \(QB.pct(pct ?? 0, digits: 0))")
+        case "threshold": return String(localized: "阈值 ≥ \(QB.num(minScore ?? 0))")
         default: return type
         }
     }
@@ -398,25 +406,25 @@ struct PortfolioConfigSpec: Codable, Hashable {
 
     var weightingLabel: String {
         switch weighting {
-        case "equal": return "等权"
-        case "inv_vol20d": return "20日低波加权"
-        case "signal_proportional": return "信号强度加权"
+        case "equal": return String(localized: "等权")
+        case "inv_vol20d": return String(localized: "20日低波加权")
+        case "signal_proportional": return String(localized: "信号强度加权")
         default: return weighting ?? "—"
         }
     }
 
     var rebalanceLabel: String {
         switch rebalance {
-        case "daily": return "每日调仓"
-        case "weekly_mon": return "每周一调仓"
-        case "monthly_first": return "每月首日调仓"
+        case "daily": return String(localized: "每日调仓")
+        case "weekly_mon": return String(localized: "每周一调仓")
+        case "monthly_first": return String(localized: "每月首日调仓")
         default: return rebalance ?? "—"
         }
     }
 
     var directionLabel: String {
         guard let direction else { return "—" }
-        return direction == "long_short" ? "多空" : "纯多头"
+        return direction == "long_short" ? String(localized: "多空") : String(localized: "纯多头")
     }
 }
 
@@ -462,15 +470,15 @@ struct StrategySpecSummary: Codable, Hashable {
         let fields = json["portfolio"]?.object ?? [:]
         var tags: [String] = []
         if specVersion == 2 { tags.append("V2") }
-        if json["subprocess"]?.isPresent == true { tags.append("子进程 · 只读") }
-        if fields["select"]?.object?["type"]?.string == "rule" { tags.append("规则选股 · 只读") }
-        if fields["sizing"]?.isPresent == true { tags.append("仓位计算 · 只读") }
-        if fields["budget"]?.isPresent == true { tags.append("预算 · 只读") }
-        if fields["scale"]?.isPresent == true { tags.append("加减仓 · 只读") }
-        if fields["exit"]?.isPresent == true { tags.append("离场 · 只读") }
-        if fields["overlay"]?.isPresent == true { tags.append("敞口调节 · 只读") }
-        if executionOverrides["account"]?.isPresent == true { tags.append("账户 · 只读") }
-        if executionOverrides["constraints"]?.isPresent == true { tags.append("市场约束 · 只读") }
+        if json["subprocess"]?.isPresent == true { tags.append(String(localized: "子进程 · 只读")) }
+        if fields["select"]?.object?["type"]?.string == "rule" { tags.append(String(localized: "规则选股 · 只读")) }
+        if fields["sizing"]?.isPresent == true { tags.append(String(localized: "仓位计算 · 只读")) }
+        if fields["budget"]?.isPresent == true { tags.append(String(localized: "预算 · 只读")) }
+        if fields["scale"]?.isPresent == true { tags.append(String(localized: "加减仓 · 只读")) }
+        if fields["exit"]?.isPresent == true { tags.append(String(localized: "离场 · 只读")) }
+        if fields["overlay"]?.isPresent == true { tags.append(String(localized: "敞口调节 · 只读")) }
+        if executionOverrides["account"]?.isPresent == true { tags.append(String(localized: "账户 · 只读")) }
+        if executionOverrides["constraints"]?.isPresent == true { tags.append(String(localized: "市场约束 · 只读")) }
         return tags
     }
 
@@ -859,8 +867,8 @@ struct RunOrigin: Codable, Hashable {
 
     var explanation: String {
         kind == "weights"
-            ? "外部研究的逐日目标仓位，由引擎在已注册数据源上按当前执行规则回放：净值、交易、成本敏感性都是引擎算的。"
-            : "外部研究只有净值序列，引擎只重算了指标；没有持仓，所以没有交易记录和成本敏感性。"
+            ? String(localized: "外部研究的逐日目标仓位，由引擎在已注册数据源上按当前执行规则回放：净值、交易、成本敏感性都是引擎算的。")
+            : String(localized: "外部研究只有净值序列，引擎只重算了指标；没有持仓，所以没有交易记录和成本敏感性。")
     }
 }
 
@@ -1091,10 +1099,10 @@ enum SidebarTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .factors: return "因子"
-        case .strategies: return "策略"
-        case .chart: return "K 线"
-        case .data: return "数据"
+        case .factors: return String(localized: "因子")
+        case .strategies: return String(localized: "策略")
+        case .chart: return String(localized: "K 线")
+        case .data: return String(localized: "数据")
         }
     }
 

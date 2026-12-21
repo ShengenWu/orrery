@@ -34,10 +34,10 @@ struct InstrumentSearchSheet: View {
             Divider()
             List(results, selection: $selection) { hit in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(hit.id).font(.body.monospaced().weight(.medium))
-                    Text(hit.name ?? "").foregroundStyle(.secondary).lineLimit(1)
+                    Text(verbatim: hit.id).font(.body.monospaced().weight(.medium))
+                    Text(verbatim: hit.name ?? "").foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
-                    Text(hit.sources.map { appState.sourceName($0) }.joined(separator: " · "))
+                    Text(verbatim: hit.sources.map { appState.sourceName($0) }.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -53,7 +53,7 @@ struct InstrumentSearchSheet: View {
                     if isSearching {
                         ProgressView("搜索中…").controlSize(.small)
                     } else {
-                        Text(query.isEmpty ? "" : "无结果")
+                        Text(query.isEmpty ? "" : String(localized: "无结果"))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -125,7 +125,7 @@ struct InstrumentSearchSheet: View {
             guard let (inst, srcs) = merged[id] else { return nil }
             let primary = appState.primarySource(forMarket: appState.marketOf(id))
             let sortedSrcs = srcs.sorted { ($0 != primary ? 1 : 0, $0) < ($1 != primary ? 1 : 0, $1) }
-            return Hit(id: id, name: inst.name, kind: inst.kind, sources: sortedSrcs, range: "\(inst.start) 至 \(inst.end)")
+            return Hit(id: id, name: inst.name, kind: inst.kind, sources: sortedSrcs, range: String(localized: "\(inst.start) 至 \(inst.end)"))
         }
     }
 

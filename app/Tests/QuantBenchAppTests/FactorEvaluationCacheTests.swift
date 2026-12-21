@@ -159,7 +159,7 @@ struct FactorEvaluationCacheTests {
             #expect(state.factorEval == previous.result)
             #expect(state.displayedFactorEvaluation?.key == previous.key)
             #expect(state.displayedFactorEvaluation?.universeName == "First")
-            #expect(state.displayedFactorEvaluation?.windowName == "全部")
+            #expect(state.displayedFactorEvaluation?.window == .all)
             #expect(FactorFixtureProtocol.count(for: "momentum") == 1)
 
             complete()
@@ -169,7 +169,7 @@ struct FactorEvaluationCacheTests {
             #expect(FactorFixtureProtocol.count(for: "value") == 1)
             #expect(state.displayedFactorEvaluation?.key == state.selectedFactorEvaluationKey)
             #expect(state.displayedFactorEvaluation?.universeName == "Second")
-            #expect(state.displayedFactorEvaluation?.windowName == "近 1 年")
+            #expect(state.displayedFactorEvaluation?.window == .oneYear)
             #expect(!state.isEvaluating)
         }
     }
