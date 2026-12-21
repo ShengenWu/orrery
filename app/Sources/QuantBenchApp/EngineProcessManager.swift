@@ -81,6 +81,7 @@ final class EngineProcessManager {
 
     private var resolvedBinary: URL? { binaryURL ?? Self.resolveQbBinary() }
     var resolvedQbBinary: URL? { resolvedBinary }
+    var managedEnginePID: pid_t? { managedProcess?.pid }
 
     enum WorkspaceTrustAction: Sendable {
         case trust(expectedSha256: String?)
@@ -603,7 +604,7 @@ struct EngineProcessIdentity {
 
 private final class ManagedEngineChild: @unchecked Sendable {
     let id: UUID
-    private let pid: pid_t
+    let pid: pid_t
     private let queue = DispatchQueue(label: "QuantBench.EngineChild", qos: .utility)
     private let stopped = DispatchGroup()
     private let inputFD: Int32

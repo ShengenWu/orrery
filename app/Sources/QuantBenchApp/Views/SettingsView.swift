@@ -13,7 +13,7 @@ struct SettingsView: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            GeneralSettings(language: appState.languageSettings)
+            GeneralSettings(language: appState.languageSettings, engineManager: appState.engineManager)
                 .tabItem { Label("通用", systemImage: "gearshape") }
                 .tag(SettingsTab.general.rawValue)
             EngineSettings()
@@ -30,6 +30,7 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     @ObservedObject var language: AppLanguageSettings
+    let engineManager: EngineProcessManager
     @State private var isRestarting = false
     @AppStorage("appearanceMode") private var appearanceRaw: String = AppearanceMode.dark.rawValue
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
@@ -83,15 +84,39 @@ private struct GeneralSettings: View {
 
     private func restart() {
         isRestarting = true
-        Task { @MainActor in
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.createsNewApplicationInstance = true
-            defer { isRestarting = false }
-            guard (try? await NSWorkspace.shared.openApplication(
-                at: Bundle.main.bundleURL, configuration: configuration
-            )) != nil else { return }
-            NSApp.terminate(nil)
+        do {
+            try AppRestart.request(
+                appPID: getpid(), managedEnginePID: engineManager.managedEnginePID,
+                bundlePath: Bundle.main.bundlePath,
+                launch: { try $0.run() }, terminate: { NSApp.terminate(nil) }
+            )
+        } catch {
+            isRestarting = false
+            NSApp.presentError(error)
         }
+    }
+}
+
+enum AppRestart {
+    static func request(appPID: pid_t, managedEnginePID: pid_t?, bundlePath: String,
+                        launch: (Process) throws -> Void, terminate: () -> Void) throws {
+        // Let the old app and its own engine release the workspace before reopening.
+        let script = #"""
+        i=0
+        while { /bin/kill -0 "$1" || { [ -n "$2" ] && /bin/kill -0 "$2"; }; } 2>/dev/null && [ $i -lt 150 ]; do
+            /bin/sleep 0.2
+            i=$((i+1))
+        done
+        exec /usr/bin/open -n "$3"
+        """#
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", script, "sh", String(appPID), managedEnginePID.map(String.init) ?? "", bundlePath]
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        try launch(helper)
+        terminate()
     }
 }
 
