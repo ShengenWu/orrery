@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod hypothesis;
+
 #[path = "scaffold.rs"]
 mod strategy_scaffold;
 
@@ -89,6 +91,9 @@ enum Commands {
     /// Inspect or change trust for a local workspace.
     #[command(subcommand)]
     Workspace(WorkspaceCmd),
+    /// List research hypotheses or approve additional out-of-sample access.
+    #[command(subcommand)]
+    Hypothesis(hypothesis::HypothesisCmd),
     /// Manage categorical datasets for a workspace.
     Dataset {
         #[command(subcommand)]
@@ -301,6 +306,7 @@ fn main() -> Result<()> {
             serve(workspace, port, init_if_missing, exit_on_stdin_eof)
         }
         Commands::Workspace(command) => workspace_cmd(command),
+        Commands::Hypothesis(command) => tokio::runtime::Runtime::new()?.block_on(hypothesis::run(command)),
         Commands::Mcp { engine_url, workspace } => tokio::runtime::Runtime::new()?.block_on(async {
             if let Some(workspace) = &workspace {
                 qb_mcp::run_stdio_mcp_with_resolver(|| resolve_workspace_engine(workspace)).await
@@ -932,10 +938,21 @@ impl LocalDaemon {
         Ok(Some(Self { client, base }))
     }
 
+    fn url(&self, path: &str) -> Result<reqwest::Url> {
+        Ok(reqwest::Url::parse(&format!("{}{path}", self.base))?)
+    }
+
+    async fn get(&self, path: &str) -> Result<reqwest::Response> {
+        Self::check_status(self.client.get(self.url(path)?).send().await?).await
+    }
+
+    async fn post_json(&self, url: reqwest::Url, body: &serde_json::Value) -> Result<reqwest::Response> {
+        Self::check_status(self.client.post(url).json(body).send().await?).await
+    }
+
     async fn post(&self, path: &str, body: serde_json::Value) -> Result<BacktestRunSummary> {
         eprintln!("Forwarding to Orrery engine at {}", self.base);
-        let response = self.client.post(format!("{}{path}", self.base)).json(&body).send().await?;
-        Ok(Self::check_status(response).await?.json().await?)
+        Ok(self.post_json(self.url(path)?, &body).await?.json().await?)
     }
 
     async fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
