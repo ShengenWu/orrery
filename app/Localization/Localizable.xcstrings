@@ -2,6 +2,7 @@
   "sourceLanguage": "zh-Hans",
   "strings": {
     " · %lld 只": {
+      "comment": "maxWidthPt: 125; font: 10 regular; SourceRow suffix: 220 - 32 list insets - 63 for CRYPTO · 4h and spacing; measures 0/1/2/12,345 symbols.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -16,14 +17,27 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": " · %lld instruments"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": " · %lld symbol"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": " · %lld symbols"
+                }
+              }
+            }
           }
         }
       }
     },
     " · %lld/%lld": {
+      "comment": "maxWidthPt: 238; font: 12 regular mono; Trade header count: 1180 - 88 rail - 360 inspector - 32 row inset - 56 stepper pair - 24 gaps - 154 title allocation - 228 symbol and optional truncation-count reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -84,7 +98,29 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ %lld tasks"
+            "value": "%1$@ %#@tasks@"
+          },
+          "substitutions": {
+            "tasks": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld task"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld tasks"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -200,6 +236,7 @@
       }
     },
     "%@ · %@%@": {
+      "comment": "maxWidthPt: 188; font: 10 regular; SourceRow metadata: 220 - 32 list insets; fixture combines CRYPTO, 4h and the localized 12,345-symbol suffix.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -222,6 +259,7 @@
       }
     },
     "%@ · %lld 根": {
+      "comment": "maxWidthPt: 105; font: 12 regular mono; Chart intraday fact: 1180 - 88 rail - 360 inspector - 32 padding - 5 × 14 gaps - 507 sibling controls - 18 capsule padding; 4h and up to 999,999 bars.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -238,7 +276,29 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ · %lld bars"
+            "value": "%1$@ · %#@bars@"
+          },
+          "substitutions": {
+            "bars": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld bar"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld bars"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -260,7 +320,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ · Friction %@ bp"
+            "value": "%@ · Costs %@ bp"
           }
         }
       }
@@ -304,7 +364,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ · Out-of-sample usage %@ / %@"
+            "value": "%@ · Out-of-sample %@ used / %@ allowed"
           }
         }
       }
@@ -376,6 +436,7 @@
       }
     },
     "%@ 起": {
+      "comment": "maxWidthPt: 240; font: 12 regular mono; Daily date facts: 600 minimum detail canvas - 18 capsule padding - 8 gap - 334 peer facts/run ID; longer intraday ranges scroll with the metadata row.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -464,6 +525,7 @@
       }
     },
     "%lld / %lld 笔": {
+      "comment": "maxWidthPt: 238; font: 12 regular mono; Trade header count: 1180 - 88 rail - 360 inspector - 32 row inset - 56 stepper pair - 24 gaps - 154 title allocation - 228 symbol and optional truncation-count reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -480,12 +542,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld of %lld trades"
+            "value": "Trades: %1$lld / %2$lld"
           }
         }
       }
     },
     "%lld / %lld 笔 · 共 %lld": {
+      "comment": "maxWidthPt: 238; font: 12 regular mono; Trade header count: 1180 - 88 rail - 360 inspector - 32 row inset - 56 stepper pair - 24 gaps - 154 title allocation - 228 symbol and optional truncation-count reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -502,7 +565,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld of %lld trades · %lld total"
+            "value": "Trade %1$lld / %2$lld · Total %3$lld"
           }
         }
       }
@@ -530,6 +593,7 @@
       }
     },
     "%lld 个截面": {
+      "comment": "maxWidthPt: 114; font: 12 regular mono; Factor comparison facts: 1180 - 88 rail - 420 maximum sidebar - 8 divider - 64 content edges leaves 600; three 18 pt capsules, 16 gaps and 302 for date/rhythm leave 228 for two labels.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -540,18 +604,31 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld 個截面"
+            "value": "%lld 個橫斷面"
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld cross sections"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld sample date"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld sample dates"
+                }
+              }
+            }
           }
         }
       }
     },
     "%lld 个标的": {
+      "comment": "maxWidthPt: 124; font: 12 regular; Data validation panel detail: 600 minimum canvas - 2 × 16 card insets - 16 gaps - 428 heading and adjacent controls.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -566,14 +643,27 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld instruments"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld symbol"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld symbols"
+                }
+              }
+            }
           }
         }
       }
     },
     "%lld 列": {
+      "comment": "maxWidthPt: 124; font: 12 regular; Data validation panel detail: 600 minimum canvas - 2 × 16 card insets - 16 gaps - 428 heading and adjacent controls.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -584,13 +674,25 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld 列"
+            "value": "%lld 欄"
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld columns"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld column"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld columns"
+                }
+              }
+            }
           }
         }
       }
@@ -606,18 +708,31 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld 列（可在因子公式中直接引用）"
+            "value": "%lld 欄（可在因子公式中直接引用）"
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld columns available in factor formulas"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld column available in factor formulas"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld columns available in factor formulas"
+                }
+              }
+            }
           }
         }
       }
     },
     "%lld 只": {
+      "comment": "maxWidthPt: 145; font: 10 regular; UniverseRow metadata: 220 - 32 list insets - 43 for CRYPTO and middle dot; measures up to 12,345 symbols.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -632,14 +747,27 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld instruments"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld symbol"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld symbols"
+                }
+              }
+            }
           }
         }
       }
     },
     "%lld 只标的 · %lld 笔交易": {
+      "comment": "maxWidthPt: 213; font: 12 regular; Trade breakdown header: 600 minimum canvas - 32 panel insets - 18 gaps - 192 sort control - 145 title allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -656,12 +784,55 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld instruments · %lld trades"
+            "value": "%#@symbols@ · %#@trades@"
+          },
+          "substitutions": {
+            "symbols": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld symbol"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld symbols"
+                    }
+                  }
+                }
+              }
+            },
+            "trades": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld trade"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld trades"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
     },
     "%lld 日": {
+      "comment": "maxWidthPt: 114; font: 12 regular mono; Factor comparison facts: 1180 - 88 rail - 420 maximum sidebar - 8 divider - 64 content edges leaves 600; three 18 pt capsules, 16 gaps and 302 for date/rhythm leave 228 for two labels.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -676,14 +847,27 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld days"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld day"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld days"
+                }
+              }
+            }
           }
         }
       }
     },
     "%lld 次运行": {
+      "comment": "maxWidthPt: 240; font: 26 semibold mono; Run comparison heading: 1180 - 88 rail - 420 maximum sidebar - 8 divider - 64 content edges - 18 date capsule padding - 240 date/peer reservation - 102 gap and breathing room.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -698,14 +882,27 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld runs"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld run"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld runs"
+                }
+              }
+            }
           }
         }
       }
     },
     "%lld 笔": {
+      "comment": "maxWidthPt: 238; font: 12 regular mono; Trade header count: 1180 - 88 rail - 360 inspector - 32 row inset - 56 stepper pair - 24 gaps - 154 title allocation - 228 symbol and optional truncation-count reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -720,9 +917,21 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld trades"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld trade"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld trades"
+                }
+              }
+            }
           }
         }
       }
@@ -744,12 +953,35 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld rows · %lld ms"
+            "value": "%#@rows@ · %2$lld ms"
+          },
+          "substitutions": {
+            "rows": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld row"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld rows"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
     },
     "1 分钟 (1m)": {
+      "comment": "maxWidthPt: 100; font: 13 regular; Register Source frequency picker: 560 - 40 sheet edges - 130 form-label allocation - 22 picker chrome; keep within a 122 pt option slot.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -772,6 +1004,7 @@
       }
     },
     "1 小时 (1h)": {
+      "comment": "maxWidthPt: 100; font: 13 regular; Register Source frequency picker: 560 - 40 sheet edges - 130 form-label allocation - 22 picker chrome; keep within a 122 pt option slot.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -794,6 +1027,7 @@
       }
     },
     "1 年": {
+      "comment": "maxWidthPt: 53; font: 13 regular mono; Chart range segments: 207 control allocation / 3 - 16 native cell insets; chart controls share this row with symbol, data, overlay and brush controls.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -832,7 +1066,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "20-day low volatility"
+            "value": "20-day low vol."
           }
         }
       }
@@ -854,12 +1088,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "20-day inverse volatility weighting"
+            "value": "Inverse 20-day volatility"
           }
         }
       }
     },
     "3 年": {
+      "comment": "maxWidthPt: 53; font: 13 regular mono; Chart range segments: 207 control allocation / 3 - 16 native cell insets; chart controls share this row with symbol, data, overlay and brush controls.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -882,6 +1117,7 @@
       }
     },
     "5 分钟 (5m)": {
+      "comment": "maxWidthPt: 100; font: 13 regular; Register Source frequency picker: 560 - 40 sheet edges - 130 form-label allocation - 22 picker chrome; keep within a 122 pt option slot.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -926,6 +1162,7 @@
       }
     },
     "Agent 动态": {
+      "comment": "maxWidthPt: 192; font: 11 semibold; Inspector section heading: 260 - 32 grouped margins - 20 internal inset - 16 disclosure and gap. Example uses CRYPTO:BTC-USDT.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -942,12 +1179,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent activity"
+            "value": "Agent Activity"
           }
         }
       }
     },
     "Agent 已就绪": {
+      "comment": "maxWidthPt: 230; font: 13 semibold; Agent card heading: 312 - 32 padding - 11 circle - 18 gaps - 21 spacer reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -970,6 +1208,7 @@
       }
     },
     "Agent 已就绪 · 已添加 %lld 个客户端": {
+      "comment": "maxWidthPt: 258; font: 13 medium; Rail hover pill: 1180 - 360 inspector - 88 rail/offset - 32 margins - 60 shortcut and gap - 382 retained chart space.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -980,18 +1219,31 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent 已就緒 · 已添加 %lld 個用戶端"
+            "value": "Agent 已就緒 · 已新增 %lld 個用戶端"
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent ready · %lld clients added"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Agent ready · %lld client added"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Agent ready · %lld clients added"
+                }
+              }
+            }
           }
         }
       }
     },
     "Agent 批注": {
+      "comment": "maxWidthPt: 144; font: 13 regular; Chart toolbar inspector label: 192 slot - 16 sidebar icon - 8 gap - 24 chrome; can share the row with the engine warning.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -1002,18 +1254,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent 批注"
+            "value": "Agent 註解"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent annotations"
+            "value": "Agent Notes"
           }
         }
       }
     },
     "Agent 批注 · %@": {
+      "comment": "maxWidthPt: 192; font: 11 semibold; Inspector section heading: 260 - 32 grouped margins - 20 internal inset - 16 disclosure and gap. Example uses CRYPTO:BTC-USDT.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -1024,18 +1277,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent 批注 · %@"
+            "value": "Agent 註解 · %@"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent annotations · %@"
+            "value": "Agent Notes · %@"
           }
         }
       }
     },
     "Agent 正在工作%@": {
+      "comment": "maxWidthPt: 230; font: 13 semibold; Agent card heading: 312 - 32 padding - 11 circle - 18 gaps - 21 spacer reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -1068,7 +1322,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent 調用"
+            "value": "Agent 呼叫"
           }
         },
         "en": {
@@ -1124,6 +1378,7 @@
       }
     },
     "DSL 公式": {
+      "comment": "maxWidthPt: 115; font: 13 regular; New Factor source segments: (560 - 40 sheet margins - 240 headline and gap reserve - 18 control edges) / 2 - 16 cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -1212,6 +1467,7 @@
       }
     },
     "K 线": {
+      "comment": "maxWidthPt: 70; font: 12 regular; Agent viewport fact: 312 - 32 card padding - 18 capsule padding - 6 gap - 186 peer facts/date range budget.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -1228,7 +1484,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Candlesticks"
+            "value": "Chart"
           }
         }
       }
@@ -1250,7 +1506,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Candlestick charts"
+            "value": "Charts"
           }
         }
       }
@@ -1266,7 +1522,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "K 線批注"
+            "value": "K 線註解"
           }
         },
         "en": {
@@ -1288,7 +1544,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "MCP 啓動命令"
+            "value": "MCP 啟動命令"
           }
         },
         "en": {
@@ -1382,7 +1638,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Orrery is running from an isolated location"
+            "value": "Orrery is running from a temporary read-only location"
           }
         }
       }
@@ -1398,13 +1654,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Parquet 或 CSV 信號檔案路徑"
+            "value": "Parquet 或 CSV 訊號檔案路徑"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Path to a Parquet or CSV signal file"
+            "value": "Parquet or CSV signal file path"
           }
         }
       }
@@ -1498,6 +1754,7 @@
       }
     },
     "Top %lld": {
+      "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -1520,6 +1777,7 @@
       }
     },
     "Top %lld（留 %lld）": {
+      "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -1624,7 +1882,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "clip(x, lo, hi) — Clip to a range"
+            "value": "clip(x, lo, hi) — Clip to range"
           }
         }
       }
@@ -1640,13 +1898,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "cs_demean(x) — 截面去均值"
+            "value": "cs_demean(x) — 橫斷面去平均"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "cs_demean(x) — Demean across the cross section"
+            "value": "cs_demean(x) — Subtract the cross-sectional mean"
           }
         }
       }
@@ -1662,7 +1920,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "cs_rank(x) — 截面分位排名 [0, 1]"
+            "value": "cs_rank(x) — 橫斷面百分位排序 [0, 1]"
           }
         },
         "en": {
@@ -1684,7 +1942,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "cs_zscore(x) — 截面標準化"
+            "value": "cs_zscore(x) — 橫斷面標準化"
           }
         },
         "en": {
@@ -2036,13 +2294,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "一張長表（含 symbol 列）"
+            "value": "一張長表（含 symbol 欄）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "One long table with a symbol column"
+            "value": "One long table (with a symbol column)"
           }
         }
       }
@@ -2092,6 +2350,7 @@
       }
     },
     "不叠加": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2114,6 +2373,7 @@
       }
     },
     "不可用": {
+      "comment": "maxWidthPt: 81; font: 10 regular; Data sidebar status: 220 - 32 list insets - 7 dot - 18 gaps - 70 source name - 12 default-badge inset reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2136,6 +2396,7 @@
       }
     },
     "不复权": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2174,12 +2435,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Compare all derived runs"
+            "value": "Compare All Derived Runs"
           }
         }
       }
     },
     "买": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2202,6 +2464,7 @@
       }
     },
     "事件": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2224,6 +2487,7 @@
       }
     },
     "交易": {
+      "comment": "maxWidthPt: 68; font: 10 regular; TradedSymbolRow heading: 68 pt fixed text frame inside remaining row spacing and 10 pt horizontal body padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2262,7 +2526,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Trades by instrument"
+            "value": "Trades by Symbol"
           }
         }
       }
@@ -2290,6 +2554,7 @@
       }
     },
     "交易记录": {
+      "comment": "maxWidthPt: 154; font: 13 semibold; Trade header: 1180 - 88 rail - 360 inspector - 32 padding - 56 stepper pair - 24 gaps - 466 symbol and count allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2300,18 +2565,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "交易記錄"
+            "value": "交易紀錄"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Trade history"
+            "value": "Trades"
           }
         }
       }
     },
     "仓位变化": {
+      "comment": "maxWidthPt: 70; font: 11 regular; Trade table position header: 90 minimum column - 12 native cell insets - 8 header reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2322,18 +2588,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "部位變化"
+            "value": "持倉變化"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Position change"
+            "value": "Position Δ"
           }
         }
       }
     },
     "仓位计算 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2344,13 +2611,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "部位計算 · 只讀"
+            "value": "持倉計算 · 只讀"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Position sizing · Read-only"
+            "value": "Sizing · Read-only"
           }
         }
       }
@@ -2378,6 +2645,7 @@
       }
     },
     "价值": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2482,7 +2750,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "E.g. Tushare China A-share daily"
+            "value": "e.g. Tushare A-share daily"
           }
         }
       }
@@ -2504,7 +2772,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "E.g. mom_10"
+            "value": "e.g. mom_10"
           }
         }
       }
@@ -2526,7 +2794,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "E.g. sp500"
+            "value": "e.g. sp500"
           }
         }
       }
@@ -2548,7 +2816,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "E.g. tushare_cn_daily"
+            "value": "e.g. tushare_cn_daily"
           }
         }
       }
@@ -2570,7 +2838,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "E.g. us_tech_core"
+            "value": "e.g. us_tech_core"
           }
         }
       }
@@ -2592,7 +2860,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "E.g. US large-cap tech universe"
+            "value": "e.g. US large-cap tech universe"
           }
         }
       }
@@ -2620,6 +2888,7 @@
       }
     },
     "保存中…": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2630,7 +2899,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "保存中…"
+            "value": "儲存中…"
           }
         },
         "en": {
@@ -2642,6 +2911,7 @@
       }
     },
     "保存为新运行": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2652,13 +2922,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "保存為新執行"
+            "value": "儲存為新執行"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Save as new run"
+            "value": "Save as New Run"
           }
         }
       }
@@ -2686,6 +2956,7 @@
       }
     },
     "保证金强平": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2730,6 +3001,7 @@
       }
     },
     "信任此工作区": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2752,6 +3024,7 @@
       }
     },
     "信号依据": {
+      "comment": "maxWidthPt: 128; font: 11 regular; Trade table flexible signal column: 1180 - 88 rail - 360 inspector - 482 intraday fixed column minima - 16 scrollbar - 20 cell/header reserves = 214 pt; reserves 86 pt for column growth.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2762,13 +3035,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "信號依據"
+            "value": "訊號依據"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Signal reason"
+            "value": "Signal"
           }
         }
       }
@@ -2784,7 +3057,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "信號強度"
+            "value": "訊號強度"
           }
         },
         "en": {
@@ -2806,7 +3079,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "信號強度加權"
+            "value": "訊號強度加權"
           }
         },
         "en": {
@@ -2818,6 +3091,7 @@
       }
     },
     "停止该引擎": {
+      "comment": "maxWidthPt: 130; font: 13 regular; Status banner actions: 720 - 28 explicit margins - 20 HStack gaps - 18 close - 500 message reserve - 24 native control padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2834,7 +3108,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Stop this engine"
+            "value": "Stop Engine"
           }
         }
       }
@@ -2850,13 +3124,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "允許 Agent 操控界面"
+            "value": "允許 Agent 操作介面"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Allow agents to control the interface"
+            "value": "Allow Agent to control the interface"
           }
         }
       }
@@ -2884,6 +3158,7 @@
       }
     },
     "全收益": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2906,6 +3181,7 @@
       }
     },
     "全收益（含分红再投）": {
+      "comment": "maxWidthPt: 226; font: 13 regular; Register Source price adjustment pop-up: 560 - 40 sheet margins - 140 form label rail - 34 pop-up chrome - 120 form-side reservation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2922,12 +3198,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Total return (with dividends reinvested)"
+            "value": "Total return (reinvested dividends)"
           }
         }
       }
     },
     "全部": {
+      "comment": "maxWidthPt: 53; font: 13 regular mono; Chart range segments: 207 control allocation / 3 - 16 native cell insets; chart controls share this row with symbol, data, overlay and brush controls.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2950,6 +3227,7 @@
       }
     },
     "全部标的": {
+      "comment": "maxWidthPt: 145; font: 10 regular; UniverseRow metadata: 220 - 32 list insets - 43 for CRYPTO and middle dot; measures up to 12,345 symbols.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -2972,6 +3250,7 @@
       }
     },
     "关闭": {
+      "comment": "maxWidthPt: 130; font: 13 regular; Status banner actions: 720 - 28 explicit margins - 20 HStack gaps - 18 close - 500 message reserve - 24 native control padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3016,6 +3295,7 @@
       }
     },
     "冲突": {
+      "comment": "maxWidthPt: 81; font: 10 regular; Data sidebar status: 220 - 32 list insets - 7 dot - 18 gaps - 70 source name - 12 default-badge inset reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3126,6 +3406,7 @@
       }
     },
     "减仓": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3142,12 +3423,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reduce position"
+            "value": "Trim"
           }
         }
       }
     },
     "减多": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3164,12 +3446,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reduce long"
+            "value": "Trim long"
           }
         }
       }
     },
     "减空": {
+      "comment": "maxWidthPt: 64; font: 13 regular; Trade direction in a 72 pt minimum column with 4 pt reserved on each side.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3186,7 +3469,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reduce short"
+            "value": "Trim short"
           }
         }
       }
@@ -3224,7 +3507,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "分類不能包含換行或控制字符"
+            "value": "分類不能包含換行或控制字元"
           }
         },
         "en": {
@@ -3246,7 +3529,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "分類最多 32 個字符"
+            "value": "分類最多 32 個字元"
           }
         },
         "en": {
@@ -3340,7 +3623,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Trade markers are hidden when the timeframe changes"
+            "value": "Changing the timeframe hides trade markers"
           }
         }
       }
@@ -3356,18 +3639,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "列名映射"
+            "value": "欄名對應"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Column mapping"
+            "value": "Column Mapping"
           }
         }
       }
     },
     "创建标的池": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3378,18 +3662,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "創建標的池"
+            "value": "建立標的池"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Create universe"
+            "value": "Create Universe"
           }
         }
       }
     },
     "刷新": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3400,7 +3685,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "刷新"
+            "value": "重新整理"
           }
         },
         "en": {
@@ -3434,6 +3719,7 @@
       }
     },
     "副图因子": {
+      "comment": "maxWidthPt: 98; font: 13 regular; Chart picker label allowance: the 240 pt lower-pane picker reserves 104 for its value, 24 for native arrows and 14 for gap/chrome.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3450,12 +3736,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Factor in lower pane"
+            "value": "Factor Pane"
           }
         }
       }
     },
     "加仓": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3472,7 +3759,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Increase position"
+            "value": "Add"
           }
         }
       }
@@ -3494,12 +3781,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Add to comparison"
+            "value": "Add to Comparison"
           }
         }
       }
     },
     "加减仓 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3516,12 +3804,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Position scaling · Read-only"
+            "value": "Scaling · Read-only"
           }
         }
       }
     },
     "加多": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3538,7 +3827,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Increase long"
+            "value": "Add long"
           }
         }
       }
@@ -3566,6 +3855,7 @@
       }
     },
     "加空": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3582,12 +3872,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Increase short"
+            "value": "Add short"
           }
         }
       }
     },
     "动量": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3632,6 +3923,7 @@
       }
     },
     "区间 %@": {
+      "comment": "maxWidthPt: 240; font: 12 regular mono; Daily date facts: 600 minimum detail canvas - 18 capsule padding - 8 gap - 334 peer facts/run ID; longer intraday ranges scroll with the metadata row.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3654,6 +3946,7 @@
       }
     },
     "卖": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3676,6 +3969,7 @@
       }
     },
     "卡玛": {
+      "comment": "maxWidthPt: 46; font: 12 regular; RunCompareView Calmar column from the shared 446 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3714,12 +4008,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Original strategy"
+            "value": "Original Strategy"
           }
         }
       }
     },
     "反转": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3742,6 +4037,7 @@
       }
     },
     "取消": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3774,18 +4070,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "取消在途任務並切換工作區？"
+            "value": "取消執行中的任務並切換工作區？"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cancel running tasks and switch workspaces?"
+            "value": "Cancel active tasks and switch workspaces?"
           }
         }
       }
     },
     "取消并切换": {
+      "comment": "maxWidthPt: 144; font: 13 regular; Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3802,7 +4099,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cancel tasks and switch"
+            "value": "Cancel & Switch"
           }
         }
       }
@@ -3824,12 +4121,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Add factor overlay"
+            "value": "Add Factor Overlay"
           }
         }
       }
     },
     "叠加策略": {
+      "comment": "maxWidthPt: 98; font: 13 regular; Chart picker label allowance: the 240 pt lower-pane picker reserves 104 for its value, 24 for native arrows and 14 for gap/chrome.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3846,12 +4144,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strategy overlay"
+            "value": "Overlay"
           }
         }
       }
     },
     "可用": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3906,13 +4205,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "可選，默認同 ID"
+            "value": "選填，預設與 ID 相同"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Optional, defaults to the ID"
+            "value": "Optional. Defaults to the ID."
           }
         }
       }
@@ -3928,13 +4227,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "可選，默認自訂"
+            "value": "選填，預設為自訂"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Optional, defaults to Custom"
+            "value": "Optional. Defaults to Custom."
           }
         }
       }
@@ -3962,6 +4261,7 @@
       }
     },
     "周期": {
+      "comment": "maxWidthPt: 98; font: 13 regular; Chart picker label allowance: the 240 pt lower-pane picker reserves 104 for its value, 24 for native arrows and 14 for gap/chrome.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4028,6 +4328,7 @@
       }
     },
     "回测中…": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4044,7 +4345,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Backtest running…"
+            "value": "Running Backtest…"
           }
         }
       }
@@ -4060,7 +4361,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "回測完成，用時 %@ ms"
+            "value": "回測完成，耗時 %@ ms"
           }
         },
         "en": {
@@ -4072,6 +4373,7 @@
       }
     },
     "因子": {
+      "comment": "maxWidthPt: 70; font: 12 regular; Agent viewport fact: 312 - 32 card padding - 18 capsule padding - 6 gap - 186 peer facts/date range budget.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4132,12 +4434,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Factors (equal weights)"
+            "value": "Factors (Equal Weight)"
           }
         }
       }
     },
     "固定列表": {
+      "comment": "maxWidthPt: 92; font: 13 regular; Register Universe kind segments: (520 - 40 sheet margins - 128 label rail - 28 control edges) / 3 - 16 cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4182,6 +4485,7 @@
       }
     },
     "在 Finder 中显示": {
+      "comment": "maxWidthPt: 140; font: 13 regular; Workspace settings actions: 640 - 48 grouped outer margins - 36 row insets - 16 HStack space - 48 button chrome - 212 peer-space reserve, then split the remainder between the two controls.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4220,7 +4524,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show workspace in Finder"
+            "value": "Show Workspace in Finder"
           }
         }
       }
@@ -4236,13 +4540,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 K 線中查看"
+            "value": "在 K 線圖中檢視"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "View on candlestick chart"
+            "value": "View in Chart"
           }
         }
       }
@@ -4258,13 +4562,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "在執行 qb 的終端執行 qb workspace trust"
+            "value": "在執行 qb 的終端機輸入 qb workspace trust"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Run qb workspace trust in the terminal running qb"
+            "value": "Enter qb workspace trust in the terminal running qb"
           }
         }
       }
@@ -4314,6 +4618,7 @@
       }
     },
     "基本面": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4336,6 +4641,7 @@
       }
     },
     "增加 %lld 次": {
+      "comment": "maxWidthPt: 170; font: 13 regular; Sheet stepper label: 440 - 40 margins - 140 form labels - 30 stepper and gaps - 60 peer reserve; examples include 0/1/2 and upper-bound counts.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4350,14 +4656,27 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Add %lld runs"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Add %lld check"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Add %lld checks"
+                }
+              }
+            }
           }
         }
       }
     },
     "复制": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4396,7 +4715,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Copy %@ MCP configuration"
+            "value": "Copy %@ MCP Config"
           }
         }
       }
@@ -4418,23 +4737,24 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Price adjustment"
+            "value": "Price Adjustment"
           }
         }
       }
     },
     "夏普": {
+      "comment": "maxWidthPt: 53; font: 12 regular; RunCompareView Sharpe column within 446 pt shared by eight metrics after 178 pt for the name, marker and dates.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "夏普"
+            "value": "夏普比率"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "夏普"
+            "value": "夏普比率"
           }
         },
         "en": {
@@ -4446,6 +4766,7 @@
       }
     },
     "外观": {
+      "comment": "maxWidthPt: 160; font: 13 regular; General Settings grouped form label rail: 160 of the 640 pt window budget; the remainder fits the widest appearance and color segments.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4478,7 +4799,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "外連引擎模式不支持熱切換工作區"
+            "value": "外部引擎模式不支援即時切換工作區"
           }
         },
         "en": {
@@ -4500,7 +4821,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "外連引擎模式無法熱切換"
+            "value": "外部引擎模式無法即時切換工作區"
           }
         },
         "en": {
@@ -4528,12 +4849,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "External engine address"
+            "value": "External Engine URL"
           }
         }
       }
     },
     "外部文件": {
+      "comment": "maxWidthPt: 115; font: 13 regular; New Factor source segments: (560 - 40 sheet margins - 240 headline and gap reserve - 18 control edges) / 2 - 16 cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4566,13 +4888,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "外部研究只有淨值序列，引擎只重算了指標；沒有持有部位，所以沒有交易記錄和成本敏感性。"
+            "value": "外部研究只有淨值序列，引擎僅重新計算指標。交易紀錄與成本敏感度需要持倉資料。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The imported research contains an equity series. The engine recomputes the metrics. Position data is required for trade history and cost sensitivity."
+            "value": "The engine recalculates metrics from the imported equity series. Trade history and cost sensitivity require position data."
           }
         }
       }
@@ -4588,18 +4910,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "外部研究的逐日目標部位，由引擎在已註冊資料源上按目前執行規則回放：淨值、交易、成本敏感性都是引擎算的。"
+            "value": "引擎依目前的執行規則，使用已註冊的資料來源重播外部研究的每日目標持倉，並計算淨值、交易與成本敏感度。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The engine replays the imported daily target positions with registered data and the current execution rules, then computes equity, trades, and cost sensitivity."
+            "value": "The engine replays imported daily target positions using registered data and the current execution rules to calculate equity, trades, and cost sensitivity."
           }
         }
       }
     },
     "多头 Top %lld": {
+      "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4666,6 +4989,7 @@
       }
     },
     "套息": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4710,6 +5034,7 @@
       }
     },
     "子进程 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4726,12 +5051,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Subprocess · Read-only"
+            "value": "Subproc. · Read-only"
           }
         }
       }
     },
     "子进程策略": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4820,6 +5146,7 @@
       }
     },
     "宏观": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4852,7 +5179,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "實時預覽中（未落庫）"
+            "value": "即時預覽中（尚未儲存）"
           }
         },
         "en": {
@@ -4886,6 +5213,7 @@
       }
     },
     "导入": {
+      "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4896,7 +5224,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "導入"
+            "value": "匯入"
           }
         },
         "en": {
@@ -4908,6 +5236,7 @@
       }
     },
     "导入 · 净值": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4918,18 +5247,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "導入 · 淨值"
+            "value": "匯入 · 淨值"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Imported · Equity"
+            "value": "Import · Equity"
           }
         }
       }
     },
     "导入 · 目标仓位": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4940,13 +5270,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "導入 · 目標部位"
+            "value": "匯入 · 目標持倉"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Imported · Target positions"
+            "value": "Import · Positions"
           }
         }
       }
@@ -4962,7 +5292,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "尚未註冊資料源"
+            "value": "尚未註冊資料來源"
           }
         },
         "en": {
@@ -4974,6 +5304,7 @@
       }
     },
     "展开全部 %lld 只标的": {
+      "comment": "maxWidthPt: 170; font: 13 regular; Trade breakdown expansion button: 600 minimum canvas - 32 panel padding - 24 native chrome - 374 peer-space allocation; measures through 12,345 symbols.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -4988,14 +5319,27 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show all %lld instruments"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Show %lld Symbol"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Show All %lld Symbols"
+                }
+              }
+            }
           }
         }
       }
     },
     "工作区": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Three tabs in 640 pt Settings: 640 - 2 × 24 window/tab margins - 12 group gaps; reserve 16 icon + 8 gap + 2 × 12 native padding per tab.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5050,7 +5394,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "工作區引擎已變化，請重新打開工作區"
+            "value": "工作區引擎已變更，請重新開啟工作區"
           }
         },
         "en": {
@@ -5116,18 +5460,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已保存沙盒派生執行"
+            "value": "已儲存沙盒衍生的執行結果"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Saved derived run from the sandbox"
+            "value": "Saved a derived run from the sandbox"
           }
         }
       }
     },
     "已信任": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Settings research/trust statuses: 640 - 48 grouped margins - 36 row insets - 280 hypothesis/workspace name - 138 quota or disclosure/accessory allocation - 16 gaps.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5160,7 +5505,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已創建標的池 %@"
+            "value": "已建立標的池 %@"
           }
         },
         "en": {
@@ -5172,6 +5517,7 @@
       }
     },
     "已否决": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Settings research/trust statuses: 640 - 48 grouped margins - 36 row insets - 280 hypothesis/workspace name - 138 quota or disclosure/accessory allocation - 16 gaps.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5194,6 +5540,7 @@
       }
     },
     "已复制": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5216,6 +5563,7 @@
       }
     },
     "已实现盈亏": {
+      "comment": "maxWidthPt: 56; font: 11 regular; Unsorted header in a 72 pt column with 12 pt of cell insets and 4 pt of title padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5226,18 +5574,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已實現盈虧"
+            "value": "實現損益"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Realized P&L"
+            "value": "Realized"
           }
         }
       }
     },
     "已归档": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Settings research/trust statuses: 640 - 48 grouped margins - 36 row insets - 280 hypothesis/workspace name - 138 quota or disclosure/accessory allocation - 16 gaps.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5260,6 +5609,7 @@
       }
     },
     "已归档（%lld）": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Settings research/trust statuses: 640 - 48 grouped margins - 36 row insets - 280 hypothesis/workspace name - 138 quota or disclosure/accessory allocation - 16 gaps.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5282,6 +5632,7 @@
       }
     },
     "已是标准格式": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Register Source format segments: (560 - 40 sheet margins - 140 label rail - 36 control edges) / 2 - 16 native cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5298,7 +5649,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Already in standard format"
+            "value": "Standard format"
           }
         }
       }
@@ -5314,7 +5665,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已有托管工作區，請使用切換工作區"
+            "value": "已有託管工作區，請使用切換工作區"
           }
         },
         "en": {
@@ -5336,13 +5687,35 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已註冊資料源 %@（%lld 個標的）"
+            "value": "已註冊資料來源 %@（%lld 個標的）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Registered source %@ (%lld instruments)"
+            "value": "Registered source %1$@ (%#@symbols@)"
+          },
+          "substitutions": {
+            "symbols": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld symbol"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld symbols"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -5358,18 +5731,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已請求停止引擎，請在程序退出後重新打開工作區。"
+            "value": "已要求停止引擎。請在程序結束後重新開啟工作區。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Engine stop requested. Reopen the workspace once the process exits."
+            "value": "Stop requested. Reopen the workspace after the engine exits."
           }
         }
       }
     },
     "已连接": {
+      "comment": "maxWidthPt: 108; font: 13 regular; Engine/MCP StatusDot: 640 settings width - 2 × 24 grouped margins - 2 × 18 row insets - 150 label - 284 peer control reserve - 8 dot - 6 gap.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5436,6 +5810,7 @@
       }
     },
     "市场约束 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5452,7 +5827,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Market constraints · Read-only"
+            "value": "Limits · Read-only"
           }
         }
       }
@@ -5468,18 +5843,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "市場默認資料源"
+            "value": "市場預設資料來源"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default market source"
+            "value": "Default Market Source"
           }
         }
       }
     },
     "平多": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5496,12 +5872,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Close long"
+            "value": "Exit long"
           }
         }
       }
     },
     "平空": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5518,7 +5895,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Close short"
+            "value": "Exit short"
           }
         }
       }
@@ -5562,12 +5939,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Annualized return"
+            "value": "CAGR"
           }
         }
       }
     },
     "年化换手": {
+      "comment": "maxWidthPt: 59; font: 12 regular; RunCompareView annual turnover column from the shared 446 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5584,12 +5962,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Annualized turnover"
+            "value": "Turnover"
           }
         }
       }
     },
     "年化波动": {
+      "comment": "maxWidthPt: 54; font: 12 regular; RunCompareView annual volatility and drawdown columns from the shared 446 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5606,7 +5985,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Annualized volatility"
+            "value": "Ann. Vol."
           }
         }
       }
@@ -5622,13 +6001,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "應用程式套件中的示例工作區無效"
+            "value": "應用程式套件中的範例工作區無效"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The bundled example workspace is invalid"
+            "value": "The bundled demo workspace is invalid"
           }
         }
       }
@@ -5656,6 +6035,7 @@
       }
     },
     "开多": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5672,7 +6052,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open long"
+            "value": "Long"
           }
         }
       }
@@ -5700,6 +6080,7 @@
       }
     },
     "开空": {
+      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5716,7 +6097,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open short"
+            "value": "Short"
           }
         }
       }
@@ -5744,6 +6125,7 @@
       }
     },
     "引擎启动失败": {
+      "comment": "maxWidthPt: 96; font: 13 regular; Toolbar warning: 144 status slot - 16 warning icon - 8 gap - 24 button chrome.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5754,13 +6136,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎啓動失敗"
+            "value": "引擎啟動失敗"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Engine failed to start"
+            "value": "Start failed"
           }
         }
       }
@@ -5776,13 +6158,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎啓動已取消"
+            "value": "已取消啟動引擎"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Engine startup cancelled"
+            "value": "Engine startup canceled"
           }
         }
       }
@@ -5798,7 +6180,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎啓動超時"
+            "value": "引擎啟動逾時"
           }
         },
         "en": {
@@ -5820,13 +6202,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎拒絕了額度審批"
+            "value": "引擎拒絕核准額度"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The engine denied the quota approval"
+            "value": "The engine denied the quota request"
           }
         }
       }
@@ -5842,7 +6224,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎提前退出（退出碼 %lld）"
+            "value": "引擎提前結束（結束代碼 %lld）"
           }
         },
         "en": {
@@ -5864,7 +6246,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎記錄"
+            "value": "引擎日誌"
           }
         },
         "en": {
@@ -5876,6 +6258,7 @@
       }
     },
     "引擎未连接": {
+      "comment": "maxWidthPt: 96; font: 13 regular; Toolbar warning: 144 status slot - 16 warning icon - 8 gap - 24 button chrome.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5892,7 +6275,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Engine disconnected"
+            "value": "Engine offline"
           }
         }
       }
@@ -5908,7 +6291,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎正在啓動，請稍後重試"
+            "value": "引擎正在啟動，請稍後再試"
           }
         },
         "en": {
@@ -5930,7 +6313,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎返回了無效的啓動握手"
+            "value": "引擎回傳的啟動交握資訊無效"
           }
         },
         "en": {
@@ -5952,7 +6335,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎返回錯誤"
+            "value": "引擎回傳錯誤"
           }
         },
         "en": {
@@ -6018,7 +6401,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "待探查"
+            "value": "待探測"
           }
         },
         "en": {
@@ -6030,6 +6413,7 @@
       }
     },
     "待检查": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6052,6 +6436,7 @@
       }
     },
     "微观结构": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6096,6 +6481,7 @@
       }
     },
     "恢复预设": {
+      "comment": "maxWidthPt: 96; font: 13 regular; Column-form inline buttons: 520 - 40 sheet edges - 130 label column - 210 text field or stepper - 24 button chrome - 20 spacing.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6112,12 +6498,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore preset"
+            "value": "Restore Preset"
           }
         }
       }
     },
     "情绪": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6140,6 +6527,7 @@
       }
     },
     "成交价": {
+      "comment": "maxWidthPt: 44; font: 11 regular; Trade table price header: 64 minimum column - 12 native cell insets - 8 header reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6156,12 +6544,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Fill price"
+            "value": "Price"
           }
         }
       }
     },
     "成交量": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6194,7 +6583,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "成分資料源"
+            "value": "成分資料來源"
           }
         },
         "en": {
@@ -6222,7 +6611,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Membership table name"
+            "value": "Membership Table"
           }
         }
       }
@@ -6266,12 +6655,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cost vs. out-of-sample annualized return"
+            "value": "Cost vs. OOS CAGR"
           }
         }
       }
     },
     "成长": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6294,6 +6684,7 @@
       }
     },
     "截面": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6304,7 +6695,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "截面"
+            "value": "橫斷面"
           }
         },
         "en": {
@@ -6316,6 +6707,7 @@
       }
     },
     "打开": {
+      "comment": "maxWidthPt: 144; font: 13 regular; Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6326,7 +6718,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "打開"
+            "value": "開啟"
           }
         },
         "en": {
@@ -6348,18 +6740,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "打開『應用程序』資料夾"
+            "value": "開啟「應用程式」資料夾"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open Applications folder"
+            "value": "Open Applications Folder"
           }
         }
       }
     },
     "打开工作区…": {
+      "comment": "maxWidthPt: 140; font: 13 regular; Workspace settings actions: 640 - 48 grouped outer margins - 36 row insets - 16 HStack space - 48 button chrome - 212 peer-space reserve, then split the remainder between the two controls.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6370,7 +6763,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "打開工作區…"
+            "value": "開啟工作區…"
           }
         },
         "en": {
@@ -6382,6 +6775,7 @@
       }
     },
     "打开日志": {
+      "comment": "maxWidthPt: 130; font: 13 regular; Status banner actions: 720 - 28 explicit margins - 20 HStack gaps - 18 close - 500 message reserve - 24 native control padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6392,18 +6786,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "打開記錄"
+            "value": "開啟日誌"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open log"
+            "value": "Open Log"
           }
         }
       }
     },
     "打开示例工作区": {
+      "comment": "maxWidthPt: 144; font: 13 regular; Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6414,13 +6809,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "打開示例工作區"
+            "value": "開啟範例工作區"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open example workspace"
+            "value": "Open Demo Workspace"
           }
         }
       }
@@ -6436,13 +6831,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "打開示例工作區失敗：%@"
+            "value": "無法開啟範例工作區：%@"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not open example workspace: %@"
+            "value": "Could not open the demo workspace: %@"
           }
         }
       }
@@ -6458,13 +6853,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "打開設定查看引擎連線"
+            "value": "開啟設定以檢查引擎連線"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open Settings to check the engine connection"
+            "value": "Check the engine connection in Settings"
           }
         }
       }
@@ -6480,13 +6875,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "執行規則取 %@ 市場預設：%@成交、傭金 %@ bp、價差 %@ bp；基準 %@。"
+            "value": "執行規則採用 %@ 市場預設：%@成交、佣金 %@ bp、價差 %@ bp，基準為 %@。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Execution uses %@ market presets: %@ fill, commission %@ bp, spread %@ bp, and benchmark %@."
+            "value": "%@ presets: fill at %@, commission %@ bp, spread %@ bp, benchmark %@."
           }
         }
       }
@@ -6502,7 +6897,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "擴展欄位"
+            "value": "擴充欄位"
           }
         },
         "en": {
@@ -6514,6 +6909,7 @@
       }
     },
     "批准更多…": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6524,13 +6920,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "批准更多…"
+            "value": "核准更多…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Approve more…"
+            "value": "Approve More…"
           }
         }
       }
@@ -6546,13 +6942,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "批准更多樣本外額度"
+            "value": "核准更多樣本外額度"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Approve more out-of-sample runs"
+            "value": "Approve More OOS Checks"
           }
         }
       }
@@ -6568,7 +6964,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "批注 %@：%@"
+            "value": "已註解 %@：%@"
           }
         },
         "en": {
@@ -6602,6 +6998,7 @@
       }
     },
     "技术": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6668,6 +7065,7 @@
       }
     },
     "拆股调整": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6700,7 +7098,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "持有部位中"
+            "value": "持倉中"
           }
         },
         "en": {
@@ -6712,6 +7110,7 @@
       }
     },
     "持仓数量：%lld": {
+      "comment": "maxWidthPt: 170; font: 13 regular; Sheet stepper label: 440 - 40 margins - 140 form labels - 30 stepper and gaps - 60 peer reserve; examples include 0/1/2 and upper-bound counts.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6722,13 +7121,25 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "持有部位數量：%lld"
+            "value": "持倉數量：%lld"
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Number of holdings: %lld"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld holding"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld holdings"
+                }
+              }
+            }
           }
         }
       }
@@ -6744,7 +7155,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "按時間截面分片 (by_time)"
+            "value": "依時間切片分割 (by_time)"
           }
         },
         "en": {
@@ -6766,7 +7177,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "按標的分片 (by_symbol)"
+            "value": "依標的分割 (by_symbol)"
           }
         },
         "en": {
@@ -6778,6 +7189,7 @@
       }
     },
     "按盈亏": {
+      "comment": "maxWidthPt: 80; font: 13 regular; Trade breakdown sorting: 192 control slot / 2 - 16 native cell insets, alongside the panel title and counts.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6788,7 +7200,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "按盈虧"
+            "value": "依盈虧"
           }
         },
         "en": {
@@ -6800,6 +7212,7 @@
       }
     },
     "按笔数": {
+      "comment": "maxWidthPt: 80; font: 13 regular; Trade breakdown sorting: 192 control slot / 2 - 16 native cell insets, alongside the panel title and counts.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6810,13 +7223,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "按筆數"
+            "value": "依交易筆數"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "By trade count"
+            "value": "By Trades"
           }
         }
       }
@@ -6838,7 +7251,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Change instrument (⌘K)"
+            "value": "Change Symbol (⌘K)"
           }
         }
       }
@@ -6866,6 +7279,7 @@
       }
     },
     "排序入选": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6888,6 +7302,7 @@
       }
     },
     "接入 Coding Agent": {
+      "comment": "maxWidthPt: 230; font: 13 semibold; Agent card heading: 312 - 32 padding - 11 circle - 18 gaps - 21 spacer reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6898,13 +7313,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "接入 Coding Agent"
+            "value": "連接 Coding Agent"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connect a coding agent"
+            "value": "Connect a Coding Agent"
           }
         }
       }
@@ -6920,7 +7335,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "搜索中…"
+            "value": "搜尋中…"
           }
         },
         "en": {
@@ -6932,6 +7347,7 @@
       }
     },
     "搜索标的": {
+      "comment": "maxWidthPt: 140; font: 13 regular; Principal search frame: 180 - 16 symbol glyph - 8 label gap - 16 native horizontal reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6942,13 +7358,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "搜索標的"
+            "value": "搜尋標的"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search instruments"
+            "value": "Search Symbols"
           }
         }
       }
@@ -6964,18 +7380,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "搜索標的並打開 K 線（⌘K）"
+            "value": "搜尋標的並開啟 K 線圖（⌘K）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search instruments and open chart (⌘K)"
+            "value": "Search symbols and open the chart (⌘K)"
           }
         }
       }
     },
     "撤销信任": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7042,6 +7459,7 @@
       }
     },
     "敞口调节 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7058,7 +7476,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Exposure adjustment · Read-only"
+            "value": "Exposure · Read-only"
           }
         }
       }
@@ -7086,6 +7504,7 @@
       }
     },
     "数据": {
+      "comment": "maxWidthPt: 70; font: 12 regular; Agent viewport fact: 312 - 32 card padding - 18 capsule padding - 6 gap - 186 peer facts/date range budget.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7152,6 +7571,7 @@
       }
     },
     "数据源": {
+      "comment": "maxWidthPt: 162; font: 11 semibold; Data sidebar source section: 220 - 32 list insets - 18 reload glyph - 8 gap.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7162,7 +7582,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "資料源"
+            "value": "資料來源"
           }
         },
         "en": {
@@ -7174,6 +7594,7 @@
       }
     },
     "数据源全部标的": {
+      "comment": "maxWidthPt: 108; font: 13 regular; Register Universe segments allow 108 pt with the shorter zh-Hant form labels and 92 pt in the other languages.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7184,13 +7605,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "資料源全部標的"
+            "value": "資料來源全部標的"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "All instruments from source"
+            "value": "All Symbols"
           }
         }
       }
@@ -7218,6 +7639,7 @@
       }
     },
     "数量": {
+      "comment": "maxWidthPt: 46; font: 11 regular; Trade table quantity header: 66 minimum column - 12 native cell insets - 8 header reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7306,6 +7728,7 @@
       }
     },
     "新回测": {
+      "comment": "maxWidthPt: 144; font: 13 regular; Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7322,12 +7745,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New backtest"
+            "value": "New Backtest"
           }
         }
       }
     },
     "新建回测": {
+      "comment": "maxWidthPt: 117; font: 13 regular; Top primary actions: 1180 - 180 search - 390 title and traffic-light zone - 100 outer spacers - 120 engine slot; 390 / 2 - 2 × 12 button padding - 16 glyph - 8 gap - 30 grouping reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7338,18 +7762,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建回測"
+            "value": "新增回測"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New backtest"
+            "value": "New Backtest"
           }
         }
       }
     },
     "新建因子": {
+      "comment": "maxWidthPt: 117; font: 13 regular; Top primary actions: 1180 - 180 search - 390 title and traffic-light zone - 100 outer spacers - 120 engine slot; 390 / 2 - 2 × 12 button padding - 16 glyph - 8 gap - 30 grouping reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7360,18 +7785,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建因子"
+            "value": "新增因子"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New factor"
+            "value": "New Factor"
           }
         }
       }
     },
     "新建标的池": {
+      "comment": "maxWidthPt: 117; font: 13 regular; Top primary actions: 1180 - 180 search - 390 title and traffic-light zone - 100 outer spacers - 120 engine slot; 390 / 2 - 2 × 12 button padding - 16 glyph - 8 gap - 30 grouping reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7382,18 +7808,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建標的池"
+            "value": "新增標的池"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New universe"
+            "value": "New Universe"
           }
         }
       }
     },
     "方向": {
+      "comment": "maxWidthPt: 52; font: 11 regular; Trade table side/P&L header: 72 minimum column - 12 native cell insets - 8 header reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7448,7 +7875,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "無法寫入引擎記錄：%@"
+            "value": "無法寫入引擎日誌：%@"
           }
         },
         "en": {
@@ -7470,7 +7897,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "無法加載 %@"
+            "value": "無法載入 %@"
           }
         },
         "en": {
@@ -7492,7 +7919,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "無法啓動內建引擎：%@"
+            "value": "無法啟動內建引擎：%@"
           }
         },
         "en": {
@@ -7514,13 +7941,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "無法覈實內建引擎版本，未連線到已有引擎"
+            "value": "無法確認內建引擎版本，因此未連線至現有引擎"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not verify the bundled engine version. Connection to the running engine was skipped."
+            "value": "Could not verify the bundled engine version. Skipped connecting to the running engine."
           }
         }
       }
@@ -7558,7 +7985,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "無法確認或停止該工作區的引擎，請檢查程序後重新打開工作區。"
+            "value": "無法確認或停止此工作區的引擎，請檢查程序後重新開啟工作區。"
           }
         },
         "en": {
@@ -7580,18 +8007,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "無法解析 %@，為保護現有設定未自動修改，請使用右側複製設定手動粘貼。"
+            "value": "無法解析 %@。為保留現有設定，請使用右側按鈕複製設定，再手動貼上。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not parse %@. The existing configuration was preserved. Use the copy button on the right to paste the configuration manually."
+            "value": "Could not parse %@. Use the copy button on the right and paste the configuration manually to keep your current settings."
           }
         }
       }
     },
     "无法读取": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7624,7 +8052,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "無法讀取工作區設定：%@"
+            "value": "無法讀取工作區組態：%@"
           }
         },
         "en": {
@@ -7724,6 +8152,7 @@
       }
     },
     "日期": {
+      "comment": "maxWidthPt: 66; font: 11 regular; Trade table date header: 86 minimum daily column - 12 native cell insets - 8 header reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7768,6 +8197,7 @@
       }
     },
     "日线 (1d)": {
+      "comment": "maxWidthPt: 100; font: 13 regular; Register Source frequency picker: 560 - 40 sheet edges - 130 form-label allocation - 22 picker chrome; keep within a 122 pt option slot.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7812,6 +8242,7 @@
       }
     },
     "时序": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7850,12 +8281,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dynamic point-in-time constituents"
+            "value": "Point-in-Time Constituents"
           }
         }
       }
     },
     "时点成分": {
+      "comment": "maxWidthPt: 92; font: 13 regular; Register Universe kind segments: (520 - 40 sheet margins - 128 label rail - 28 control edges) / 3 - 16 cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7872,7 +8304,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Point-in-time membership"
+            "value": "Point-in-Time"
           }
         }
       }
@@ -7894,12 +8326,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Point-in-time membership tables"
+            "value": "Point-in-Time Membership Tables"
           }
         }
       }
     },
     "时间窗": {
+      "comment": "maxWidthPt: 70; font: 13 regular; Factors window picker label: 620 breakpoint - 2 × 90 scope menus - 4 × 71 segment text - 4 × 12 segment insets - 2 × 16 gaps - 6 chrome reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7916,7 +8349,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Evaluation window"
+            "value": "Window"
           }
         }
       }
@@ -7932,40 +8365,42 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "顯示 Agent 批注與動態"
+            "value": "顯示 Agent 註解與動態"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show agent annotations and activity"
+            "value": "Show Agent Notes and Activity"
           }
         }
       }
     },
     "显示扫描子运行": {
+      "comment": "maxWidthPt: 158; font: 11 regular; Strategies sidebar toggle: 220 - 28 explicit padding - 34 checkbox and gap.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "显示扫描子运行"
+            "value": "显示参数扫描子运行"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "顯示掃描子執行"
+            "value": "顯示參數掃描的子執行"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show sweep child runs"
+            "value": "Show Sweep Runs"
           }
         }
       }
     },
     "暂不信任": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7982,7 +8417,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Don't trust yet"
+            "value": "Later"
           }
         }
       }
@@ -8004,12 +8439,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nothing yet"
+            "value": "None Yet"
           }
         }
       }
     },
     "最大回撤": {
+      "comment": "maxWidthPt: 54; font: 12 regular; RunCompareView annual volatility and drawdown columns from the shared 446 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8026,7 +8462,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Maximum drawdown"
+            "value": "Max DD"
           }
         }
       }
@@ -8114,7 +8550,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Recent agent activity"
+            "value": "Recent Agent Activity"
           }
         }
       }
@@ -8164,6 +8600,7 @@
       }
     },
     "未信任": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Settings research/trust statuses: 640 - 48 grouped margins - 36 row insets - 280 hypothesis/workspace name - 138 quota or disclosure/accessory allocation - 16 gaps.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8186,6 +8623,7 @@
       }
     },
     "未审核": {
+      "comment": "maxWidthPt: 117; font: 12 regular; Strategy verdict: 600 minimum detail - 7 dot - 5 dot gap - 16 menu chrome - 24 heading gaps - 120 sandbox toggle - 311 title/reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8252,6 +8690,7 @@
       }
     },
     "未连接": {
+      "comment": "maxWidthPt: 108; font: 13 regular; Engine/MCP StatusDot: 640 settings width - 2 × 24 grouped margins - 2 × 18 row insets - 150 label - 284 peer control reserve - 8 dot - 6 gap.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8318,6 +8757,7 @@
       }
     },
     "查看": {
+      "comment": "maxWidthPt: 86; font: 13 regular; Acknowledgments view button: 640 - 48 grouped outer margins - 36 row insets - 440 license-title and gap reserve - 30 native button edges.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8328,7 +8768,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "查看"
+            "value": "檢視"
           }
         },
         "en": {
@@ -8350,7 +8790,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "查看 %@"
+            "value": "檢視 %@"
           }
         },
         "en": {
@@ -8362,6 +8802,7 @@
       }
     },
     "标的": {
+      "comment": "maxWidthPt: 150; font: 10 regular; TradedSymbolRow heading: 150 pt fixed text frame inside remaining row spacing and 10 pt horizontal body padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8378,7 +8819,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Instrument"
+            "value": "Symbol"
           }
         }
       }
@@ -8400,12 +8841,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Instrument list"
+            "value": "Symbols"
           }
         }
       }
     },
     "标的池": {
+      "comment": "maxWidthPt: 188; font: 11 semibold; Data sidebar universe section: 220 - 32 list insets.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8444,12 +8886,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Set research verdict"
+            "value": "Set Research Verdict"
           }
         }
       }
     },
     "校验中…": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8494,6 +8937,7 @@
       }
     },
     "样本内 %@": {
+      "comment": "maxWidthPt: 240; font: 12 regular mono; Daily date facts: 600 minimum detail canvas - 18 capsule padding - 8 gap - 334 peer facts/run ID; longer intraday ranges scroll with the metadata row.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8510,12 +8954,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "In-sample %@"
+            "value": "IS %@"
           }
         }
       }
     },
     "样本内年化": {
+      "comment": "maxWidthPt: 60; font: 12 regular; RunCompareView in-sample CAGR column from the shared 446 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8532,7 +8977,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "In-sample annualized return"
+            "value": "IS CAGR"
           }
         }
       }
@@ -8560,6 +9005,7 @@
       }
     },
     "样本外 %@": {
+      "comment": "maxWidthPt: 240; font: 12 regular mono; Daily date facts: 600 minimum detail canvas - 18 capsule padding - 8 gap - 334 peer facts/run ID; longer intraday ranges scroll with the metadata row.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8576,7 +9022,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Out-of-sample %@"
+            "value": "OOS %@"
           }
         }
       }
@@ -8652,24 +9098,25 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "样本外夏普"
+            "value": "样本外夏普比率"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "樣本外夏普"
+            "value": "樣本外夏普比率"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Out-of-sample Sharpe"
+            "value": "OOS Sharpe Ratio"
           }
         }
       }
     },
     "样本外年化": {
+      "comment": "maxWidthPt: 64; font: 12 regular; RunCompareView out-of-sample CAGR column from the shared 446 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8686,7 +9133,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Out-of-sample annualized return"
+            "value": "OOS CAGR"
           }
         }
       }
@@ -8708,7 +9155,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Out-of-sample annualized volatility"
+            "value": "OOS Ann. Vol."
           }
         }
       }
@@ -8730,7 +9177,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Out-of-sample Sortino"
+            "value": "OOS Sortino"
           }
         }
       }
@@ -8752,7 +9199,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Out-of-sample excess return"
+            "value": "OOS Excess Return"
           }
         }
       }
@@ -8780,6 +9227,7 @@
       }
     },
     "框选": {
+      "comment": "maxWidthPt: 78; font: 13 regular; Chart range-selection button: 126 pt slot - 16 glyph - 8 label gap - 24 native pads, sharing the chart-control row with symbol and pickers.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8818,12 +9266,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select range (or Shift-drag)"
+            "value": "Select a range (or hold Shift and drag)"
           }
         }
       }
     },
     "检查中…": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8846,6 +9295,7 @@
       }
     },
     "检查并注册": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8862,7 +9312,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Check and register"
+            "value": "Check & Register"
           }
         }
       }
@@ -8884,12 +9334,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Validation failed. Source registration was cancelled:"
+            "value": "Validation failed. The source was not registered:"
           }
         }
       }
     },
     "次根开盘": {
+      "comment": "maxWidthPt: 116; font: 12 regular mono; Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8906,12 +9357,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Next-bar open"
+            "value": "Next-Bar Open"
           }
         }
       }
     },
     "次根收盘": {
+      "comment": "maxWidthPt: 116; font: 12 regular mono; Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8928,12 +9380,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Next-bar close"
+            "value": "Next-Bar Close"
           }
         }
       }
     },
     "止损触发": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -8950,7 +9403,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Stop loss triggered"
+            "value": "Stop Loss"
           }
         }
       }
@@ -9010,13 +9463,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在覈實引擎程序…"
+            "value": "正在確認引擎程序…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Verifying engine process…"
+            "value": "Verifying the engine process…"
           }
         }
       }
@@ -9060,12 +9513,35 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Evaluating %@ · %@… %lld seconds elapsed"
+            "value": "Evaluating %1$@ · %2$@… %#@seconds@ elapsed"
+          },
+          "substitutions": {
+            "seconds": {
+              "argNum": 3,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld second"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld seconds"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
     },
     "每 %lld 根调仓": {
+      "comment": "maxWidthPt: 270; font: 12 regular mono; Sandbox fallback rebalance row: 600 - 32 card insets - 20 group gap - 218 slippage controls - 30 stepper arrows - 30 spacing reserve; includes the UInt32 maximum.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9080,9 +9556,21 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Rebalance every %lld bars"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Every %lld bar"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Every %lld bars"
+                }
+              }
+            }
           }
         }
       }
@@ -9098,13 +9586,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "每個交易日自動取目前資料源有行情的全部在市標的。"
+            "value": "每個交易日自動納入目前資料來源中有行情的所有在市標的。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Each trading day includes all listed instruments with market data in the current source."
+            "value": "Includes listed symbols with market data in the current source on each trading day."
           }
         }
       }
@@ -9126,12 +9614,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "One file per instrument"
+            "value": "One file per symbol"
           }
         }
       }
     },
     "每周一": {
+      "comment": "maxWidthPt: 94; font: 13 regular; Sandbox fallback rebalance row: 600 - 32 card insets - 20 group gap - 218 slippage controls - 2 × 16 picker arrows/outer gutters leaves 298 pt for three segment labels plus fit reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9154,6 +9643,7 @@
       }
     },
     "每周一调仓": {
+      "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9170,12 +9660,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rebalance every Monday"
+            "value": "Monday rebalance"
           }
         }
       }
     },
     "每日": {
+      "comment": "maxWidthPt: 94; font: 13 regular; Sandbox fallback rebalance row: 600 - 32 card insets - 20 group gap - 218 slippage controls - 2 × 16 picker arrows/outer gutters leaves 298 pt for three segment labels plus fit reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9198,6 +9689,7 @@
       }
     },
     "每日调仓": {
+      "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9220,6 +9712,7 @@
       }
     },
     "每月首日": {
+      "comment": "maxWidthPt: 94; font: 13 regular; Sandbox fallback rebalance row: 600 - 32 card insets - 20 group gap - 218 slippage controls - 2 × 16 picker arrows/outer gutters leaves 298 pt for three segment labels plus fit reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9236,12 +9729,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "First day of each month"
+            "value": "Month Start"
           }
         }
       }
     },
     "每月首日调仓": {
+      "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9258,7 +9752,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rebalance on the first day of each month"
+            "value": "Rebal. at month start"
           }
         }
       }
@@ -9274,13 +9768,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "沙盒調參 · 滑價 %@ bp"
+            "value": "沙盒調校 · 滑價 %@ bp"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sandbox tuning · Slippage %@ bp"
+            "value": "Sandbox Tuning · Slippage %@ bp"
           }
         }
       }
@@ -9302,12 +9796,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sandbox preview"
+            "value": "Sandbox Preview"
           }
         }
       }
     },
     "波动率": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9330,6 +9825,7 @@
       }
     },
     "注册中…": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9374,6 +9870,7 @@
       }
     },
     "注册并评估": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9390,12 +9887,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Register and evaluate"
+            "value": "Register & Evaluate"
           }
         }
       }
     },
     "注册数据源": {
+      "comment": "maxWidthPt: 117; font: 13 regular; Top primary actions: 1180 - 180 search - 390 title and traffic-light zone - 100 outer spacers - 120 engine slot; 390 / 2 - 2 × 12 button padding - 16 glyph - 8 gap - 30 grouping reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9406,13 +9904,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "註冊資料源"
+            "value": "註冊資料來源"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Register data source"
+            "value": "Register Source"
           }
         }
       }
@@ -9440,6 +9938,7 @@
       }
     },
     "活跃": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Settings research/trust statuses: 640 - 48 grouped margins - 36 row insets - 280 hypothesis/workspace name - 138 quota or disclosure/accessory allocation - 16 gaps.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9462,6 +9961,7 @@
       }
     },
     "流动性": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9484,6 +9984,7 @@
       }
     },
     "浅色": {
+      "comment": "maxWidthPt: 116; font: 13 regular; General Settings appearance: (640 - 2 × 24 grouped margins - 160 label reservation - 2 × 18 control margins) / 3 - 16 native cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9506,6 +10007,7 @@
       }
     },
     "涨跌配色": {
+      "comment": "maxWidthPt: 160; font: 13 regular; General Settings grouped form label rail: 160 of the 640 pt window budget; the remainder fits the widest appearance and color segments.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9522,12 +10024,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Price movement colors"
+            "value": "Price Colors"
           }
         }
       }
     },
     "深色": {
+      "comment": "maxWidthPt: 116; font: 13 regular; General Settings appearance: (640 - 2 × 24 grouped margins - 160 label reservation - 2 × 18 control margins) / 3 - 16 native cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9550,6 +10053,7 @@
       }
     },
     "添加": {
+      "comment": "maxWidthPt: 92; font: 11 regular; Agent card small Add button: 312 - 32 card padding - 7 dot - 4 × 8 gaps - 24 copy - 24 button padding - 101 client name.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9560,7 +10064,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "添加"
+            "value": "新增"
           }
         },
         "en": {
@@ -9572,6 +10076,7 @@
       }
     },
     "清除": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9616,6 +10121,7 @@
       }
     },
     "滞后 %lld 根开盘": {
+      "comment": "maxWidthPt: 116; font: 12 regular mono; Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9632,12 +10138,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lag %lld-bar open"
+            "value": "Open, %lld-bar lag"
           }
         }
       }
     },
     "滞后 %lld 根收盘": {
+      "comment": "maxWidthPt: 116; font: 12 regular mono; Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9654,12 +10161,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lag %lld-bar close"
+            "value": "Close, %lld-bar lag"
           }
         }
       }
     },
     "漂移调仓": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9736,18 +10244,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "留空自動托管（重啓生效）"
+            "value": "留空即由 Orrery 管理（重啟後生效）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Leave blank for a managed engine (requires restart)"
+            "value": "Leave blank for an Orrery-managed engine. Takes effect after restart."
           }
         }
       }
     },
     "研究": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Three tabs in 640 pt Settings: 640 - 2 × 24 window/tab margins - 12 group gaps; reserve 16 icon + 8 gap + 2 × 12 native padding per tab.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9786,12 +10295,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Research hypotheses and out-of-sample quotas"
+            "value": "Research Hypotheses and OOS Quotas"
           }
         }
       }
     },
     "确认批准": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9802,18 +10312,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "確認批准"
+            "value": "確認核准"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Confirm approval"
+            "value": "Approve"
           }
         }
       }
     },
     "离场 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9852,12 +10363,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Remove from comparison"
+            "value": "Remove from Comparison"
           }
         }
       }
     },
     "移除": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9902,6 +10414,7 @@
       }
     },
     "空头 Top %lld": {
+      "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9924,6 +10437,7 @@
       }
     },
     "立即重启 Orrery": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9934,13 +10448,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "立即重啓 Orrery"
+            "value": "立即重啟 Orrery"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restart Orrery now"
+            "value": "Restart Orrery Now"
           }
         }
       }
@@ -9984,12 +10498,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Equal weight"
+            "value": "Equal Weight"
           }
         }
       }
     },
     "策略": {
+      "comment": "maxWidthPt: 70; font: 12 regular; Agent viewport fact: 312 - 32 card padding - 18 capsule padding - 6 gap - 186 peer facts/date range budget.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10044,7 +10559,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "算子"
+            "value": "運算子"
           }
         },
         "en": {
@@ -10100,6 +10615,7 @@
       }
     },
     "累计盈亏": {
+      "comment": "maxWidthPt: 92; font: 10 regular; TradedSymbolRow heading: 92 pt fixed text frame inside remaining row spacing and 10 pt horizontal body padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10122,6 +10638,7 @@
       }
     },
     "红涨绿跌": {
+      "comment": "maxWidthPt: 182; font: 13 regular; General Settings color segments: (640 - 2 × 24 grouped margins - 160 label reservation - 2 × 18 control margins) / 2 - 16 native cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10138,7 +10655,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Red up, green down"
+            "value": "Red Up, Green Down"
           }
         }
       }
@@ -10176,13 +10693,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "綁定資料源"
+            "value": "綁定資料來源"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bound data source"
+            "value": "Linked Data Source"
           }
         }
       }
@@ -10210,6 +10727,7 @@
       }
     },
     "结论不成立": {
+      "comment": "maxWidthPt: 117; font: 12 regular; Strategy verdict: 600 minimum detail - 7 dot - 5 dot gap - 16 menu chrome - 24 heading gaps - 120 sandbox toggle - 311 title/reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10232,6 +10750,7 @@
       }
     },
     "结论成立": {
+      "comment": "maxWidthPt: 117; font: 12 regular; Strategy verdict: 600 minimum detail - 7 dot - 5 dot gap - 16 menu chrome - 24 heading gaps - 120 sandbox toggle - 311 title/reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10254,6 +10773,7 @@
       }
     },
     "继续等待": {
+      "comment": "maxWidthPt: 144; font: 13 regular; Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10276,6 +10796,7 @@
       }
     },
     "绿涨红跌": {
+      "comment": "maxWidthPt: 182; font: 13 regular; General Settings color segments: (640 - 2 × 24 grouped margins - 160 label reservation - 2 × 18 control margins) / 2 - 16 native cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10292,12 +10813,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Green up, red down"
+            "value": "Green Up, Red Down"
           }
         }
       }
     },
     "缓冲持有": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10314,7 +10836,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Held by buffer"
+            "value": "Retained by Buffer"
           }
         }
       }
@@ -10342,6 +10864,7 @@
       }
     },
     "胜率": {
+      "comment": "maxWidthPt: 64; font: 10 regular; TradedSymbolRow heading: 64 pt fixed text frame inside remaining row spacing and 10 pt horizontal body padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10364,6 +10887,7 @@
       }
     },
     "自定义": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10386,6 +10910,7 @@
       }
     },
     "自定义适配器": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Register Source format segments: (560 - 40 sheet margins - 140 label rail - 36 control edges) / 2 - 16 native cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10446,7 +10971,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Through the day before out-of-sample starts"
+            "value": "Through the day before the OOS window"
           }
         }
       }
@@ -10496,6 +11021,7 @@
       }
     },
     "草稿": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Settings research/trust statuses: 640 - 48 grouped margins - 36 row insets - 280 hypothesis/workspace name - 138 quota or disclosure/accessory allocation - 16 gaps.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10518,6 +11044,7 @@
       }
     },
     "获支持": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Settings research/trust statuses: 640 - 48 grouped margins - 36 row insets - 280 hypothesis/workspace name - 138 quota or disclosure/accessory allocation - 16 gaps.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10562,6 +11089,7 @@
       }
     },
     "衍生 %lld": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Lineage menu badge: 600 minimum canvas - 18 capsule padding - 16 menu arrow - 16 gaps - 422 sibling facts and identifier.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10576,9 +11104,21 @@
           }
         },
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Derived runs %lld"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld derived run"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld derived runs"
+                }
+              }
+            }
           }
         }
       }
@@ -10622,7 +11162,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Covered instruments"
+            "value": "Covered Symbols"
           }
         }
       }
@@ -10644,7 +11184,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule entry"
+            "value": "Rule-Based Entry"
           }
         }
       }
@@ -10666,12 +11206,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule exit"
+            "value": "Rule-Based Exit"
           }
         }
       }
     },
     "规则选股 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10688,12 +11229,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule-based selection · Read-only"
+            "value": "Rules · Read-only"
           }
         }
       }
     },
     "规模": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10738,6 +11280,7 @@
       }
     },
     "设置 · 引擎未连接": {
+      "comment": "maxWidthPt: 258; font: 13 medium; Rail hover pill: 1180 - 360 inspector - 88 rail/offset - 32 margins - 60 shortcut and gap - 382 retained chart space.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10760,6 +11303,7 @@
       }
     },
     "证据不足": {
+      "comment": "maxWidthPt: 117; font: 12 regular; Strategy verdict: 600 minimum detail - 7 dot - 5 dot gap - 16 menu chrome - 24 heading gaps - 120 sandbox toggle - 311 title/reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10776,7 +11320,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Insufficient evidence"
+            "value": "Weak evidence"
           }
         }
       }
@@ -10792,7 +11336,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "該工作區已被其他 Orrery 引擎打開"
+            "value": "此工作區已由另一個 Orrery 引擎開啟"
           }
         },
         "en": {
@@ -10814,13 +11358,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "該市場的默認資料源：因子和策略未指定資料源時使用"
+            "value": "此市場的預設資料來源，用於未指定資料來源的因子與策略"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The default source for this market is used when a factor or strategy specifies no source"
+            "value": "Used for factors and strategies without an explicit source in this market"
           }
         }
       }
@@ -10858,13 +11402,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "請在Finder中找到下載的 Orrery.app（或打開 .dmg），把它拖進『應用程序』，再從那裡重新打開"
+            "value": "請在 Finder 中找到下載的 Orrery.app（或開啟 .dmg），拖到「應用程式」，再從該處開啟。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Find the downloaded Orrery.app in Finder or open the disk image. Drag it into Applications and open it from there."
+            "value": "Find the downloaded Orrery.app in Finder or open the .dmg. Drag Orrery into Applications, then open it from there."
           }
         }
       }
@@ -10886,7 +11430,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter at least one instrument symbol"
+            "value": "Enter at least one symbol"
           }
         }
       }
@@ -10980,6 +11524,7 @@
       }
     },
     "调仓 · 第 %lld 根": {
+      "comment": "maxWidthPt: 270; font: 12 regular mono; Sandbox fallback rebalance row: 600 - 32 card insets - 20 group gap - 218 slippage controls - 30 stepper arrows - 30 spacing reserve; includes the UInt32 maximum.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10996,7 +11541,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rebalance · Bar %lld"
+            "value": "Rebal. · Bar %lld"
           }
         }
       }
@@ -11068,6 +11613,7 @@
       }
     },
     "账户 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11090,6 +11636,7 @@
       }
     },
     "质量": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11134,6 +11681,7 @@
       }
     },
     "超额": {
+      "comment": "maxWidthPt: 49; font: 12 regular; RunCompareView excess-return column from the shared 446 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11150,12 +11698,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Excess return"
+            "value": "Excess"
           }
         }
       }
     },
     "趋势": {
+      "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11178,6 +11727,7 @@
       }
     },
     "跟随系统": {
+      "comment": "maxWidthPt: 116; font: 13 regular; General Settings appearance: (640 - 2 × 24 grouped margins - 160 label reservation - 2 × 18 control margins) / 3 - 16 native cell padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11194,7 +11744,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Follow system"
+            "value": "System"
           }
         }
       }
@@ -11232,13 +11782,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "跳轉至父實驗 %@"
+            "value": "前往上層執行 %@"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Go to parent run %@"
+            "value": "Go to Parent Run %@"
           }
         }
       }
@@ -11266,6 +11816,7 @@
       }
     },
     "运行回测": {
+      "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11282,12 +11833,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Run backtest"
+            "value": "Run Backtest"
           }
         }
       }
     },
     "近 1 年": {
+      "comment": "maxWidthPt: 71; font: 13 regular; Factors time-window segments: (620 breakpoint - 2 × 90 scope menus - 3 × 16 gaps - 24 spinner - 20 window label and 2 × 16 window label and border reserve) / 4 - 8 cell inset reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11304,12 +11856,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Past year"
+            "value": "Last year"
           }
         }
       }
     },
     "近 3 年": {
+      "comment": "maxWidthPt: 71; font: 13 regular; Factors time-window segments: (620 breakpoint - 2 × 90 scope menus - 3 × 16 gaps - 24 spinner - 20 window label and 2 × 16 window label and border reserve) / 4 - 8 cell inset reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11326,12 +11879,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Past 3 years"
+            "value": "Last 3 yrs"
           }
         }
       }
     },
     "近 5 年": {
+      "comment": "maxWidthPt: 71; font: 13 regular; Factors time-window segments: (620 breakpoint - 2 × 90 scope menus - 3 × 16 gaps - 24 spinner - 20 window label and 2 × 16 window label and border reserve) / 4 - 8 cell inset reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11348,7 +11902,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Past 5 years"
+            "value": "Last 5 yrs"
           }
         }
       }
@@ -11408,13 +11962,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "還沒有研究假設。Agent 通過 MCP 創建假設後會出現在這裡。"
+            "value": "目前沒有研究假設。Agent 透過 MCP 建立的假設會顯示在此處。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No research hypotheses yet. Hypotheses created by an agent over MCP appear here."
+            "value": "No research hypotheses yet. Hypotheses created by Agent over MCP appear here."
           }
         }
       }
@@ -11474,7 +12028,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "適配器 Rust 工程目錄或可執行檔案"
+            "value": "適配器的 Rust 專案目錄或執行檔"
           }
         },
         "en": {
@@ -11486,6 +12040,7 @@
       }
     },
     "选择…": {
+      "comment": "maxWidthPt: 96; font: 13 regular; Column-form inline buttons: 520 - 40 sheet edges - 130 label column - 210 text field or stepper - 24 button chrome - 20 spacing.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11524,7 +12079,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select a factor"
+            "value": "Select a Factor"
           }
         }
       }
@@ -11540,13 +12095,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "選擇一次執行"
+            "value": "選擇一筆執行結果"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select a run"
+            "value": "Select a Run"
           }
         }
       }
@@ -11568,7 +12123,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select a data asset"
+            "value": "Select a Data Asset"
           }
         }
       }
@@ -11618,6 +12173,7 @@
       }
     },
     "通用": {
+      "comment": "maxWidthPt: 122; font: 13 regular; Three tabs in 640 pt Settings: 640 - 2 × 24 window/tab margins - 12 group gaps; reserve 16 icon + 8 gap + 2 × 12 native padding per tab.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11650,7 +12206,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "重啓後生效"
+            "value": "重啟後生效"
           }
         },
         "en": {
@@ -11662,6 +12218,7 @@
       }
     },
     "重新校验": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11678,12 +12235,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Validate again"
+            "value": "Validate Again"
           }
         }
       }
     },
     "重新评估": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11706,6 +12264,7 @@
       }
     },
     "重置": {
+      "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11744,7 +12303,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reload registry"
+            "value": "Reload Registry"
           }
         }
       }
@@ -11772,6 +12331,7 @@
       }
     },
     "限价触发": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11788,7 +12348,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Limit price triggered"
+            "value": "Limit Price"
           }
         }
       }
@@ -11804,13 +12364,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "隱藏 Agent 批注"
+            "value": "隱藏 Agent 註解"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hide agent annotations"
+            "value": "Hide Agent Notes"
           }
         }
       }
@@ -11832,12 +12392,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Forward period"
+            "value": "Forward Period"
           }
         }
       }
     },
     "预算 · 只读": {
+      "comment": "maxWidthPt: 127; font: 12 regular; Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11860,6 +12421,7 @@
       }
     },
     "预算约束": {
+      "comment": "maxWidthPt: 128; font: 12 regular mono; Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -11876,7 +12438,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Budget constraint"
+            "value": "Budget Limit"
           }
         }
       }
@@ -11936,13 +12498,13 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "首次計算需要讀取全部行情，之後再打開會快很多"
+            "value": "首次評估需讀取所有行情，後續評估會更快"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The first evaluation reads all market data. Subsequent evaluations are faster."
+            "value": "The first evaluation reads all market data. Later evaluations are faster."
           }
         }
       }
@@ -11980,7 +12542,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "高級"
+            "value": "進階"
           }
         },
         "en": {
@@ -11992,6 +12554,7 @@
       }
     },
     "默认": {
+      "comment": "maxWidthPt: 81; font: 10 regular; Data sidebar default badge: 220 - 32 list insets - 7 dot - 18 gaps - 70 source name - 12 capsule padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -12002,7 +12565,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "默認"
+            "value": "預設"
           }
         },
         "en": {
@@ -12014,6 +12577,7 @@
       }
     },
     "默认数据源": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -12024,18 +12588,19 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "默認資料源"
+            "value": "預設資料來源"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default data source"
+            "value": "Default Source"
           }
         }
       }
     },
     "默认标的池": {
+      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -12046,7 +12611,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "默認標的池"
+            "value": "預設標的池"
           }
         },
         "en": {
