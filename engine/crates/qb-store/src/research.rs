@@ -87,11 +87,20 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     if !columns.contains("combo_index") {
         tx.execute("ALTER TABLE runs ADD COLUMN combo_index INTEGER", [])?;
     }
+    let eval_columns = tx
+        .prepare("PRAGMA table_info(factor_evals)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    if !eval_columns.contains("scope_key") {
+        tx.execute("ALTER TABLE factor_evals ADD COLUMN scope_key TEXT", [])?;
+    }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_runs_sweep_id ON runs(sweep_id);
          CREATE INDEX IF NOT EXISTS idx_runs_hypothesis ON runs(hypothesis_id);
          CREATE INDEX IF NOT EXISTS idx_evals_hypothesis ON factor_evals(hypothesis_id);
          CREATE INDEX IF NOT EXISTS idx_evals_factor ON factor_evals(factor_id);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_evals_scope ON factor_evals(scope_key)
+             WHERE scope_key IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_findings_hypothesis ON findings(hypothesis_id);",
     )?;
     let sweeps = read_sweeps(&tx)?;
@@ -274,6 +283,24 @@ fn factor_evals(
             created_at: row.get(12)?,
         })
     })?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn cached_factor_eval(
+    conn: &Connection,
+    scope_key: &str,
+    hypothesis_id: Option<&str>,
+) -> Result<Option<String>> {
+    let metrics = conn
+        .query_row(
+            "SELECT metrics_json FROM factor_evals WHERE scope_key = ?1",
+            [scope_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if metrics.is_some() && let Some(id) = hypothesis_id {
+        open_hypothesis(conn, id)?;
+    }
+    Ok(metrics)
 }
 
 impl Store {
@@ -586,16 +613,50 @@ impl Store {
     }
 
     pub fn save_factor_eval(&self, record: &FactorEvalRecord) -> Result<()> {
+        self.write_factor_eval(record, None).map(|_| ())
+    }
+
+    pub fn cached_factor_eval(
+        &self,
+        scope_key: &str,
+        hypothesis_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let conn = self.readers.borrow();
+        let tx = conn.unchecked_transaction()?;
+        let metrics = cached_factor_eval(&tx, scope_key, hypothesis_id)?;
+        tx.commit()?;
+        Ok(metrics)
+    }
+
+    /// Return the winning evaluation if another request saved this scope first.
+    pub fn save_scoped_factor_eval(
+        &self,
+        record: &FactorEvalRecord,
+        scope_key: &str,
+    ) -> Result<Option<String>> {
+        self.write_factor_eval(record, Some(scope_key))
+    }
+
+    fn write_factor_eval(
+        &self,
+        record: &FactorEvalRecord,
+        scope_key: Option<&str>,
+    ) -> Result<Option<String>> {
         let mut conn = self.writer.lock().unwrap();
         let tx = conn.transaction()?;
+        if let Some(key) = scope_key
+            && let Some(metrics) = cached_factor_eval(&tx, key, record.hypothesis_id.as_deref())?
+        {
+            return Ok(Some(metrics));
+        }
         if let Some(id) = &record.hypothesis_id {
             attach_trial(&tx, id)?;
         }
         tx.execute(
             "INSERT INTO factor_evals (eval_id, factor_id, hypothesis_id, expr_hash, param_count,
                                       source_id, universe_id, timeframe, window_json, metrics_json,
-                                      origin, purpose, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                      origin, purpose, created_at, scope_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 record.eval_id,
                 record.factor_id,
@@ -613,11 +674,12 @@ impl Store {
                 serde_json::to_string(&record.metrics)?,
                 enum_text(record.origin)?,
                 enum_text(record.purpose)?,
-                record.created_at
+                record.created_at,
+                scope_key
             ],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(None)
     }
 
     pub fn list_factor_evals(
