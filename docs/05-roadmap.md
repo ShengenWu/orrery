@@ -125,8 +125,6 @@
 
 ---
 
-## v1 之后
-
 ## v0.1.1：流畅度、缓存与 MCP 体验补丁
 - [ ] 页面边框拖拽卡顿。隐藏时固定 ChartReplayView 的 WKWebView frame，JS setVisible(false) 停 autoSize，实时缩放冻结 AgentGlow，ViewThatFits 改宽度阈值，用 xctrace 验收 hitch < 5 ms/s、无单帧 > 33 ms。
 - [ ] PanelCache single-flight 防并发重复建面板。新增 POST /api/v1/panel/warm 复用 FactorEvalRequest，零 Schema 改动，在工作区连接与切换范围后防抖 500 ms 静默只读预热共享行情面板。
@@ -143,6 +141,8 @@
 - [ ] 组合与因子纵深。绘制已有 gross_exposure/net_exposure 持仓敞口曲线、月度收益热力图与分年表、滚动夏普/超额/IR/跟踪误差/水下回撤期、多持有期（1d/5d/10d/20d）因子 IC 衰减对比。
 - [ ] 零代码数据接入与研究导出。CSV/Parquet 文件夹零代码注册向导、原生 Parquet/Arrow 源加速全市场冷读、一键导出 Tearsheet（HTML/Markdown）与净值/成交/因子 CSV。
 - [ ] 安全、协议与分发基建。Agent / Human OOS 审批身份隔离加固，阻止绕过 MCP 冒充人类，MCP validate_factor 空跑校验、真实分阶段进度事件（/ws/events）与可取消计算、Apple Developer ID 正式签名与公证、GitHub Actions CI、自定义 .dmg 背景与图标坐标排版、仓库改名商标核查。
+
+## v1 之后
 
 ## M10：组合构建、归因与实盘对照
 - [ ] 期货换月（推迟至 M10）。

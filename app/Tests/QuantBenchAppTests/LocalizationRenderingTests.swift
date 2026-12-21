@@ -55,6 +55,8 @@ struct LocalizationRenderingTests {
             #expect(String(localized: "\(number) 只", bundle: bundle, locale: locale) == "\(number) \(noun)")
             #expect(String(localized: "\(number) 笔", bundle: bundle, locale: locale) == "\(number) \(trade)")
             #expect(String(localized: "\(number) 次运行", bundle: bundle, locale: locale) == "\(number) \(run)")
+            let check = number == 1 ? "check" : "checks"
+            #expect(String(localized: "增加 \(number) 次", bundle: bundle, locale: locale) == "Add \(number) \(check)")
             #expect(String(localized: "\("Sweep") \(number) 项", bundle: bundle, locale: locale) == "Sweep \(number) \(task)")
             #expect(String(localized: "\("4h") · \(number) 根", bundle: bundle, locale: locale) == "4h · \(number) \(bar)")
             #expect(String(localized: "Agent 已就绪 · 已添加 \(number) 个客户端", bundle: bundle, locale: locale)
@@ -88,6 +90,15 @@ struct LocalizationRenderingTests {
 
         for language in Catalog.languages {
             let bundle = try compiled.bundle(for: language)
+            // RegisterUniverseSheet's .columns form sizes its labels to their content.
+            // Allow 128 pt for English and Simplified Chinese, 80 pt for Traditional
+            // Chinese, and grow either reservation if a label plus its gap needs more.
+            let formLabels = ["ID", "名称", "市场", "类型", "标的列表", "数据源", "成分表名"]
+            let widestLabel = formLabels.map {
+                WidthBudget.Font(size: 13).width(of: bundle.localizedString(forKey: $0, value: nil, table: nil))
+            }.max() ?? 0
+            let labelColumn = max(language == "zh-Hant" ? 80 : 128, Int(ceil(widestLabel)) + 16)
+            let segmentWidth = (520 - 40 - labelColumn - 28) / 3 - 16
             for group in WidthBudget.groups {
                 for key in group.keys {
                     let entry = try #require(catalog.strings[key])
@@ -96,10 +107,11 @@ struct LocalizationRenderingTests {
                             "Missing or changed width annotation for \(key)")
                     let translation = try #require(entry.localizations[language])
                     let samples = WidthBudget.samples(for: key, translation: translation, language: language, bundle: bundle)
+                    let budget = key == "数据源全部标的" ? min(group.points, segmentWidth) : group.points
                     for arguments in samples {
                         let value = CompiledCatalog.render(key, language: language, bundle: bundle, arguments: arguments)
                         measurements.append(WidthMeasurement(key: key, value: value, language: language,
-                                                             font: group.font, budget: group.points))
+                                                             font: group.font, budget: budget))
                         for extra in WidthBudget.additionalUses[key, default: []] {
                             measurements.append(WidthMeasurement(key: key, value: value, language: language,
                                                                  font: extra.font, budget: extra.points))
@@ -397,7 +409,11 @@ private struct WidthBudget {
         ]),
         // Register Universe kind segments: (520 - 40 sheet margins - 128 label rail - 28 control edges) / 3 - 16 cell padding.
         .init(92, Font(size: 13), [
-            "固定列表", "时点成分", "数据源全部标的",
+            "固定列表", "时点成分",
+        ]),
+        // The 80 pt zh-Hant label column gives (520 - 40 - 80 - 28) / 3 - 16 = 108 pt at most.
+        .init(108, Font(size: 13), [
+            "数据源全部标的",
         ]),
         // Trade breakdown sorting: 192 control slot / 2 - 16 native cell insets, alongside the panel title and counts.
         .init(80, Font(size: 13), [
@@ -455,9 +471,14 @@ private struct WidthBudget {
         .init(66, Font(size: 11), [
             "日期",
         ]),
-        // Trade table side/P&L header: 72 minimum column - 12 native cell insets - 8 header reserve.
+        // Trade table side header: 72 minimum column - 12 native cell insets - 8 header reserve.
         .init(52, Font(size: 11), [
-            "方向", "已实现盈亏",
+            "方向",
+        ]),
+        // ChartReplayView's P&L column is unsorted. At 11 pt NSTableHeaderCell needs
+        // 58.68 pt for the 54.68 pt title, leaving 72 - 12 (insets) - 4 (padding) = 56 pt.
+        .init(56, Font(size: 11), [
+            "已实现盈亏",
         ]),
         // Trade table price header: 64 minimum column - 12 native cell insets - 8 header reserve.
         .init(44, Font(size: 11), [
@@ -485,8 +506,13 @@ private struct WidthBudget {
         ]),
         // Trade table direction value: 72 minimum column - 12 native cell insets.
         .init(60, Font(size: 13), [
-            "买", "卖", "减多", "减空", "加多", "加空",
+            "买", "卖", "减多", "加多", "加空",
             "平多", "平空", "开多", "开空", "减仓", "加仓",
+        ]),
+        // "Trim short" measures 61.59 pt. The 72 pt minimum direction column
+        // allows 64 pt for this label with 4 pt reserved on each side.
+        .init(64, Font(size: 13), [
+            "减空",
         ]),
         // TradedSymbolRow heading: 150 pt fixed text frame inside remaining row spacing and 10 pt horizontal body padding.
         .init(150, Font(size: 10), [

@@ -1638,7 +1638,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Orrery is running from a translocated path"
+            "value": "Orrery is running from a temporary read-only location"
           }
         }
       }
@@ -2588,7 +2588,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "部位變化"
+            "value": "持倉變化"
           }
         },
         "en": {
@@ -2611,7 +2611,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "部位計算 · 只讀"
+            "value": "持倉計算 · 只讀"
           }
         },
         "en": {
@@ -3452,7 +3452,7 @@
       }
     },
     "减空": {
-      "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
+      "comment": "maxWidthPt: 64; font: 13 regular; Trade direction in a 72 pt minimum column with 4 pt reserved on each side.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3469,7 +3469,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cut short"
+            "value": "Trim short"
           }
         }
       }
@@ -4002,7 +4002,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "原策略"
+            "value": "原方案"
           }
         },
         "en": {
@@ -4661,13 +4661,13 @@
               "one": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "Add %lld run"
+                  "value": "Add %lld check"
                 }
               },
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "Add %lld runs"
+                  "value": "Add %lld checks"
                 }
               }
             }
@@ -4888,7 +4888,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "外部研究只有淨值序列，引擎僅重新計算指標。交易紀錄與成本敏感度需要部位資料。"
+            "value": "外部研究只有淨值序列，引擎僅重新計算指標。交易紀錄與成本敏感度需要持倉資料。"
           }
         },
         "en": {
@@ -4910,7 +4910,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎依目前的執行規則，使用已註冊的資料來源重播外部研究的每日目標部位，並計算淨值、交易與成本敏感度。"
+            "value": "引擎依目前的執行規則，使用已註冊的資料來源重播外部研究的每日目標持倉，並計算淨值、交易與成本敏感度。"
           }
         },
         "en": {
@@ -5270,7 +5270,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "匯入 · 目標部位"
+            "value": "匯入 · 目標持倉"
           }
         },
         "en": {
@@ -5563,12 +5563,12 @@
       }
     },
     "已实现盈亏": {
-      "comment": "maxWidthPt: 52; font: 11 regular; Trade table side/P&L header: 72 minimum column - 12 native cell insets - 8 header reserve.",
+      "comment": "maxWidthPt: 56; font: 11 regular; Unsorted header in a 72 pt column with 12 pt of cell insets and 4 pt of title padding.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "实现盈亏"
+            "value": "已实现盈亏"
           }
         },
         "zh-Hant": {
@@ -5580,7 +5580,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Real. P&L"
+            "value": "Realized"
           }
         }
       }
@@ -5665,7 +5665,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已有托管工作區，請使用切換工作區"
+            "value": "已有託管工作區，請使用切換工作區"
           }
         },
         "en": {
@@ -5962,7 +5962,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ann. Turn."
+            "value": "Turnover"
           }
         }
       }
@@ -6052,7 +6052,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open L"
+            "value": "Long"
           }
         }
       }
@@ -6097,7 +6097,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open S"
+            "value": "Short"
           }
         }
       }
@@ -6948,7 +6948,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Approve More OOS Runs"
+            "value": "Approve More OOS Checks"
           }
         }
       }
@@ -7594,7 +7594,7 @@
       }
     },
     "数据源全部标的": {
-      "comment": "maxWidthPt: 92; font: 13 regular; Register Universe kind segments: (520 - 40 sheet margins - 128 label rail - 28 control edges) / 3 - 16 cell padding.",
+      "comment": "maxWidthPt: 108; font: 13 regular; Register Universe segments allow 108 pt with the shorter zh-Hant form labels and 92 pt in the other languages.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7605,7 +7605,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "來源全標的"
+            "value": "資料來源全部標的"
           }
         },
         "en": {
@@ -11760,7 +11760,7 @@
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "路徑已被占用：%@"
+            "value": "路徑已被佔用：%@"
           }
         },
         "en": {
@@ -12594,7 +12594,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Primary Source"
+            "value": "Default Source"
           }
         }
       }
