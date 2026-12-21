@@ -12,6 +12,29 @@ struct EngineConnection {
 
 struct EngineStartError: Error {
     let message: String
+    let conflict: EngineConflict?
+
+    init(message: String, conflict: EngineConflict? = nil) {
+        self.message = message
+        self.conflict = conflict
+    }
+}
+
+struct DaemonRecord: Decodable, Equatable, Sendable {
+    let port: UInt16
+    let pid: pid_t
+    let workspace: String
+    let version: String?
+}
+
+struct EngineConflict: Equatable, Sendable {
+    let workspace: URL
+    let record: DaemonRecord
+
+    var message: String {
+        let version = record.version.flatMap { $0.isEmpty ? nil : $0 } ?? "未知/旧版"
+        return "这个工作区已经有另一个版本的引擎在运行（pid \(record.pid)，版本 \(version)）"
+    }
 }
 
 @MainActor
@@ -184,12 +207,13 @@ final class EngineProcessManager {
         // A disconnected child may still be releasing its group and workspace lock.
         await stopManagedEngineAsync()
         guard !isShuttingDown, !isStopping, !Task.isCancelled else { return .failure(Self.cancelled) }
-        if allowReuse, let url = await Self.findRunningEngine(workspace: workspace) {
+        if let running = await Self.findRunningEngine(workspace: workspace, binary: resolvedBinary) {
             guard !isShuttingDown, !isStopping, !Task.isCancelled else { return .failure(Self.cancelled) }
-            return .success(EngineConnection(baseURL: url, mode: .reused))
+            if !allowReuse, case .success = running { return .failure(Self.inUse) }
+            return running
         }
         guard !isShuttingDown, !isStopping, !Task.isCancelled else { return .failure(Self.cancelled) }
-        if !initIfMissing, let error = preflightSwitch(to: workspace) { return .failure(error) }
+        if let error = preflightSwitch(to: workspace, initIfMissing: initIfMissing) { return .failure(error) }
         guard let binary = resolvedBinary else { return .failure(Self.missingBinary) }
         return await launch(binary: binary, workspace: workspace, initIfMissing: initIfMissing)
     }
@@ -234,7 +258,6 @@ final class EngineProcessManager {
             return .failure(Self.cancelled)
         }
         let workspace = Self.canonical(workspace)
-        if let error = preflightSwitch(to: workspace, initIfMissing: initIfMissing) { return .failure(error) }
         if managedWorkspace == workspace, managedProcess?.isRunning == true, let managedConnection {
             return .success(managedConnection)
         }
@@ -244,9 +267,17 @@ final class EngineProcessManager {
         guard let binary = resolvedBinary else { return .failure(Self.missingBinary) }
         isSwitching = true
         defer { isSwitching = false }
+        // Resolve conflicts before tearing down the current workspace or taking its UI offline.
+        let running = await Self.findRunningEngine(workspace: workspace, binary: binary)
+        if case .failure(let error) = running { return .failure(error) }
+        if running == nil, let error = preflightSwitch(to: workspace, initIfMissing: initIfMissing) {
+            return .failure(error)
+        }
+        guard !isShuttingDown, !Task.isCancelled else { return .failure(Self.cancelled) }
         await willStop()
         await stopManagedEngineAsync()
         guard !isShuttingDown, !Task.isCancelled else { return .failure(Self.cancelled) }
+        if let running { return running }
         // The engine acquires the lock atomically. It can lose a race after preflight.
         return await launch(binary: binary, workspace: workspace, initIfMissing: initIfMissing)
     }
@@ -397,7 +428,6 @@ final class EngineProcessManager {
         URL(string: "http://127.0.0.1:\(port)")!
     }
 
-    private struct DaemonRecord: Decodable { let port: UInt16 }
     private struct WorkspaceProbe: Decodable { let root_dir: String }
 
     private final class NoRedirect: NSObject, URLSessionTaskDelegate {
@@ -408,13 +438,53 @@ final class EngineProcessManager {
         }
     }
 
-    private nonisolated static func findRunningEngine(workspace: URL) async -> URL? {
+    private nonisolated static func daemon(in workspace: URL) -> DaemonRecord? {
         guard let directory = try? stateDirectory(in: workspace),
               let data = try? Data(contentsOf: directory.appendingPathComponent("daemon.json")),
               let record = try? JSONDecoder().decode(DaemonRecord.self, from: data),
-              record.port > 0 else { return nil }
+              record.port > 0, record.pid > 1, record.workspace.hasPrefix("/"),
+              canonical(URL(fileURLWithPath: record.workspace)).path == canonical(workspace).path else { return nil }
+        return record
+    }
 
+    private nonisolated static func binaryVersion(_ binary: URL) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            let output = Pipe()
+            process.executableURL = binary
+            process.arguments = ["--version"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            do { try process.run() } catch { return nil }
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0, var version = String(data: data, encoding: .utf8) else { return nil }
+            if version.last?.isNewline == true { version.removeLast() }
+            return version.isEmpty ? nil : version
+        }.value
+    }
+
+    nonisolated static func findRunningEngine(
+        workspace: URL, binary: URL?, probe: (URL) async -> URL? = probeWorkspace
+    ) async -> Result<EngineConnection, EngineStartError>? {
+        guard let record = daemon(in: workspace) else { return nil }
         let base = loopbackURL(record.port)
+        guard let root = await probe(base), canonical(root).path == canonical(workspace).path else { return nil }
+        guard let binary, let version = await binaryVersion(binary) else {
+            return .failure(EngineStartError(message: "无法核实内置引擎版本，未连接到已有引擎"))
+        }
+        guard daemon(in: workspace) == record else {
+            return .failure(EngineStartError(message: "工作区引擎已变化，请重新打开工作区"))
+        }
+        guard record.version == version else {
+            let conflict = EngineConflict(workspace: canonical(workspace), record: record)
+            return .failure(EngineStartError(message: conflict.message, conflict: conflict))
+        }
+        return .success(EngineConnection(baseURL: base, mode: .reused))
+    }
+
+    private nonisolated static func probeWorkspace(_ base: URL) async -> URL? {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest = 0.5
@@ -425,9 +495,23 @@ final class EngineProcessManager {
         guard let (body, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let info = try? JSONDecoder().decode(WorkspaceProbe.self, from: body),
-              URL(fileURLWithPath: info.root_dir).resolvingSymlinksInPath().standardizedFileURL.path
-                == workspace.resolvingSymlinksInPath().standardizedFileURL.path else { return nil }
-        return base
+              info.root_dir.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: info.root_dir)
+    }
+
+    // Only called by the explicit banner action. A workspace file alone never authorizes a signal.
+    nonisolated static func stopConflictingEngine(
+        _ conflict: EngineConflict, probe: (URL) async -> URL? = probeWorkspace,
+        inspect: (pid_t) -> EngineProcessIdentity? = EngineProcessIdentity.read,
+        signal: (pid_t, Int32) -> Int32 = Darwin.kill
+    ) async -> Bool {
+        let record = conflict.record
+        guard record.pid > 1, record.pid != getpid(),
+              daemon(in: conflict.workspace) == record,
+              let root = await probe(loopbackURL(record.port)), canonical(root).path == conflict.workspace.path,
+              daemon(in: conflict.workspace) == record, !Task.isCancelled,
+              let process = inspect(record.pid), process.serves(conflict.workspace) else { return false }
+        return signal(record.pid, SIGTERM) == 0
     }
 
     private nonisolated static func stateDirectory(in workspace: URL) throws -> URL {
@@ -435,6 +519,84 @@ final class EngineProcessManager {
         if path.hasPrefix("/") { return URL(fileURLWithPath: path, isDirectory: true) }
         if path.isEmpty { return workspace }
         return workspace.appendingPathComponent(path, isDirectory: true)
+    }
+}
+
+/// Keep argv boundaries, including spaces in workspace paths. Never match a substring of ps output.
+struct EngineProcessIdentity {
+    let executable: String
+    let arguments: [String]
+    let directory: URL?
+
+    func serves(_ workspace: URL) -> Bool {
+        guard URL(fileURLWithPath: executable).lastPathComponent == "qb", arguments.count >= 3,
+              URL(fileURLWithPath: arguments[0]).lastPathComponent == "qb", arguments[1] == "serve" else {
+            return false
+        }
+        var path: String?
+        var args = arguments.dropFirst(2).makeIterator()
+        while let arg = args.next() {
+            if arg == "--" { return false }
+            if arg == "--workspace" {
+                guard path == nil, let value = args.next(), !value.hasPrefix("-") else { return false }
+                path = value
+            } else if arg.hasPrefix("--workspace=") {
+                guard path == nil else { return false }
+                path = String(arg.dropFirst("--workspace=".count))
+            }
+        }
+        guard let path, !path.isEmpty, path.hasPrefix("/") || directory != nil else { return false }
+        let target = URL(fileURLWithPath: path, isDirectory: true, relativeTo: directory)
+        return EngineProcessManager.canonical(target).path == EngineProcessManager.canonical(workspace).path
+    }
+
+    static func read(_ pid: pid_t) -> Self? {
+        func startTime() -> timeval? {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  info.pbi_uid == geteuid() else { return nil }
+            return timeval(tv_sec: Int(info.pbi_start_tvsec), tv_usec: Int32(info.pbi_start_tvusec))
+        }
+        guard let start = startTime() else { return nil }
+        var path = [UInt8](repeating: 0, count: 4096)
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = Int(sysconf(_SC_ARG_MAX))
+        guard size > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0,
+              let executable = String(bytes: path.prefix { $0 != 0 }, encoding: .utf8),
+              sysctl(&mib, 3, &bytes, &size, nil, 0) == 0,
+              let arguments = decodeArguments(bytes.prefix(size)) else { return nil }
+        var paths = proc_vnodepathinfo()
+        let length = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        var directory: URL?
+        if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &paths, length) == length {
+            var cwd = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+            memcpy(&cwd, &paths.pvi_cdir.vip_path, cwd.count)
+            if let value = String(bytes: cwd.prefix { $0 != 0 }, encoding: .utf8), value.hasPrefix("/") {
+                directory = URL(fileURLWithPath: value, isDirectory: true)
+            }
+        }
+        guard let end = startTime(), start.tv_sec == end.tv_sec, start.tv_usec == end.tv_usec else { return nil }
+        return Self(executable: executable, arguments: arguments, directory: directory)
+    }
+
+    // Darwin KERN_PROCARGS2: native argc, executable path, NUL padding, argv, then environment.
+    static func decodeArguments(_ bytes: ArraySlice<UInt8>) -> [String]? {
+        let header = MemoryLayout<Int32>.size
+        guard bytes.count > header else { return nil }
+        let count = bytes.prefix(header).reversed().reduce(0) { ($0 << 8) | Int($1) }
+        var rest = bytes.dropFirst(header).drop { $0 != 0 }.drop { $0 == 0 }
+        guard count > 0, count <= rest.count else { return nil }
+        var arguments: [String] = []
+        for _ in 0..<count {
+            guard let end = rest.firstIndex(of: 0),
+                  let arg = String(bytes: rest[..<end], encoding: .utf8) else { return nil }
+            arguments.append(arg)
+            rest = rest[(end + 1)...]
+        }
+        return arguments
     }
 }
 

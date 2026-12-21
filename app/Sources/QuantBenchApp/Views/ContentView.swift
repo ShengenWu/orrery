@@ -35,10 +35,17 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: StatusBanner.insetEdge, spacing: 0) {
                 if let banner = appState.statusBanner {
+                    let conflict = appState.engineConflict
                     StatusBanner(
                         text: banner,
-                        actionTitle: appState.engineStartError == nil ? nil : "打开日志",
-                        onAction: appState.engineStartError == nil ? nil : { appState.openEngineLog() }
+                        actionTitle: conflict != nil ? "停止该引擎" : (appState.engineStartError == nil ? nil : "打开日志"),
+                        onAction: {
+                            if let conflict {
+                                Task { await appState.stopConflictingEngine(conflict) }
+                            } else {
+                                appState.openEngineLog()
+                            }
+                        }
                     ) {
                         withAnimation(.snappy) { appState.statusBanner = nil }
                     }
