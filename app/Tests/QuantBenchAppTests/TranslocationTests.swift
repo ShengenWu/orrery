@@ -4,6 +4,13 @@ import Testing
 
 @MainActor
 struct TranslocationTests {
+    @Test func noticeTargetsApplicationsFolderInsteadOfRunningBundle() {
+        let target = AgentMCPManager.applicationsFolderURL
+        #expect(target.isFileURL)
+        #expect(target.path == "/Applications")
+        #expect(target != Bundle.main.bundleURL)
+    }
+
     @Test func onlyResolvedTranslocationComponentMatches() throws {
         for path in ["/Applications/Orrery.app", "/Users/test/Applications/Orrery.app",
                      "/src/app/.build/Orrery.app", "/tmp/MyAppTranslocation/Orrery.app"] {

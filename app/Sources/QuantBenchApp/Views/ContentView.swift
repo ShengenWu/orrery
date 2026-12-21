@@ -171,8 +171,8 @@ struct ContentView: View {
             get: { appState.showTranslocationNotice && appState.introFinished && !appState.showTrustSheet },
             set: { appState.showTranslocationNotice = $0 }
         )) {
-            Button("在访达中显示") {
-                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+            Button("打开『应用程序』文件夹") {
+                NSWorkspace.shared.open(AgentMCPManager.applicationsFolderURL)
             }
             Button("稍后", role: .cancel) {}
         } message: {
