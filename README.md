@@ -1,81 +1,144 @@
-# Orrery
+<p align="center">
+  <img src="docs/assets/orrery-wordmark-intro.gif" width="420" alt="Orrery — a ring of light traces the O and reveals the wordmark">
+</p>
 
-[中文](README.zh-CN.md)
+# Test where your strategy breaks before putting real money at risk.
 
-Orrery is a contract-driven, agent-native quantitative research workbench. A Rust engine serves the same typed contracts to the native macOS 26 SwiftUI app, agents over MCP, the `qb` CLI, and the Python SDK. The app uses Liquid Glass navigation and embeds TradingView Lightweight Charts for offline review of candles, fills, and factors. People and agents share the chart selection and run context. [TradingView](https://www.tradingview.com/)
+A native macOS workspace for testing trading ideas, comparing backtests, and reviewing fills on local charts. Connect an MCP-compatible coding assistant to give it context about what you’re inspecting.
 
-## Download for macOS
+[Try the Demo](#try-the-demo) · [Build from Source](#build-from-source) · [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) · [中文](README.zh-CN.md) · [For Developers](#for-developers)
 
-Use an Apple Silicon (`arm64`) Mac with macOS 26.0 or newer. Download `Orrery-0.1.0-macos-arm64.zip` for the app and demo workspace, and `qb-0.1.0-macos-arm64.tar.gz` for the standalone CLI. Extract the archives and open `Orrery.app` or add `qb` to your `PATH`. [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/orrery-hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/orrery-hero-light.png">
+  <img src="docs/assets/orrery-hero-light.png" alt="Orrery shows the four-hour Turtle breakout demo with its equity curve, drawdown and performance metrics">
+</picture>
 
-If Gatekeeper blocks the verified ad-hoc build, try opening it once, then go to System Settings → Privacy & Security → Open Anyway. The archives include bilingual `INSTALL.txt` instructions for the app and CLI. [Apple’s Gatekeeper instructions](https://support.apple.com/en-us/102445)
+*All examples use synthetic market data. The returns shown are simulated. The Turtle demo uses a single research period with no separate holdout.*
 
-For Python strategies or adapters, download the matching wheel from the same release and run `pip install quant_bench-0.1.0-py3-none-any.whl` in your Python 3.11+ environment. For SDK development from a source checkout, run `pip install -e sdk/python` from the repository root.
+## See what triggered a trade
 
-## 1-Minute Quickstart
+Why did a profitable position close? In the four-hour Turtle demo, select the January 25 exit for `CRYPTO:COIN_A`. The chart highlights the fill and the **Signal** column (信号依据) shows a stop. This strategy trails the highest price since entry, so a pullback can trigger an exit while the trade is still profitable.
 
-Use the Orrery app or put `qb` on your `PATH`. The [demo workspace](examples/demo-workspace) ships with synthetic market data and a ready-to-run 4-hour Turtle strategy.
+![A selected stop on the four-hour chart and the mean hourly close plotted below the candles](docs/assets/orrery-chart-replay.gif)
 
-- **App.** Launch Orrery, press ⌘O (File → Open Workspace), and select `demo-workspace` from the app archive or `examples/demo-workspace` in your source checkout. Pick `demo_us_8` or `demo_crypto_4` to view the data. The app can show the saved runs in the same workspace.
-- **CLI.** Run the backtest from the demo workspace. A standalone `qb backtest` can run without a daemon.
+Trade markers and rows appear at the original backtest interval. Available intervals and factor overlays depend on the data source. The lower panel here uses a custom factor that averages hourly closes within each four-hour candle.
+
+## Compare two versions of the same idea
+
+How much does slippage matter? In **Strategies** (策略), hold ⌘ and select two saved runs to overlay their equity curves and compare metrics. Here the same momentum strategy trades with **5 vs. 35 basis points of slippage** over the same holdout period.
+
+![Two synthetic momentum backtests diverge as slippage increases from 5 to 35 basis points over July–December 2024](docs/assets/orrery-research-compare.png)
+
+With share-based accounting, you can also model lot sizes, price limits and margin where your market and account settings support them.
+
+For a deeper check, use **MCP or the local API** to sweep parameters, test rolling windows within the research period, and vary execution assumptions. Request a Deflated Sharpe Ratio report to account for recorded trials in the hypothesis family and across the workspace. If a backtest has saved evidence and its inputs are still available, use the same tools to rerun it, check reproducibility and identify symbols whose data changed.
+
+## Give your coding assistant the chart selection
+
+Select a date range, then click the ring in the lower-left corner to see the context available to an assistant. Once configured for the same running workspace, Claude Code, Codex, or another MCP client can read a structured snapshot of the page, symbol, selected dates and fill. It can help you evaluate factors, run backtests and record findings.
+
+![Orrery’s Agent setup card shows the selected symbol CRYPTO:COIN_A and date range below the client list](docs/assets/orrery-agent-card.png)
+
+By default, agents share a budget of **one out-of-sample backtest access per new hypothesis**. Once they use it, a person must increase the budget through the local API before they can test on the holdout again. Reading charts or saved results does not use this budget.
+
+## Run the demo offline and review local code
+
+After building Orrery, you can run the Turtle demo on your Mac without an account, network connection or Python. If you connect a data provider, external engine or AI service, check which data it can access and where it sends it.
+
+Workspace-defined custom adapters and strategy subprocesses require trust. Review the adapter command in the prompt and inspect strategy files separately. When you revoke trust in workspace settings, the engine stops the process groups it manages once the change takes effect.
+
+![Trust prompt in a separate demo workspace showing the custom adapter, data directory and launch arguments with temporary path IDs hidden](docs/assets/orrery-trust-sheet.png)
+
+## Try the Demo
+
+1. **Build the app and CLI.** On an Apple Silicon Mac running macOS 26 or later, [build Orrery from source](#build-from-source). The app includes the `qb` command.
+
+2. **Enter the demo workspace.** From the repository root, run these commands in the same shell.
+
+   ```sh
+   export PATH="$PWD/app/.build/Orrery.app/Contents/MacOS:$PATH"
+   cd examples/demo-workspace
+   ```
+
+3. **Run the four-hour Turtle breakout and inspect a fill.** Run this command on the bundled synthetic crypto data.
+
+   ```sh
+   qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
+   ```
+
+   Launch `app/.build/Orrery.app` from the checkout. Press ⌘O and choose the same `examples/demo-workspace` folder. In **Strategies** (策略), double-click **Demo · 4-hour Turtle breakout** and select a row in **Trades** (交易记录).
+
+<details>
+<summary>Release packages and first launch on macOS</summary>
+
+Until binaries are published, use the source steps above. Once available on [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases), `Orrery-0.1.0-macos-arm64.zip` will include `Orrery.app` and a sibling `demo-workspace` folder. From the extracted directory, add `$PWD/Orrery.app/Contents/MacOS` to your `PATH`, enter `demo-workspace`, and follow step 3 with the extracted app and folder.
+
+Check the archive against `SHA256SUMS.txt` and read `INSTALL.txt`. If macOS blocks an ad-hoc signed build on first launch, proceed only if you trust the source and have verified the file. Follow [Apple’s instructions](https://support.apple.com/en-us/102445) under **System Settings → Privacy & Security → Open Anyway**.
+
+</details>
+
+## For Developers
+
+### Build from Source
+
+Install Xcode with the macOS 26 SDK and Swift 6.2 or newer, plus Rust `1.100.1` as pinned in [rust-toolchain.toml](rust-toolchain.toml). From the repository root, build the arm64 app and its embedded CLI without launching the app.
 
 ```sh
-cd /path/to/demo-workspace
-qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
+QB_NO_LAUNCH=1 ./app/scripts/run-app.sh
 ```
 
-The [demo walkthrough](examples/demo-workspace/README.md) shows how to run the sector-diversified strategy, the out-of-sample research example, and the Python momentum strategy.
-
-## Core v1 Capabilities
-
-- **Market data and factors.** Build `4h`, `1d`, or `1w` timelines with session-aware resampling. The factor DSL supports `intraday`, multi-timeframe `tf`, cross-symbol `ref`, lagged `x[k]`, and duration literals. Categorical `Dataset` labels join as of their effective dates. Event sources use both `event_time` and `available_at` for point-in-time alignment.
-- **StrategySpec v2.** Use `select.rank` for grouped or long/short rankings and `select.rule` for per-symbol entry and exit rules. The seven sizing methods are `equal`, `signal`, `inv_vol`, `risk_parity`, `fixed`, `vol_target`, and `atr_risk`. Use `budget` for portfolio limits and `scale`, `exit`, `overlay`, or position and portfolio state variables to express execution rules. Fills carry [14 reason codes](docs/02-contract-and-agent-protocol.md#交易原因码表m66).
-- **Shares accounting.** Model position quantities, margin and liquidation, transaction costs, financing, dividends, and market constraints such as price limits and lot sizes. New v2 backtests with `accounting = "shares"` enable the market's constraint preset by default.
-- **Python strategy subprocesses.** In a trusted workspace, a local strategy can consume incremental Arrow windows, return target weights or orders, and save evidence for replay.
-- **Research discipline.** Record `Hypothesis`, `Finding`, and `FactorEval` objects. Agent runs tied to a hypothesis start with `oos_budget = 1` by default. Formal runs freeze data, configuration, and strategy evidence for `/replay`. Deflated Sharpe Ratio (DSR) accounts for multiple trials. `Sweep` supports grid search, walk-forward, and stability analysis for declarative strategies.
-- **Workspaces.** Switch workspaces live in the app. A local `registry.toml` overrides whole source, universe, and market entries by ID. The engine disables sources that conflict with workspace Dataset fields and keeps other sources available.
-
-## Workspace Trust Model
-
-For workspace-defined custom adapters and strategy subprocesses: **Nothing executes before you trust an untrusted workspace**. This includes Cargo build scripts for local adapters. Built-in `standard` sources and existing global sources remain available; a disabled local entry still overrides a global entry with the same ID.
-
-The per-user `trusted-workspaces.json` associates a canonical workspace path with the exact SHA-256 of the raw local `registry.toml` bytes (or a null digest when there is no local layer). The engine compares the digest strictly, including changes to whitespace and comments, and rechecks on reload. Grant trust locally through the app prompt or `qb workspace trust --workspace <dir>`. HTTP and MCP expose read-only trust status.
-
-`qb workspace untrust --workspace <dir>` revokes trust and tells the running engine to terminate in-flight local custom adapters and strategy subprocesses by process group before the registry reload completes. Affected strategy requests return HTTP 409. Trusted code runs with the engine user's OS permissions. Descendants that call `setsid` can escape process-group termination. [Trust and reload details](docs/02-contract-and-agent-protocol.md#工作区信任模型)
-
-The demo's two sources use `standard`, so opening it and running its first three examples require no trust or Python. Before running `04_subprocess_momentum.json`, review the strategy, install the SDK in the selected Python environment, and run `qb workspace trust` for the demo.
-
-## Requirements & Build
-
-Use an Apple Silicon (`arm64`) Mac with macOS 26 or newer. For the app, use Xcode with the macOS 26 SDK and Swift 6.2 or newer. [`rust-toolchain.toml`](rust-toolchain.toml) pins Rust to `1.100.1`. Python 3.11+ and `pyarrow` are optional for the SDK and Python examples.
+Continue with [Try the Demo](#try-the-demo). For the standalone CLI, the following command produces `engine/target/release/qb`. The standalone release archive will be `qb-0.1.0-macos-arm64.tar.gz`.
 
 ```sh
 cargo build --locked --release --manifest-path engine/Cargo.toml --bin qb
-export PATH="$PWD/engine/target/release:$PATH"
-./app/scripts/run-app.sh
 ```
 
-For MCP over stdio, start `qb serve --workspace <dir>` and configure the agent to run `qb mcp --workspace <dir>`. Use the compiled `qb` path in the agent's MCP configuration if needed.
+### Configure MCP
+
+In the Agent card, copy the configuration or add it to a supported client, then load it in the client. For manual setup, configure the client to run the following stdio command with the path to your `qb` executable and the workspace currently open in Orrery.
+
+```sh
+qb mcp --workspace /path/to/demo-workspace
+```
+
+Update the client when you switch workspaces. Without the app, start `qb serve --workspace /path/to/demo-workspace` first. For an external engine, use `qb mcp --engine-url <url>`.
+
+To increase the out-of-sample budget, a person can send a positive integer `delta` and a nonempty `reason` to `POST /api/v1/hypotheses/{id}/oos-grants` on the local API. See also the [workspace trust model](docs/02-contract-and-agent-protocol.md#工作区信任模型).
+
+### Use the Python SDK
+
+From the repository root, install the SDK and its PyArrow dependency in the Python 3.11+ environment that runs your strategy or adapter.
+
+```sh
+pip install -e sdk/python
+```
+
+For a strategy subprocess in a virtual environment, set `QB_PYTHON` to that interpreter before starting the engine. Once the matching wheel is available, you can install it with `python -m pip install ./quant_bench-0.1.0-py3-none-any.whl`.
 
 ### Package a release locally
 
-From a clean checkout with the release tag available locally, use the pinned Rust toolchain with `rust-docs` and a populated Cargo cache. Set `QB_PYTHON` if needed to select a Python 3.11+ interpreter with `pip` and setuptools 77 or newer already installed. Choose a new output directory under an existing parent outside the checkout.
+Use a clean checkout, a local tag matching the Rust and Python versions, the pinned Rust toolchain with `rust-docs`, and a populated Cargo cache. Select a Python 3.11+ interpreter with `pip` and setuptools 77+ via `QB_PYTHON` if needed. Choose a new directory outside the checkout under an existing parent.
 
 ```sh
 ./app/scripts/package-release.sh --tag v0.1.0 --out /tmp/orrery-v0.1.0
 ```
 
-The script builds from the tagged source, tests the archives and wheel, and writes five local files. The default is ad-hoc signing. For Developer ID signing, set `QB_SIGN_IDENTITY`. To request notarization with that identity, also set `QB_NOTARY_KEYCHAIN_PROFILE` to a configured keychain profile.
+The script builds from the tag, tests the packages locally and signs ad hoc by default. Set `QB_SIGN_IDENTITY` for Developer ID signing. To request notarization, also set `QB_NOTARY_KEYCHAIN_PROFILE` to a configured keychain profile.
 
-## Documentation
+### Documentation
 
-| Guide | English | 中文 |
-| --- | --- | --- |
-| Write a data adapter | [English](docs/guides/write-adapter.en.md) | [中文](docs/guides/write-adapter.md) |
-| Write a strategy subprocess | [English](docs/guides/write-strategy.en.md) | [中文](docs/guides/write-strategy.md) |
+| Guide | What it covers |
+| --- | --- |
+| [Demo walkthrough](examples/demo-workspace/README.md) | Synthetic datasets, example backtests and the Python momentum strategy |
+| [Write an adapter](docs/guides/write-adapter.en.md) | Connect a data source |
+| [Write a strategy](docs/guides/write-strategy.en.md) | Run a Python strategy subprocess |
+| [Design and protocol docs](docs/) | Engine, research objects and API contracts |
+| [67 JSON Schemas](spec/) | Data formats shared by the app, engine and clients |
+| [Python SDK](sdk/python) | SDK source and usage |
 
-[Design and protocol docs](docs/) · [Demo workspace](examples/demo-workspace) · [Python SDK](sdk/python) · [67 JSON Schemas](spec/)
+### License and attribution
 
-## License
+Orrery is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
-Orrery is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+Charts use [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/). Copyright © 2025 TradingView, Inc.

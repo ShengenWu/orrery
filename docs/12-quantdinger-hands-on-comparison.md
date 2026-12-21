@@ -1,6 +1,6 @@
 # 12. QuantDinger 实测对照
 
-本文记录在本机实际部署 QuantDinger、用同一批研究任务与 Orrery 对照的结果（2026-12-18）。目的是用事实回答：QuantDinger 能否替代本项目服务 alpha-usmart 的研究流程。项目背景见 [10](10-open-source-landscape.md) §1.7，定位讨论见 [11](11-agent-native-criteria-and-research-gaps.md)。
+实测时项目名为 quant-bench。本文记录在本机实际部署 QuantDinger、用同一批研究任务与 Orrery 对照的结果（2026-12-18）。目的是用事实回答：QuantDinger 能否替代本项目服务 alpha-usmart 的研究流程。项目背景见 [10](10-open-source-landscape.md) §1.7，定位讨论见 [11](11-agent-native-criteria-and-research-gaps.md)。
 
 ---
 
