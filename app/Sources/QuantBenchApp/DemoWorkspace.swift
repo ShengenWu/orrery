@@ -8,8 +8,8 @@ enum DemoWorkspace {
 
         var errorDescription: String? {
             switch self {
-            case let .occupied(url): return "路径已被占用：\(url.path)"
-            case .invalidBundle: return "应用包中的示例工作区无效"
+            case let .occupied(url): return String(localized: "路径已被占用：\(url.path)")
+            case .invalidBundle: return String(localized: "应用包中的示例工作区无效")
             }
         }
     }

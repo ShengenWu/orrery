@@ -38,7 +38,7 @@ struct ContentView: View {
                     let conflict = appState.engineConflict
                     StatusBanner(
                         text: banner,
-                        actionTitle: conflict != nil ? "停止该引擎" : (appState.engineStartError == nil ? nil : "打开日志"),
+                        actionTitle: conflict != nil ? String(localized: "停止该引擎") : (appState.engineStartError == nil ? nil : String(localized: "打开日志")),
                         onAction: {
                             if let conflict {
                                 Task { await appState.stopConflictingEngine(conflict) }
@@ -115,7 +115,7 @@ struct ContentView: View {
                     Button {
                         openSettings(at: .engine)
                     } label: {
-                        Label(appState.engineStartError == nil ? "引擎未连接" : "引擎启动失败",
+                        Label(appState.engineStartError == nil ? String(localized: "引擎未连接") : String(localized: "引擎启动失败"),
                               systemImage: "exclamationmark.triangle.fill")
                             .labelStyle(.titleAndIcon)
                             .foregroundStyle(QB.statusError)
@@ -128,7 +128,7 @@ struct ContentView: View {
                     } label: {
                         Label("Agent 批注", systemImage: "sidebar.right")
                     }
-                    .help(showInspector ? "隐藏 Agent 批注" : "显示 Agent 批注与动态")
+                    .help(showInspector ? String(localized: "隐藏 Agent 批注") : String(localized: "显示 Agent 批注与动态"))
                 }
               }
             }
@@ -394,13 +394,13 @@ private struct FloatingRailOverlay: View {
     private func title(of item: RailItem) -> String {
         switch item {
         case .tab(let t): return t.title
-        case .settings: return appState.isConnected ? "设置" : "设置 · 引擎未连接"
+        case .settings: return appState.isConnected ? String(localized: "设置") : String(localized: "设置 · 引擎未连接")
         case .agent:
             if appState.agentWorking {
-                return "Agent 正在工作\(appState.agentTool.map { " · \($0)" } ?? "")"
+                return String(localized: "Agent 正在工作\(appState.agentTool.map { " · \($0)" } ?? "")")
             }
             let count = appState.agentMCPStatuses.filter(\.isMCPConfigured).count
-            return count > 0 ? "Agent 已就绪 · 已添加 \(count) 个客户端" : "接入 Coding Agent"
+            return count > 0 ? String(localized: "Agent 已就绪 · 已添加 \(count) 个客户端") : String(localized: "接入 Coding Agent")
         }
     }
 
@@ -564,11 +564,11 @@ struct InspectorPanel: View {
                     ForEach(bundle.annotations) { ann in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
-                                Text(ann.title).font(.callout.weight(.medium))
+                                Text(verbatim: ann.title).font(.callout.weight(.medium))
                                 Spacer()
-                                Text(ann.time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                Text(verbatim: ann.time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                             }
-                            Text(ann.body).font(.callout).foregroundStyle(.secondary)
+                            Text(verbatim: ann.body).font(.callout).foregroundStyle(.secondary)
                         }
                     }
                 }

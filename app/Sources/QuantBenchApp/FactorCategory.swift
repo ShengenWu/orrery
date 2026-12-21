@@ -18,35 +18,35 @@ enum FactorCategory {
 
         var errorDescription: String? {
             switch self {
-            case .controlCharacter: return "分类不能包含换行或控制字符"
-            case .tooLong: return "分类最多 32 个字符"
+            case .controlCharacter: return String(localized: "分类不能包含换行或控制字符")
+            case .tooLong: return String(localized: "分类最多 32 个字符")
             }
         }
     }
 
     static let presets: [Entry] = [
-        .init(key: "momentum", name: "动量"),
-        .init(key: "reversal", name: "反转"),
-        .init(key: "trend", name: "趋势"),
-        .init(key: "volatility", name: "波动率"),
-        .init(key: "value", name: "价值"),
-        .init(key: "quality", name: "质量"),
-        .init(key: "fundamental", name: "基本面"),
-        .init(key: "growth", name: "成长"),
-        .init(key: "size", name: "规模"),
-        .init(key: "liquidity", name: "流动性"),
-        .init(key: "microstructure", name: "微观结构"),
-        .init(key: "sentiment", name: "情绪"),
-        .init(key: "event", name: "事件"),
-        .init(key: "custom", name: "自定义"),
+        .init(key: "momentum", name: String(localized: "动量")),
+        .init(key: "reversal", name: String(localized: "反转")),
+        .init(key: "trend", name: String(localized: "趋势")),
+        .init(key: "volatility", name: String(localized: "波动率")),
+        .init(key: "value", name: String(localized: "价值")),
+        .init(key: "quality", name: String(localized: "质量")),
+        .init(key: "fundamental", name: String(localized: "基本面")),
+        .init(key: "growth", name: String(localized: "成长")),
+        .init(key: "size", name: String(localized: "规模")),
+        .init(key: "liquidity", name: String(localized: "流动性")),
+        .init(key: "microstructure", name: String(localized: "微观结构")),
+        .init(key: "sentiment", name: String(localized: "情绪")),
+        .init(key: "event", name: String(localized: "事件")),
+        .init(key: "custom", name: String(localized: "自定义")),
     ]
 
     static let known = presets + [
-        .init(key: "volume", name: "成交量"),
-        .init(key: "mean_reversion", name: "反转"),
-        .init(key: "carry", name: "套息"),
-        .init(key: "macro", name: "宏观"),
-        .init(key: "technical", name: "技术"),
+        .init(key: "volume", name: String(localized: "成交量")),
+        .init(key: "mean_reversion", name: String(localized: "反转")),
+        .init(key: "carry", name: String(localized: "套息")),
+        .init(key: "macro", name: String(localized: "宏观")),
+        .init(key: "technical", name: String(localized: "技术")),
     ]
 
     static func name(_ tag: String) -> String {

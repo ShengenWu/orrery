@@ -6,13 +6,13 @@ struct WorkspaceTrustSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text(review.info.reason == .registryChanged ? "registry.toml 已变更" : "信任工作区？")
+            Text(review.info.reason == .registryChanged ? String(localized: "registry.toml 已变更") : String(localized: "信任工作区？"))
                 .font(.title2.weight(.semibold))
-            Text(review.path)
+            Text(verbatim: review.path)
                 .monospaced()
                 .textSelection(.enabled)
             LabeledContent("SHA-256") {
-                Text(review.info.registrySha256 ?? "none")
+                Text(review.info.registrySha256 ?? String(localized: "无"))
                     .monospaced()
                     .textSelection(.enabled)
             }
@@ -21,10 +21,10 @@ struct WorkspaceTrustSheet: View {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(review.info.customAdapters) { command in
                             VStack(alignment: .leading, spacing: 8) {
-                                Text(command.sourceId).font(.headline)
-                                LabeledContent("适配器") { Text(command.adapterPath) }
-                                LabeledContent("数据") { Text(command.dataPath) }
-                                LabeledContent("argv") { Text(arguments(command.argv)) }
+                                Text(verbatim: command.sourceId).font(.headline)
+                                LabeledContent("适配器") { Text(verbatim: command.adapterPath) }
+                                LabeledContent("数据") { Text(verbatim: command.dataPath) }
+                                LabeledContent("argv") { Text(verbatim: arguments(command.argv)) }
                             }
                             .monospaced()
                             .textSelection(.enabled)

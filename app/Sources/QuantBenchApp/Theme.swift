@@ -10,9 +10,9 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .dark: return "深色"
-        case .light: return "浅色"
-        case .system: return "跟随系统"
+        case .dark: return String(localized: "深色")
+        case .light: return String(localized: "浅色")
+        case .system: return String(localized: "跟随系统")
         }
     }
 
@@ -33,8 +33,8 @@ enum PriceColorMode: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .greenUp: return "绿涨红跌"
-        case .redUp: return "红涨绿跌"
+        case .greenUp: return String(localized: "绿涨红跌")
+        case .redUp: return String(localized: "红涨绿跌")
         }
     }
 
@@ -84,10 +84,10 @@ enum QB {
     }
 
     private static let tradeReasons = [
-        "entry_rank": "排序入选", "entry_rule": "规则入场", "buffer_keep": "缓冲持有",
-        "rebalance_exit": "调仓离场", "rule_exit": "规则离场", "stop": "止损触发",
-        "limit": "限价触发", "scale_add": "加仓", "scale_reduce": "减仓", "overlay": "敞口调节",
-        "budget": "预算约束", "drift": "漂移调仓", "liquidation": "保证金强平", "subprocess": "子进程策略"
+        "entry_rank": String(localized: "排序入选"), "entry_rule": String(localized: "规则入场"), "buffer_keep": String(localized: "缓冲持有"),
+        "rebalance_exit": String(localized: "调仓离场"), "rule_exit": String(localized: "规则离场"), "stop": String(localized: "止损触发"),
+        "limit": String(localized: "限价触发"), "scale_add": String(localized: "加仓"), "scale_reduce": String(localized: "减仓"), "overlay": String(localized: "敞口调节"),
+        "budget": String(localized: "预算约束"), "drift": String(localized: "漂移调仓"), "liquidation": String(localized: "保证金强平"), "subprocess": String(localized: "子进程策略")
     ]
 
     static func formatTradeReason(_ raw: String?) -> String {
@@ -105,19 +105,19 @@ enum QB {
         let after = abs(trade.weightAfter) < 1e-12 ? 0 : trade.weightAfter
         let direction: String
         switch trade.side {
-        case "buy" where before == 0 && after > 0: direction = "开多"
-        case "buy" where before > 0 && after > before: direction = "加多"
-        case "buy" where before < after && after < 0: direction = "减空"
-        case "buy" where before < 0 && after == 0: direction = "平空"
-        case "buy" where before < 0 && after > 0: direction = "买"
-        case "sell" where before > after && after > 0: direction = "减多"
-        case "sell" where before > 0 && after == 0: direction = "平多"
-        case "sell" where before == 0 && after < 0: direction = "开空"
-        case "sell" where after < before && before < 0: direction = "加空"
-        case "sell" where before > 0 && after < 0: direction = "卖"
+        case "buy" where before == 0 && after > 0: direction = String(localized: "开多")
+        case "buy" where before > 0 && after > before: direction = String(localized: "加多")
+        case "buy" where before < after && after < 0: direction = String(localized: "减空")
+        case "buy" where before < 0 && after == 0: direction = String(localized: "平空")
+        case "buy" where before < 0 && after > 0: direction = String(localized: "买")
+        case "sell" where before > after && after > 0: direction = String(localized: "减多")
+        case "sell" where before > 0 && after == 0: direction = String(localized: "平多")
+        case "sell" where before == 0 && after < 0: direction = String(localized: "开空")
+        case "sell" where after < before && before < 0: direction = String(localized: "加空")
+        case "sell" where before > 0 && after < 0: direction = String(localized: "卖")
         default: direction = "—"
         }
-        return trade.partial == true ? "\(direction) · 部分成交" : direction
+        return trade.partial == true ? String(localized: "\(direction) · 部分成交") : direction
     }
 
     static func equitySampleIndices(
@@ -249,7 +249,7 @@ struct VerdictLabel: View {
     var body: some View {
         HStack(spacing: 5) {
             Circle().fill(color).frame(width: 7, height: 7)
-            Text(title)
+            Text(verbatim: title)
         }
         .font(.callout)
         .foregroundStyle(.secondary)
@@ -257,10 +257,10 @@ struct VerdictLabel: View {
 
     var title: String {
         switch verdict {
-        case "supported": return "结论成立"
-        case "unsupported": return "结论不成立"
-        case "insufficient_evidence": return "证据不足"
-        case "unreviewed": return "未审核"
+        case "supported": return String(localized: "结论成立")
+        case "unsupported": return String(localized: "结论不成立")
+        case "insufficient_evidence": return String(localized: "证据不足")
+        case "unreviewed": return String(localized: "未审核")
         default: return verdict.replacingOccurrences(of: "_", with: " ")
         }
     }
@@ -288,7 +288,7 @@ struct Panel<Content: View, Accessory: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
-                Text(title)
+                Text(verbatim: title)
                     .font(.headline)
                 if let detail {
                     Text(detail)
@@ -503,7 +503,7 @@ struct HoverCompareToggle: View {
         .buttonStyle(.plain)
         .opacity(isVisible || isIncluded ? 1 : 0)
         .allowsHitTesting(isVisible || isIncluded)
-        .help(isIncluded ? "移出对比" : "加入对比")
+        .help(isIncluded ? String(localized: "移出对比") : String(localized: "加入对比"))
     }
 }
 
@@ -518,7 +518,7 @@ struct CompareItemChip: View {
             Circle()
                 .fill(color)
                 .frame(width: 8, height: 8)
-            Text(title)
+            Text(verbatim: title)
                 .font(.callout.weight(.medium))
                 .lineLimit(1)
             Button(action: onRemove) {

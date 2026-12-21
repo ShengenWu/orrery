@@ -29,6 +29,10 @@ struct TradingViewChartWebView: NSViewRepresentable {
         contentController.add(context.coordinator, name: "onMarkerSelected")
         contentController.add(context.coordinator, name: "onLog")
         contentController.add(context.coordinator, name: "onBrush")
+        if let script = Self.legendLocalizationScript {
+            contentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd,
+                                                         forMainFrameOnly: true))
+        }
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
@@ -43,6 +47,36 @@ struct TradingViewChartWebView: NSViewRepresentable {
             webView.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())
         }
         return webView
+    }
+
+    private static var legendLocalizationScript: String? {
+        let labels = [
+            String(localized: "Orrery K 线图"),
+            String(localized: "开"), String(localized: "高"),
+            String(localized: "低"), String(localized: "收"),
+        ]
+        guard let data = try? JSONEncoder().encode(labels) else { return nil }
+        let json = String(decoding: data, as: UTF8.self)
+        // ChartWeb owns the crosshair and rewrites this legend on every update.
+        // Replace just its OHLC suffix, leaving symbols, dates and prices intact.
+        return #"""
+        (() => {
+            const [title, open, high, low, close] = \#(json);
+            document.title = title;
+            const legend = document.getElementById('legend');
+            if (!legend) return;
+            const localize = () => {
+                const text = legend.textContent;
+                const translation = text.replace(
+                    /   \u5f00 (\S+)   \u9ad8 (\S+)   \u4f4e (\S+)   \u6536 (\S+)$/,
+                    (_, o, h, l, c) => `   ${open} ${o}   ${high} ${h}   ${low} ${l}   ${close} ${c}`
+                );
+                if (translation !== text) legend.textContent = translation;
+            };
+            new MutationObserver(localize).observe(legend, { childList: true, characterData: true, subtree: true });
+            localize();
+        })();
+        """#
     }
 
     func updateNSView(_ nsView: WKWebView, context: Context) {

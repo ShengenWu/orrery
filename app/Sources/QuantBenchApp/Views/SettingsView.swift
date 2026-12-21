@@ -8,11 +8,12 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
 /// Appearance, workspace, Agent, and cache settings.
 struct SettingsView: View {
+    @EnvironmentObject private var appState: AppState
     @AppStorage("settingsTab") private var tab: String = SettingsTab.general.rawValue
 
     var body: some View {
         TabView(selection: $tab) {
-            GeneralSettings()
+            GeneralSettings(language: appState.languageSettings)
                 .tabItem { Label("通用", systemImage: "gearshape") }
                 .tag(SettingsTab.general.rawValue)
             EngineSettings()
@@ -28,6 +29,8 @@ struct SettingsView: View {
 }
 
 private struct GeneralSettings: View {
+    @ObservedObject var language: AppLanguageSettings
+    @State private var isRestarting = false
     @AppStorage("appearanceMode") private var appearanceRaw: String = AppearanceMode.dark.rawValue
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
 
@@ -47,6 +50,18 @@ private struct GeneralSettings: View {
             }
             .pickerStyle(.segmented)
 
+            Picker("语言", selection: Binding(get: { language.selection }, set: language.select)) {
+                ForEach(AppLanguage.allCases) { choice in
+                    Text(verbatim: choice.label).tag(choice)
+                }
+            }
+            if language.needsRestart {
+                LabeledContent("重启后生效") {
+                    Button("立即重启 Orrery", action: restart)
+                        .disabled(isRestarting)
+                }
+            }
+
             Section("致谢") {
                 LabeledContent("K 线图") {
                     Link("TradingView Lightweight Charts™", destination: URL(string: "https://www.tradingview.com/lightweight-charts/")!)
@@ -64,6 +79,19 @@ private struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func restart() {
+        isRestarting = true
+        Task { @MainActor in
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            defer { isRestarting = false }
+            guard (try? await NSWorkspace.shared.openApplication(
+                at: Bundle.main.bundleURL, configuration: configuration
+            )) != nil else { return }
+            NSApp.terminate(nil)
+        }
     }
 }
 
@@ -96,7 +124,7 @@ private struct EngineSettings: View {
         Form {
             Section("工作区") {
                 LabeledContent("当前工作区") {
-                    Text(appState.workspace?.rootDir ?? appState.workspaceURL.path)
+                    Text(verbatim: appState.workspace?.rootDir ?? appState.workspaceURL.path)
                         .font(.callout.monospaced())
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -114,7 +142,7 @@ private struct EngineSettings: View {
                     LabeledContent("工作区信任", value: trust.statusLabel)
                     if let sha256 = trust.registrySha256 {
                         LabeledContent("SHA-256") {
-                            Text(sha256).monospaced().monospacedDigit().textSelection(.enabled)
+                            Text(verbatim: sha256).monospaced().monospacedDigit().textSelection(.enabled)
                         }
                     }
                     if appState.isExternalEngine {
@@ -143,12 +171,12 @@ private struct EngineSettings: View {
                 Toggle("允许 Agent 操控界面", isOn: $appState.allowAgentControl)
                 LabeledContent("MCP 启动命令") {
                     HStack {
-                        Text(mcpCommand)
+                        Text(verbatim: mcpCommand)
                             .font(.callout.monospaced())
                             .textSelection(.enabled)
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(copied ? "已复制" : "复制") {
+                        Button(copied ? String(localized: "已复制") : String(localized: "复制")) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(mcpCommand, forType: .string)
                             copied = true
@@ -196,10 +224,10 @@ private struct EngineSettings: View {
             Section {
                 DisclosureGroup("高级", isExpanded: $showAdvanced) {
                     LabeledContent("引擎") {
-                        StatusDot(ok: appState.isConnected, text: appState.isConnected ? "已连接" : "未连接")
+                        StatusDot(ok: appState.isConnected, text: appState.isConnected ? String(localized: "已连接") : String(localized: "未连接"))
                     }
                     LabeledContent("Agent 通道") {
-                        StatusDot(ok: appState.isAgentLive, text: appState.isAgentLive ? "已连接" : "未连接",
+                        StatusDot(ok: appState.isAgentLive, text: appState.isAgentLive ? String(localized: "已连接") : String(localized: "未连接"),
                                   idleColor: QB.caution)
                     }
                     LabeledContent("当前地址") {
@@ -269,7 +297,7 @@ private struct EngineSettings: View {
 
     private func recentWorkspaceLabel(_ entry: RecentWorkspace) -> some View {
         VStack(alignment: .leading) {
-            Text(entry.name)
+            Text(verbatim: entry.name)
             Text((entry.path as NSString).abbreviatingWithTildeInPath)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)

@@ -60,15 +60,17 @@ struct QuantBenchApp: App {
                     ForEach(appState.recentWorkspaces) { entry in
                         let path = (entry.path as NSString).abbreviatingWithTildeInPath
                         if appState.isExternalEngine {
-                            Text("\(entry.name) · \(path)").foregroundStyle(.secondary)
+                            Text(verbatim: "\(entry.name) · \(path)").foregroundStyle(.secondary)
                         } else if appState.recentWorkspaceValidity[entry.path] == true {
-                            Button("\(entry.name) · \(path)") { appState.openRecentWorkspace(entry) }
+                            Button { appState.openRecentWorkspace(entry) } label: {
+                                Text(verbatim: "\(entry.name) · \(path)")
+                            }
                                 .disabled(appState.isCurrentWorkspace(entry.url))
                         } else {
                             Menu {
                                 Button("移除") { appState.removeRecentWorkspace(entry.path) }
                             } label: {
-                                Text("\(entry.name) · \(path)").foregroundStyle(.secondary)
+                                Text(verbatim: "\(entry.name) · \(path)").foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -95,10 +97,10 @@ struct InFlightTaskCounts: Equatable {
     var total: Int { backtests + sweeps + subprocesses + agentCalls }
 
     func summaryText() -> String {
-        [("回测", backtests), ("Sweep", sweeps), ("子进程", subprocesses), ("Agent 调用", agentCalls)]
+        [(String(localized: "回测"), backtests), (String(localized: "Sweep"), sweeps), (String(localized: "子进程"), subprocesses), (String(localized: "Agent 调用"), agentCalls)]
             .filter { $0.1 > 0 }
-            .map { "\($0.0) \($0.1) 项" }
-            .joined(separator: "、")
+            .map { String(localized: "\($0.0) \($0.1) 项") }
+            .joined(separator: String(localized: "、"))
     }
 }
 
@@ -140,7 +142,7 @@ struct DisplayedFactorEvaluation {
     let result: FactorEvaluation
     let factorName: String
     let universeName: String
-    let windowName: String
+    let window: EvalWindow
 }
 
 @MainActor
@@ -154,6 +156,7 @@ final class AppState: ObservableObject {
     let client: EngineClient
     let engineManager: EngineProcessManager
     private let preferences: UserDefaults
+    let languageSettings: AppLanguageSettings
     private let recentStore: RecentWorkspacesStore
     private let defaultWorkspaceURL: URL
     private let isSandboxed: Bool
@@ -204,8 +207,12 @@ final class AppState: ObservableObject {
     private var agentIdle: Task<Void, Never>?
     @Published var allowAgentControl = true
     @Published private(set) var engineConflict: EngineConflict?
+    private var statusBannerRevision = 0
     @Published var statusBanner: String? {
-        didSet { engineConflict = nil }
+        didSet {
+            statusBannerRevision &+= 1
+            engineConflict = nil
+        }
     }
     @Published private(set) var agentToast: AgentToast?
     @Published var showAgentCard = false {
@@ -316,6 +323,7 @@ final class AppState: ObservableObject {
          environment: [String: String] = ProcessInfo.processInfo.environment,
          detectMCPStatuses: @escaping () -> [AgentMCPStatus] = AgentMCPManager.detectAll) {
         self.preferences = preferences
+        self.languageSettings = AppLanguageSettings(preferences: preferences)
         self.recentStore = recentStore
         self.engineManager = engineManager ?? EngineProcessManager()
         self.client = client ?? EngineClient()
@@ -364,7 +372,7 @@ final class AppState: ObservableObject {
             let demo = try DemoWorkspace.prepare(destinationRoot: EngineProcessManager.workspacesRoot, bundledDemoURL: bundled)
             requestSwitchWorkspace(to: demo)
         } catch {
-            statusBanner = "打开示例工作区失败：\(error.localizedDescription)"
+            statusBanner = String(localized: "打开示例工作区失败：\(error.localizedDescription)")
         }
     }
 
@@ -374,7 +382,7 @@ final class AppState: ObservableObject {
 
     func openRecentWorkspace(_ entry: RecentWorkspace) {
         guard !isExternalEngine else {
-            statusBanner = "外连引擎模式不支持热切换工作区"
+            statusBanner = String(localized: "外连引擎模式不支持热切换工作区")
             return
         }
         requestSwitchWorkspace(to: entry.url, recentPath: entry.path)
@@ -397,7 +405,7 @@ final class AppState: ObservableObject {
 
     func requestSwitchWorkspace(to url: URL, recentPath: String? = nil) {
         if isExternalEngine {
-            statusBanner = "外连引擎模式不支持热切换工作区"
+            statusBanner = String(localized: "外连引擎模式不支持热切换工作区")
             return
         }
         guard !isSwitchingWorkspace, !isChangingTrust, !isShuttingDown, pendingWorkspaceSwitch == nil,
@@ -406,7 +414,7 @@ final class AppState: ObservableObject {
         defer { scoped?.stopAccessingSecurityScopedResource() }
         guard RecentWorkspacesStore.isValidWorkspace(at: url) else {
             refreshRecentWorkspaces()
-            statusBanner = "工作区目录或 quant-bench.toml 不存在"
+            statusBanner = String(localized: "工作区目录或 quant-bench.toml 不存在")
             return
         }
         let counts = inFlightTasks
@@ -680,7 +688,7 @@ final class AppState: ObservableObject {
     }
 
     func sourceName(_ id: String?) -> String {
-        guard let id, !id.isEmpty else { return "未选择" }
+        guard let id, !id.isEmpty else { return String(localized: "未选择") }
         return latestSources.first(where: { $0.id == id })?.name ?? id
     }
 
@@ -779,12 +787,12 @@ final class AppState: ObservableObject {
         guard !isShuttingDown, !isSwitchingWorkspace, engineConflict == conflict else { return }
         let scoped = accessWorkspace(conflict.workspace)
         defer { scoped?.stopAccessingSecurityScopedResource() }
-        let pending = "正在核实引擎进程…"
-        statusBanner = pending
+        statusBanner = String(localized: "正在核实引擎进程…")
+        let revision = statusBannerRevision
         let sent = await EngineProcessManager.stopConflictingEngine(conflict)
-        guard !isShuttingDown, statusBanner == pending else { return }
-        statusBanner = sent ? "已请求停止引擎，请在进程退出后重新打开工作区。"
-                            : "无法确认或停止该工作区的引擎，请检查进程后重新打开工作区。"
+        guard !isShuttingDown, statusBannerRevision == revision else { return }
+        statusBanner = sent ? String(localized: "已请求停止引擎，请在进程退出后重新打开工作区。")
+                            : String(localized: "无法确认或停止该工作区的引擎，请检查进程后重新打开工作区。")
     }
 
     private func attachEvents() {
@@ -911,7 +919,7 @@ final class AppState: ObservableObject {
         } catch {
             guard isCurrentGeneration(generation), didRetryDisconnect == startedAfterRetry else { return }
             self.isConnected = false
-            self.statusBanner = "无法连接引擎 (\(client.baseURL.absoluteString))：\(error.localizedDescription)"
+            self.statusBanner = String(localized: "无法连接引擎 (\(client.baseURL.absoluteString))：\(error.localizedDescription)")
         }
         if isCurrentGeneration(generation) { initialLoadDone = true }
     }
@@ -1087,7 +1095,7 @@ final class AppState: ObservableObject {
             if let workspace, let trust = workspaceTrust, workspace.rootDir == review.path {
                 trustReview = WorkspaceTrustReview(path: workspace.rootDir, info: trust)
             }
-            trustError = "registry.toml 已变更，请重新核对命令后再确认"
+            trustError = String(localized: "registry.toml 已变更，请重新核对命令后再确认")
         } else {
             trustError = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1213,7 +1221,7 @@ final class AppState: ObservableObject {
             key: key, result: result,
             factorName: factors.first { $0.id == key.factorId }?.name ?? key.factorId,
             universeName: universeName(key.scope.universeId ?? result.universeId),
-            windowName: key.scope.window == nil ? EvalWindow.all.rawValue : evalWindow.rawValue
+            window: key.scope.window == nil ? .all : evalWindow
         )
     }
 
@@ -1496,7 +1504,7 @@ final class AppState: ObservableObject {
             let fObj = obj["factor"] as? [String: Any]
             let fid = (fObj?["id"] as? String) ?? ""
             let fname = (fObj?["name"] as? String) ?? fid
-            recentAgentLog.insert("注册因子 \(fname)", at: 0)
+            recentAgentLog.insert(String(localized: "注册因子 \(fname)"), at: 0)
             if !fid.isEmpty {
                 recordAgentAction(AgentActionEvent(label: fname, iconName: "function", target: .factor(fid)))
             }
@@ -1504,8 +1512,8 @@ final class AppState: ObservableObject {
         case "run_completed":
             let rObj = obj["run"] as? [String: Any]
             let rid = (rObj?["run_id"] as? String) ?? ""
-            let rname = (rObj?["strategy_name"] as? String) ?? "新回测"
-            recentAgentLog.insert("完成回测 \(rname)", at: 0)
+            let rname = (rObj?["strategy_name"] as? String) ?? String(localized: "新回测")
+            recentAgentLog.insert(String(localized: "完成回测 \(rname)"), at: 0)
             if !rid.isEmpty {
                 recordAgentAction(AgentActionEvent(label: rname, iconName: "chart.line.uptrend.xyaxis", target: .run(rid)))
             }
@@ -1516,8 +1524,8 @@ final class AppState: ObservableObject {
             let aObj = obj["annotation"] as? [String: Any]
             let sym = (aObj?["symbol"] as? String) ?? selectedSymbol
             let time = aObj?["time"] as? String
-            let title = (aObj?["title"] as? String) ?? "K 线批注"
-            recentAgentLog.insert("批注 \(sym)：\(title)", at: 0)
+            let title = (aObj?["title"] as? String) ?? String(localized: "K 线批注")
+            recentAgentLog.insert(String(localized: "批注 \(sym)：\(title)"), at: 0)
             recordAgentAction(AgentActionEvent(label: "\(sym) · \(title)", iconName: "text.bubble", target: .chart(symbol: sym, date: time)))
             workspaceTask { _ in await self.loadChart() }
         case "agent_activity":
@@ -1665,6 +1673,15 @@ enum EvalWindow: String, CaseIterable, Identifiable {
     case fiveYears = "近 5 年"
     case threeYears = "近 3 年"
     case oneYear = "近 1 年"
+
+    var label: String {
+        switch self {
+        case .all: return String(localized: "全部")
+        case .fiveYears: return String(localized: "近 5 年")
+        case .threeYears: return String(localized: "近 3 年")
+        case .oneYear: return String(localized: "近 1 年")
+        }
+    }
 
     var id: String { rawValue }
 

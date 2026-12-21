@@ -274,7 +274,7 @@ struct AgentFloatingCard: View {
         )
         .shadow(color: .black.opacity(0.38), radius: 22, y: 10)
         .background {
-            Button("") {
+            Button(String()) {
                 withAnimation(.snappy(duration: 0.16)) { isPresented = false }
             }
             .keyboardShortcut(.cancelAction)
@@ -290,8 +290,8 @@ struct AgentFloatingCard: View {
                     .strokeBorder(AgentGlow.staticGradient, lineWidth: 1.8)
                     .frame(width: 11, height: 11)
                 Text(appState.agentWorking
-                     ? "Agent 正在工作\(appState.agentTool.map { " · \($0)" } ?? "")"
-                     : "Agent 已就绪")
+                     ? String(localized: "Agent 正在工作\(appState.agentTool.map { " · \($0)" } ?? "")")
+                     : String(localized: "Agent 已就绪"))
                     .font(.headline)
             } else {
                 Circle()
@@ -310,7 +310,7 @@ struct AgentFloatingCard: View {
                 .fill(item.isMCPConfigured ? QB.statusOk : Color.secondary.opacity(item.isAgentInstalled ? 0.35 : 0.15))
                 .frame(width: 7, height: 7)
 
-            Text(item.kind.displayName)
+            Text(verbatim: item.kind.displayName)
                 .font(.body.weight(item.isMCPConfigured ? .medium : .regular))
                 .foregroundStyle(item.isAgentInstalled || item.isMCPConfigured ? .primary : .secondary)
 
@@ -547,7 +547,7 @@ private struct WordmarkMark: View, Animatable {
             let trackWidth = Self.trackWidth + (Self.agentWidth - Self.trackWidth) * progress
 
             let word = context.resolve(
-                Text("rrery")
+                Text(verbatim: "rrery")
                     .font(.system(size: Self.ringRadius / 0.43 * 1.38, weight: .semibold))
                     .tracking(-3)
                     .foregroundStyle(Color.primary)

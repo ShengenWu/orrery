@@ -39,16 +39,16 @@ struct FactorCompareView: View {
                 Group {
                     HStack(spacing: 8) {
                         FactTag(text: "\(c.window.first ?? "") – \(c.window.last ?? "")")
-                        FactTag(text: "\(c.forwardDays) 日")
-                        FactTag(text: "\(c.sampleDates) 个截面")
+                        FactTag(text: String(localized: "\(c.forwardDays) 日"))
+                        FactTag(text: String(localized: "\(c.sampleDates) 个截面"))
                     }
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Rank IC").font(.headline)
                         rankIcRow(c)
                     }
                     HStack(alignment: .top, spacing: 16) {
-                        matrixCard("因子值相关", c.valueCorr, ids: c.factorIds)
-                        matrixCard("Rank IC 相关", c.icCorr, ids: c.factorIds)
+                        matrixCard(String(localized: "因子值相关"), c.valueCorr, ids: c.factorIds)
+                        matrixCard(String(localized: "Rank IC 相关"), c.icCorr, ids: c.factorIds)
                     }
                 }
                 .opacity(appState.isCorrelating ? 0.5 : 1)
@@ -199,7 +199,7 @@ struct RunCompareView: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text("\(runs.count) 次运行").font(.largeTitle.weight(.semibold).monospacedDigit())
                     Spacer()
-                    if let s = commonStart { FactTag(text: "\(s) 起") }
+                    if let s = commonStart { FactTag(text: String(localized: "\(s) 起")) }
                 }
                 runChips
                 curves
@@ -218,8 +218,8 @@ struct RunCompareView: View {
         return VStack(alignment: .leading, spacing: 12) {
             Text("样本外净值").font(.headline)
             Chart(pts) { p in
-                LineMark(x: .value("日期", p.date), y: .value("净值", p.value), series: .value("运行", p.run))
-                    .foregroundStyle(by: .value("运行", p.run))
+                LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "净值"), p.value), series: .value(String(localized: "运行"), p.run))
+                    .foregroundStyle(by: .value(String(localized: "运行"), p.run))
                     .lineStyle(StrokeStyle(lineWidth: 1.6))
             }
             .chartForegroundStyleScale(domain: domain, range: domain.indices.map(ComparePalette.color))
@@ -242,18 +242,19 @@ struct RunCompareView: View {
         let value: (BacktestRunSummary) -> Double?
         let format: (Double) -> String
         var signed = false
+        var color: Color = .primary
     }
 
     private var columns: [Column] {
         [
-            Column(title: "样本外年化", value: { $0.metrics.outOfSample.cagr }, format: { QB.signedPct($0) }, signed: true),
-            Column(title: "超额", value: { $0.metrics.outOfSample.cagr - $0.metrics.benchmarkOos.cagr }, format: { QB.signedPct($0) }, signed: true),
-            Column(title: "夏普", value: { $0.metrics.outOfSample.sharpe }, format: { QB.num($0) }),
-            Column(title: "卡玛", value: { $0.metrics.outOfSample.calmar }, format: { QB.num($0) }),
-            Column(title: "年化波动", value: { $0.metrics.outOfSample.annualVol }, format: { QB.pct($0, digits: 1) }),
-            Column(title: "最大回撤", value: { $0.metrics.outOfSample.maxDd }, format: { QB.pct($0) }),
-            Column(title: "年化换手", value: { $0.origin?.kind == "equity" ? nil : $0.metrics.full.turnoverAnnual }, format: { String(format: "%.1f×", $0) }),
-            Column(title: "样本内年化", value: { $0.metrics.inSample.cagr }, format: { QB.signedPct($0) }, signed: true),
+            Column(title: String(localized: "样本外年化"), value: { $0.metrics.outOfSample.cagr }, format: { QB.signedPct($0) }, signed: true),
+            Column(title: String(localized: "超额"), value: { $0.metrics.outOfSample.cagr - $0.metrics.benchmarkOos.cagr }, format: { QB.signedPct($0) }, signed: true),
+            Column(title: String(localized: "夏普"), value: { $0.metrics.outOfSample.sharpe }, format: { QB.num($0) }),
+            Column(title: String(localized: "卡玛"), value: { $0.metrics.outOfSample.calmar }, format: { QB.num($0) }),
+            Column(title: String(localized: "年化波动"), value: { $0.metrics.outOfSample.annualVol }, format: { QB.pct($0, digits: 1) }),
+            Column(title: String(localized: "最大回撤"), value: { $0.metrics.outOfSample.maxDd }, format: { QB.pct($0) }, color: QB.loss),
+            Column(title: String(localized: "年化换手"), value: { $0.origin?.kind == "equity" ? nil : $0.metrics.full.turnoverAnnual }, format: { String(format: "%.1f×", $0) }),
+            Column(title: String(localized: "样本内年化"), value: { $0.metrics.inSample.cagr }, format: { QB.signedPct($0) }, signed: true),
         ]
     }
 
@@ -285,11 +286,12 @@ struct RunCompareView: View {
     }
 
     private var table: some View {
-        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
+        let columns = columns
+        return Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
             GridRow {
-                Text("")
-                ForEach(columns, id: \.title) { c in
-                    Text(c.title).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+                Text(verbatim: "")
+                ForEach(columns.indices, id: \.self) { index in
+                    Text(columns[index].title).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
                 }
             }
             .font(.callout)
@@ -299,18 +301,19 @@ struct RunCompareView: View {
                     HStack(spacing: 8) {
                         Circle().fill(ComparePalette.color(i)).frame(width: 9, height: 9)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(run.strategyName).lineLimit(1)
+                            Text(verbatim: run.strategyName).lineLimit(1)
                             Text(span(effectiveWindow(run)))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
                     .frame(maxWidth: 300, alignment: .leading)
-                    ForEach(columns, id: \.title) { c in
+                    ForEach(columns.indices, id: \.self) { index in
+                        let c = columns[index]
                         let v = c.value(run)
                         Text(v.map(c.format) ?? "—")
                             .monospacedDigit()
-                            .foregroundStyle(c.signed ? QB.signColor(v ?? 0) : (c.title == "最大回撤" ? QB.loss : .primary))
+                            .foregroundStyle(c.signed ? QB.signColor(v ?? 0) : c.color)
                     }
                 }
             }

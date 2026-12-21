@@ -14,6 +14,14 @@ struct ChartReplayView: View {
         case oneYear = "1 年"
         case threeYears = "3 年"
         case all = "全部"
+
+        var label: String {
+            switch self {
+            case .oneYear: return String(localized: "1 年")
+            case .threeYears: return String(localized: "3 年")
+            case .all: return String(localized: "全部")
+            }
+        }
         var id: String { rawValue }
         var years: Int? {
             switch self {
@@ -117,7 +125,7 @@ struct ChartReplayView: View {
                 appState.showSymbolSearch = true
             } label: {
                 HStack(spacing: 6) {
-                    Text(appState.selectedSymbol).font(.body.monospaced().weight(.semibold))
+                    Text(verbatim: appState.selectedSymbol).font(.body.monospaced().weight(.semibold))
                     Image(systemName: "chevron.down").font(.caption)
                 }
             }
@@ -128,11 +136,11 @@ struct ChartReplayView: View {
                 get: { appState.chartSourceId },
                 set: { appState.selectChartSource($0) }
             )) {
-                Text(appState.sourceName(appState.defaultChartSourceId)).tag(String?.none)
+                Text(verbatim: appState.sourceName(appState.defaultChartSourceId)).tag(String?.none)
                 let list = appState.chartSources(forMarket: market)
                 if !list.isEmpty { Divider() }
                 ForEach(list) { s in
-                    Text(s.name).tag(Optional(s.id))
+                    Text(verbatim: s.name).tag(Optional(s.id))
                 }
             }
             .fixedSize()
@@ -142,7 +150,7 @@ struct ChartReplayView: View {
                     get: { appState.chartTimeframe },
                     set: { appState.selectChartTimeframe($0) }
                 )) {
-                    ForEach(appState.chartTimeframes, id: \.self) { Text($0).monospacedDigit().tag($0) }
+                    ForEach(appState.chartTimeframes, id: \.self) { Text(verbatim: $0).monospacedDigit().tag($0) }
                 }
                 .fixedSize()
             }
@@ -154,7 +162,7 @@ struct ChartReplayView: View {
                 Text("不叠加").tag(String?.none)
                 Divider()
                 ForEach(overlayRuns) { run in
-                    Text("\(run.strategyName) · \(appState.universeName(run.universeId))").tag(Optional(run.runId))
+                    Text(verbatim: "\(run.strategyName) · \(appState.universeName(run.universeId))").tag(Optional(run.runId))
                 }
             }
             .frame(maxWidth: 300)
@@ -163,7 +171,7 @@ struct ChartReplayView: View {
                 Text("无").tag(String?.none)
                 Divider()
                 ForEach(appState.factors) { f in
-                    Text(f.name).tag(Optional(f.id))
+                    Text(verbatim: f.name).tag(Optional(f.id))
                 }
             }
             .frame(maxWidth: 240)
@@ -175,7 +183,7 @@ struct ChartReplayView: View {
                     if appState.hasConfiguredAgentMCP || appState.agentWorking {
                         AgentGazeDot(pulseToken: appState.gazePulseToken)
                     }
-                    Text("\(b[0]) – \(b[1])").monospacedDigit()
+                    Text(verbatim: "\(b[0]) – \(b[1])").monospacedDigit()
                     Button {
                         clearBrush()
                     } label: {
@@ -196,10 +204,10 @@ struct ChartReplayView: View {
             .help("框选（或按住 Shift 拖动）")
 
             if let b = appState.replayBundle, b.isIntraday {
-                FactTag(text: "\(b.frequency) · \(b.candles.count) 根")
+                FactTag(text: String(localized: "\(b.frequency) · \(b.candles.count) 根"))
             } else {
                 Picker("区间", selection: $range) {
-                    ForEach(RangeChoice.allCases) { Text($0.rawValue).monospacedDigit().tag($0) }
+                    ForEach(RangeChoice.allCases) { Text($0.label).monospacedDigit().tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -245,17 +253,17 @@ struct ChartReplayView: View {
             HStack(alignment: .center, spacing: 8) {
                 Text("交易记录").font(.headline)
                 if let b = appState.replayBundle {
-                    let countLabel = currentIndex.map { "\($0 + 1) / \(trades.count) 笔" } ?? "\(trades.count) 笔"
+                    let countLabel = currentIndex.map { String(localized: "\($0 + 1) / \(trades.count) 笔") } ?? String(localized: "\(trades.count) 笔")
                     if let total = b.totalTrades, total > b.trades.count {
                         HStack(spacing: 0) {
                             if appState.brushedRange?.count == 2 {
-                                Text("\(b.symbol) · \(countLabel)")
+                                Text(verbatim: "\(b.symbol) · \(countLabel)")
                                 Text(" · \(b.trades.count)/\(total)")
                                     .foregroundStyle(.orange)
                             } else {
-                                let truncated = currentIndex.map { "\($0 + 1) / \(b.trades.count) 笔 · 共 \(total)" }
-                                    ?? "\(b.trades.count) / \(total) 笔"
-                                Text("\(b.symbol) · ")
+                                let truncated = currentIndex.map { String(localized: "\($0 + 1) / \(b.trades.count) 笔 · 共 \(total)") }
+                                    ?? String(localized: "\(b.trades.count) / \(total) 笔")
+                                Text(verbatim: "\(b.symbol) · ")
                                 Text(truncated)
                                     .foregroundStyle(.orange)
                             }
@@ -263,7 +271,7 @@ struct ChartReplayView: View {
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
                     } else {
-                        Text("\(b.symbol) · \(countLabel)")
+                        Text(verbatim: "\(b.symbol) · \(countLabel)")
                             .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
