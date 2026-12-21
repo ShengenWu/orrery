@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var showInspector = false
     @State private var chartVisited = false
 
+    static let minimumWindowWidth: CGFloat = 1180
     /// Rail is 64 wide, inset 12: content starts after it and never changes width.
     static let railWidth: CGFloat = 64
     static let railInset: CGFloat = 12

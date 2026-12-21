@@ -41,7 +41,7 @@ struct QuantBenchApp: App {
             ContentView()
                 .environmentObject(appState)
                 .preferredColorScheme(currentAppearance.preferredColorScheme)
-                .frame(minWidth: 1180, minHeight: 740)
+                .frame(minWidth: ContentView.minimumWindowWidth, minHeight: 740)
                 .onAppear { appDelegate.onWillTerminate = { appState.shutdownEngine() } }
                 .task {
                     await appState.bootstrap()

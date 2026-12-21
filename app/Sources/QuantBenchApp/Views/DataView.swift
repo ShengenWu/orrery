@@ -24,9 +24,9 @@ struct DataView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        ResizableSidebar(.data) {
             sidebar
-            Divider()
+        } detail: {
             detailCanvas
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -121,7 +121,6 @@ struct DataView: View {
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
-        .frame(width: 280)
     }
 
     // MARK: - Right Detail Canvas
