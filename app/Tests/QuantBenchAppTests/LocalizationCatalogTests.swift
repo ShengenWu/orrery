@@ -3,15 +3,11 @@ import Testing
 
 struct LocalizationCatalogTests {
     @Test func catalogMatchesAppSources() throws {
-        let app = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .resolvingSymlinksInPath()
+        let app = Catalog.appDirectory
         let sourceRoot = app.appendingPathComponent("Sources/QuantBenchApp")
         let files = try #require(FileManager.default.enumerator(at: sourceRoot, includingPropertiesForKeys: nil))
             .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
-        let catalog = try JSONDecoder().decode(
-            Catalog.self, from: Data(contentsOf: app.appendingPathComponent("Localization/Localizable.xcstrings"))
-        )
+        let catalog = try Catalog.read()
         let temporary = try TemporaryTestDirectory()
         defer { temporary.remove() }
 
@@ -99,6 +95,76 @@ struct LocalizationCatalogTests {
         #expect(SwiftStringScanner(source).unlocalized(using: [entry, entry], file: "Fixture.swift").count == 1)
     }
 
+    @Test func positionalPlaceholdersMatchByArgumentIndex() {
+        #expect(Catalog.placeholders(in: "%3$lf %% %1$@ %2$lld") == ["%@", "%lld", "%lf"])
+        #expect(Catalog.placeholders(in: "100%%") == [])
+        for invalid in ["%0$@", "%01$@", "%2$@", "%1$@ %1$@", "%1$@ %lld",
+                        "%1$@ %3$lld", "%999999999999999999999$@", "%1$d", "%1$", "%"] {
+            #expect(Catalog.placeholders(in: invalid) == nil, Comment(rawValue: invalid))
+        }
+    }
+
+    @Test func pluralBranchesMustBeCompleteTranslatedAndFormatCompatible() throws {
+        let catalog = try JSONDecoder().decode(Catalog.self, from: Data(#"""
+        {
+          "sourceLanguage": "zh-Hans",
+          "strings": {
+            "%lld 笔": {"localizations": {
+              "zh-Hans": {"stringUnit": {"state":"translated","value":"%lld 笔"}},
+              "zh-Hant": {"variations":{"plural":{"other":{"stringUnit":{"state":"translated","value":"%lld 筆"}}}}},
+              "en": {"variations":{"plural":{
+                "one":{"stringUnit":{"state":"translated","value":"  "}},
+                "other":{"stringUnit":{"state":"translated","value":"%1$@ trades"}}
+              }}}
+            }},
+            "%lld 日": {"localizations": {
+              "zh-Hans": {"stringUnit": {"state":"translated","value":"%lld 日"}},
+              "zh-Hant": {"stringUnit": {"state":"translated","value":"%lld 天"}},
+              "en": {"variations":{"plural":{"other":{"stringUnit":{"state":"needs_review","value":"%lld days"}}}}}
+            }}
+          }
+        }
+        """#.utf8))
+        #expect(catalog.problems(referenced: ["%lld 笔", "%lld 日"]) == [
+            "en plural categories missing or invalid for %lld 日",
+            "en [other] translation missing, empty or unfinished for %lld 日",
+            "en [one] translation missing, empty or unfinished for %lld 笔",
+            "en [other] format placeholders differ for %lld 笔"
+        ])
+    }
+
+    @Test func substitutionsMustPreserveAllArgumentIndicesAndTypes() throws {
+        let key = "%@ %lld 项"
+        func problems(
+            format: String, index: Int = 2, specifier: String = "lld", other: String = "%lld tasks"
+        ) throws -> [String] {
+            let english: [String: Any] = [
+                "stringUnit": ["state": "translated", "value": format],
+                "substitutions": ["tasks": [
+                    "argNum": index, "formatSpecifier": specifier,
+                    "variations": ["plural": [
+                        "one": ["stringUnit": ["state": "translated", "value": "%lld task"]],
+                        "other": ["stringUnit": ["state": "translated", "value": other]]
+                    ]]
+                ]]
+            ]
+            let base = ["stringUnit": ["state": "translated", "value": key]]
+            let bytes = try JSONSerialization.data(withJSONObject: [
+                "sourceLanguage": "zh-Hans",
+                "strings": [key: ["localizations": ["zh-Hans": base, "zh-Hant": base, "en": english]]]
+            ])
+            return try JSONDecoder().decode(Catalog.self, from: bytes).problems(referenced: [key])
+        }
+        #expect(try problems(format: "%#@tasks@ · %1$@").isEmpty)
+        #expect(try !problems(format: "%#@tasks@ · %@").isEmpty)
+        #expect(try !problems(format: "%#@tasks@ · %1$@", index: 1).isEmpty)
+        #expect(try !problems(format: "%#@tasks@ · %1$@", index: 3).isEmpty)
+        #expect(try !problems(format: "%#@tasks@ · %1$@", specifier: "lf").isEmpty)
+        #expect(try !problems(format: "%#@tasks@ · %1$@", other: "tasks").isEmpty)
+        #expect(try !problems(format: "%1$@ %2$lld").isEmpty)
+        #expect(try !problems(format: "%1$@ %#@tasks@ %3$lf").isEmpty)
+    }
+
     private func extract(in temporary: URL, arguments: [String], direct: Bool = false) throws -> [Capture] {
         let output = temporary.appendingPathComponent("localization")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
@@ -122,8 +188,17 @@ struct LocalizationCatalogTests {
     }
 }
 
-private struct Catalog: Decodable {
+struct Catalog: Decodable {
     static let languages = ["zh-Hans", "zh-Hant", "en"]
+    static let appDirectory = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .resolvingSymlinksInPath()
+
+    static var url: URL { appDirectory.appendingPathComponent("Localization/Localizable.xcstrings") }
+
+    static func read() throws -> Catalog {
+        try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: url))
+    }
 
     struct Entry: Decodable {
         struct Translation: Decodable {
@@ -132,9 +207,75 @@ private struct Catalog: Decodable {
                 let value: String
             }
 
-            let stringUnit: Unit
+            struct Variations: Decodable {
+                struct Branch: Decodable {
+                    let stringUnit: Unit?
+                }
+
+                let plural: [String: Branch]
+            }
+
+            struct Substitution: Decodable {
+                let argNum: Int
+                let formatSpecifier: String
+                let variations: Variations
+            }
+
+            var stringUnit: Unit? = nil
+            var variations: Variations? = nil
+            var substitutions: [String: Substitution]? = nil
+
+            func problems(key: String, language: String, source: [String]) -> [String] {
+                var problems: [String] = []
+
+                func check(_ unit: Unit?, argumentTypes: [String], label: String,
+                           substitutions: [String: Int] = [:]) {
+                    guard let unit, unit.state == "translated",
+                          !unit.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        problems.append("\(label) translation missing, empty or unfinished for \(key)")
+                        return
+                    }
+                    if Catalog.placeholders(in: unit.value, substitutionIndices: substitutions) != argumentTypes {
+                        problems.append("\(label) format placeholders differ for \(key)")
+                    }
+                }
+
+                func checkBranches(_ branches: Variations, label: String) {
+                    let categories = Set(branches.plural.keys)
+                    let required: Set<String> = language == "en" ? ["one", "other"] : ["other"]
+                    let supported: Set<String> = ["zero", "one", "two", "few", "many", "other"]
+                    if !required.isSubset(of: categories) || !categories.isSubset(of: supported) {
+                        problems.append("\(label) plural categories missing or invalid for \(key)")
+                    }
+                    for category in categories.sorted() {
+                        check(branches.plural[category]?.stringUnit, argumentTypes: ["%lld"],
+                              label: "\(label) [\(category)]")
+                    }
+                }
+
+                let substitutions = self.substitutions ?? [:]
+                if let variations {
+                    if source != ["%lld"] || stringUnit != nil || !substitutions.isEmpty {
+                        problems.append("\(language) invalid standalone plural for \(key)")
+                    }
+                    checkBranches(variations, label: language)
+                } else {
+                    check(stringUnit, argumentTypes: source, label: language,
+                          substitutions: substitutions.mapValues(\.argNum))
+                }
+                for name in substitutions.keys.sorted() {
+                    guard let substitution = substitutions[name] else { continue }
+                    if substitution.argNum < 1 || substitution.argNum > source.count ||
+                        substitution.formatSpecifier != "lld" || source[substitution.argNum - 1] != "%lld" {
+                        problems.append("\(language) invalid plural argument \(name) for \(key)")
+                    }
+                    checkBranches(substitution.variations, label: "\(language) \(name)")
+                }
+                return problems
+            }
         }
 
+        var comment: String? = nil
         let localizations: [String: Translation]
 
         static func translated(_ value: String) -> Self {
@@ -160,31 +301,63 @@ private struct Catalog: Decodable {
                 continue
             }
             for language in Self.languages {
-                guard let unit = strings[key]?.localizations[language]?.stringUnit, unit.state == "translated",
-                      !unit.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                guard let translation = strings[key]?.localizations[language] else {
                     problems.append("\(language) translation missing, empty or unfinished for \(key)")
                     continue
                 }
-                if Self.placeholders(in: unit.value) != placeholders {
-                    problems.append("\(language) format placeholders differ for \(key)")
-                }
+                problems += translation.problems(key: key, language: language, source: placeholders)
             }
         }
         return problems
     }
 
-    static func placeholders(in text: String) -> [String]? {
+    static func placeholders(in text: String, substitutionIndices: [String: Int] = [:]) -> [String]? {
         var suffix = text[...]
-        var placeholders: [String] = []
+        var sequential: [String] = []
+        var indexed: [Int: String] = [:]
+        var usedSubstitutions: Set<String> = []
+
         while let marker = suffix.firstIndex(of: "%") {
-            suffix = suffix[marker...]
-            guard let token = ["%%", "%@", "%lld", "%lf"].first(where: { suffix.hasPrefix($0) }) else {
-                return nil
+            suffix = suffix[suffix.index(after: marker)...]
+            if suffix.hasPrefix("%") {
+                suffix = suffix.dropFirst()
+                continue
             }
-            if token != "%%" { placeholders.append(token) }
+            if suffix.hasPrefix("#@") {
+                let nameStart = suffix.dropFirst(2)
+                guard let end = nameStart.firstIndex(of: "@") else { return nil }
+                let name = String(nameStart[..<end])
+                guard let index = substitutionIndices[name], index > 0,
+                      usedSubstitutions.insert(name).inserted, indexed[index] == nil else { return nil }
+                indexed[index] = "%lld"
+                suffix = nameStart[nameStart.index(after: end)...]
+                continue
+            }
+
+            let digits = suffix.prefix { $0.isASCII && $0.isNumber }
+            var index: Int?
+            if !digits.isEmpty {
+                suffix = suffix.dropFirst(digits.count)
+                guard digits.first != "0", let position = Int(digits), suffix.hasPrefix("$"),
+                      indexed[position] == nil else { return nil }
+                index = position
+                suffix = suffix.dropFirst()
+            }
+            guard let token = ["@", "lld", "lf"].first(where: { suffix.hasPrefix($0) }) else { return nil }
+            if let index {
+                indexed[index] = "%" + token
+            } else {
+                sequential.append("%" + token)
+            }
             suffix = suffix.dropFirst(token.count)
         }
-        return placeholders
+
+        guard usedSubstitutions == Set(substitutionIndices.keys) else { return nil }
+        if indexed.isEmpty { return sequential }
+        let ordered = indexed.sorted(by: { $0.key < $1.key })
+        guard sequential.isEmpty,
+              ordered.enumerated().allSatisfy({ $0.offset + 1 == $0.element.key }) else { return nil }
+        return ordered.map(\.value)
     }
 }
 
