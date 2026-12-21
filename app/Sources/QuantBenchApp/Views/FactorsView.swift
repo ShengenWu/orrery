@@ -83,7 +83,14 @@ struct FactorsView: View {
         .sheet(isPresented: $appState.showNewFactor) {
             NewFactorSheet(isPresented: $appState.showNewFactor)
         }
-        .onAppear { refreshCachedEval() }
+        .onAppear {
+            refreshCachedEval()
+            let generation = appState.workspaceGeneration
+            Task {
+                guard appState.isCurrentGeneration(generation) else { return }
+                await appState.warmSelectedFactorIfNeeded()
+            }
+        }
         .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
         .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
             Task { await appState.syncUiContext() }
@@ -114,9 +121,10 @@ struct FactorsView: View {
             if appState.factorCorr != nil { appState.factorCorr = nil }
             if appState.factorCorrError != nil { appState.factorCorrError = nil }
             if id == appState.selectedFactorId && !wasComparing
+                && appState.displayedFactorEvaluation?.key == appState.selectedFactorEvaluationKey
                 && appState.factorEval != nil && appState.factorEvalError == nil { return }
             if appState.selectedFactorId != id { appState.selectedFactorId = id }
-            Task { await appState.evaluateSelectedFactor(factorId: id) }
+            evaluate(id)
         }
     }
 
@@ -131,21 +139,47 @@ struct FactorsView: View {
         VStack(alignment: .leading, spacing: 16) {
             scopeControls
 
+            if let startedAt = appState.factorEvaluationStartedAt {
+                evaluationProgress(factor, startedAt: startedAt)
+            }
             if let err = appState.factorEvalError {
                 Label(err, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(QB.statusError)
                     .textSelection(.enabled)
-            } else if let ev = appState.factorEval, ev.factorId == factor.id {
-                Group {
-                    keyNumbers(ev)
-                    charts(ev)
-                }
-                .opacity(appState.isEvaluating ? 0.5 : 1)
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 60)
+                Button("重新评估") { evaluate(factor.id) }
             }
+            if let display = appState.displayedFactorEvaluation {
+                let isPrevious = display.key != appState.selectedFactorEvaluationKey
+                if isPrevious {
+                    Text("正在显示：\(display.factorName) · \(display.universeName) · \(display.windowName)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Group {
+                    keyNumbers(display.result)
+                    charts(display.result)
+                }
+                .opacity(isPrevious ? 0.5 : 1)
+            }
+        }
+    }
+
+    private func evaluationProgress(_ factor: FactorSpec, startedAt: ContinuousClock.Instant) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let elapsed = startedAt.duration(to: .now)
+            let name = appState.universeName(appState.effectiveEvalUniverse?.id)
+            VStack(alignment: .leading, spacing: 5) {
+                if elapsed > .seconds(1) {
+                    Text("正在评估 \(factor.name) · \(name)… 已等待 \(elapsed.components.seconds) 秒")
+                } else {
+                    Text("正在评估 \(factor.name) · \(name)…")
+                }
+                if elapsed > .seconds(3) {
+                    Text("首次计算需要读取全部行情，之后再打开会快很多")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
         }
     }
 
@@ -209,7 +243,15 @@ struct FactorsView: View {
             return
         }
         guard let fid = appState.selectedFactorId else { return }
-        Task { await appState.evaluateSelectedFactor(factorId: fid) }
+        evaluate(fid)
+    }
+
+    private func evaluate(_ id: String) {
+        let generation = appState.workspaceGeneration
+        Task {
+            guard appState.isCurrentGeneration(generation), appState.selectedFactorId == id else { return }
+            await appState.evaluateSelectedFactor(factorId: id)
+        }
     }
 
     private func keyNumbers(_ ev: FactorEvaluation) -> some View {

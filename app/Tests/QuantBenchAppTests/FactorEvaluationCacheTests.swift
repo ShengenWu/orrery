@@ -46,11 +46,14 @@ struct FactorEvaluationCacheTests {
     @Test func sourceRefreshAdvancesRevisionAndForcesFreshEvaluation() async throws {
         try await withState { state in
             await state.evaluateSelectedFactor(factorId: "value")
+            let previous = try #require(state.displayedFactorEvaluation)
             let revision = state.dataRevision
             state.selectedTab = .data
             await state.loadSources()
             #expect(state.dataRevision == revision + 1)
-            #expect(state.factorEval == nil)
+            #expect(state.factorEval == previous.result)
+            #expect(state.displayedFactorEvaluation?.key == previous.key)
+            #expect(state.selectedFactorEvaluationKey != previous.key)
             await state.evaluateSelectedFactor(factorId: "value")
             #expect(FactorFixtureProtocol.count(for: "value") == 2)
             #expect(state.factorEval?.meanIc == 2)
@@ -77,7 +80,7 @@ struct FactorEvaluationCacheTests {
             }
             await state.loadSources()
             #expect(state.dataRevision == revision + 1)
-            #expect(state.factorEval == nil)
+            #expect(state.factorEval == displayed)
             await state.evaluateSelectedFactor(factorId: "value")
             #expect(FactorFixtureProtocol.count(for: "value") == 2)
             #expect(state.factorEval?.meanIc == 2)
@@ -120,10 +123,11 @@ struct FactorEvaluationCacheTests {
             if refreshSources {
                 state.selectedTab = .data
                 await state.loadSources()
-                #expect(state.factorEval == nil)
+                #expect(state.factorEval?.meanIc == 1)
                 sendResponse()
                 await earlier.value
-                #expect(state.factorEval == nil)
+                #expect(state.factorEval?.meanIc == 1)
+                #expect(state.displayedFactorEvaluation?.key != state.selectedFactorEvaluationKey)
             } else {
                 state.evalWindow = .all
                 await state.evaluateSelectedFactor(factorId: "value")
@@ -135,11 +139,71 @@ struct FactorEvaluationCacheTests {
         }
     }
 
+    @Test func warmingOnlyRequestsTheSelectedFactorOnceAndKeepsThePreviousScopeDuringMiss() async throws {
+        try await withState { state in
+            await state.evaluateSelectedFactor(factorId: "value")
+            let previous = try #require(state.displayedFactorEvaluation)
+            state.selectedFactorId = "momentum"
+            state.evalUniverseId = "second"
+            state.evalWindow = .oneYear
+
+            let pending = AsyncStream<() -> Void>.makeStream()
+            FactorFixtureProtocol.fixture.withLock { $0.heldEvaluation = pending.continuation }
+            defer { pending.continuation.finish() }
+            let warm = Task { await state.warmSelectedFactorIfNeeded() }
+            var iterator = pending.stream.makeAsyncIterator()
+            let complete = try #require(await iterator.next())
+
+            await state.warmSelectedFactorIfNeeded()
+            #expect(state.isEvaluating)
+            #expect(state.factorEval == previous.result)
+            #expect(state.displayedFactorEvaluation?.key == previous.key)
+            #expect(state.displayedFactorEvaluation?.universeName == "First")
+            #expect(state.displayedFactorEvaluation?.windowName == "全部")
+            #expect(FactorFixtureProtocol.count(for: "momentum") == 1)
+
+            complete()
+            await warm.value
+            await state.warmSelectedFactorIfNeeded()
+            #expect(FactorFixtureProtocol.count(for: "momentum") == 1)
+            #expect(FactorFixtureProtocol.count(for: "value") == 1)
+            #expect(state.displayedFactorEvaluation?.key == state.selectedFactorEvaluationKey)
+            #expect(state.displayedFactorEvaluation?.universeName == "Second")
+            #expect(state.displayedFactorEvaluation?.windowName == "近 1 年")
+            #expect(!state.isEvaluating)
+        }
+    }
+
+    @Test func failureKeepsPreviousResultAndAllowsRetry() async throws {
+        try await withState { state in
+            await state.evaluateSelectedFactor(factorId: "value")
+            let previous = try #require(state.displayedFactorEvaluation)
+            FactorFixtureProtocol.fixture.withLock { $0.failingFactorId = "momentum" }
+            await state.evaluateSelectedFactor(factorId: "momentum")
+            #expect(state.factorEval == previous.result)
+            #expect(state.displayedFactorEvaluation?.key == previous.key)
+            #expect(state.factorEvalError != nil)
+            #expect(!state.isEvaluating)
+
+            FactorFixtureProtocol.fixture.withLock { $0.failingFactorId = nil }
+            await state.evaluateSelectedFactor(factorId: "momentum")
+            #expect(state.factorEval?.factorId == "momentum")
+            #expect(state.factorEvalError == nil)
+            #expect(FactorFixtureProtocol.count(for: "momentum") == 2)
+        }
+    }
+
     @Test func workspaceHandoffClearsAllEntries() async throws {
         try await withState { state in
             await state.evaluateSelectedFactor(factorId: "value")
             await state.evaluateSelectedFactor(factorId: "momentum")
             #expect(state.cachedFactorEvaluations.count == 2)
+            let pending = AsyncStream<() -> Void>.makeStream()
+            FactorFixtureProtocol.fixture.withLock { $0.heldEvaluation = pending.continuation }
+            defer { pending.continuation.finish() }
+            let earlier = Task { await state.evaluateSelectedFactor(factorId: "pending") }
+            var iterator = pending.stream.makeAsyncIterator()
+            _ = try #require(await iterator.next())
             let target = state.workspaceURL.appendingPathComponent("next")
             try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
             try Data("[workspace]\n".utf8).write(to: target.appendingPathComponent("quant-bench.toml"))
@@ -147,10 +211,12 @@ struct FactorEvaluationCacheTests {
             // The fixture's log path is a directory, so startup stops before spawning any engine.
             let generation = state.workspaceGeneration
             await state.performWorkspaceSwitch(to: target)
+            await earlier.value
             #expect(state.workspaceGeneration == generation + 1)
             #expect(state.engineStartError != nil)
             #expect(state.cachedFactorEvaluations.isEmpty)
             #expect(state.factorEval == nil)
+            #expect(state.displayedFactorEvaluation == nil)
         }
     }
 
@@ -185,6 +251,7 @@ private final class FactorFixtureProtocol: URLProtocol {
         var counts: [String: Int] = [:]
         var context: AsyncStream<String>.Continuation?
         var heldEvaluation: AsyncStream<() -> Void>.Continuation?
+        var failingFactorId: String?
     }
 
     static let fixture = Mutex(State())
@@ -256,10 +323,14 @@ private final class FactorFixtureProtocol: URLProtocol {
             """)
         } else {
             let id = url.deletingLastPathComponent().lastPathComponent
-            let (count, held) = Self.fixture.withLock { state in
+            let (count, held, shouldFail) = Self.fixture.withLock { state in
                 state.counts[id, default: 0] += 1
                 defer { state.heldEvaluation = nil }
-                return (state.counts[id, default: 0], state.heldEvaluation)
+                return (state.counts[id, default: 0], state.heldEvaluation, state.failingFactorId == id)
+            }
+            if shouldFail {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
             }
             let window = (fields["window"] as? [String] ?? []).map { "\"\($0)\"" }.joined(separator: ",")
             let response = """

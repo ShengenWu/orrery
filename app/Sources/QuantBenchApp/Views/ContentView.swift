@@ -147,14 +147,9 @@ struct ContentView: View {
                 guard appState.isCurrentGeneration(generation) else { return }
                 if newTab == .chart, appState.replayBundle == nil {
                     await appState.loadChart()
-                } else if newTab == .factors {
-                    if appState.compareFactorIds.count >= 2 {
-                        if appState.factorCorr == nil, !appState.isCorrelating {
-                            await appState.correlateFactors(appState.compareFactorIds)
-                        }
-                    } else if appState.factorEval == nil, !appState.isEvaluating, let fid = appState.selectedFactorId {
-                        await appState.evaluateSelectedFactor(factorId: fid)
-                    }
+                } else if newTab == .factors, appState.compareFactorIds.count >= 2,
+                          appState.factorCorr == nil, !appState.isCorrelating {
+                    await appState.correlateFactors(appState.compareFactorIds)
                 }
                 if appState.isCurrentGeneration(generation) { await appState.syncUiContext() }
             }

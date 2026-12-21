@@ -27,8 +27,13 @@ import Testing
     @Test(arguments: [
         ("buy", 0.0, 0.25, "开多"), ("sell", 0.25, 0.0, "平多"),
         ("sell", 0.0, -0.25, "开空"), ("buy", -0.25, 0.0, "平空"),
+        ("buy", 0.25, 0.5, "加多"), ("sell", 0.5, 0.25, "减多"),
+        ("sell", -0.25, -0.5, "加空"), ("buy", -0.5, -0.25, "减空"),
         ("buy", -0.25, 0.25, "买"), ("sell", 0.25, -0.25, "卖"),
-        ("buy", 0.0, 0.0, "买"), ("sell", 0.0, 0.0, "卖"),
+        ("buy", -1e-13, 0.25, "开多"), ("sell", 0.25, -1e-13, "平多"),
+        ("buy", -1e-12, 0.25, "买"), ("sell", 0.25, -1e-12, "卖"),
+        ("buy", 0.0, 1e-13, "—"), ("sell", 0.0, 0.0, "—"),
+        ("buy", 0.5, 0.25, "—"), ("sell", -0.5, -0.25, "—"),
         ("unknown", 0.0, 0.0, "—")
     ])
     func direction(_ side: String, _ before: Double, _ after: Double, _ label: String) {
@@ -36,9 +41,9 @@ import Testing
     }
 
     @Test func onlyTruePartialAppendsMarker() {
-        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: 0.25, partial: true)) == "平多 · 部分")
-        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: -0.25, partial: true)) == "卖 · 部分")
-        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: 0.25, partial: false)) == "平多")
+        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: 0.25, partial: true)) == "减多 · 部分成交")
+        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: -0.25, partial: true)) == "卖 · 部分成交")
+        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: 0.25, partial: false)) == "减多")
     }
 
     private func trade(side: String, before: Double, after: Double, partial: Bool? = nil) -> TradeRecord {
