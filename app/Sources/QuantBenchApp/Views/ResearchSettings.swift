@@ -146,6 +146,10 @@ struct ResearchSettings: View {
         }
     }
 
+    static func showsGrantButton(for status: Hypothesis.Status) -> Bool {
+        status != .archived
+    }
+
     private func row(_ hypothesis: Hypothesis, scope: WorkspaceScope) -> some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 4) {
@@ -159,7 +163,7 @@ struct ResearchSettings: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if hypothesis.status == .active {
+            if Self.showsGrantButton(for: hypothesis.status) {
                 Button("批准更多…") { grantTarget = GrantTarget(hypothesis: hypothesis, scope: scope) }
             }
         }

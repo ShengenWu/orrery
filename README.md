@@ -78,7 +78,7 @@ If Gatekeeper blocks an ad-hoc signed build, first verify the download and its s
 
 ### 2. Run the four-hour Turtle demo
 
-Launch Orrery and choose **Open Demo Workspace** (打开示例工作区) from the workspace menu. Orrery opens a writable copy. For the installed app and its demo copy, run:
+Launch Orrery and choose **Open Demo Workspace** (打开示例工作区) from the File menu. Orrery opens a writable copy. For the installed app and its demo copy, run:
 
 ```sh
 export PATH="/Applications/Orrery.app/Contents/MacOS:$PATH"
@@ -129,7 +129,7 @@ qb mcp --workspace /path/to/demo-workspace
 Update the client when you switch workspaces. Without the app, run `qb serve --workspace /path/to/demo-workspace` first. To use an external engine, point the client at it with `qb mcp --engine-url <url>`.
 
 - **Research tools.** Use MCP or the local API to sweep parameters, run rolling tests within the research period and vary execution assumptions. Deflated Sharpe reports account for trials recorded in the hypothesis family and across the workspace. With saved evidence and available inputs, rerun a backtest to check reproducibility and identify symbols whose data changed.
-- **Holdout access.** In **Settings → Research** (设置 → 研究), choose **Approve more…** (批准更多…) on an active hypothesis and provide a reason. The CLI equivalent is `qb hypothesis grant-oos <id> --reason '…'` and requires the companion F1 PR.
+- **Holdout access.** In **Settings → Research** (设置 → 研究), choose **Approve more…** (批准更多…) on a hypothesis that is not archived and provide a reason. The CLI equivalent is `qb hypothesis grant-oos <id> --reason '…'`.
 - **Workspace trust.** Review the adapter command and inspect strategy files before trusting workspace-defined adapters or strategy subprocesses. Revoking trust stops the related process groups managed by the engine once the change takes effect. Check what external providers, engines and AI services can access. See the [workspace trust model](docs/02-contract-and-agent-protocol.md#工作区信任模型).
 
 ### Use the Python SDK

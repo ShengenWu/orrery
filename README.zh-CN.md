@@ -78,7 +78,7 @@
 
 ### 2. 运行 4 小时海龟突破策略
 
-启动 Orrery，在工作区菜单选择「打开示例工作区」。Orrery 会打开一份可写副本。如果使用已安装的 App 和它的示例副本，请在终端中执行以下命令。
+启动 Orrery，在「文件」菜单选择「打开示例工作区」。Orrery 会打开一份可写副本。如果使用已安装的 App 和它的示例副本，请在终端中执行以下命令。
 
 ```sh
 export PATH="/Applications/Orrery.app/Contents/MacOS:$PATH"
@@ -129,7 +129,7 @@ qb mcp --workspace /path/to/demo-workspace
 切换工作区后请同步更新客户端配置。单独使用 MCP 时，先运行 `qb serve --workspace /path/to/demo-workspace`。外接引擎时使用 `qb mcp --engine-url <url>`。
 
 - **研究工具**支持通过 MCP 或本地 API 扫描参数、在样本内做滚动检验、改变成交假设。Deflated Sharpe 报告会按假设族和整个工作区已记录的试验数分别校正。对于保存了证据且输入仍可取得的回测，可以重跑并核对结果，定位数据发生变化的标的。
-- **样本外额度**可在「设置 → 研究」中增加。为活跃假设选择「批准更多…」并填写理由。命令行等效操作为 `qb hypothesis grant-oos <id> --reason '…'`，该命令依赖配套的 F1 PR。
+- **样本外额度**可在「设置 → 研究」中增加。为未归档的假设选择「批准更多…」并填写理由。命令行等效操作为 `qb hypothesis grant-oos <id> --reason '…'`。
 - **工作区信任**控制自定义适配器和策略子进程的执行。授信前请核对适配器启动命令并另行审阅策略文件。撤销信任生效后，引擎会停止它管理的相关进程组。接入外部数据源、引擎或 AI 服务时，请核对各自的数据访问范围。详见[工作区信任模型](docs/02-contract-and-agent-protocol.md#工作区信任模型)。
 
 ### 使用 Python SDK

@@ -27,6 +27,17 @@ struct ResearchSettingsTests {
         #expect(hypotheses.last?.status == .archived)
     }
 
+    @Test(arguments: [
+        (Hypothesis.Status.draft, true),
+        (.active, true),
+        (.supported, true),
+        (.rejected, true),
+        (.archived, false)
+    ])
+    func grantButtonVisibility(status: Hypothesis.Status, visible: Bool) {
+        #expect(ResearchSettings.showsGrantButton(for: status) == visible)
+    }
+
     @Test func grantUsesOnlyTheRequiredFieldsAndNoActorHeader() async throws {
         let engine = makeClient()
         let draft = OOSGrantDraft(delta: 3, reason: "  More holdout evidence  \n")
