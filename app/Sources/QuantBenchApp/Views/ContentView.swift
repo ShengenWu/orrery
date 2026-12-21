@@ -225,15 +225,16 @@ private struct FloatingRailOverlay: View {
                     }
             }
 
-            VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 rail
+                    .padding(.leading, ContentView.railInset)
                 Spacer(minLength: 16)
                 agentOrb
+                    .padding(.leading, AgentRingButton.hitTargetLeading)
                     .opacity(introCompleted ? 1 : 0)
             }
-            .padding(.leading, ContentView.railInset)
             .padding(.top, ContentView.railInset)
-            .padding(.bottom, AgentRingButton.hitTargetCenterFromWindowBottom - AgentRingButton.hitTargetSize / 2)
+            .padding(.bottom, AgentRingButton.hitTargetBottom)
 
             if appState.showAgentCard {
                 Color.black.opacity(0.001)
@@ -248,7 +249,7 @@ private struct FloatingRailOverlay: View {
                     Spacer()
                     HStack {
                         AgentFloatingCard(isPresented: $appState.showAgentCard)
-                            .padding(.leading, ContentView.railInset + ContentView.railWidth - 6)
+                            .padding(.leading, AgentRingButton.cardLeading)
                             .padding(.bottom, 14)
                         Spacer()
                     }
@@ -259,8 +260,7 @@ private struct FloatingRailOverlay: View {
         .overlayPreferenceValue(RailAnchorKey.self) { anchors in
             GeometryReader { proxy in
                 let agentCenter: CGPoint? = anchors[.agent].map { a in
-                    let r = proxy[a]
-                    return CGPoint(x: r.midX, y: r.midY)
+                    AgentRingButton.visibleCenter(in: proxy[a])
                 }
 
                 ZStack(alignment: .topLeading) {
@@ -269,9 +269,10 @@ private struct FloatingRailOverlay: View {
                     if let item = hovered, !appState.showAgentCard, introCompleted,
                        item != .agent || !showToast, let anchor = anchors[item] {
                         let rect = proxy[anchor]
+                        let centerY = item == .agent ? agentCenter?.y ?? rect.midY : rect.midY
                         RailTooltip(title: title(of: item), shortcut: shortcut(of: item))
                             .fixedSize()
-                            .alignmentGuide(.top) { d in d.height / 2 - rect.midY }
+                            .alignmentGuide(.top) { d in d.height / 2 - centerY }
                             .alignmentGuide(.leading) { _ in -(rect.maxX + ContentView.railInset + 6) }
                             .transition(.opacity)
                     }
@@ -369,7 +370,6 @@ private struct FloatingRailOverlay: View {
         AgentRingButton(isHovered: hovered == .agent, landingPulseToken: landingPulseToken, showCard: $appState.showAgentCard)
             .accessibilityLabel(title(of: .agent))
             .onHover { inside in hover(.agent, inside) }
-            .frame(width: ContentView.railWidth)
     }
 
     private func hover(_ item: RailItem, _ inside: Bool) {
@@ -489,7 +489,7 @@ private struct RailTooltip: View {
 }
 
 struct AgentToastBubble: View {
-    static let leading: CGFloat = 56
+    static let leading = AgentRingButton.hitTargetTrailing + 8
     static let centerFromBottom = AgentRingButton.centerFromWindowBottom
     static let maximumWidth: CGFloat = 360
     static let maximumLines = 2
