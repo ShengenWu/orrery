@@ -1,0 +1,155 @@
+import AppKit
+import SwiftUI
+import Testing
+@testable import QuantBenchApp
+
+@MainActor
+struct LayoutOverflowTests {
+    private static let windowWidth: CGFloat = 1180
+    private static let pageWidth: CGFloat = 1092
+    private static let height: CGFloat = 740
+    private let longName = String(repeating: "W", count: 80)
+
+    @Test func flowWrapsTagsAndConstrainsAnOversizedTag() {
+        let proposal = CGSize(width: 240, height: Self.height)
+        let single = NSHostingController(rootView: FlowLayout { FactTag(text: longName, truncates: true) })
+            .sizeThatFits(in: proposal)
+        let wrapped = NSHostingController(rootView: FlowLayout {
+            FactTag(text: longName, truncates: true)
+            FactTag(text: "open", truncates: true)
+            FactTag(text: "close", truncates: true)
+        }).sizeThatFits(in: proposal)
+        #expect(single.width <= proposal.width)
+        #expect(wrapped.width <= proposal.width)
+        #expect(wrapped.height > single.height)
+    }
+
+    @Test(arguments: SidebarTab.allCases)
+    func pageFitsNarrowWindow(_ tab: SidebarTab) throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let (state, preferences) = try fixture(tab: tab, in: directory.url)
+        let width = host(page(tab), state: state, preferences: preferences)
+            .sizeThatFits(in: CGSize(width: Self.pageWidth, height: Self.height)).width
+
+        print("Narrow layout [\(tab.rawValue)]: \(width) / \(Self.pageWidth) pt")
+        #expect(width > 0 && width <= Self.pageWidth)
+    }
+
+    @Test(arguments: [260, 300, 360])
+    func chartFitsWithInspectorColumn(_ inspectorWidth: Int) throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let (state, preferences) = try fixture(tab: .chart, in: directory.url)
+        let available = Self.pageWidth - CGFloat(inspectorWidth)
+        let width = host(page(.chart), state: state, preferences: preferences)
+            .sizeThatFits(in: CGSize(width: available, height: Self.height)).width
+
+        print("Narrow layout [chart, \(inspectorWidth) pt inspector budget]: \(width) / \(available) pt")
+        #expect(width > 0 && width <= available)
+    }
+
+    @Test(arguments: SidebarTab.allCases)
+    func railStaysAtWindowInset(_ tab: SidebarTab) async throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let (state, preferences) = try fixture(tab: tab, in: directory.url)
+        var railMinX: CGFloat?
+        let root = ContentView(showInspector: tab == .chart, chartReplay: ChartReplayView(includesWebChart: false))
+            .overlayPreferenceValue(RailAnchorKey.self) { anchors in
+                GeometryReader { _ in
+                    Color.clear.onGeometryChange(for: CGFloat?.self) { geometry in
+                        anchors[.tab(tab)].map { geometry[$0].minX - ContentView.railButtonInset }
+                    } action: { railMinX = $0 }
+                }
+            }
+        let controller = host(root, state: state, preferences: preferences)
+        let proposal = CGSize(width: Self.windowWidth, height: Self.height)
+        controller.view.setFrameSize(proposal)
+        controller.view.layoutSubtreeIfNeeded()
+        let width = controller.sizeThatFits(in: proposal).width
+        await Task.yield()
+
+        print("Narrow layout [\(tab.rawValue) shell]: \(width) / \(Self.windowWidth) pt, rail minX \(String(describing: railMinX))")
+        #expect(controller.view.window == nil)
+        #expect(width > 0 && width <= Self.windowWidth)
+        #expect(railMinX == 12)
+    }
+
+    private func host<V: View>(_ view: V, state: AppState, preferences: InMemoryTestPreferences)
+        -> NSHostingController<some View> {
+        NSHostingController(rootView: view.environmentObject(state).defaultAppStorage(preferences))
+    }
+
+    @ViewBuilder private func page(_ tab: SidebarTab) -> some View {
+        switch tab {
+        case .factors: FactorsView()
+        case .strategies: StrategiesView()
+        case .data: DataView()
+        case .chart: ChartReplayView(includesWebChart: false)
+        }
+    }
+
+    private func fixture(tab: SidebarTab, in directory: URL) throws -> (AppState, InMemoryTestPreferences) {
+        let widths: [String: Any] = Dictionary(uniqueKeysWithValues: ResizableSidebarPage.allCases.map {
+            ($0.widthKey, 420.0)
+        })
+        let preferences = InMemoryTestPreferences(values: widths)
+        let state = AppState(preferences: preferences,
+                             recentStore: RecentWorkspacesStore(fileURL: directory.appendingPathComponent("recent.json")),
+                             engineManager: EngineProcessManager(binaryURL: directory.appendingPathComponent("qb"),
+                                                                 logURL: directory.appendingPathComponent("engine.log"),
+                                                                 symlinkURL: directory.appendingPathComponent("bin/qb")),
+                             defaultWorkspaceURL: directory, environment: [:], detectMCPStatuses: { [] })
+        let source = try decodeWire(SourceInfo.self, from: """
+        {"id":"\(longName)","name":"\(longName)","market":"US","frequency":"1d","timezone":"America/New_York",
+         "currency":"USD","adjustment":"\(longName)","path":"fixtures/prices","adapter":"csv",
+         "fields":["open","close"],"memberships":[]}
+        """)
+        let universe = UniverseInfo(id: "fixture", name: longName, market: "US", kind: "all",
+                                    source: source.id, membership: nil, symbols: [])
+        state.workspace = WorkspaceInfo(name: "Layout fixture", rootDir: directory.path, baseCurrency: "USD",
+                                        defaultUniverse: universe.id, registryPath: "fixtures/registry",
+                                        sources: [source], universes: [universe], markets: [])
+        state.sources = [source]
+        state.evalSourceId = source.id
+        state.factors = (0..<8).map { index in
+            FactorSpec(id: "factor-\(index)", name: longName, version: "1", category: "momentum",
+                       source: FactorSource(type: "dsl", expression: "rank(returns(close, 20))"),
+                       tags: [], description: "Layout fixture", createdBy: "test",
+                       requires: (0..<20).map { "\($0)_\(longName)" })
+        }
+        state.selectedFactorId = state.factors.first?.id
+        let run = try fixtureRun(source: source, universe: universe, factors: state.factors)
+        state.runs = [run]
+        state.selectedRunId = run.runId
+        state.equityCurves[run.runId] = []
+        state.selectedSymbol = "US:\(longName)"
+        state.chartFactorId = state.selectedFactorId
+        state.brushedRange = ["2026-01-01T09:30:00-05:00", "2026-01-31T16:00:00-05:00"]
+        state.selectedTab = tab
+        return (state, preferences)
+    }
+
+    private func fixtureRun(source: SourceInfo, universe: UniverseInfo, factors: [FactorSpec]) throws -> BacktestRunSummary {
+        let signals = factors.enumerated().map { index, factor in
+            "{\"factor_id\":\"\(factor.id)\",\"weight\":\(Double(index + 1) / 36)}"
+        }.joined(separator: ",")
+        let spec = try decodeWire(StrategySpecSummary.self, from: """
+        {"id":"fixture","name":"\(longName)","signals":[\(signals)],
+         "portfolio":{"direction":"long_only","weighting":"equal","rebalance":"weekly_mon"}}
+        """)
+        let metrics = PerformanceMetrics(totalReturn: 0, cagr: 0, annualVol: 0, sharpe: 0, sortino: 0,
+                                         maxDd: 0, calmar: 0, turnoverAnnual: 0, winRate: 0, tradeCount: 0)
+        return BacktestRunSummary(
+            runId: "layout-run", strategyId: spec.id, strategyName: spec.name,
+            universeId: universe.id, sourceId: source.id, timeframe: "1d", window: nil, benchmark: nil,
+            execution: nil, parentRunId: nil, sweepId: nil, purpose: nil, hypothesisId: nil,
+            changeNote: "", createdAt: "2026-01-01", createdBy: "test", verdict: "unreviewed", verdictReason: "",
+            snoopingGuard: SnoopingGuard(oosWindow: [], oosAccessCount: 0, isTrulyUnseen: true, complianceWarnings: []),
+            metrics: RunMetricsBundle(full: metrics, inSample: metrics, outOfSample: metrics,
+                                      benchmarkFull: metrics, benchmarkOos: metrics),
+            costSensitivity: [], yearlyReturns: [], spec: spec, origin: nil
+        )
+    }
+}

@@ -205,9 +205,9 @@ struct OverviewView: View {
                     .textSelection(.enabled)
             }
             if let recipe = recipeTags(run), !recipe.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(recipe, id: \.self) { item in
-                        FactTag(text: item)
+                FlowLayout {
+                    ForEach(recipe.indices, id: \.self) { index in
+                        FactTag(text: recipe[index], truncates: true)
                     }
                 }
             }
@@ -295,14 +295,9 @@ struct OverviewView: View {
 
     private func recipeTags(_ run: BacktestRunSummary) -> [String]? {
         guard run.origin == nil, let spec = run.spec else { return nil }
-        var tags: [String] = []
-        if !spec.signals.isEmpty {
-            let weights = Set(spec.signals.map { QB.num($0.weight, digits: 2) })
-            let sigText = spec.signals.map { sw in
-                let fname = appState.factors.first(where: { $0.id == sw.factorId })?.name ?? sw.factorId
-                return weights.count == 1 ? fname : "\(fname) ×\(QB.num(sw.weight, digits: 2))"
-            }.joined(separator: " + ")
-            tags.append(sigText)
+        var tags = spec.signals.map { signal in
+            let name = appState.factors.first(where: { $0.id == signal.factorId })?.name ?? signal.factorId
+            return "\(name) ×\(QB.num(signal.weight, digits: 2))"
         }
         let p = spec.portfolio
         tags.append("\(p.directionLabel) · \(p.selection?.label ?? "—") · \(p.weightingLabel) · \(p.rebalanceLabel)")

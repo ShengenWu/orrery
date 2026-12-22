@@ -769,10 +769,10 @@ private struct FactorDefinition: View {
                     .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            HStack(spacing: 8) {
+            FlowLayout {
                 FactTag(text: factor.isCrossSectional ? String(localized: "截面") : String(localized: "时序"))
                 ForEach(factor.requires ?? [], id: \.self) { field in
-                    FactTag(text: field, mono: true)
+                    FactTag(text: field, mono: true, truncates: true)
                 }
             }
         }

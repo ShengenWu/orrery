@@ -384,13 +384,23 @@ struct MetricTile: View {
 struct FactTag: View {
     let text: String
     var mono = false
+    var truncates = false
 
-    var body: some View {
-        Text(text)
+    @ViewBuilder var body: some View {
+        if truncates {
+            label.help(text)
+        } else {
+            label
+        }
+    }
+
+    private var label: some View {
+        Text(verbatim: text)
             .font(mono ? .callout.monospaced() : .callout.monospacedDigit())
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
+            .truncationMode(.middle)
+            .fixedSize(horizontal: !truncates, vertical: false)
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
             .overlay(Capsule().strokeBorder(.separator))

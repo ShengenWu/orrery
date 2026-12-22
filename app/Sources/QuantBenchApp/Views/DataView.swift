@@ -74,11 +74,12 @@ struct DataView: View {
                 break
             }
         }
-        if let firstSource = sources.first {
-            selection = .source(firstSource.id)
-        } else {
-            selection = universes.first.map { .universe($0.id) }
-        }
+        selection = defaultSelection
+    }
+
+    private var defaultSelection: Selection? {
+        if let firstSource = sources.first { return .source(firstSource.id) }
+        return universes.first.map { .universe($0.id) }
     }
 
     // MARK: - Left Sidebar
@@ -128,7 +129,7 @@ struct DataView: View {
     @ViewBuilder
     private var detailCanvas: some View {
         ScrollView {
-            switch selection {
+            switch selection ?? defaultSelection {
             case .source(let id):
                 if let s = sources.first(where: { $0.id == id }) {
                     sourceDetail(s)
@@ -190,15 +191,17 @@ struct DataView: View {
                     .disabled(validatingId != nil || !s.isActive)
                 }
 
-                HStack(spacing: 8) {
+                FlowLayout {
                     sourceStatusBadge(s)
-                    FactTag(text: "\(s.market) · \(s.frequency)")
-                    FactTag(text: s.adjustmentLabel)
-                    FactTag(text: "\(s.timezone) · \(s.currency)")
-                    Spacer()
+                    FactTag(text: "\(s.market) · \(s.frequency)", truncates: true)
+                    FactTag(text: s.adjustmentLabel, truncates: true)
+                    FactTag(text: "\(s.timezone) · \(s.currency)", truncates: true)
                     Text(verbatim: s.id)
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(s.id)
                         .textSelection(.enabled)
                 }
             }
