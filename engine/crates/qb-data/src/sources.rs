@@ -18,6 +18,7 @@ use qb_schema::{
     Coverage, DatasetInfo, DatasetSnapshot, FactorSource, InstrumentInfo, MembershipRange, MembershipSource, PanelSnapshotHash,
     SourceInfo, SourceStatus, Timeframe, UniverseSnapshot, WorkspaceTrustInfo, WorkspaceTrustReason, sha256_hex,
 };
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -320,6 +321,16 @@ impl ResolvedEvents {
         self.fields.get(field).is_some_and(|field| field.categorical && !field.count)
     }
 
+    /// Version the event inputs pinned by field resolution without streaming events.
+    pub fn versions(&self) -> Option<Vec<(&str, String)>> {
+        self.sources.iter().map(|(id, (handle, _))| {
+            let source = SourceVersion::read(id, handle).ok()?.digest(id);
+            let local = ArtifactVersion::read(Path::new(&handle.entry.path)).ok();
+            let bytes = serde_json::to_vec(&(source, local)).ok()?;
+            Some((id.as_str(), sha256_hex(&bytes)))
+        }).collect()
+    }
+
     fn project(&self, fields: &[String]) -> BTreeMap<&str, events::Projection> {
         let mut projected = BTreeMap::<_, events::Projection>::new();
         for field in fields.iter().filter_map(|name| self.fields.get(name)) {
@@ -471,8 +482,8 @@ impl Hash for PanelBuild {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ArtifactVersion {
+#[derive(Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct ArtifactVersion {
     absolute: PathBuf,
     target: PathBuf,
     modified: SystemTime,
@@ -480,11 +491,60 @@ struct ArtifactVersion {
 }
 
 impl ArtifactVersion {
-    fn read(path: &Path) -> std::io::Result<Self> {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
         let absolute = std::path::absolute(path)?;
         let target = absolute.canonicalize()?;
         let metadata = target.metadata()?;
         Ok(Self { absolute, target, modified: metadata.modified()?, len: metadata.len() })
+    }
+}
+
+/// Source parts shared by the legacy disk key and the persistent evaluation key.
+/// The entry can contain credentials, so expose only a digest outside this module.
+struct SourceVersion {
+    entry: Vec<u8>,
+    executable: Vec<u8>,
+    leading_args: Vec<u8>,
+    instruments: Vec<u8>,
+    categorical_fields: Vec<u8>,
+}
+
+impl SourceVersion {
+    fn read(id: &str, handle: &SourceHandle) -> Result<Self> {
+        let entry = toml::to_string(&handle.entry)?.into_bytes();
+        let (exe, lead) = handle.entry.adapter_command()?;
+        let executable = ReadCache::file_stamp(&exe);
+        let leading_args = lead.join("\u{1f}").into_bytes();
+        let mut instruments = Vec::new();
+        for row in handle.instruments(id)?.iter() {
+            instruments.extend_from_slice(row.symbol.as_bytes());
+            instruments.push(0);
+            instruments.extend_from_slice(row.start.as_bytes());
+            instruments.extend_from_slice(row.end.as_bytes());
+            instruments.push(1);
+        }
+        let categorical_fields = serde_json::to_vec(&handle.describe(id)?.categorical_fields)?;
+        Ok(Self { entry, executable, leading_args, instruments, categorical_fields })
+    }
+
+    fn read_key(&self, id: &str, request: &ReadRequest) -> Result<String> {
+        let request = serde_json::to_vec(request)?;
+        Ok(ReadCache::key(&[
+            b"read-v2", id.as_bytes(), &self.entry, &self.executable,
+            &self.leading_args, &self.instruments, &request, &self.categorical_fields,
+        ]))
+    }
+
+    fn digest(&self, id: &str) -> String {
+        let mut hash = qb_schema::Sha256::new();
+        for part in [
+            id.as_bytes(), &self.entry, &self.executable, &self.leading_args,
+            &self.instruments, &self.categorical_fields,
+        ] {
+            hash.update(&(part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        hash.finalize_hex()
     }
 }
 
@@ -1856,6 +1916,15 @@ impl DataManager {
         self.handle(id)?.instruments(id)
     }
 
+    /// Fingerprint the source using the same metadata as the on-disk read cache.
+    pub fn source_version(&self, id: &str) -> Option<String> {
+        if self.fresh_reads {
+            return None;
+        }
+        let handle = self.handle(id).ok()?;
+        SourceVersion::read(id, &handle).ok().map(|version| version.digest(id))
+    }
+
     pub fn membership(&self, id: &str, name: &str) -> Result<Arc<Vec<MembershipRow>>> {
         self.handle(id)?.membership(id, name)
     }
@@ -2052,23 +2121,7 @@ impl DataManager {
             let (batches, warnings) = handle.read(id, req)?;
             return Ok((batches, warnings.len()));
         }
-        let key = (|| -> Result<String> {
-            let entry_bytes = toml::to_string(entry)?.into_bytes();
-            let (exe, lead) = entry.adapter_command()?;
-            let exe_stamp = ReadCache::file_stamp(&exe);
-            let lead_bytes = lead.join("\u{1f}").into_bytes();
-            let mut inst = Vec::new();
-            for e in handle.instruments(id)?.iter() {
-                inst.extend_from_slice(e.symbol.as_bytes());
-                inst.push(0);
-                inst.extend_from_slice(e.start.as_bytes());
-                inst.extend_from_slice(e.end.as_bytes());
-                inst.push(1);
-            }
-            let req_bytes = serde_json::to_vec(req)?;
-            let categorical_fields = serde_json::to_vec(&handle.describe(id)?.categorical_fields)?;
-            Ok(ReadCache::key(&[b"read-v2", id.as_bytes(), &entry_bytes, &exe_stamp, &lead_bytes, &inst, &req_bytes, &categorical_fields]))
-        })();
+        let key = SourceVersion::read(id, handle).and_then(|version| version.read_key(id, req));
         let key = match key {
             Ok(k) => Some(k),
             Err(e) => {
@@ -2955,6 +3008,39 @@ mod factor_cache_tests {
     use crate::registry::UniverseEntry;
     use std::fs;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn source_version_preserves_the_read_v2_key() {
+        let id = "legacy";
+        let exe = std::env::current_exe().unwrap();
+        let entry: SourceEntry = serde_json::from_value(serde_json::json!({
+            "name": "Legacy read cache", "market": "US", "frequency": "1d", "timezone": "UTC",
+            "currency": "USD", "adjustment": "split", "path": "/unused", "adapter": exe,
+            "test_arg": ["one", "two"], "bars_per_year": {"1d": 250.0}
+        })).unwrap();
+        let handle = SourceHandle::new(entry.clone(), AdapterExecution {
+            origin: ExecutionOrigin::Global, grant: None,
+        });
+        *handle.instruments.lock().unwrap() = Some(Arc::new(serde_json::from_value(serde_json::json!([
+            {"symbol": "US:A", "start": "2024-01-01", "end": "2024-06-30"},
+            {"symbol": "US:B", "start": "2024-02-01", "end": "2024-12-31"}
+        ])).unwrap()));
+        *handle.desc.lock().unwrap() = Some(serde_json::from_value(serde_json::json!({
+            "market": "US", "frequency": "1d", "timezone": "UTC", "currency": "USD", "adjustment": "split",
+            "natural_order": "by_symbol", "fields": ["close"], "categorical_fields": ["sector", "exchange"]
+        })).unwrap());
+        let req = ReadRequest {
+            symbols: Some(vec!["US:A".into()]), start: Some("2024-02-01".into()),
+            end: None, fields: vec!["close".into(), "sector".into()],
+        };
+        let old_key = ReadCache::key(&[
+            b"read-v2", b"legacy", toml::to_string(&entry).unwrap().as_bytes(),
+            &ReadCache::file_stamp(&exe), b"",
+            b"US:A\x002024-01-012024-06-30\x01US:B\x002024-02-012024-12-31\x01",
+            &serde_json::to_vec(&req).unwrap(), br#"["sector","exchange"]"#,
+        ]);
+        assert_eq!(SourceVersion::read(id, &handle).unwrap().read_key(id, &req).unwrap(), old_key);
+    }
 
     fn dsl(expression: &str) -> FactorSource {
         FactorSource::Dsl {

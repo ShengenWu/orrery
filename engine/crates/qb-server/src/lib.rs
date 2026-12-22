@@ -22,9 +22,9 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use qb_backtest::{BacktestCancelled, ResolvedStrategy, resolve_strategy, resolve_timeframe};
-use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, Timeframe, UniverseEntry, UniverseSel, WorkspaceConfig};
+use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, Timeframe, UniverseEntry, UniverseKind, UniverseSel, WorkspaceConfig};
 use qb_data::panel::{bar_window_bounds, bar_window_start_date};
-use qb_data::sources::{DividendWarning, FactorPanel, ResolvedEvents, builder_for_source};
+use qb_data::sources::{ArtifactVersion, DividendWarning, FactorPanel, ResolvedEvents, builder_for_source};
 use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, BarsRequest, ChartAnnotation, ChartBundle, ChartValuePoint,
@@ -34,7 +34,7 @@ use qb_schema::{
 };
 use qb_store::{OosAccessKind, OosBudgetExceeded, Store};
 use research::RequestActor;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -49,6 +49,7 @@ const PREVIEW_SESSION_LIMIT: usize = 256;
 const PREVIEW_SESSION_HEADER: &str = "x-qb-preview-session";
 const PREVIEW_GEN_HEADER: &str = "x-qb-preview-gen";
 const TOTAL_COUNT_HEADER: &str = "x-total-count";
+const FACTOR_EVAL_SCOPE_VERSION: u32 = 1;
 
 #[derive(Default)]
 struct PreviewSessions {
@@ -113,6 +114,7 @@ pub struct EngineState {
     preview_sessions: Mutex<PreviewSessions>,
     active_sweeps: Mutex<HashMap<String, Arc<AtomicBool>>>,
     sweeps_in_flight: AtomicUsize,
+    factor_eval_light_publish: Mutex<()>,
 }
 
 /// Universe, source and market a request resolved to.
@@ -121,6 +123,29 @@ pub struct Binding {
     pub universe_id: String,
     pub source_id: String,
     pub market: String,
+}
+
+#[derive(Serialize)]
+struct FactorEvalLightKey<'a> {
+    format: &'static str,
+    version: u32,
+    factor_id: &'a str,
+    factor: &'a FactorSpec,
+    artifact: Option<ArtifactVersion>,
+    source: String,
+    timeframe: Option<Timeframe>,
+    universe_id: &'a str,
+    universe: &'a UniverseEntry,
+    membership: Option<String>,
+    datasets: BTreeMap<String, String>,
+    events: Vec<(&'a str, String)>,
+    window: &'a Option<[String; 2]>,
+    forward_days: usize,
+    quantiles: usize,
+    hypothesis_id: Option<&'a str>,
+    origin: Actor,
+    coarse: Vec<Timeframe>,
+    intraday: Vec<&'a str>,
 }
 
 struct PreparedBacktest {
@@ -398,6 +423,7 @@ impl EngineState {
             preview_sessions: Mutex::default(),
             active_sweeps: Mutex::default(),
             sweeps_in_flight: AtomicUsize::new(0),
+            factor_eval_light_publish: Mutex::default(),
         }))
     }
 
@@ -496,6 +522,61 @@ impl EngineState {
         }, Ok)
     }
 
+    fn factor_eval_light_key(
+        &self,
+        factor_id: &str,
+        factor: &FactorSpec,
+        binding: &Binding,
+        req: &FactorEvalRequest,
+        actor: Actor,
+        analysis: Option<&qb_dsl::Analysis>,
+        inputs: &evidence::RunPanels,
+    ) -> Option<String> {
+        let source = self.data.source_version(&binding.source_id)?;
+        let registry = self.data.registry();
+        let universe = registry.universe(&binding.universe_id).ok()?;
+        let member_source = universe.source.as_deref().unwrap_or(&binding.source_id);
+        let membership = match universe.kind {
+            UniverseKind::Membership => {
+                let name = universe.membership.as_deref().unwrap_or(&binding.universe_id);
+                let rows = self.data.membership(member_source, name).ok()?;
+                Some(qb_schema::sha256_hex(&serde_json::to_vec(rows.as_ref()).ok()?))
+            }
+            UniverseKind::All if member_source != binding.source_id => {
+                Some(self.data.source_version(member_source)?)
+            }
+            _ => None,
+        };
+        let artifact = match &factor.source {
+            qb_schema::FactorSource::Artifact { path, .. } => {
+                Some(ArtifactVersion::read(&self.workspace_root.join(path)).ok()?)
+            }
+            qb_schema::FactorSource::Dsl { .. } => None,
+        };
+        let key = FactorEvalLightKey {
+            format: "light-v1",
+            version: FACTOR_EVAL_SCOPE_VERSION,
+            factor_id,
+            factor,
+            artifact,
+            source,
+            timeframe: req.timeframe,
+            universe_id: &binding.universe_id,
+            universe,
+            membership,
+            datasets: inputs.datasets.versions().map(|v| (v.id, v.sha256)).collect(),
+            events: inputs.events.versions()?,
+            window: &req.window,
+            forward_days: req.forward_days,
+            quantiles: req.quantiles,
+            hypothesis_id: req.hypothesis_id.as_deref(),
+            origin: actor,
+            coarse: analysis.into_iter().flat_map(|a| &a.coarse_refs).map(|r| r.timeframe).collect(),
+            intraday: analysis.into_iter().flat_map(|a| &a.intraday_refs).map(|r| r.fine.as_str()).collect(),
+        };
+        Some(qb_schema::sha256_hex(&serde_json::to_vec(&key).ok()?))
+    }
+
     fn evaluate_factor_as<T>(
         &self,
         factor_id: &str,
@@ -505,8 +586,10 @@ impl EngineState {
         finish: impl FnOnce(FactorEvaluation) -> Result<T>,
     ) -> Result<T> {
         research::check_trial(&self.store, actor, req.hypothesis_id.as_deref(), false)?;
+        let generation = self.data.factor_cache().generation();
+        let current = || Arc::ptr_eq(&generation, &self.data.factor_cache().generation());
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
-        let universe = UniverseSel::Registered(b.universe_id);
+        let universe = UniverseSel::Registered(b.universe_id.clone());
         let factor = self.factor(factor_id)?;
         let (start, end) = match &req.window {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
@@ -524,6 +607,46 @@ impl EngineState {
         let inputs = evidence::RunPanels::pin(
             &self.data, &b.source_id, factor.requires.iter().chain(coarse_fields), None, false,
         )?;
+        let compute_light_key = || self.factor_eval_light_key(
+            factor_id, &factor, &b, req, actor, analysis.as_ref(), &inputs,
+        );
+        let light_key = compute_light_key();
+        if let Some(light_key) = &light_key {
+            #[cfg(test)]
+            tracing::trace!(target: "qb_server::light_key_test", "mapping read");
+            let scope = match self.store.factor_eval_light_scope(light_key) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    tracing::warn!("could not look up factor evaluation light key: {error:#}");
+                    None
+                }
+            };
+            if let Some(scope) = scope
+                && let Some(result) = self.store.cached_factor_eval(&scope, req.hypothesis_id.as_deref())?.and_then(&restore)
+                && current()
+            {
+                self.data.require_active_panel_sources(&b.source_id, Some(&b.universe_id))?;
+                self.data.require_active_event_sources(&inputs.events)?;
+                if current() {
+                    return Ok(result);
+                }
+            }
+        }
+        let remember = |scope_key: &str| {
+            let Some(light_key) = &light_key else { return };
+            // Do not publish a key for inputs that changed while the scope was evaluated.
+            if compute_light_key().as_ref() != Some(light_key) {
+                return;
+            }
+            let _publish = self.factor_eval_light_publish.lock().unwrap();
+            if current() {
+                #[cfg(test)]
+                tracing::trace!(target: "qb_server::light_key_test", "mapping write");
+                if let Err(error) = self.store.save_factor_eval_light(light_key, scope_key) {
+                    tracing::warn!("could not save factor evaluation light key: {error:#}");
+                }
+            }
+        };
         let mut dividend_warning = DividendWarning::default();
         let panel = self.data.factor_panel_with_inputs(
             &b.source_id, &universe, start.as_deref(), end.as_deref(),
@@ -586,7 +709,7 @@ impl EngineState {
             hash.finalize_hex()
         });
         let mut scope = serde_json::json!({
-            "version": 1,
+            "version": FACTOR_EVAL_SCOPE_VERSION,
             "factor_id": factor_id,
             "expr_hash": expr_hash,
             "definition": definition,
@@ -607,11 +730,12 @@ impl EngineState {
         let mut scope_key = qb_schema::sha256_hex(&serde_json::to_vec(&scope)?);
         let lookup = self.store.cached_factor_eval(&scope_key, req.hypothesis_id.as_deref())?;
         if let Some(result) = lookup.and_then(&restore) {
+            remember(&scope_key);
             return Ok(result);
         }
 
         let mat = if analysis.is_none() {
-            let (matrix, pinned_hash) = research::compute_artifact_eval(self, &panel, factor)?;
+            let (matrix, pinned_hash) = research::compute_artifact_eval(self, &panel, factor.clone())?;
             // The artifact may have changed between lookup and the snapshot read.
             // Publish under the digest of the bytes actually used.
             if pinned_hash != expr_hash {
@@ -633,7 +757,7 @@ impl EngineState {
             factor_id: factor_id.to_owned(),
             hypothesis_id: req.hypothesis_id.clone(),
             expr_hash,
-            param_count: analysis.map(|a| a.literal_count),
+            param_count: analysis.as_ref().map(|a| a.literal_count),
             source_id: evaluation.source_id.clone(),
             universe_id: evaluation.universe_id.clone(),
             timeframe: panel.timeframe.to_string(),
@@ -643,6 +767,7 @@ impl EngineState {
             purpose: RunPurpose::Research,
             created_at: chrono::Utc::now().to_rfc3339(),
         }, &scope_key)?;
+        remember(&scope_key);
         if let Some(result) = winner.and_then(restore) {
             return Ok(result);
         }
@@ -2007,7 +2132,11 @@ async fn get_read_cache(State(st): State<Arc<EngineState>>) -> Json<qb_data::Cac
 }
 
 async fn clear_read_cache(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(blocking(&st, move |st| st.data.clear_read_cache()).await?))
+    Ok(Json(blocking(&st, move |st| {
+        let _publish = st.factor_eval_light_publish.lock().unwrap();
+        st.store.clear_factor_eval_light()?;
+        st.data.clear_read_cache()
+    }).await?))
 }
 
 async fn factor_correlation_handler(
@@ -2482,12 +2611,12 @@ mod tests {
         const BENCHMARK: &str = "US:BEN";
         const SPY: &str = "US:SPY";
         const QQQ: &str = "US:QQQ";
-        const MEMBERS: &[&str] = &["US:AAA", "US:BBB", "US:CCC", "US:DDD", "US:EEE"];
-        const START: &str = "2024-01-01";
-        const END: &str = "2024-01-06";
+        pub(super) const MEMBERS: &[&str] = &["US:AAA", "US:BBB", "US:CCC", "US:DDD", "US:EEE"];
+        pub(super) const START: &str = "2024-01-01";
+        pub(super) const END: &str = "2024-01-06";
         const BARS: i32 = 6;
 
-        fn write_bars(path: &Path, members: &[&str], extras: &[&str]) {
+        pub(super) fn write_bars(path: &Path, members: &[&str], extras: &[&str]) {
             let mut symbols: Vec<_> = members.iter().chain(extras).copied().collect();
             symbols.sort_unstable();
             let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
@@ -2913,6 +3042,487 @@ done
         async fn vwap_next_native_missing_cell_uses_typical_price() {
             let vwap = [Some(101.0), None, None, None, Some(130.0), Some(132.0)];
             assert_saved_fill(Some(vwap), "1d", "2024-01-03", 112.0).await;
+        }
+    }
+
+
+    #[cfg(unix)]
+    mod light_key {
+        use super::{reference_symbols::{END, MEMBERS, START, write_bars}, *};
+        use arrow_array::{ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+        use arrow_ipc::writer::StreamWriter;
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::SystemTime};
+        use tracing::{Event, Metadata, Subscriber, field::{Field, Visit}, span::{Attributes, Id, Record}};
+
+        const ADAPTER: &str = r#"#!/bin/sh
+while IFS= read -r request; do
+    case "$request" in
+        *'"op":"describe"'*) cat "$3.description" ;;
+        *'"op":"instruments"'*) cat "$3.instruments" ;;
+        *'"op":"membership"'*) cat "$3.membership" ;;
+        *'"op":"read"'*)
+            printf '%s\n' '{"ok":true,"stream":true}'
+            cat "$3"
+            ;;
+        *) printf '%s\n' '{"ok":false,"error":"unknown fixture request"}' ;;
+    esac
+done
+"#;
+        const FACTOR: &str = "factor";
+
+        #[derive(Clone, Default)]
+        struct Counts {
+            panels: Arc<AtomicUsize>,
+            reads: Arc<AtomicUsize>,
+            writes: Arc<AtomicUsize>,
+        }
+
+        // Observe actual panel construction, including builds served by the disk read cache.
+        impl Subscriber for Counts {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.is_event() && matches!(metadata.target(), "qb_data::sources" | "qb_server::light_key_test")
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id { unreachable!() }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                struct Message(String);
+                impl Visit for Message {
+                    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                let counter = match message.0.as_str() {
+                    "mapping read" => &self.reads,
+                    "mapping write" => &self.writes,
+                    s if s.starts_with("built panel ") => &self.panels,
+                    _ => return,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl Counts {
+            fn panels(&self) -> usize {
+                self.panels.load(Ordering::Relaxed)
+            }
+
+            fn io(&self) -> (usize, usize) {
+                (self.reads.load(Ordering::Relaxed), self.writes.load(Ordering::Relaxed))
+            }
+        }
+
+        fn isolated(name: &str, run: impl FnOnce()) {
+            const CHILD: &str = "QB_LIGHT_KEY_TEST_CHILD";
+            if std::env::var(CHILD).as_deref() == Ok(name) {
+                run();
+                return;
+            }
+            let root = TestWorkspace(std::env::temp_dir().join(format!("qb-light-key-{}", uuid::Uuid::new_v4())));
+            fs::create_dir(&root.0).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("tests::light_key::{name}"), "--nocapture"])
+                .env(CHILD, name)
+                .env("TMPDIR", &root.0)
+                .env("QB_READ_CACHE_DIR", root.0.join("reads"))
+                .env("QB_TRUSTED_WORKSPACES", root.0.join("trust.json"))
+                .output().unwrap();
+            assert!(output.status.success(), "{}\n{}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+
+        fn load(workspace: &TestWorkspace) -> Arc<EngineState> {
+            EngineState::load_with_registry(&workspace.0, &workspace.0.join("registry.toml")).unwrap()
+        }
+
+        fn instruments(root: &Path, end: &str) {
+            let rows: Vec<_> = MEMBERS.iter().map(|symbol| json!({"symbol": symbol, "start": START, "end": end})).collect();
+            fs::write(root.join("bars.arrow.instruments"), format!("{}\n", json!({"ok": true, "result": rows}))).unwrap();
+        }
+
+        fn members(root: &Path, symbols: &[&str]) {
+            let rows: Vec<_> = symbols.iter().map(|symbol| json!({"symbol": symbol, "start": START})).collect();
+            fs::write(root.join("bars.arrow.membership"), format!("{}\n", json!({"ok": true, "result": rows}))).unwrap();
+        }
+
+        fn fixture() -> (TestWorkspace, Arc<EngineState>) {
+            let (workspace, state) = TestWorkspace::open();
+            let root = &workspace.0;
+            let adapter = root.join("adapter");
+            fs::write(&adapter, ADAPTER).unwrap();
+            fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+            write_bars(&root.join("bars.arrow"), MEMBERS, &[]);
+            instruments(root, END);
+            members(root, MEMBERS);
+            fs::write(root.join("bars.arrow.description"), format!("{}\n", json!({
+                "ok": true, "result": {"market": "US", "frequency": "1d", "timezone": "UTC", "currency": "USD",
+                    "adjustment": "split", "fields": ["open", "high", "low", "close", "volume"],
+                    "natural_order": "by_symbol", "memberships": ["pool"]},
+            }))).unwrap();
+            state.data.update_registry(|registry| {
+                registry.sources.insert("prices".into(), serde_json::from_value(json!({
+                    "name": "Fixture prices", "market": "US", "frequency": "1d", "timezone": "UTC",
+                    "currency": "USD", "adjustment": "split", "path": root.join("bars.arrow"), "adapter": adapter,
+                }))?);
+                registry.universes.insert("pool".into(), serde_json::from_value(json!({
+                    "type": "static", "market": "US", "symbols": MEMBERS,
+                }))?);
+                Ok(())
+            }).unwrap();
+            factor(&state, json!({"type": "dsl", "expression": "close"}));
+            (workspace, state)
+        }
+
+        fn factor(state: &EngineState, source: Value) {
+            state.register_factor(serde_json::from_value(json!({
+                "id": FACTOR, "name": FACTOR, "source": source,
+            })).unwrap()).unwrap();
+        }
+
+        fn request() -> FactorEvalRequest {
+            FactorEvalRequest {
+                universe_id: Some("pool".into()), source_id: Some("prices".into()),
+                forward_days: 1, quantiles: 2, ..Default::default()
+            }
+        }
+
+        fn evaluate(
+            state: &EngineState, req: &FactorEvalRequest, actor: Actor,
+        ) -> (Result<String>, Counts) {
+            let counts = Counts::default();
+            let result = tracing::subscriber::with_default(counts.clone(), || state.evaluate_factor_as(
+                FACTOR, req, actor, Some,
+                |evaluation| Ok(serde_json::to_value(evaluation)?.to_string()),
+            ));
+            (result, counts)
+        }
+
+        fn cold(state: &EngineState) -> String {
+            let (result, counts) = evaluate(state, &request(), Actor::Human);
+            let result = result.unwrap();
+            assert_eq!(counts.panels(), 1);
+            result
+        }
+
+        fn assert_hit(state: &EngineState, req: &FactorEvalRequest, actor: Actor) -> String {
+            let (result, counts) = evaluate(state, req, actor);
+            assert_eq!(counts.panels(), 0);
+            assert_eq!(counts.io(), (1, 0));
+            result.unwrap()
+        }
+
+        fn rebuild_after(change: impl FnOnce(&TestWorkspace, &EngineState)) {
+            let (workspace, state) = fixture();
+            cold(&state);
+            change(&workspace, &state);
+            drop(state);
+            let state = load(&workspace);
+            let rebuilt = cold(&state);
+            assert_eq!(assert_hit(&state, &request(), Actor::Human), rebuilt);
+        }
+
+        #[test]
+        fn restart_reuses_wire_bytes() {
+            isolated("restart_reuses_wire_bytes", || {
+                let (workspace, state) = fixture();
+                let initial = cold(&state);
+                drop(state);
+                let state = load(&workspace);
+                assert_eq!(assert_hit(&state, &request(), Actor::Human), initial);
+                assert_eq!(assert_hit(&state, &request(), Actor::Human), initial);
+                assert_eq!(state.store.trial_counts().unwrap().total_evals, 1);
+            });
+        }
+
+        #[test]
+        fn adapter_binary_invalidates() {
+            isolated("adapter_binary_invalidates", || {
+                rebuild_after(|workspace, _| {
+                    fs::write(workspace.0.join("adapter"), format!("{ADAPTER}\n# rebuilt\n")).unwrap();
+                });
+            });
+        }
+
+        #[test]
+        fn instruments_invalidates() {
+            isolated("instruments_invalidates", || {
+                rebuild_after(|workspace, _| instruments(&workspace.0, "2024-01-07"));
+            });
+        }
+
+        #[test]
+        fn registry_fields_invalidate() {
+            isolated("registry_fields_invalidate", || {
+                for field in ["name", "bars_per_year", "adapter_args"] {
+                    rebuild_after(|_, state| {
+                        state.data.update_registry(|registry| {
+                            let entry = registry.sources.get_mut("prices").unwrap();
+                            match field {
+                                "name" => entry.name.push_str(" updated"),
+                                "bars_per_year" => { entry.bars_per_year.insert(Timeframe::D1, 250.0); }
+                                _ => { entry.adapter_args.insert("fixture_version".into(), "updated".into()); }
+                            }
+                            Ok(())
+                        }).unwrap();
+                    });
+                }
+            });
+        }
+
+        fn advance_mtime(path: &Path) {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() + Duration::from_secs(2)).unwrap();
+        }
+
+        #[test]
+        fn artifact_stamp_invalidates() {
+            isolated("artifact_stamp_invalidates", || {
+                let (workspace, mut state) = fixture();
+                let path = workspace.0.join("factor.csv");
+                let rows = MEMBERS.iter().enumerate().map(|(i, symbol)| format!("{START},{symbol},{i}\n")).collect::<String>();
+                let original = format!("date,symbol,value\n{rows}");
+                fs::write(&path, &original).unwrap();
+                factor(&state, json!({
+                    "type": "artifact", "path": "factor.csv",
+                    "date_col": "date", "symbol_col": "symbol", "value_col": "value",
+                }));
+                let initial = cold(&state);
+
+                drop(state);
+                advance_mtime(&path);
+                state = load(&workspace);
+                assert_eq!(cold(&state), initial);
+                assert_eq!(assert_hit(&state, &request(), Actor::Human), initial);
+
+                drop(state);
+                let updated = original.replace(",0\n", ",9\n");
+                assert_ne!(updated, original);
+                assert_eq!(updated.len(), original.len());
+                fs::write(&path, updated).unwrap();
+                state = load(&workspace);
+                cold(&state);
+            });
+        }
+
+        fn side_input_bytes(field: &str, version: usize, events: bool) -> Vec<u8> {
+            let day = chrono::NaiveDate::parse_from_str(START, "%Y-%m-%d").unwrap();
+            let day_index = (day - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days() as i32;
+            let mut cols = vec![("symbol", Arc::new(StringArray::from_iter_values(MEMBERS.iter().copied())) as ArrayRef)];
+            if events {
+                let time = day.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp_millis();
+                let times = Arc::new(TimestampMillisecondArray::from(vec![time; MEMBERS.len()]).with_timezone("UTC"));
+                cols.extend([("event_time", times.clone() as ArrayRef), ("available_at", times)]);
+                cols.push((field, Arc::new(Float64Array::from_iter_values((0..MEMBERS.len()).map(|i| (i * version) as f64)))));
+            } else {
+                cols.push(("ts", Arc::new(Date32Array::from(vec![day_index; MEMBERS.len()]))));
+                cols.push((field, Arc::new(StringArray::from_iter_values((0..MEMBERS.len()).map(|i| format!("group-{}", i % version))))));
+            }
+            let batch = RecordBatch::try_from_iter(cols).unwrap();
+            let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.into_inner().unwrap()
+        }
+
+        #[test]
+        fn dataset_version_invalidates() {
+            isolated("dataset_version_invalidates", || {
+                let (workspace, state) = fixture();
+                let register = |state: &EngineState, scale| qb_data::dataset::register_from_ipc(
+                    &state.data, "dataset", None, "fixture".into(),
+                    side_input_bytes("score", scale, false).as_slice(),
+                ).unwrap();
+                let original = register(&state, 1);
+                factor(&state, json!({"type": "dsl", "expression": "group_rank(close, score)"}));
+                cold(&state);
+                assert_ne!(register(&state, 2).sha256, original.sha256);
+                drop(state);
+                cold(&load(&workspace));
+            });
+        }
+
+        #[test]
+        fn event_version_invalidates() {
+            isolated("event_version_invalidates", || {
+                let (workspace, mut state) = fixture();
+                let root = &workspace.0;
+                let event_file = root.join("events.arrow");
+                fs::write(&event_file, side_input_bytes("news_score", 1, true)).unwrap();
+                fs::copy(root.join("bars.arrow.instruments"), root.join("events.arrow.instruments")).unwrap();
+                fs::write(root.join("events.arrow.description"), format!("{}\n", json!({
+                    "ok": true, "result": {"kind": "events", "market": "US", "frequency": "events", "timezone": "UTC",
+                        "currency": "USD", "adjustment": "raw", "fields": ["news_score"], "natural_order": "by_symbol"},
+                }))).unwrap();
+                state.data.update_registry(|registry| {
+                    registry.sources.insert("news".into(), serde_json::from_value(json!({
+                        "name": "Fixture news", "kind": "events", "market": "US", "frequency": "events", "timezone": "UTC",
+                        "currency": "USD", "adjustment": "raw", "path": event_file, "adapter": root.join("adapter"),
+                    }))?);
+                    Ok(())
+                }).unwrap();
+                factor(&state, json!({"type": "dsl", "expression": "close + news_score"}));
+                let initial = cold(&state);
+                drop(state);
+                state = load(&workspace);
+                assert_eq!(assert_hit(&state, &request(), Actor::Human), initial);
+                drop(state);
+                fs::write(&event_file, side_input_bytes("news_score", 2, true)).unwrap();
+                advance_mtime(&event_file);
+                cold(&load(&workspace));
+            });
+        }
+
+        #[test]
+        fn pit_membership_invalidates() {
+            isolated("pit_membership_invalidates", || {
+                let (workspace, state) = fixture();
+                state.data.update_registry(|registry| {
+                    let universe = registry.universes.get_mut("pool").unwrap();
+                    universe.kind = UniverseKind::Membership;
+                    universe.source = Some("prices".into());
+                    Ok(())
+                }).unwrap();
+                let initial = cold(&state);
+                drop(state);
+                // Change only the effective date. The same symbols still go to the adapter.
+                let path = workspace.0.join("bars.arrow.membership");
+                let json = fs::read_to_string(&path).unwrap();
+                fs::write(&path, json.replacen(START, "2024-01-02", 1)).unwrap();
+                let state = load(&workspace);
+                assert_ne!(cold(&state), initial);
+            });
+        }
+
+        #[test]
+        fn full_factor_spec_invalidates() {
+            isolated("full_factor_spec_invalidates", || {
+                rebuild_after(|_, state| factor(state, json!({"type": "dsl", "expression": "-close"})));
+                rebuild_after(|_, state| {
+                    let mut factor = state.factor(FACTOR).unwrap();
+                    factor.requires.push("volume".into());
+                    state.store.upsert_factor(&factor).unwrap();
+                });
+            });
+        }
+
+        #[test]
+        fn fresh_reads_does_not_access_mapping() {
+            isolated("fresh_reads_does_not_access_mapping", || {
+                let (_workspace, mut state) = fixture();
+                cold(&state);
+                let registry = state.data.registry();
+                let fresh = state.data.from_snapshot(
+                    "prices", registry.sources["prices"].clone(), "pool", registry.universes["pool"].clone(), None,
+                ).unwrap();
+                Arc::get_mut(&mut state).unwrap().data = fresh;
+                let (result, counts) = evaluate(&state, &request(), Actor::Human);
+                // Registered-universe factor evals still follow the frozen-manager guard.
+                assert!(result.unwrap_err().to_string().contains("frozen universe selection"));
+                assert_eq!(counts.io(), (0, 0));
+            });
+        }
+
+        #[test]
+        fn hypothesis_and_origin_keep_trial_and_oos_semantics() {
+            isolated("hypothesis_and_origin_keep_trial_and_oos_semantics", || {
+                let (workspace, mut state) = fixture();
+                for id in ["one", "two"] {
+                    state.store.create_hypothesis(serde_json::from_value(json!({
+                        "id": id, "title": id, "statement": "fixture hypothesis",
+                    })).unwrap(), Actor::Human).unwrap();
+                }
+                // A factor evaluation must continue to work for an agent with no OOS budget left.
+                state.store.consume_oos_budget("one", OosAccessKind::Preview, &[START.into(), END.into()]).unwrap();
+                let variants = [("one", Actor::Human), ("one", Actor::Agent), ("two", Actor::Agent)];
+                for (id, actor) in variants {
+                    let req = FactorEvalRequest { hypothesis_id: Some(id.into()), ..request() };
+                    let (result, counts) = evaluate(&state, &req, actor);
+                    result.unwrap();
+                    assert_eq!(counts.io(), (1, 1));
+                }
+                drop(state);
+                state = load(&workspace);
+                for (id, actor) in variants {
+                    let req = FactorEvalRequest { hypothesis_id: Some(id.into()), ..request() };
+                    assert_hit(&state, &req, actor);
+                }
+                assert_eq!(state.store.trial_counts().unwrap().total_evals, 3);
+                let one = state.store.hypothesis_detail("one").unwrap();
+                assert_eq!(one.eval_ids.len(), 2);
+                assert_eq!(one.hypothesis.oos_used, 1);
+                let two = state.store.hypothesis_detail("two").unwrap();
+                assert_eq!(two.eval_ids.len(), 1);
+                assert_eq!(two.hypothesis.oos_used, 0);
+                state.store.archive_hypothesis("one").unwrap();
+                let req = FactorEvalRequest { hypothesis_id: Some("one".into()), ..request() };
+                let (result, counts) = evaluate(&state, &req, Actor::Agent);
+                assert!(result.is_err());
+                assert_eq!(counts.io(), (0, 0));
+            });
+        }
+
+        #[test]
+        fn missing_scope_falls_back_and_backfills() {
+            isolated("missing_scope_falls_back_and_backfills", || {
+                let (workspace, state) = fixture();
+                let initial = cold(&state);
+                let req = request();
+                let binding = state.bind(req.universe_id.as_deref(), req.source_id.as_deref()).unwrap();
+                let factor = state.factor(FACTOR).unwrap();
+                let analysis = qb_dsl::analyze("close").unwrap();
+                let inputs = evidence::RunPanels::pin(&state.data, "prices", factor.requires.iter(), None, false).unwrap();
+                let key = state.factor_eval_light_key(FACTOR, &factor, &binding, &req, Actor::Human, Some(&analysis), &inputs).unwrap();
+                state.store.save_factor_eval_light(&key, "absent_scope").unwrap();
+                drop(state);
+                let state = load(&workspace);
+                assert_eq!(cold(&state), initial);
+                assert_eq!(assert_hit(&state, &req, Actor::Human), initial);
+                assert_eq!(state.store.trial_counts().unwrap().total_evals, 1);
+            });
+        }
+
+        #[test]
+        fn concurrent_evaluations_share_a_scope() {
+            isolated("concurrent_evaluations_share_a_scope", || {
+                let (workspace, state) = fixture();
+                let barrier = std::sync::Barrier::new(2);
+                let result = std::thread::scope(|scope| {
+                    let call = || {
+                        barrier.wait();
+                        evaluate(&state, &request(), Actor::Human).0.unwrap()
+                    };
+                    let first = scope.spawn(call);
+                    let second = scope.spawn(call);
+                    let first = first.join().unwrap();
+                    assert_eq!(first, second.join().unwrap());
+                    first
+                });
+                assert_eq!(state.store.trial_counts().unwrap().total_evals, 1);
+                drop(state);
+                assert_eq!(assert_hit(&load(&workspace), &request(), Actor::Human), result);
+            });
+        }
+
+        #[test]
+        fn instruments_failure_keeps_the_full_path() {
+            isolated("instruments_failure_keeps_the_full_path", || {
+                let (workspace, state) = fixture();
+                let initial = cold(&state);
+                drop(state);
+                fs::write(workspace.0.join("bars.arrow.instruments"), "{\"ok\":false,\"error\":\"unavailable\"}\n").unwrap();
+                let state = load(&workspace);
+                let (result, counts) = evaluate(&state, &request(), Actor::Human);
+                assert_eq!(result.unwrap(), initial);
+                assert_eq!(counts.panels(), 1);
+                assert_eq!(counts.io(), (0, 0));
+            });
         }
     }
 
