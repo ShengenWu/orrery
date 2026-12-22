@@ -92,7 +92,7 @@ struct ContentView: View {
         }
         .modifier(LiveResize())
         .animation(.easeInOut(duration: 0.7), value: appState.agentWorking)
-        .navigationTitle(appState.introFinished ? "Orrery · \(appState.selectedTab.title)" : "Orrery")
+        .navigationTitle(appState.introFinished ? appState.selectedTab.title : "")
         .inspector(isPresented: Binding(
             get: { showInspector && appState.selectedTab == .chart },
             set: { showInspector = $0 }
@@ -419,13 +419,13 @@ private struct FloatingRailOverlay: View {
     private func title(of item: RailItem) -> String {
         switch item {
         case .tab(let t): return t.title
-        case .settings: return appState.isConnected ? String(localized: "设置") : String(localized: "设置 · 引擎未连接")
+        case .settings: return appState.isConnected ? String(localized: "设置") : String(localized: "设置（引擎未连接）")
         case .agent:
             if appState.agentWorking {
-                return String(localized: "Agent 正在工作\(appState.agentTool.map { " · \($0)" } ?? "")")
+                return appState.agentWorkingLabel
             }
             let count = appState.agentMCPStatuses.filter(\.isMCPConfigured).count
-            return count > 0 ? String(localized: "Agent 已就绪 · 已添加 \(count) 个客户端") : String(localized: "接入 Coding Agent")
+            return count > 0 ? String(localized: "Agent 已就绪：已添加 \(count) 个客户端") : String(localized: "接入 Coding Agent")
         }
     }
 
@@ -585,7 +585,7 @@ struct InspectorPanel: View {
     var body: some View {
         Form {
             if let bundle = appState.replayBundle, !bundle.annotations.isEmpty {
-                Section("Agent 批注 · \(bundle.symbol)") {
+                Section("Agent 批注：\(bundle.symbol)") {
                     ForEach(bundle.annotations) { ann in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {

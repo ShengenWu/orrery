@@ -293,7 +293,7 @@ struct AgentFloatingCard: View {
                     .strokeBorder(AgentGlow.staticGradient, lineWidth: 1.8)
                     .frame(width: 11, height: 11)
                 Text(appState.agentWorking
-                     ? String(localized: "Agent 正在工作\(appState.agentTool.map { " · \($0)" } ?? "")")
+                     ? appState.agentWorkingLabel
                      : String(localized: "Agent 已就绪"))
                     .font(.headline)
             } else {

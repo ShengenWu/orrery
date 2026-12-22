@@ -36,6 +36,93 @@ struct LocalizationCatalogTests {
         }
     }
 
+    @Test func catalogContainsNoMiddleDots() throws {
+        let data = try Data(contentsOf: Catalog.url)
+        let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let entries = try #require(root["strings"] as? [String: [String: Any]])
+        for key in entries.keys.sorted() {
+            #expect(!key.contains("·"), "Middle dot in catalog key \(key)")
+            let localizations = try #require(entries[key]?["localizations"] as? [String: Any])
+            for (language, translation) in localizations.sorted(by: { $0.key < $1.key }) {
+                for value in translationValues(in: translation) where value.contains("·") {
+                    Issue.record("Middle dot in \(language) translation for \(key): \(value)")
+                }
+            }
+        }
+    }
+
+    @Test func uiSourcesContainNoMiddleDots() throws {
+        for file in try swiftSourceFiles() {
+            let scanner = SwiftStringScanner(try String(contentsOf: file, encoding: .utf8))
+            for literal in scanner.middleDotLiterals {
+                Issue.record("\(file.lastPathComponent):\(literal.location.line):\(literal.location.column) has a middle dot in \(literal.text)")
+            }
+        }
+
+        let chart = Catalog.appDirectory.appendingPathComponent("Sources/QuantBenchApp/Resources/ChartWeb/chart.html")
+        let html = try String(contentsOf: chart, encoding: .utf8)
+        let markup = try chartMarkupWithoutComments(html)
+        for line in markup.split(whereSeparator: \.isNewline) where line.contains("·") {
+            Issue.record("ChartWeb/chart.html has a middle dot in \(line.trimmingCharacters(in: .whitespaces))")
+        }
+    }
+
+    @Test func navigationTitlesHaveNoOrreryPrefix() throws {
+        for file in try swiftSourceFiles() {
+            let scanner = SwiftStringScanner(try String(contentsOf: file, encoding: .utf8))
+            for literal in scanner.navigationTitleLiterals where literal.text.hasPrefix("Orrery") {
+                Issue.record("\(file.lastPathComponent):\(literal.location.line):\(literal.location.column) navigationTitle starts with Orrery: \(literal.text)")
+            }
+        }
+    }
+
+    private func chartMarkupWithoutComments(_ html: String) throws -> String {
+        let sections = try NSRegularExpression(
+            pattern: #"<!--[\s\S]*?-->|<script\b[^>]*>([\s\S]*?)</script\s*>|<style\b[^>]*>([\s\S]*?)</style\s*>"#,
+            options: .caseInsensitive
+        )
+        let markup = NSMutableString(string: html)
+        let matches = sections.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        // Keep quoted strings and JS templates, including comment markers in their text.
+        let quotes = #"("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60)"#
+        for match in matches.reversed() {
+            let script = match.range(at: 1)
+            let style = match.range(at: 2)
+            if script.location != NSNotFound || style.location != NSNotFound {
+                let isScript = script.location != NSNotFound
+                let range = isScript ? script : style
+                let comments = isScript ? #"/\*[\s\S]*?\*/|//[^\r\n]*|"# : #"/\*[\s\S]*?\*/|"#
+                let code = markup.substring(with: range)
+                    .replacingOccurrences(of: comments + quotes, with: "$1", options: .regularExpression)
+                markup.replaceCharacters(in: range, with: code)
+            } else {
+                markup.replaceCharacters(in: match.range, with: "")
+            }
+        }
+        return markup as String
+    }
+
+    private func translationValues(in node: Any) -> [String] {
+        if let fields = node as? [String: Any] {
+            if let unit = fields["stringUnit"] as? [String: Any], let value = unit["value"] as? String {
+                return [value] + fields.filter { $0.key != "stringUnit" }.values.flatMap(translationValues)
+            }
+            return fields.values.flatMap(translationValues)
+        }
+        if let array = node as? [Any] {
+            return array.flatMap(translationValues)
+        }
+        return []
+    }
+
+    private func swiftSourceFiles() throws -> [URL] {
+        let root = Catalog.appDirectory.appendingPathComponent("Sources")
+        return try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }
+            .filter { $0.pathExtension == "swift" }
+            .sorted { $0.path < $1.path }
+    }
+
     @Test func compilerExtractionUsesTheActualInterpolationTypes() throws {
         let temporary = try TemporaryTestDirectory()
         defer { temporary.remove() }
@@ -46,8 +133,8 @@ struct LocalizationCatalogTests {
         let nested = String(localized: "外层 \(String(localized: "内层 \(values.count)"))")
         let raw = String(localized: #"原样 \(noInterpolation) \#(values.count)"#)
         let escaped = String(localized: "\u{8bed}言")
-        // "注释"
-        /* "块注释" /* "嵌套注释" */ "注释结尾" */
+        // "注释 ·"
+        /* "块注释 ·" /* "嵌套注释 ·" */ "注释结尾 ·" */
         let verbatimProductCopy = "遗漏"
         """##
         let file = temporary.url.appendingPathComponent("Fixture.swift")
@@ -60,6 +147,7 @@ struct LocalizationCatalogTests {
             "引号 \"quote\" %@ %lld %lf", "外层 %@", "内层 %lld", #"原样 \(noInterpolation) %lld"#, "语言"
         ])
         let scanner = SwiftStringScanner(source)
+        #expect(scanner.middleDotLiterals.isEmpty)
         #expect(scanner.unlocalized(using: entries, file: "Fixture.swift").map(\.text) == ["遗漏"])
         let expected = try #require(entries.first { $0.key.hasPrefix("引号") })
         let mismatched = Catalog(sourceLanguage: "zh-Hans", strings: [
@@ -396,6 +484,9 @@ private struct SwiftStringScanner {
     private var line = 1
     private var lineStart = 0
     private var literals: [Literal] = []
+    private(set) var navigationTitleLiterals: [Literal] = []
+
+    var middleDotLiterals: [Literal] { literals.filter { $0.text.contains("·") } }
 
     init(_ source: String) {
         bytes = Array(source.utf8)
@@ -426,24 +517,46 @@ private struct SwiftStringScanner {
         }
     }
 
-    private mutating func scanCode(interpolation: Bool = false) {
-        var parentheses = interpolation ? 1 : 0
+    private mutating func scanCode(parenthesized: Bool = false) {
+        var parentheses = parenthesized ? 1 : 0
         while offset < bytes.count {
-            if consume([47, 47]) {
-                while offset < bytes.count && bytes[offset] != 10 { advance() }
-            } else if consume([47, 42]) {
-                scanBlockComment()
+            if consumeComment() { continue }
+            if bytes[offset] == 46 && consume(Array(".navigationTitle".utf8)) {
+                while offset < bytes.count {
+                    if [9, 10, 13, 32].contains(bytes[offset]) {
+                        advance()
+                    } else if !consumeComment() {
+                        break
+                    }
+                }
+                if consume([40]) {
+                    let first = literals.endIndex
+                    scanCode(parenthesized: true)
+                    navigationTitleLiterals.append(contentsOf: literals[first...])
+                }
             } else if bytes[offset] == 34 || bytes[offset] == 35 {
                 scanString()
             } else {
                 let byte = bytes[offset]
                 advance()
-                guard interpolation else { continue }
+                guard parenthesized else { continue }
                 if byte == 40 { parentheses += 1 }
                 if byte == 41 { parentheses -= 1 }
                 if parentheses == 0 { return }
             }
         }
+    }
+
+    private mutating func consumeComment() -> Bool {
+        if consume([47, 47]) {
+            while offset < bytes.count && bytes[offset] != 10 { advance() }
+            return true
+        }
+        if consume([47, 42]) {
+            scanBlockComment()
+            return true
+        }
+        return false
     }
 
     private mutating func scanBlockComment() {
@@ -484,7 +597,7 @@ private struct SwiftStringScanner {
             if consume(escape) {
                 if consume([40]) {
                     interpolated = true
-                    scanCode(interpolation: true)
+                    scanCode(parenthesized: true)
                 } else if consume([117, 123]) {
                     let digitsStart = offset
                     while offset < bytes.count && bytes[offset] != 125 { advance() }

@@ -28,7 +28,7 @@ struct OOSGrantDraft {
             case 404: fallback = String(localized: "找不到该研究假设")
             default: fallback = String(localized: "引擎返回错误")
             }
-            return "\(response.code) · \(detail.isEmpty ? fallback : detail)"
+            return String(localized: "\(response.code)：\(detail.isEmpty ? fallback : detail)")
         }
         return error.localizedDescription
     }
@@ -157,10 +157,13 @@ struct ResearchSettings: View {
                 Text(verbatim: hypothesis.id)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
-                Text("\(hypothesis.status.label) · 样本外 已用 \(hypothesis.oosUsed.formatted()) / 额度 \(hypothesis.oosBudget.formatted())")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(verbatim: hypothesis.status.label)
+                    Text("样本外 已用 \(hypothesis.oosUsed.formatted()) / 额度 \(hypothesis.oosBudget.formatted())")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                .monospacedDigit()
             }
             Spacer()
             if Self.showsGrantButton(for: hypothesis.status) {

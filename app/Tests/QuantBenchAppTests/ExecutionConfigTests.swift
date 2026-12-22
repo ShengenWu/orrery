@@ -15,6 +15,6 @@ struct ExecutionConfigTests {
             signalLagBars: lag, fillPrice: price, commissionBps: 2, slippageBps: 6,
             spreadBps: 1, cashRateAnnual: nil, account: nil, constraints: nil
         )
-        #expect(config.summaryLabel == "\(timing) · 摩擦 9 bp")
+        #expect(config.summaryLabel == "\(timing)，摩擦 9 bp")
     }
 }

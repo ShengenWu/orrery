@@ -154,9 +154,14 @@ struct FactorsView: View {
                 let isPrevious = display.key != appState.selectedFactorEvaluationKey
                 VStack(alignment: .leading, spacing: 16) {
                     if isPrevious && !isLoading {
-                        Text("正在显示：\(display.factorName) · \(display.universeName) · \(display.window.label)")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text("正在显示：\(display.factorName)")
+                            Text(verbatim: display.universeName)
+                                .foregroundStyle(.secondary)
+                            Text(verbatim: display.window.label)
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(.callout)
                     }
                     keyNumbers(display.result)
                     charts
@@ -177,9 +182,9 @@ struct FactorsView: View {
                 let name = appState.universeName(appState.effectiveEvalUniverse?.id)
                 VStack(spacing: 5) {
                     if elapsed >= .seconds(1) {
-                        Text("正在评估 \(factor.name) · \(name)… 已等待 \(elapsed.components.seconds) 秒")
+                        Text("正在评估 \(factor.name)（\(name)）… 已等待 \(elapsed.components.seconds) 秒")
                     } else {
-                        Text("正在评估 \(factor.name) · \(name)…")
+                        Text("正在评估 \(factor.name)（\(name)）…")
                     }
                     if elapsed > .seconds(3) {
                         Text("首次计算需要读取全部行情，之后再打开会快很多")
@@ -195,7 +200,7 @@ struct FactorsView: View {
         .padding(.horizontal, Self.detailHorizontalPadding)
     }
 
-    /// 标的池 · 数据源 · 时间窗. Changing any of them re-evaluates.
+    /// 标的池，数据源，时间窗. Changing any of them re-evaluates.
     private var scopeControls: some View {
         let universe = appState.effectiveEvalUniverse
         let sources = appState.sources(forMarket: universe?.market)

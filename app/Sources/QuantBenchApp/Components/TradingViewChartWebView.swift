@@ -26,7 +26,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
 
     private static var indicatorLabels: [String: String] {
         var labels = [
-            "title": String(localized: "Orrery K 线图"),
+            "title": String(localized: "K 线图"),
             "language": Bundle.main.preferredLocalizations.first ?? "zh-Hans",
             "open": String(localized: "开"),
             "high": String(localized: "高"),
@@ -233,7 +233,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
             if bundleChanged {
                 if let bundle = pendingBundle {
                     let labels = bundle.trades.reduce(into: [String: String]()) { labels, trade in
-                        labels[trade.id] = "\(QB.tradeDirection(trade)) · \(QB.formatTradeReason(trade.reason))"
+                        labels[trade.id] = String(localized: "\(QB.tradeDirection(trade))：\(QB.formatTradeReason(trade.reason))")
                     }
                     if let data = json(bundle), let localized = json(labels) {
                         call("setBundle", data, localized)

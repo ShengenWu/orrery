@@ -10,18 +10,19 @@ struct LocalizationRenderingTests {
         let compiled = try CompiledCatalog(in: temporary.url)
         let catalog = try Catalog.read()
         let standalone: Set<String> = [
-            " · %lld 只", "%lld 个截面", "%lld 个标的", "%lld 列", "%lld 列（可在因子公式中直接引用）",
-            "%lld 只", "%lld 日", "%lld 次运行", "%lld 笔", "Agent 已就绪 · 已添加 %lld 个客户端",
+            "%lld 个截面", "%lld 个标的", "%lld 列", "%lld 列（可在因子公式中直接引用）",
+            "%lld 只", "%lld 日", "%lld 根", "%lld 次运行", "%lld 笔", "Agent 已就绪：已添加 %lld 个客户端",
             "增加 %lld 次", "展开全部 %lld 只标的", "持仓数量：%lld", "每 %lld 根调仓", "衍生 %lld"
         ]
         let compound: Set<String> = [
-            "%@ %lld 项", "%@ · %lld 根", "%lld 只标的 · %lld 笔交易", "%lld 行 · %lld ms",
-            "已注册数据源 %@（%lld 个标的）", "正在评估 %@ · %@… 已等待 %lld 秒"
+            "%@ %lld 项", "%lld 只标的，%lld 笔交易", "%lld 行（%lld ms）",
+            "已注册数据源 %@（%lld 个标的）", "正在评估 %@（%@）… 已等待 %lld 秒"
         ]
 
         for language in Catalog.languages {
             let strings = try compiled.table("strings", language: language)
             let dictionaries = try compiled.table("stringsdict", language: language)
+            #expect(strings["，"] as? String == (language == "en" ? ", " : "，"))
             #expect(Set(strings.keys).union(dictionaries.keys) == Set(catalog.strings.keys))
             #expect(Set(strings.keys).isDisjoint(with: dictionaries.keys))
             #expect(Set(dictionaries.keys) == (language == "en" ? standalone.union(compound) : []))
@@ -47,6 +48,8 @@ struct LocalizationRenderingTests {
 
         let bundle = try compiled.bundle(for: "en")
         let locale = Locale(identifier: "en")
+        #expect(String(localized: "正在评估 \("Momentum")（\("US Equities")）…", bundle: bundle, locale: locale)
+                == "Evaluating Momentum (US Equities)…")
         for (number, noun, trade, run, task, bar, second, row, client) in [
             (0, "symbols", "trades", "runs", "tasks", "bars", "seconds", "rows", "clients"),
             (1, "symbol", "trade", "run", "task", "bar", "second", "row", "client"),
@@ -58,18 +61,18 @@ struct LocalizationRenderingTests {
             let check = number == 1 ? "check" : "checks"
             #expect(String(localized: "增加 \(number) 次", bundle: bundle, locale: locale) == "Add \(number) \(check)")
             #expect(String(localized: "\("Sweep") \(number) 项", bundle: bundle, locale: locale) == "Sweep \(number) \(task)")
-            #expect(String(localized: "\("4h") · \(number) 根", bundle: bundle, locale: locale) == "4h · \(number) \(bar)")
-            #expect(String(localized: "Agent 已就绪 · 已添加 \(number) 个客户端", bundle: bundle, locale: locale)
-                    == "Agent ready · \(number) \(client) added")
+            #expect(String(localized: "\(number) 根", bundle: bundle, locale: locale) == "\(number) \(bar)")
+            #expect(String(localized: "Agent 已就绪：已添加 \(number) 个客户端", bundle: bundle, locale: locale)
+                    == "Agent ready: \(number) \(client) added")
             #expect(String(localized: "已注册数据源 \("US Daily")（\(number) 个标的）", bundle: bundle, locale: locale)
                     == "Registered source US Daily (\(number) \(noun))")
-            #expect(String(localized: "正在评估 \("Momentum") · \("US Equities")… 已等待 \(number) 秒", bundle: bundle, locale: locale)
-                    == "Evaluating Momentum · US Equities… \(number) \(second) elapsed")
-            #expect(String(localized: "\(number) 只标的 · \(1) 笔交易", bundle: bundle, locale: locale) == "\(number) \(noun) · 1 trade")
-            #expect(String(localized: "\(1) 只标的 · \(number) 笔交易", bundle: bundle, locale: locale) == "1 symbol · \(number) \(trade)")
-            #expect(String(localized: "\(number) 行 · \(12) ms", bundle: bundle, locale: locale) == "\(number) \(row) · 12 ms")
+            #expect(String(localized: "正在评估 \("Momentum")（\("US Equities")）… 已等待 \(number) 秒", bundle: bundle, locale: locale)
+                    == "Evaluating Momentum (US Equities)… \(number) \(second) elapsed")
+            #expect(String(localized: "\(number) 只标的，\(1) 笔交易", bundle: bundle, locale: locale) == "\(number) \(noun), 1 trade")
+            #expect(String(localized: "\(1) 只标的，\(number) 笔交易", bundle: bundle, locale: locale) == "1 symbol, \(number) \(trade)")
+            #expect(String(localized: "\(number) 行（\(12) ms）", bundle: bundle, locale: locale) == "\(number) \(row) (12 ms)")
             #expect(String(localized: "\(1) / \(number) 笔", bundle: bundle, locale: locale) == "Trades: 1 / \(number)")
-            #expect(String(localized: "\(1) / \(number) 笔 · 共 \(9)", bundle: bundle, locale: locale) == "Trade 1 / \(number) · Total 9")
+            #expect(String(localized: "\(1) / \(number) 笔（共 \(9)）", bundle: bundle, locale: locale) == "Trade 1 / \(number) (total 9)")
         }
     }
 
@@ -106,7 +109,7 @@ struct LocalizationRenderingTests {
                     #expect(comment.hasPrefix("maxWidthPt: \(group.points); font: \(group.font.label); "),
                             "Missing or changed width annotation for \(key)")
                     let translation = try #require(entry.localizations[language])
-                    let samples = WidthBudget.samples(for: key, translation: translation, language: language, bundle: bundle)
+                    let samples = WidthBudget.samples(for: key, translation: translation)
                     let budget = key == "数据源全部标的" ? min(group.points, segmentWidth) : group.points
                     for arguments in samples {
                         let value = CompiledCatalog.render(key, language: language, bundle: bundle, arguments: arguments)
@@ -118,6 +121,16 @@ struct LocalizationRenderingTests {
                         }
                     }
                 }
+            }
+
+            // SourceRow displays market, frequency and optional coverage as three text fields.
+            let sidebarFont = WidthBudget.Font(size: 10)
+            let baseWidth = sidebarFont.width(of: "CRYPTO") + 6 + sidebarFont.width(of: "4h")
+            #expect(baseWidth <= 188, "\(language) source metadata without coverage: \(baseWidth) pt > 188 pt")
+            for count in [0, 1, 2, 12_345] {
+                let coverage = CompiledCatalog.render("%lld 只", language: language, bundle: bundle, arguments: [count])
+                let width = baseWidth + 6 + sidebarFont.width(of: coverage)
+                #expect(width <= 188, "\(language) source metadata with \(coverage): \(width) pt > 188 pt")
             }
 
             // The comparison labels share a Grid. The 178 pt name/date reservation
@@ -246,6 +259,8 @@ private struct WidthBudget {
         for key in ["时点成分", "固定列表"] {
             uses[key] = [WidthBudget(145, Font(size: 10)), WidthBudget(105, .callout)]
         }
+        uses["导入"] = [WidthBudget(105, .callout)]
+        uses["%lld 只"] = [WidthBudget(145, Font(size: 10))]
         uses["全部"] = [WidthBudget(71, Font(size: 13))]
         uses["周期"] = [WidthBudget(92, Font(size: 12))]
         for key in ["保存中…", "保存为新运行", "重置"] {
@@ -257,24 +272,22 @@ private struct WidthBudget {
     // Samples cover market and time-frame codes, daily/intraday date formats, UI stepper limits
     // and large but representative totals. Workspace-provided names are elastic in their views.
     private static var wideArguments: [String: [CVarArg]] { [
-        " · %lld 只": [12_345],
-        " · %lld/%lld": [9_999, 123_456],
-        "%@ · %@%@": ["CRYPTO", "4h", ""],
-        "%@ · %lld 根": ["4h", 999_999],
+        "%lld/%lld": [9_999, 123_456],
+        "%lld 根": [999_999],
         "%@ 起": ["2025-12-31"],
         "%lld / %lld 笔": [9_999, 123_456],
-        "%lld / %lld 笔 · 共 %lld": [9_999, 10_000, 123_456],
+        "%lld / %lld 笔（共 %lld）": [9_999, 10_000, 123_456],
         "%lld 个截面": [4_096],
         "%lld 个标的": [12_345],
         "%lld 列": [128],
         "%lld 只": [12_345],
-        "%lld 只标的 · %lld 笔交易": [12_345, 123_456],
+        "%lld 只标的，%lld 笔交易": [12_345, 123_456],
         "%lld 日": [252],
         "%lld 次运行": [999],
         "%lld 笔": [123_456],
-        "Agent 已就绪 · 已添加 %lld 个客户端": [9],
-        "Agent 批注 · %@": ["CRYPTO:BTC-USDT"],
-        "Agent 正在工作%@": [" · evaluate_factor"],
+        "Agent 已就绪：已添加 %lld 个客户端": [9],
+        "Agent 批注：%@": ["CRYPTO:BTC-USDT"],
+        "Agent 正在工作：%@": ["evaluate_factor"],
         "Top %lld": [50],
         "Top %lld（留 %lld）": [50, 100],
         "区间 %@": ["2024-01-01 – 2025-12-31"],
@@ -290,21 +303,13 @@ private struct WidthBudget {
         "滞后 %lld 根收盘": [390],
         "空头 Top %lld": [50],
         "衍生 %lld": [999],
-        "调仓 · 第 %lld 根": [4_294_967_295 as Int64]
+        "调仓：第 %lld 根": [4_294_967_295 as Int64]
     ] }
 
     static var argumentKeys: Set<String> { Set(wideArguments.keys) }
 
-    static func samples(for key: String, translation: Catalog.Entry.Translation, language: String,
-                        bundle: Bundle) -> [[CVarArg]] {
+    static func samples(for key: String, translation: Catalog.Entry.Translation) -> [[CVarArg]] {
         guard let wide = wideArguments[key] else { return [[]] }
-        if key == "%@ · %@%@" {
-            return [1, 2, 12_345].map { count in
-                let suffix = CompiledCatalog.render(" · %lld 只", language: language, bundle: bundle, arguments: [count])
-                return ["CRYPTO", "4h", suffix]
-            }
-        }
-        if key == "Agent 正在工作%@" { return [[""], wide] }
         let counters: [Int]
         if translation.variations != nil {
             counters = [0]
@@ -329,17 +334,13 @@ private struct WidthBudget {
         .init(81, Font(size: 10), [
             "默认",
         ]),
-        // SourceRow suffix: 220 - 32 list insets - 63 for CRYPTO · 4h and spacing; measures 0/1/2/12,345 symbols.
+        // SourceRow coverage: 220 - 32 list insets - 63 for market, frequency and spacing.
         .init(125, Font(size: 10), [
-            " · %lld 只",
+            "%lld 只",
         ]),
-        // SourceRow metadata: 220 - 32 list insets; fixture combines CRYPTO, 4h and the localized 12,345-symbol suffix.
-        .init(188, Font(size: 10), [
-            "%@ · %@%@",
-        ]),
-        // UniverseRow metadata: 220 - 32 list insets - 43 for CRYPTO and middle dot; measures up to 12,345 symbols.
+        // UniverseRow metadata: 220 - 32 list insets - 43 for market and spacing.
         .init(145, Font(size: 10), [
-            "%lld 只", "全部标的",
+            "全部标的",
         ]),
         // Data sidebar source section: 220 - 32 list insets - 18 reload glyph - 8 gap.
         .init(162, Font(size: 11, weight: .semibold), [
@@ -364,7 +365,7 @@ private struct WidthBudget {
         ]),
         // Sandbox fallback rebalance row: 600 - 32 card insets - 20 group gap - 218 slippage controls - 30 stepper arrows - 30 spacing reserve; includes the UInt32 maximum.
         .init(270, Font(size: 12, monospacedDigits: true), [
-            "每 %lld 根调仓", "调仓 · 第 %lld 根",
+            "每 %lld 根调仓", "调仓：第 %lld 根",
         ]),
         // FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.
         .init(88, Font(size: 10), [
@@ -503,7 +504,7 @@ private struct WidthBudget {
         ]),
         // Trade header count: 1180 - 88 rail - 360 inspector - 32 row inset - 56 stepper pair - 24 gaps - 154 title allocation - 228 symbol and optional truncation-count reserve.
         .init(238, Font(size: 12, monospacedDigits: true), [
-            " · %lld/%lld", "%lld / %lld 笔", "%lld / %lld 笔 · 共 %lld", "%lld 笔",
+            "%lld/%lld", "%lld / %lld 笔", "%lld / %lld 笔（共 %lld）", "%lld 笔",
         ]),
         // Trade table direction value: 72 minimum column - 12 native cell insets.
         .init(60, Font(size: 13), [
@@ -535,9 +536,11 @@ private struct WidthBudget {
         .init(114, Font(size: 12, monospacedDigits: true), [
             "%lld 个截面", "%lld 日",
         ]),
-        // Chart intraday fact: 1180 - 88 rail - 360 inspector - 32 padding - 5 × 14 gaps - 507 sibling controls - 18 capsule padding; 4h and up to 999,999 bars.
-        .init(105, Font(size: 12, monospacedDigits: true), [
-            "%@ · %lld 根",
+        // Chart intraday count: 160 metadata slot - 36 capsule insets - 6 gap - 18 frequency.
+        // The stacked row has 1180 - 88 rail - 360 inspector - 32 padding - 3 × 14 gaps
+        // - 260 brush range - 126 brush toggle - 112 indicators = 160 pt.
+        .init(100, Font(size: 12, monospacedDigits: true), [
+            "%lld 根",
         ]),
         // Agent viewport fact: 312 - 32 card padding - 18 capsule padding - 6 gap - 186 peer facts/date range budget.
         .init(70, Font(size: 12), [
@@ -545,11 +548,11 @@ private struct WidthBudget {
         ]),
         // Agent card heading: 312 - 32 padding - 11 circle - 18 gaps - 21 spacer reserve.
         .init(230, Font(size: 13, weight: .semibold), [
-            "Agent 正在工作%@", "Agent 已就绪", "接入 Coding Agent",
+            "Agent 正在工作：%@", "Agent 正在工作", "Agent 已就绪", "接入 Coding Agent",
         ]),
         // Rail hover pill: 1180 - 360 inspector - 88 rail/offset - 32 margins - 60 shortcut and gap - 382 retained chart space.
         .init(258, Font(size: 13, weight: .medium), [
-            "Agent 已就绪 · 已添加 %lld 个客户端", "设置 · 引擎未连接",
+            "Agent 已就绪：已添加 %lld 个客户端", "设置（引擎未连接）",
         ]),
         // Agent card small Add button: 312 - 32 card padding - 7 dot - 4 × 8 gaps - 24 copy - 24 button padding - 101 client name.
         .init(92, Font(size: 11), [
@@ -558,7 +561,7 @@ private struct WidthBudget {
         // Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.
         .init(105, Font(size: 12), [
             "可用", "待检查", "无法读取", "不叠加", "不复权", "全收益",
-            "拆股调整", "截面", "时序", "导入 · 净值", "导入 · 目标仓位", "默认数据源",
+            "拆股调整", "截面", "时序", "净值", "目标仓位", "默认数据源",
             "默认标的池",
         ]),
         // Register Source price adjustment pop-up: 560 - 40 sheet margins - 140 form label rail - 34 pop-up chrome - 120 form-side reservation.
@@ -569,10 +572,10 @@ private struct WidthBudget {
         .init(240, Font(size: 12, monospacedDigits: true), [
             "%@ 起", "区间 %@", "样本内 %@", "样本外 %@",
         ]),
-        // Read-only recipe facts: 600 minimum canvas - 16 × 2 card padding - 294 peer capsules - 4 × 8 gaps - 18 capsule gutters - 97 accessory reserve.
-        .init(127, Font(size: 12), [
-            "子进程 · 只读", "仓位计算 · 只读", "加减仓 · 只读", "市场约束 · 只读", "敞口调节 · 只读", "离场 · 只读",
-            "规则选股 · 只读", "账户 · 只读", "预算 · 只读",
+        // Read-only facts: 600 - 32 card padding - 2 × 154 peer labels - 2 × 6 gaps - 3 × 18 capsule insets.
+        .init(194, Font(size: 12), [
+            "子进程（只读）", "仓位计算（只读）", "加减仓（只读）", "市场约束（只读）", "敞口调节（只读）", "离场（只读）",
+            "规则选股（只读）", "账户（只读）", "预算（只读）",
         ]),
         // Strategy verdict: 600 minimum detail - 7 dot - 5 dot gap - 16 menu chrome - 24 heading gaps - 120 sandbox toggle - 311 title/reserve.
         .init(117, Font(size: 12), [
@@ -597,7 +600,7 @@ private struct WidthBudget {
         ]),
         // Trade breakdown header: 600 minimum canvas - 32 panel insets - 18 gaps - 192 sort control - 145 title allocation.
         .init(213, Font(size: 12), [
-            "%lld 只标的 · %lld 笔交易",
+            "%lld 只标的，%lld 笔交易",
         ]),
         // Lineage menu badge: 600 minimum canvas - 18 capsule padding - 16 menu arrow - 16 gaps - 422 sibling facts and identifier.
         .init(128, Font(size: 12, monospacedDigits: true), [
@@ -676,7 +679,7 @@ private struct WidthBudget {
         ]),
         // Inspector section heading: 260 - 32 grouped margins - 20 internal inset - 16 disclosure and gap. Example uses CRYPTO:BTC-USDT.
         .init(192, Font(size: 11, weight: .semibold), [
-            "Agent 批注 · %@", "Agent 动态",
+            "Agent 批注：%@", "Agent 动态",
         ]),
         // Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.
         .init(128, Font(size: 12, monospacedDigits: true), [
