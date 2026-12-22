@@ -10,6 +10,19 @@ struct LayoutOverflowTests {
     private static let height: CGFloat = 740
     private let longName = String(repeating: "W", count: 80)
 
+    @Test func sourcesHaveNoViewThatFits() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources")
+        let enumerator = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        let swiftFiles = enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        #expect(!swiftFiles.isEmpty)
+        let matches = try swiftFiles.flatMap { file in
+            let source = try String(contentsOf: file, encoding: .utf8)
+            return source.ranges(of: "ViewThatFits").map { _ in file.lastPathComponent }
+        }
+        #expect(matches.isEmpty, "Sources with ViewThatFits: \(matches)")
+    }
+
     @Test func flowWrapsTagsAndConstrainsAnOversizedTag() {
         let proposal = CGSize(width: 240, height: Self.height)
         let single = NSHostingController(rootView: FlowLayout { FactTag(text: longName, truncates: true) })
@@ -49,31 +62,48 @@ struct LayoutOverflowTests {
         #expect(width > 0 && width <= available)
     }
 
-    @Test(arguments: SidebarTab.allCases)
-    func railStaysAtWindowInset(_ tab: SidebarTab) async throws {
+    @Test(arguments: SidebarTab.allCases.map { ($0, false) } + [(.chart, true)])
+    func pageAndRailStayWithinWindowBounds(_ tab: SidebarTab, showInspector: Bool) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: tab, in: directory.url)
         var railMinX: CGFloat?
-        let root = ContentView(showInspector: tab == .chart, chartReplay: ChartReplayView(includesWebChart: false))
-            .overlayPreferenceValue(RailAnchorKey.self) { anchors in
-                GeometryReader { _ in
-                    Color.clear.onGeometryChange(for: CGFloat?.self) { geometry in
-                        anchors[.tab(tab)].map { geometry[$0].minX - ContentView.railButtonInset }
-                    } action: { railMinX = $0 }
+        var pageFrames: [PageBoundsKey.Part: CGRect] = [:]
+        let root = ProposalFillLayout(minWidth: ContentView.minimumWindowWidth, minHeight: Self.height) {
+            ContentView(showInspector: showInspector, chartReplay: ChartReplayView(includesWebChart: false))
+                .overlayPreferenceValue(RailAnchorKey.self) { anchors in
+                    GeometryReader { _ in
+                        Color.clear.onGeometryChange(for: CGFloat?.self) { geometry in
+                            anchors[.tab(tab)].map { geometry[$0].minX - ContentView.railButtonInset }
+                        } action: { railMinX = $0 }
+                    }
                 }
-            }
+                .overlayPreferenceValue(PageBoundsKey.self) { anchors in
+                    GeometryReader { _ in
+                        Color.clear.onGeometryChange(for: [PageBoundsKey.Part: CGRect].self) { geometry in
+                            anchors.mapValues { geometry[$0] }
+                        } action: { pageFrames = $0 }
+                    }
+                }
+        }
+        .clipped()
         let controller = host(root, state: state, preferences: preferences)
         let proposal = CGSize(width: Self.windowWidth, height: Self.height)
         controller.view.setFrameSize(proposal)
         controller.view.layoutSubtreeIfNeeded()
-        let width = controller.sizeThatFits(in: proposal).width
         await Task.yield()
 
-        print("Narrow layout [\(tab.rawValue) shell]: \(width) / \(Self.windowWidth) pt, rail minX \(String(describing: railMinX))")
+        let viewport = try #require(pageFrames[.viewport])
+        let content = try #require(pageFrames[tab == .chart ? .chart : .content])
+        let inspectorWidth: CGFloat = showInspector ? 300 : 0
+        print("Narrow layout [\(tab.rawValue) shell]: page \(content), clip \(viewport), rail minX \(String(describing: railMinX))")
         #expect(controller.view.window == nil)
-        #expect(width > 0 && width <= Self.windowWidth)
         #expect(railMinX == 12)
+        #expect(viewport.minX == Self.windowWidth - Self.pageWidth)
+        #expect(viewport.width == Self.pageWidth - inspectorWidth)
+        #expect(viewport.maxX == Self.windowWidth - inspectorWidth)
+        #expect(content.width > 0)
+        #expect(content.minX >= viewport.minX && content.maxX <= viewport.maxX)
     }
 
     private func host<V: View>(_ view: V, state: AppState, preferences: InMemoryTestPreferences)
@@ -123,7 +153,13 @@ struct LayoutOverflowTests {
         let run = try fixtureRun(source: source, universe: universe, factors: state.factors)
         state.runs = [run]
         state.selectedRunId = run.runId
-        state.equityCurves[run.runId] = []
+        let equityStart = try #require(QB.date("2025-01-01"))
+        state.equityCurves[run.runId] = (0..<520).map { index in
+            let date = QB.dateParser.string(from: equityStart.addingTimeInterval(Double(index) * 86_400))
+            return EquityPoint(date: date, equity: 1 + Double(index) / 1000, drawdown: -Double(index % 31) / 100,
+                               benchmarkEquity: 1 + Double(index) / 2000, benchmarkDrawdown: 0, dailyReturn: 0,
+                               grossExposure: 1, cash: nil, marginUsed: nil, netExposure: nil)
+        }
         state.selectedSymbol = "US:\(longName)"
         state.chartFactorId = state.selectedFactorId
         state.brushedRange = ["2026-01-01T09:30:00-05:00", "2026-01-31T16:00:00-05:00"]

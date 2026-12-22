@@ -55,6 +55,41 @@ import Testing
         #expect(QB.equitySampleIndices(points, preserving: [\.equity, \.benchmarkEquity, \.drawdown]) == expected)
     }
 
+    @MainActor
+    @Test func strategyChartsKeepEndpointsAndMaximumDrawdownAfterThinning() {
+        let deepest = 137
+        let bestEquity = 233
+        let bestBenchmark = 377
+        let points = (0..<500).map { index in
+            point(at: index, equity: index == bestEquity ? 50 : Double(index % 7),
+                  benchmark: index == bestBenchmark ? 40 : Double(index % 5),
+                  drawdown: index == deepest ? -0.88 : -0.1)
+        }
+        let indices = OverviewView.plottedEquityIndices(points)
+        let sample = indices.map { points[$0] }
+
+        #expect(sample.count == 400)
+        #expect(indices == Set(indices).sorted())
+        #expect(sample.first == points.first)
+        #expect(sample.last == points.last)
+        #expect(sample.contains(points[deepest]))
+        #expect(sample.map(\.drawdown).min() == -0.88)
+        #expect(sample.contains(points[bestEquity]))
+        #expect(sample.contains(points[bestBenchmark]))
+    }
+
+    @MainActor
+    @Test(arguments: [0, 1, 259, 260, 1000])
+    func strategyChartsKeepShortHistoryAndPopulateFlatLongHistory(_ count: Int) {
+        let points = (0..<count).map { point(at: $0, equity: 1) }
+        let indices = OverviewView.plottedEquityIndices(points)
+
+        #expect(indices.count == min(count, 260))
+        #expect(indices == Set(indices).sorted())
+        #expect(indices.first == points.indices.first)
+        #expect(indices.last == points.indices.last)
+    }
+
     private func point(at index: Int, equity: Double, benchmark: Double = 0, drawdown: Double = 0) -> EquityPoint {
         EquityPoint(date: String(index), equity: equity, drawdown: drawdown, benchmarkEquity: benchmark,
                     benchmarkDrawdown: 0, dailyReturn: 0, grossExposure: 0, cash: nil, marginUsed: nil, netExposure: nil)

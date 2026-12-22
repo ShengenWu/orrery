@@ -14,6 +14,15 @@ struct RailAnchorKey: PreferenceKey {
     }
 }
 
+struct PageBoundsKey: PreferenceKey {
+    enum Part { case content, chart, viewport }
+
+    static let defaultValue: [Part: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [Part: Anchor<CGRect>], nextValue: () -> [Part: Anchor<CGRect>]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.openSettings) private var openSettings
@@ -80,6 +89,7 @@ struct ContentView: View {
                 AgentGlow().transition(.opacity)
             }
         }
+        .modifier(LiveResize())
         .animation(.easeInOut(duration: 0.7), value: appState.agentWorking)
         .navigationTitle(appState.introFinished ? "Orrery · \(appState.selectedTab.title)" : "Orrery")
         .inspector(isPresented: Binding(
@@ -194,25 +204,29 @@ struct ContentView: View {
     /// Mount only the active SwiftUI workspace so offscreen Swift Charts/tables consume zero CPU,
     /// while keeping `ChartReplayView` (`WKWebView`) warm once visited so returning to K-line never reloads HTML.
     private var page: some View {
-        ZStack(alignment: .topLeading) {
-            switch appState.selectedTab {
-            case .factors:
-                FactorsView()
-            case .strategies:
-                StrategiesView()
-            case .data:
-                DataView()
-            case .chart:
-                Color.clear.allowsHitTesting(false)
+        ProposalFillLayout {
+            ZStack(alignment: .topLeading) {
+                switch appState.selectedTab {
+                case .factors:
+                    FactorsView()
+                case .strategies:
+                    StrategiesView()
+                case .data:
+                    DataView()
+                case .chart:
+                    Color.clear.allowsHitTesting(false)
+                }
             }
+            .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.content: $0] }
         }
-        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(alignment: .topLeading) {
             if chartVisited || appState.selectedTab == .chart {
                 chartReplay.shown(appState.selectedTab == .chart)
+                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.chart: $0] }
             }
         }
         .clipped()
+        .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.viewport] = $1 }
     }
 
     private func openSettings(at tab: SettingsTab?) {

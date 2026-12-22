@@ -20,7 +20,7 @@ struct ResizableSidebar<Sidebar: View, Detail: View>: View {
     private let sidebar: Sidebar
     private let detail: Detail
     @AppStorage private var savedWidth: Double
-    @GestureState private var dragTranslation: CGFloat = 0
+    @GestureState private var dragTranslation: CGFloat?
     @State private var dividerHovered = false
 
     init(_ page: ResizableSidebarPage, @ViewBuilder sidebar: () -> Sidebar, @ViewBuilder detail: () -> Detail) {
@@ -31,7 +31,7 @@ struct ResizableSidebar<Sidebar: View, Detail: View>: View {
     }
 
     private var width: CGFloat {
-        CGFloat(page.clampedWidth(page.clampedWidth(savedWidth) + Double(dragTranslation)))
+        CGFloat(page.clampedWidth(page.clampedWidth(savedWidth) + Double(dragTranslation ?? 0)))
     }
 
     var body: some View {
@@ -40,7 +40,7 @@ struct ResizableSidebar<Sidebar: View, Detail: View>: View {
                 .clipped()
                 .layoutPriority(1)
             Rectangle()
-                .fill(dividerHovered || dragTranslation != 0 ? Color.accentColor : Color(nsColor: .separatorColor))
+                .fill(dividerHovered || dragTranslation != nil ? Color.accentColor : Color(nsColor: .separatorColor))
                 .frame(width: 1)
                 .frame(width: ResizableSidebarPage.dividerWidth)
                 .contentShape(Rectangle())
@@ -64,9 +64,11 @@ struct ResizableSidebar<Sidebar: View, Detail: View>: View {
                     @unknown default: break
                     }
                 }
-            detail
-                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .clipped()
+            ProposalFillLayout {
+                detail
+            }
+            .clipped()
         }
+        .preference(key: SidebarResizingKey.self, value: dragTranslation != nil)
     }
 }

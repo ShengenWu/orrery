@@ -53,11 +53,17 @@ struct OverviewView: View {
     @State private var sandboxSlippage: Double = 5.0
     @State private var sandboxPreview: BacktestPreview?
     @State private var sandboxError: String?
+    @State private var sandboxControlsWidth: CGFloat = 0
     @State private var isPreviewing = false
     @State private var isSavingSandbox = false
     @State private var previewTask: Task<Void, Never>?
     @State private var previewSessionId = UUID().uuidString
     @State private var previewGen: UInt64 = 0
+
+    // The widest localized row measured 1102 pt with two rank steppers (217 pt with
+    // their gap), weighting (209), segmented rebalance (392), slippage (224),
+    // and three 20 pt gaps between groups. Round up to leave room for text variation.
+    private static let singleRowSandboxMinimumWidth: CGFloat = 1120
 
     var body: some View {
         ScrollView {
@@ -295,9 +301,11 @@ struct OverviewView: View {
 
     private func recipeTags(_ run: BacktestRunSummary) -> [String]? {
         guard run.origin == nil, let spec = run.spec else { return nil }
-        var tags = spec.signals.map { signal in
+        let weights = spec.signals.map { QB.num($0.weight, digits: 2) }
+        let equalWeights = Set(weights).count <= 1
+        var tags = zip(spec.signals, weights).map { signal, weight in
             let name = appState.factors.first(where: { $0.id == signal.factorId })?.name ?? signal.factorId
-            return "\(name) ×\(QB.num(signal.weight, digits: 2))"
+            return equalWeights ? name : "\(name) ×\(weight)"
         }
         let p = spec.portfolio
         tags.append("\(p.directionLabel) · \(p.selection?.label ?? "—") · \(p.weightingLabel) · \(p.rebalanceLabel)")
@@ -552,7 +560,7 @@ struct OverviewView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
             Slider(value: $sandboxSlippage, in: 0...max(30, baseRun.execution?.slippageBps ?? 0), step: 1)
-                .frame(width: 110)
+                .frame(minWidth: 50, idealWidth: 110, maxWidth: 110)
                 .onChange(of: sandboxSlippage) { _, _ in schedulePreview(baseRun: baseRun) }
             Text("\(QB.num(sandboxSlippage, digits: 1)) bp")
                 .font(.callout.monospacedDigit())
@@ -561,24 +569,29 @@ struct OverviewView: View {
                 .frame(minWidth: 48, alignment: .trailing)
         }
 
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 20) {
-                selection
-                weighting
-                rebalance
-                slippage
-            }
-            VStack(alignment: .leading, spacing: 8) {
+        return Group {
+            if sandboxControlsWidth >= Self.singleRowSandboxMinimumWidth {
                 HStack(spacing: 20) {
                     selection
                     weighting
-                }
-                HStack(spacing: 20) {
                     rebalance
                     slippage
                 }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 20) {
+                        selection
+                        weighting
+                    }
+                    HStack(spacing: 20) {
+                        rebalance
+                        slippage
+                    }
+                }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sandboxControlsWidth = $0 }
     }
 
     private func buildSandboxPayload(baseRun: BacktestRunSummary, forCommit: Bool) -> [String: Any]? {
@@ -718,13 +731,15 @@ struct OverviewView: View {
     // MARK: Detail grid
 
     private func detailGrid(run: BacktestRunSummary, points: [DatedEquity]) -> some View {
-        Grid(horizontalSpacing: 14, verticalSpacing: 14) {
+        let dateAxis = String(localized: "日期")
+        let drawdownAxis = String(localized: "回撤")
+        return Grid(horizontalSpacing: 14, verticalSpacing: 14) {
             GridRow {
-                Panel(title: String(localized: "回撤")) {
-                    Chart(points) { p in
-                        AreaMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "回撤"), p.drawdown))
+                Panel(title: drawdownAxis) {
+                    Chart {
+                        AreaPlot(points, x: .value(dateAxis, \.date), y: .value(drawdownAxis, \.drawdown))
                             .foregroundStyle(QB.loss.opacity(0.25))
-                        LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "回撤"), p.drawdown))
+                        LinePlot(points, x: .value(dateAxis, \.date), y: .value(drawdownAxis, \.drawdown))
                             .foregroundStyle(QB.loss)
                             .lineStyle(StrokeStyle(lineWidth: 1.2))
                     }
@@ -756,8 +771,10 @@ struct OverviewView: View {
 
                 Panel(title: String(localized: "逐年超额")) {
                     let rows = Array(run.yearlyReturns.suffix(8))
+                    let yearAxis = String(localized: "年份")
+                    let excessAxis = String(localized: "超额")
                     Chart(rows) { row in
-                        BarMark(x: .value(String(localized: "年份"), String(row.year)), y: .value(String(localized: "超额"), row.excessReturn))
+                        BarMark(x: .value(yearAxis, String(row.year)), y: .value(excessAxis, row.excessReturn))
                             .foregroundStyle(QB.signColor(row.excessReturn))
                             .cornerRadius(3)
                     }
@@ -881,8 +898,38 @@ struct OverviewView: View {
 
     // MARK: Helpers
 
+    static func plottedEquityIndices(_ raw: [EquityPoint]) -> [Int] {
+        let series: [KeyPath<EquityPoint, Double>] = [\.equity, \.benchmarkEquity, \.drawdown]
+        let extrema = QB.equitySampleIndices(raw, preserving: series)
+        let minimum = min(260, raw.count)
+        let maximum = 400
+        if extrema.count < minimum {
+            // The shared sampler can select very few points when the series are flat.
+            let sampled = Set(extrema)
+            let remaining = raw.indices.filter { !sampled.contains($0) }
+            return (extrema + evenlySpaced(remaining, count: minimum - extrema.count)).sorted()
+        }
+        guard extrema.count > maximum else { return extrema }
+
+        // Keep the endpoints and each global extremum, then thin the remaining bucket extrema.
+        var required: Set<Int> = [0, raw.count - 1]
+        for path in series {
+            let byValue: (Int, Int) -> Bool = { raw[$0][keyPath: path] < raw[$1][keyPath: path] }
+            if let low = extrema.min(by: byValue), let high = extrema.max(by: byValue) {
+                required.insert(low)
+                required.insert(high)
+            }
+        }
+        let remaining = extrema.filter { !required.contains($0) }
+        return required.union(evenlySpaced(remaining, count: maximum - required.count)).sorted()
+    }
+
+    private static func evenlySpaced(_ indices: [Int], count: Int) -> [Int] {
+        (0..<count).map { indices[$0 * indices.count / count] }
+    }
+
     private static func dated(_ raw: [EquityPoint]) -> [DatedEquity] {
-        QB.equitySampleIndices(raw, preserving: [\.equity, \.benchmarkEquity, \.drawdown]).compactMap { index in
+        plottedEquityIndices(raw).compactMap { index in
             let p = raw[index]
             guard let date = QB.date(p.date) else { return nil }
             return DatedEquity(id: index, date: date, label: p.date, equity: p.equity, benchmark: p.benchmarkEquity, drawdown: p.drawdown)
@@ -916,6 +963,14 @@ private struct EquityChartSection: View {
 
     var body: some View {
         let pts = activePoints
+        let dateAxis = String(localized: "日期")
+        let equityAxis = String(localized: "净值")
+        let seriesAxis = String(localized: "系列")
+        let benchmarkLabel = String(localized: "基准")
+        let baseLabel = String(localized: "原方案")
+        let strategyLabel = String(localized: "策略")
+        let startAxis = String(localized: "开始")
+        let endAxis = String(localized: "结束")
         let oosStart: Date? = {
             let first = run.snoopingGuard.oosWindow.first ?? ""
             return first.isEmpty ? nil : QB.date(first)
@@ -923,7 +978,7 @@ private struct EquityChartSection: View {
         let lastDate = pts.last?.date
         let shown = hovered ?? pts.last
 
-        Panel(
+        return Panel(
             title: String(localized: "净值曲线"),
             detail: shown.map { point in
                 let label = run.timeframe == "4h" ? QB.formatBarTime(point.label, timezone: timezone) : point.label
@@ -933,11 +988,11 @@ private struct EquityChartSection: View {
             HStack(spacing: 14) {
                 if previewPoints != nil {
                     LegendItem(label: String(localized: "沙盒预览"), color: QB.strategy)
-                    LegendItem(label: String(localized: "原方案"), color: QB.strategy.opacity(0.42), dashed: true)
+                    LegendItem(label: baseLabel, color: QB.strategy.opacity(0.42), dashed: true)
                 } else {
-                    LegendItem(label: String(localized: "策略"), color: QB.strategy)
+                    LegendItem(label: strategyLabel, color: QB.strategy)
                 }
-                LegendItem(label: String(localized: "基准"), color: QB.benchmark, dashed: true)
+                LegendItem(label: benchmarkLabel, color: QB.benchmark, dashed: true)
                 if oosStart != nil, run.window?.outOfSample.first?.isEmpty == false {
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 2).fill(.primary.opacity(0.10)).frame(width: 12, height: 10)
@@ -949,31 +1004,28 @@ private struct EquityChartSection: View {
             Chart {
                 if let oosStart, let lastDate, run.window?.outOfSample.first?.isEmpty == false {
                     RectangleMark(
-                        xStart: .value(String(localized: "开始"), oosStart),
-                        xEnd: .value(String(localized: "结束"), lastDate)
+                        xStart: .value(startAxis, oosStart),
+                        xEnd: .value(endAxis, lastDate)
                     )
                     .foregroundStyle(.primary.opacity(0.06))
                 }
 
-                ForEach(pts) { p in
-                    LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "净值"), p.benchmark), series: .value(String(localized: "系列"), String(localized: "基准")))
-                        .foregroundStyle(QB.benchmark.opacity(0.7))
-                        .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                }
+                LinePlot(pts, x: .value(dateAxis, \.date), y: .value(equityAxis, \.benchmark),
+                         series: .value(seriesAxis, benchmarkLabel))
+                    .foregroundStyle(QB.benchmark.opacity(0.7))
+                    .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
 
                 if previewPoints != nil {
-                    ForEach(basePoints) { p in
-                        LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "净值"), p.equity), series: .value(String(localized: "系列"), String(localized: "原方案")))
-                            .foregroundStyle(QB.strategy.opacity(0.38))
-                            .lineStyle(StrokeStyle(lineWidth: 1.3, dash: [3, 3]))
-                    }
+                    LinePlot(basePoints, x: .value(dateAxis, \.date), y: .value(equityAxis, \.equity),
+                             series: .value(seriesAxis, baseLabel))
+                        .foregroundStyle(QB.strategy.opacity(0.38))
+                        .lineStyle(StrokeStyle(lineWidth: 1.3, dash: [3, 3]))
                 }
 
-                ForEach(pts) { p in
-                    LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "净值"), p.equity), series: .value(String(localized: "系列"), String(localized: "策略")))
-                        .foregroundStyle(QB.strategy)
-                        .lineStyle(StrokeStyle(lineWidth: 2))
-                }
+                LinePlot(pts, x: .value(dateAxis, \.date), y: .value(equityAxis, \.equity),
+                         series: .value(seriesAxis, strategyLabel))
+                    .foregroundStyle(QB.strategy)
+                    .lineStyle(StrokeStyle(lineWidth: 2))
             }
             .chartXAxis {
                 AxisMarks(values: .stride(by: .year)) { _ in

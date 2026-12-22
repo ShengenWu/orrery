@@ -3,6 +3,8 @@ import SwiftUI
 
 /// A faint, slowly turning ring of color around the window while an Agent is working.
 struct AgentGlow: View {
+    @Environment(\.isLiveResizing) private var isLiveResizing
+
     static let colors: [Color] = [
         Color(red: 0.36, green: 0.55, blue: 1.00),
         Color(red: 0.66, green: 0.42, blue: 1.00),
@@ -17,7 +19,7 @@ struct AgentGlow: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isLiveResizing)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             let gradient = AngularGradient(colors: Self.colors, center: .center,
                                            angle: .degrees((t * 36).truncatingRemainder(dividingBy: 360)))
@@ -107,6 +109,7 @@ struct AgentRingButton: View {
     }
 
     @EnvironmentObject var appState: AppState
+    @Environment(\.isLiveResizing) private var isLiveResizing
     let isHovered: Bool
     let landingPulseToken: Int?
     @Binding var showCard: Bool
@@ -140,7 +143,7 @@ struct AgentRingButton: View {
                     }
 
                 if appState.agentWorking {
-                    TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { ctx in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isLiveResizing)) { ctx in
                         let t = ctx.date.timeIntervalSinceReferenceDate
                         let grad = AngularGradient(
                             colors: AgentGlow.colors,

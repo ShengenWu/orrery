@@ -168,29 +168,30 @@ struct RunCompareView: View {
         runs.compactMap { effectiveWindow($0).first }.filter { !$0.isEmpty }.max()
     }
 
-    private struct Point: Identifiable {
-        let id: String
-        let run: String
+    private struct Point {
         let date: Date
         let value: Double
     }
 
-    private var points: [Point] {
+    private struct Curve: Identifiable {
+        let id: String
+        let index: Int
+        let points: [Point]
+    }
+
+    private var equityCurves: [Curve] {
         guard let start = commonStart else { return [] }
-        var out: [Point] = []
-        for (i, run) in runs.enumerated() {
-            guard let eq = appState.equityCurves[run.runId] else { continue }
+        return runs.enumerated().compactMap { index, run in
+            guard let eq = appState.equityCurves[run.runId] else { return nil }
             let tail = eq.filter { $0.date >= start }
-            guard let base = tail.first?.equity, base > 0 else { continue }
-            let label = "\(i + 1)"
-            for index in QB.equitySampleIndices(tail) {
-                let p = tail[index]
-                if let d = QB.date(p.date) {
-                    out.append(Point(id: "\(label)|\(p.date)", run: label, date: d, value: p.equity / base))
-                }
+            guard let base = tail.first?.equity, base > 0 else { return nil }
+            let points = QB.equitySampleIndices(tail).compactMap { pointIndex -> Point? in
+                let point = tail[pointIndex]
+                guard let date = QB.date(point.date) else { return nil }
+                return Point(date: date, value: point.equity / base)
             }
+            return Curve(id: run.runId, index: index, points: points)
         }
-        return out
     }
 
     var body: some View {
@@ -213,16 +214,18 @@ struct RunCompareView: View {
     }
 
     private var curves: some View {
-        let pts = points
-        let domain = runs.indices.map { "\($0 + 1)" }
+        let curves = equityCurves
+        let dateAxis = String(localized: "日期")
+        let equityAxis = String(localized: "净值")
+        let runAxis = String(localized: "运行")
         return VStack(alignment: .leading, spacing: 12) {
             Text("样本外净值").font(.headline)
-            Chart(pts) { p in
-                LineMark(x: .value(String(localized: "日期"), p.date), y: .value(String(localized: "净值"), p.value), series: .value(String(localized: "运行"), p.run))
-                    .foregroundStyle(by: .value(String(localized: "运行"), p.run))
+            Chart(curves) { curve in
+                LinePlot(curve.points, x: .value(dateAxis, \.date), y: .value(equityAxis, \.value),
+                         series: .value(runAxis, "\(curve.index + 1)"))
+                    .foregroundStyle(ComparePalette.color(curve.index))
                     .lineStyle(StrokeStyle(lineWidth: 1.6))
             }
-            .chartForegroundStyleScale(domain: domain, range: domain.indices.map(ComparePalette.color))
             .chartLegend(.hidden)
             .chartYScale(domain: .automatic(includesZero: false))
             .chartYAxis {
