@@ -7,8 +7,7 @@ struct FactorsView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
     @State private var scopeWidth: CGFloat = 0
-    @State private var cachedPositiveIc: [MonthIc] = []
-    @State private var cachedNegativeIc: [MonthIc] = []
+    @State private var cachedMonthlyIc: [MonthIc] = []
     @State private var cachedQuantileSeries: [Int: QuantileSeries] = [:]
 
     private struct QuantileSeries {
@@ -363,14 +362,11 @@ struct FactorsView: View {
 
     private func refreshCachedEval() {
         guard let ev = appState.factorEval else {
-            cachedPositiveIc = []
-            cachedNegativeIc = []
+            cachedMonthlyIc = []
             cachedQuantileSeries = [:]
             return
         }
-        let monthly = monthlyIc(ev)
-        cachedPositiveIc = monthly.filter { $0.value >= 0 }
-        cachedNegativeIc = monthly.filter { $0.value < 0 }
+        cachedMonthlyIc = monthlyIc(ev)
 
         var series: [Int: QuantileSeries] = [:]
         for curve in ev.quantileCurves {
@@ -394,10 +390,11 @@ struct FactorsView: View {
         let monthAxis = String(localized: "月份")
         let meanAxis = String(localized: "均值")
         return Chart {
-            BarPlot(cachedPositiveIc, x: .value(monthAxis, \.date, unit: .month), y: .value("IC", \.value))
-                .foregroundStyle(QB.gain)
-            BarPlot(cachedNegativeIc, x: .value(monthAxis, \.date, unit: .month), y: .value("IC", \.value))
-                .foregroundStyle(QB.loss)
+            ForEach(cachedMonthlyIc.indices, id: \.self) { i in
+                let m = cachedMonthlyIc[i]
+                BarMark(x: .value(monthAxis, m.date, unit: .month), y: .value("IC", m.value))
+                    .foregroundStyle(m.value >= 0 ? QB.gain : QB.loss)
+            }
             RuleMark(y: .value(meanAxis, ev.meanRankIc))
                 .foregroundStyle(.secondary)
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
