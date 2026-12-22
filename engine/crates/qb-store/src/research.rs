@@ -62,6 +62,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
             metrics_json TEXT NOT NULL, origin TEXT NOT NULL, purpose TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS factor_eval_light (
+            light_key TEXT PRIMARY KEY, scope_key TEXT NOT NULL, created_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS oos_accesses (
             hypothesis_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('preview', 'run')),
             run_id TEXT, window TEXT NOT NULL, origin TEXT NOT NULL, created_at TEXT NOT NULL

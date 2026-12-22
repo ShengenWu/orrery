@@ -1376,6 +1376,58 @@ fn evaluation_scope_migrates_legacy_rows_without_reusing_them() {
 }
 
 #[test]
+fn light_eval_mapping_is_additive_upserted_and_can_outlive_a_scope() {
+    use qb_schema::FactorEvalRecord;
+
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    store.writer.lock().unwrap().execute("DROP TABLE factor_eval_light", []).unwrap();
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.factor_eval_light_scope("light").unwrap(), None);
+    let record = FactorEvalRecord {
+        eval_id: "evaluation".into(),
+        factor_id: "factor".into(),
+        hypothesis_id: None,
+        expr_hash: "hash".into(),
+        param_count: None,
+        source_id: "prices".into(),
+        universe_id: "pool".into(),
+        timeframe: "1d".into(),
+        window: None,
+        metrics: json!({"mean_ic": 0.2}),
+        origin: qb_schema::Actor::Human,
+        purpose: qb_schema::RunPurpose::Research,
+        created_at: "2024-01-01".into(),
+    };
+    store.save_scoped_factor_eval(&record, "scope").unwrap();
+    std::thread::scope(|threads| {
+        let first = threads.spawn(|| store.save_factor_eval_light("light", "scope"));
+        let second = threads.spawn(|| store.save_factor_eval_light("light", "scope"));
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+    });
+    let rows: i64 = store.readers.borrow().query_row(
+        "SELECT count(*) FROM factor_eval_light", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(rows, 1);
+    store.writer.lock().unwrap().execute("DELETE FROM factor_evals WHERE scope_key = 'scope'", []).unwrap();
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    let scope = store.factor_eval_light_scope("light").unwrap().unwrap();
+    assert_eq!(scope, "scope");
+    assert_eq!(store.cached_factor_eval(&scope, None).unwrap(), None);
+    store.save_factor_eval_light("light", "new_scope").unwrap();
+    assert_eq!(store.factor_eval_light_scope("light").unwrap().as_deref(), Some("new_scope"));
+    let version: i64 = store.readers.borrow().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+    assert_eq!(version, 1);
+    store.clear_factor_eval_light().unwrap();
+    assert_eq!(store.factor_eval_light_scope("light").unwrap(), None);
+}
+
+#[test]
 fn evidence_is_republished_and_rolled_back_with_the_run_generation() {
     let dir = TempDir::new();
     let store = Store::open(dir.path()).unwrap();

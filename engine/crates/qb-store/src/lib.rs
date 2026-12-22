@@ -223,6 +223,31 @@ fn run_json(conn: &Connection, run_id: &str) -> Result<Option<BacktestRunSummary
 }
 
 impl Store {
+    /// Resolve a lightweight factor evaluation key to its full scope.
+    pub fn factor_eval_light_scope(&self, light_key: &str) -> Result<Option<String>> {
+        Ok(self.readers.borrow().query_row(
+            "SELECT scope_key FROM factor_eval_light WHERE light_key = ?1",
+            [light_key],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    /// Publish the full scope after an evaluation was saved or restored.
+    pub fn save_factor_eval_light(&self, light_key: &str, scope_key: &str) -> Result<()> {
+        self.writer.lock().unwrap().execute(
+            "INSERT INTO factor_eval_light (light_key, scope_key, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(light_key) DO UPDATE SET scope_key = excluded.scope_key, created_at = excluded.created_at",
+            params![light_key, scope_key, chrono::Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Invalidate lightweight lookups when the underlying read cache is cleared.
+    pub fn clear_factor_eval_light(&self) -> Result<()> {
+        self.writer.lock().unwrap().execute("DELETE FROM factor_eval_light", [])?;
+        Ok(())
+    }
+
     pub fn open(state_dir: &Path) -> Result<Self> {
         Self::open_with(state_dir, &migration::Hooks::default())
     }
