@@ -42,7 +42,8 @@ struct StrategiesView: View {
     }
 
     var body: some View {
-        ResizableSidebar(.strategies) {
+        let priceColorMode = PriceColorMode(rawValue: priceColorRaw) ?? .greenUp
+        return ResizableSidebar(.strategies) {
             VStack(alignment: .leading, spacing: 0) {
                 if appState.runs.contains(where: { $0.sweepId != nil }) {
                     Toggle("显示扫描子运行", isOn: $showSweepRuns)
@@ -55,14 +56,16 @@ struct StrategiesView: View {
                         RunRow(
                             run: run,
                             subtitle: runSubtitle(run),
+                            priceColorMode: priceColorMode,
                             isComparing: comparing,
                             isIncludedInCompare: comparing
                                 ? appState.compareRunIds.contains(run.runId)
                                 : appState.selectedRunId == run.runId,
                             canToggleCompare: comparing || appState.selectedRunId != run.runId
-                        ) {
-                            appState.toggleCompareRun(run.runId)
+                        ) { [appState, id = run.runId] in
+                            appState.toggleCompareRun(id)
                         }
+                        .equatable()
                         .tag(run.runId)
                     }
                 }
@@ -135,16 +138,31 @@ struct StrategiesView: View {
 }
 
 /// One run: what it is (name, context) and the one number that judges it.
-private struct RunRow: View {
+struct RunRow: View, Equatable {
     let run: BacktestRunSummary
     var subtitle: String = ""
+    var priceColorMode: PriceColorMode = .greenUp
     var isComparing: Bool = false
     var isIncludedInCompare: Bool = false
     var canToggleCompare: Bool = true
     var onToggleCompare: () -> Void = {}
     @State private var isHovered = false
 
+    // The comparison action is bound to the run ID for the lifetime of this page.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.run.runId == rhs.run.runId
+            && lhs.run.strategyName == rhs.run.strategyName
+            && lhs.run.verdict == rhs.run.verdict
+            && lhs.run.metrics.outOfSample.cagr == rhs.run.metrics.outOfSample.cagr
+            && lhs.subtitle == rhs.subtitle
+            && lhs.priceColorMode == rhs.priceColorMode
+            && lhs.isComparing == rhs.isComparing
+            && lhs.isIncludedInCompare == rhs.isIncludedInCompare
+            && lhs.canToggleCompare == rhs.canToggleCompare
+    }
+
     var body: some View {
+        let cagr = run.metrics.outOfSample.cagr
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
@@ -163,9 +181,9 @@ private struct RunRow: View {
                 }
             }
             Spacer(minLength: 6)
-            Text(QB.signedPct(run.metrics.outOfSample.cagr, digits: 1))
+            Text(QB.signedPct(cagr, digits: 1))
                 .font(.body.monospacedDigit().weight(.medium))
-                .foregroundStyle(QB.signColor(run.metrics.outOfSample.cagr))
+                .foregroundStyle(cagr >= 0 ? priceColorMode.gainColor : priceColorMode.lossColor)
             if canToggleCompare {
                 HoverCompareToggle(
                     isIncluded: isComparing && isIncludedInCompare,

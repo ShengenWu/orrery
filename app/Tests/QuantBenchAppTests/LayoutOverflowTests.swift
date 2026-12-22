@@ -10,6 +10,19 @@ struct LayoutOverflowTests {
     private static let height: CGFloat = 740
     private let longName = String(repeating: "W", count: 80)
 
+    @Test func sourcesHaveNoViewThatFits() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources")
+        let enumerator = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        let swiftFiles = enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        #expect(!swiftFiles.isEmpty)
+        let matches = try swiftFiles.flatMap { file in
+            let source = try String(contentsOf: file, encoding: .utf8)
+            return source.ranges(of: "ViewThatFits").map { _ in file.lastPathComponent }
+        }
+        #expect(matches.isEmpty, "Sources with ViewThatFits: \(matches)")
+    }
+
     @Test func flowWrapsTagsAndConstrainsAnOversizedTag() {
         let proposal = CGSize(width: 240, height: Self.height)
         let single = NSHostingController(rootView: FlowLayout { FactTag(text: longName, truncates: true) })
@@ -37,43 +50,133 @@ struct LayoutOverflowTests {
     }
 
     @Test(arguments: [260, 300, 360])
-    func chartFitsWithInspectorColumn(_ inspectorWidth: Int) throws {
+    func chartFitsWithInspectorColumn(_ inspectorWidth: Int) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: .chart, in: directory.url)
         let available = Self.pageWidth - CGFloat(inspectorWidth)
-        let width = host(page(.chart), state: state, preferences: preferences)
-            .sizeThatFits(in: CGSize(width: available, height: Self.height)).width
+        let controller = host(page(.chart), state: state, preferences: preferences)
+        let proposal = CGSize(width: available, height: Self.height)
+        let width = controller.sizeThatFits(in: proposal).width
 
         print("Narrow layout [chart, \(inspectorWidth) pt inspector budget]: \(width) / \(available) pt")
         #expect(width > 0 && width <= available)
+        controller.view.setFrameSize(proposal)
+        controller.view.layoutSubtreeIfNeeded()
+        await Task.yield()
+        controller.view.layoutSubtreeIfNeeded()
+        #expect(controller.view.window == nil)
+        let controls = try chartControls(in: controller.view)
+        expectHorizontalContainment(controls, in: CGRect(origin: .zero, size: proposal),
+                                    label: "chart controls, \(inspectorWidth) pt inspector budget")
     }
 
-    @Test(arguments: SidebarTab.allCases)
-    func railStaysAtWindowInset(_ tab: SidebarTab) async throws {
+    @Test(arguments: SidebarTab.allCases.map { ($0, false) } + [(.chart, true)])
+    func pageAndRailStayWithinWindowBounds(_ tab: SidebarTab, showInspector: Bool) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: tab, in: directory.url)
         var railMinX: CGFloat?
-        let root = ContentView(showInspector: tab == .chart, chartReplay: ChartReplayView(includesWebChart: false))
-            .overlayPreferenceValue(RailAnchorKey.self) { anchors in
-                GeometryReader { _ in
-                    Color.clear.onGeometryChange(for: CGFloat?.self) { geometry in
-                        anchors[.tab(tab)].map { geometry[$0].minX - ContentView.railButtonInset }
-                    } action: { railMinX = $0 }
+        var pageFrames: [PageBoundsKey.Part: CGRect] = [:]
+        let root = ProposalFillLayout(minWidth: ContentView.minimumWindowWidth, minHeight: Self.height) {
+            ContentView(showInspector: showInspector, chartReplay: ChartReplayView(includesWebChart: false))
+                .overlayPreferenceValue(RailAnchorKey.self) { anchors in
+                    GeometryReader { _ in
+                        Color.clear.onGeometryChange(for: CGFloat?.self) { geometry in
+                            anchors[.tab(tab)].map { geometry[$0].minX - ContentView.railButtonInset }
+                        } action: { railMinX = $0 }
+                    }
                 }
-            }
+                .overlayPreferenceValue(PageBoundsKey.self) { anchors in
+                    GeometryReader { _ in
+                        Color.clear.onGeometryChange(for: [PageBoundsKey.Part: CGRect].self) { geometry in
+                            anchors.mapValues { geometry[$0] }
+                        } action: { pageFrames = $0 }
+                    }
+                }
+        }
+        .clipped()
         let controller = host(root, state: state, preferences: preferences)
         let proposal = CGSize(width: Self.windowWidth, height: Self.height)
         controller.view.setFrameSize(proposal)
         controller.view.layoutSubtreeIfNeeded()
-        let width = controller.sizeThatFits(in: proposal).width
         await Task.yield()
+        controller.view.layoutSubtreeIfNeeded()
 
-        print("Narrow layout [\(tab.rawValue) shell]: \(width) / \(Self.windowWidth) pt, rail minX \(String(describing: railMinX))")
+        let viewport = try #require(pageFrames[.viewport])
+        let content = try #require(pageFrames[tab == .chart ? .chart : .content])
+        let inspectorWidth: CGFloat = showInspector ? 300 : 0
+        print("Narrow layout [\(tab.rawValue) shell]: page \(content), clip \(viewport), rail minX \(String(describing: railMinX))")
         #expect(controller.view.window == nil)
-        #expect(width > 0 && width <= Self.windowWidth)
         #expect(railMinX == 12)
+        #expect(viewport.minX == Self.windowWidth - Self.pageWidth)
+        #expect(viewport.width == Self.pageWidth - inspectorWidth)
+        #expect(viewport.maxX == Self.windowWidth - inspectorWidth)
+        #expect(content.width > 0)
+        #expect(content.minX >= viewport.minX && content.maxX <= viewport.maxX)
+
+        if tab == .chart {
+            // The standalone budgets above lay out the native split directly at its proposed width.
+            if !showInspector {
+                expectHorizontalContainment(try chartControls(in: controller.view), in: viewport,
+                                            label: "chart controls")
+            }
+            return
+        }
+
+        let detailViewport = try #require(pageFrames[.detailViewport])
+        let detailContent = try #require(pageFrames[.detailContent])
+        #expect(detailViewport.minX == viewport.minX + 420 + ResizableSidebarPage.dividerWidth)
+        #expect(detailViewport.maxX == viewport.maxX)
+        expectHorizontalContainment(detailContent, in: detailViewport, label: "\(tab.rawValue) detail")
+
+        if tab == .data {
+            let fields = try dataDetailFields(in: controller.view, viewport: detailViewport)
+            expectHorizontalContainment(fields, in: detailViewport, label: "data detail document fields")
+        } else {
+            let body = try #require(pageFrames[.detailBody])
+            expectHorizontalContainment(body, in: detailViewport, label: "\(tab.rawValue) inner detail")
+            if tab == .strategies {
+                let recipe = try #require(pageFrames[.strategyRecipe])
+                expectHorizontalContainment(recipe, in: detailViewport, label: "strategies recipe")
+            }
+        }
+    }
+
+    private func expectHorizontalContainment(_ content: CGRect, in viewport: CGRect, label: String) {
+        let overflow = max(0, content.maxX - viewport.maxX)
+        let measurement = "\(label): viewport x \(viewport.minX)...\(viewport.maxX), "
+            + "content x \(content.minX)...\(content.maxX) (\(content.width) pt), right overflow \(overflow) pt"
+        print(measurement)
+        #expect(content.width.isFinite && content.width > 0, Comment(rawValue: measurement))
+        #expect(content.minX >= viewport.minX - 0.5, Comment(rawValue: measurement))
+        #expect(overflow <= 0.5, Comment(rawValue: measurement))
+    }
+
+    private func chartControls(in hostView: NSView) throws -> CGRect {
+        let split = try #require(descendants(of: hostView).compactMap { $0 as? NSSplitView }.first { !$0.isVertical })
+        let chartPane = try #require(split.arrangedSubviews.first)
+        let controls = descendants(of: chartPane).compactMap { $0 as? NSControl }
+            .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }
+        // Require both selector- and replay-row controls before using their union.
+        #expect(controls.contains { $0 is NSPopUpButton })
+        #expect(controls.contains { $0 is NSSegmentedControl })
+        return controls.reduce(CGRect.null) { $0.union($1.convert($1.bounds, to: hostView)) }
+    }
+
+    private func dataDetailFields(in hostView: NSView, viewport: CGRect) throws -> CGRect {
+        let scroll = try #require(descendants(of: hostView).compactMap { $0 as? NSScrollView }.first { scroll in
+            abs(scroll.convert(scroll.bounds, to: hostView).minX - viewport.minX) <= 0.5
+        })
+        let document = try #require(scroll.documentView)
+        let fields = descendants(of: document).compactMap { $0 as? NSTextField }
+            .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }
+        try #require(!fields.isEmpty)
+        return fields.reduce(CGRect.null) { $0.union($1.convert($1.bounds, to: hostView)) }
+    }
+
+    private func descendants(of view: NSView) -> [NSView] {
+        view.subviews.flatMap { [$0] + descendants(of: $0) }
     }
 
     private func host<V: View>(_ view: V, state: AppState, preferences: InMemoryTestPreferences)
@@ -123,7 +226,13 @@ struct LayoutOverflowTests {
         let run = try fixtureRun(source: source, universe: universe, factors: state.factors)
         state.runs = [run]
         state.selectedRunId = run.runId
-        state.equityCurves[run.runId] = []
+        let equityStart = try #require(QB.date("2025-01-01"))
+        state.equityCurves[run.runId] = (0..<520).map { index in
+            let date = QB.dateParser.string(from: equityStart.addingTimeInterval(Double(index) * 86_400))
+            return EquityPoint(date: date, equity: 1 + Double(index) / 1000, drawdown: -Double(index % 31) / 100,
+                               benchmarkEquity: 1 + Double(index) / 2000, benchmarkDrawdown: 0, dailyReturn: 0,
+                               grossExposure: 1, cash: nil, marginUsed: nil, netExposure: nil)
+        }
         state.selectedSymbol = "US:\(longName)"
         state.chartFactorId = state.selectedFactorId
         state.brushedRange = ["2026-01-01T09:30:00-05:00", "2026-01-31T16:00:00-05:00"]

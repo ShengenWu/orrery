@@ -6,13 +6,17 @@ import SwiftUI
 struct FactorsView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
-    @State private var cachedMonthlyIc: [MonthIc] = []
-    @State private var cachedQuantileSeries: [QuantilePt] = []
+    @State private var scopeWidth: CGFloat = 0
+    @State private var cachedPositiveIc: [MonthIc] = []
+    @State private var cachedNegativeIc: [MonthIc] = []
+    @State private var cachedQuantileSeries: [Int: QuantileSeries] = [:]
 
-    private struct QuantilePt: Identifiable {
-        let id: String
-        let quantile: Int
+    private struct QuantileSeries {
         let label: String
+        let points: [QuantilePoint]
+    }
+
+    private struct QuantilePoint {
         let date: Date
         let value: Double
     }
@@ -40,9 +44,10 @@ struct FactorsView: View {
                                     ? appState.compareFactorIds.contains(factor.id)
                                     : appState.selectedFactorId == factor.id,
                                 canToggleCompare: comparing || appState.selectedFactorId != factor.id
-                            ) {
-                                appState.toggleCompareFactor(factor.id)
+                            ) { [appState, id = factor.id] in
+                                appState.toggleCompareFactor(id)
                             }
+                            .equatable()
                             .tag(factor.id)
                         }
                     } header: {
@@ -59,6 +64,7 @@ struct FactorsView: View {
                         scopeControls
                         FactorCompareView()
                     }
+                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.detailBody: $0] }
                     .padding(.horizontal, Self.detailHorizontalPadding)
                     .padding(.vertical, 28)
                     .frame(maxWidth: 1000, alignment: .leading)
@@ -69,6 +75,7 @@ struct FactorsView: View {
                         Divider()
                         performance(factor)
                     }
+                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.detailBody: $0] }
                     .padding(.horizontal, Self.detailHorizontalPadding)
                     .padding(.vertical, 28)
                     .frame(maxWidth: 1000, alignment: .leading)
@@ -209,6 +216,7 @@ struct FactorsView: View {
         )) {
             ForEach(appState.workspace?.universes ?? []) { u in Text(verbatim: u.name).tag(Optional(u.id)) }
         }
+        .fixedSize()
         let sourcePicker = Picker("数据源", selection: Binding(
             get: { appState.evalSourceId },
             set: { appState.evalSourceId = $0; reevaluate() }
@@ -216,6 +224,7 @@ struct FactorsView: View {
             Text(verbatim: appState.sourceName(primary)).tag(String?.none)
             ForEach(sources.filter { $0.id != primary }) { s in Text(verbatim: s.name).tag(Optional(s.id)) }
         }
+        .fixedSize()
         let windowPicker = Picker("时间窗", selection: Binding(
             get: { appState.evalWindow },
             set: { appState.evalWindow = $0; reevaluate() }
@@ -225,30 +234,33 @@ struct FactorsView: View {
         .pickerStyle(.segmented)
         .fixedSize()
         let isLoading = comparing && appState.isCorrelating
-
-        // Keep the fixed-size controls from widening the factor detail scroll view.
-        return ViewThatFits(in: .horizontal) {
+        // User-defined names can outgrow either row. Keep both menus reachable within its width.
+        let menus = ScrollView(.horizontal) {
             HStack(spacing: 16) {
-                universePicker.fixedSize()
-                sourcePicker.fixedSize()
-                windowPicker
-                Spacer()
-                if isLoading { ProgressView().controlSize(.small) }
+                universePicker
+                sourcePicker
             }
-            .frame(minWidth: Self.singleRowScopeMinimumWidth)
+        }
 
-            VStack(alignment: .leading, spacing: 8) {
+        return Group {
+            if scopeWidth >= Self.singleRowScopeMinimumWidth {
                 HStack(spacing: 16) {
-                    universePicker
-                    sourcePicker
-                }
-                HStack(spacing: 16) {
+                    menus
                     windowPicker
-                    Spacer()
                     if isLoading { ProgressView().controlSize(.small) }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    menus
+                    HStack(spacing: 16) {
+                        windowPicker
+                        Spacer()
+                        if isLoading { ProgressView().controlSize(.small) }
+                    }
                 }
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { scopeWidth = $0 }
     }
 
     private func reevaluate() {
@@ -289,7 +301,7 @@ struct FactorsView: View {
                     }
                 }
             } content: {
-                quantileChart(ev)
+                quantileChart
             }
 
             HStack(alignment: .top, spacing: 14) {
@@ -308,8 +320,10 @@ struct FactorsView: View {
     }
 
     private func quantileBars(_ ev: FactorEvaluation) -> some View {
-        Chart(Array(ev.quantileCagr.enumerated()), id: \.offset) { idx, cagr in
-            BarMark(x: .value(String(localized: "分组"), "Q\(idx + 1)"), y: .value(String(localized: "年化"), cagr))
+        let groupAxis = String(localized: "分组")
+        let annualizedAxis = String(localized: "年化")
+        return Chart(Array(ev.quantileCagr.enumerated()), id: \.offset) { idx, cagr in
+            BarMark(x: .value(groupAxis, "Q\(idx + 1)"), y: .value(annualizedAxis, cagr))
                 .foregroundStyle(Self.quantileColors[min(idx, 4)])
                 .cornerRadius(3)
                 .annotation(position: cagr >= 0 ? .top : .bottom) {
@@ -329,8 +343,7 @@ struct FactorsView: View {
         .frame(height: 180)
     }
 
-    private struct MonthIc: Identifiable {
-        let id: String
+    private struct MonthIc {
         let date: Date
         let value: Double
     }
@@ -344,43 +357,48 @@ struct FactorsView: View {
         }
         return groups.keys.sorted().compactMap { k in
             guard let d = QB.date(k + "-01"), let g = groups[k], g.1 > 0 else { return nil }
-            return MonthIc(id: k, date: d, value: g.0 / Double(g.1))
+            return MonthIc(date: d, value: g.0 / Double(g.1))
         }
     }
 
     private func refreshCachedEval() {
         guard let ev = appState.factorEval else {
-            cachedMonthlyIc = []
-            cachedQuantileSeries = []
+            cachedPositiveIc = []
+            cachedNegativeIc = []
+            cachedQuantileSeries = [:]
             return
         }
-        cachedMonthlyIc = monthlyIc(ev)
+        let monthly = monthlyIc(ev)
+        cachedPositiveIc = monthly.filter { $0.value >= 0 }
+        cachedNegativeIc = monthly.filter { $0.value < 0 }
 
-        var qPts: [QuantilePt] = []
+        var series: [Int: QuantileSeries] = [:]
         for curve in ev.quantileCurves {
             let step = max(1, curve.points.count / 260)
-            var i = 0
-            while i < curve.points.count {
+            var points: [QuantilePoint] = []
+            for i in stride(from: 0, to: curve.points.count, by: step) {
                 let p = curve.points[i]
                 if let d = QB.date(p.date) {
-                    qPts.append(QuantilePt(id: "\(curve.quantile)|\(i)", quantile: curve.quantile, label: curve.label, date: d, value: p.value))
+                    points.append(QuantilePoint(date: d, value: p.value))
                 }
-                i += step
             }
             if let last = curve.points.last, (curve.points.count - 1) % step != 0, let d = QB.date(last.date) {
-                qPts.append(QuantilePt(id: "\(curve.quantile)|last", quantile: curve.quantile, label: curve.label, date: d, value: last.value))
+                points.append(QuantilePoint(date: d, value: last.value))
             }
+            series[curve.quantile] = QuantileSeries(label: curve.label, points: points)
         }
-        cachedQuantileSeries = qPts
+        cachedQuantileSeries = series
     }
 
     private func icChart(_ ev: FactorEvaluation) -> some View {
-        Chart {
-            ForEach(cachedMonthlyIc) { m in
-                BarMark(x: .value(String(localized: "月份"), m.date, unit: .month), y: .value("IC", m.value))
-                    .foregroundStyle(m.value >= 0 ? QB.gain : QB.loss)
-            }
-            RuleMark(y: .value(String(localized: "均值"), ev.meanRankIc))
+        let monthAxis = String(localized: "月份")
+        let meanAxis = String(localized: "均值")
+        return Chart {
+            BarPlot(cachedPositiveIc, x: .value(monthAxis, \.date, unit: .month), y: .value("IC", \.value))
+                .foregroundStyle(QB.gain)
+            BarPlot(cachedNegativeIc, x: .value(monthAxis, \.date, unit: .month), y: .value("IC", \.value))
+                .foregroundStyle(QB.loss)
+            RuleMark(y: .value(meanAxis, ev.meanRankIc))
                 .foregroundStyle(.secondary)
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
         }
@@ -401,15 +419,19 @@ struct FactorsView: View {
         .frame(height: 180)
     }
 
-    private func quantileChart(_ ev: FactorEvaluation) -> some View {
-        Chart(cachedQuantileSeries) { p in
-            LineMark(
-                x: .value(String(localized: "日期"), p.date),
-                y: .value(String(localized: "净值"), p.value),
-                series: .value(String(localized: "分组"), p.label)
-            )
-            .foregroundStyle(Self.quantileColors[min(max(p.quantile - 1, 0), 4)])
-            .lineStyle(StrokeStyle(lineWidth: p.quantile == 5 || p.quantile == 1 ? 2 : 1.2))
+    private var quantileChart: some View {
+        let dateAxis = String(localized: "日期")
+        let equityAxis = String(localized: "净值")
+        let groupAxis = String(localized: "分组")
+        return Chart {
+            ForEach(1...5, id: \.self) { quantile in
+                if let series = cachedQuantileSeries[quantile] {
+                    LinePlot(series.points, x: .value(dateAxis, \.date), y: .value(equityAxis, \.value),
+                             series: .value(groupAxis, series.label))
+                        .foregroundStyle(Self.quantileColors[quantile - 1])
+                        .lineStyle(StrokeStyle(lineWidth: quantile == 1 || quantile == 5 ? 2 : 1.2))
+                }
+            }
         }
         .chartXAxis {
             AxisMarks(values: .stride(by: .year)) { _ in
@@ -429,13 +451,23 @@ struct FactorsView: View {
     }
 }
 
-struct FactorRow: View {
+struct FactorRow: View, Equatable {
     let factor: FactorSpec
     var isComparing: Bool = false
     var isIncludedInCompare: Bool = false
     var canToggleCompare: Bool = true
     var onToggleCompare: () -> Void = {}
     @State private var isHovered = false
+
+    // The comparison action is bound to the factor ID for the lifetime of this page.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.factor.id == rhs.factor.id
+            && lhs.factor.name == rhs.factor.name
+            && lhs.factor.categoryTag == rhs.factor.categoryTag
+            && lhs.isComparing == rhs.isComparing
+            && lhs.isIncludedInCompare == rhs.isIncludedInCompare
+            && lhs.canToggleCompare == rhs.canToggleCompare
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {

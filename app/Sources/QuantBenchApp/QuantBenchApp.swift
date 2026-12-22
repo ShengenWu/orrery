@@ -38,14 +38,15 @@ struct QuantBenchApp: App {
 
     var body: some Scene {
         WindowGroup("Orrery") {
-            ContentView()
-                .environmentObject(appState)
-                .preferredColorScheme(currentAppearance.preferredColorScheme)
-                .frame(minWidth: ContentView.minimumWindowWidth, minHeight: 740)
-                .onAppear { appDelegate.onWillTerminate = { appState.shutdownEngine() } }
-                .task {
-                    await appState.bootstrap()
-                }
+            ProposalFillLayout(minWidth: ContentView.minimumWindowWidth, minHeight: 740) {
+                ContentView().environmentObject(appState)
+            }
+            .clipped()
+            .preferredColorScheme(currentAppearance.preferredColorScheme)
+            .onAppear { appDelegate.onWillTerminate = { appState.shutdownEngine() } }
+            .task {
+                await appState.bootstrap()
+            }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
