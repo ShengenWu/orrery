@@ -1,15 +1,20 @@
-import Charts
 import SwiftUI
 
-/// Equity point with a parsed date, so Swift Charts gets a real time axis
-/// (plotting date *strings* made the axis categorical and scrambled the curve).
-private struct DatedEquity: Identifiable {
-    let id: Int
+private struct DatedEquity {
     let date: Date
     let label: String
     let equity: Double
     let benchmark: Double
     let drawdown: Double
+}
+
+private struct StrategyCharts {
+    let runId: String
+    let equity: NativeChartModel
+    let drawdown: NativeChartModel
+    let yearlyExcess: NativeChartModel
+    let hoverPoints: [DatedEquity]
+    let hoverXs: [Double]
 }
 
 struct OverviewView: View {
@@ -37,10 +42,7 @@ struct OverviewView: View {
     @State private var symbolSort: SymbolSort = .pnl
     @State private var showAllSymbols = false
 
-    // Cache parsed chart points outside body evaluation.
-    @State private var cachedBaseKey: String = ""
-    @State private var cachedBasePoints: [DatedEquity] = []
-    @State private var cachedPreviewPoints: [DatedEquity]?
+    @State private var cachedCharts: StrategyCharts?
 
     // Live Sandbox state
     @State private var sandboxOpen = false
@@ -53,7 +55,7 @@ struct OverviewView: View {
     @State private var sandboxSlippage: Double = 5.0
     @State private var sandboxPreview: BacktestPreview?
     @State private var sandboxError: String?
-    @State private var sandboxControlsWidth: CGFloat = 0
+    @State private var isSingleRowSandbox = false
     @State private var isPreviewing = false
     @State private var isSavingSandbox = false
     @State private var previewTask: Task<Void, Never>?
@@ -68,8 +70,11 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             if let run = appState.selectedRun {
-                let showPreview = sandboxOpen && canPreviewSandbox(run)
-                let activeSummary = (showPreview ? sandboxPreview?.summary : nil) ?? run
+                let preview = sandboxOpen && canPreviewSandbox(run) ? sandboxPreview : nil
+                let activeSummary = preview?.summary ?? run
+                let chartInput = ChartInput(runId: run.runId, base: appState.equityCurves[run.runId] ?? [],
+                                            preview: preview?.equityCurve, yearlyReturns: activeSummary.yearlyReturns,
+                                            oosStart: Self.oosStart(activeSummary), priceColorRaw: priceColorRaw)
                 VStack(alignment: .leading, spacing: 20) {
                     header(run)
 
@@ -78,19 +83,16 @@ struct OverviewView: View {
                     }
 
                     keyNumbers(activeSummary)
-                    let lastPoint = showPreview && sandboxPreview != nil
-                        ? sandboxPreview?.equityCurve.last : appState.equityCurves[run.runId]?.last
-                    if let lastPoint { accountNumbers(lastPoint) }
+                    if let lastPoint = (chartInput.preview ?? chartInput.base).last { accountNumbers(lastPoint) }
 
-                    if !cachedBasePoints.isEmpty {
-                        let previewPts = showPreview ? cachedPreviewPoints : nil
+                    if let charts = cachedCharts, charts.runId == run.runId {
                         EquityChartSection(
                             run: activeSummary,
                             timezone: appState.sourceTimezone(activeSummary.sourceId),
-                            basePoints: cachedBasePoints,
-                            previewPoints: previewPts
+                            charts: charts,
+                            isPreview: preview != nil
                         )
-                        detailGrid(run: activeSummary, points: previewPts ?? cachedBasePoints)
+                        detailGrid(run: activeSummary, charts: charts)
                     } else {
                         ProgressView().frame(maxWidth: .infinity).padding(40)
                     }
@@ -103,12 +105,8 @@ struct OverviewView: View {
                 .padding(24)
                 .frame(maxWidth: 1200, alignment: .leading)
                 .frame(maxWidth: .infinity)
-                .onAppear {
-                    refreshCachedBasePoints(for: run)
-                }
                 .onChange(of: run.runId) { _, _ in
                     showAllSymbols = false
-                    refreshCachedBasePoints(for: run)
                     if sandboxOpen, canSandbox(run) {
                         resetSandbox(from: run)
                     } else {
@@ -116,8 +114,8 @@ struct OverviewView: View {
                         clearSandboxPreview()
                     }
                 }
-                .onChange(of: appState.equityCurves[run.runId]?.count) { _, _ in
-                    refreshCachedBasePoints(for: run)
+                .onChange(of: chartInput, initial: true) { _, input in
+                    cachedCharts = Self.makeCharts(input)
                 }
                 .onDisappear {
                     clearSandboxPreview()
@@ -386,7 +384,6 @@ struct OverviewView: View {
         _ = advancePreviewGeneration()
         isPreviewing = false
         sandboxPreview = nil
-        cachedPreviewPoints = nil
         sandboxError = nil
     }
 
@@ -572,7 +569,7 @@ struct OverviewView: View {
         }
 
         return Group {
-            if sandboxControlsWidth >= Self.singleRowSandboxMinimumWidth {
+            if isSingleRowSandbox {
                 HStack(spacing: 20) {
                     selection
                     weighting
@@ -593,7 +590,9 @@ struct OverviewView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sandboxControlsWidth = $0 }
+        .onGeometryChange(for: Bool.self) {
+            $0.size.width >= Self.singleRowSandboxMinimumWidth
+        } action: { isSingleRowSandbox = $0 }
     }
 
     private func buildSandboxPayload(baseRun: BacktestRunSummary, forCommit: Bool) -> [String: Any]? {
@@ -642,7 +641,6 @@ struct OverviewView: View {
 
         let gen = advancePreviewGeneration()
         sandboxPreview = nil
-        cachedPreviewPoints = nil
         let sessionId = previewSessionId
         guard let payload = buildSandboxPayload(baseRun: baseRun, forCommit: false) else {
             isPreviewing = false
@@ -665,7 +663,6 @@ struct OverviewView: View {
                 )
                 guard isCurrentPreview(gen, runId: baseRun.runId) else { return }
                 sandboxPreview = res
-                cachedPreviewPoints = Self.dated(res.equityCurve)
             } catch {
                 guard isCurrentPreview(gen, runId: baseRun.runId), !(error is CancellationError) else { return }
                 let failure = error as NSError
@@ -718,43 +715,73 @@ struct OverviewView: View {
         }
     }
 
-    private func refreshCachedBasePoints(for run: BacktestRunSummary) {
-        guard let raw = appState.equityCurves[run.runId], !raw.isEmpty else {
-            cachedBaseKey = ""
-            cachedBasePoints = []
-            return
+    private struct ChartInput: Equatable {
+        let runId: String
+        let base: [EquityPoint]
+        let preview: [EquityPoint]?
+        let yearlyReturns: [YearlyReturnRow]
+        let oosStart: Date?
+        let priceColorRaw: String
+    }
+
+    private static func oosStart(_ run: BacktestRunSummary) -> Date? {
+        guard run.window?.outOfSample.first?.isEmpty == false,
+              let start = run.snoopingGuard.oosWindow.first else { return nil }
+        return QB.date(start)
+    }
+
+    private static func makeCharts(_ input: ChartInput) -> StrategyCharts? {
+        let base = dated(input.base)
+        guard !base.isEmpty else { return nil }
+        let active = input.preview.map { dated($0) } ?? base
+        let palette = PriceColorMode(rawValue: input.priceColorRaw) ?? .greenUp
+        let strategy = active.map { NativeChartModel.Point(date: $0.date, value: $0.equity) }
+        let benchmark = active.map { NativeChartModel.Point(date: $0.date, value: $0.benchmark) }
+        var lines: [NativeChartModel.Line] = [
+            .init(points: benchmark, color: QB.benchmark.opacity(0.7), width: 1.2, dash: [4, 3]),
+        ]
+        if input.preview != nil {
+            let original = base.map { NativeChartModel.Point(date: $0.date, value: $0.equity) }
+            lines.append(.init(points: original, color: QB.strategy.opacity(0.38), width: 1.3, dash: [3, 3]))
         }
-        let key = "\(run.runId)|\(raw.count)|\(raw.last?.date ?? "")"
-        guard key != cachedBaseKey else { return }
-        cachedBaseKey = key
-        cachedBasePoints = Self.dated(raw)
+        lines.append(.init(points: strategy, color: QB.strategy, width: 2))
+        let band: ClosedRange<Double>?
+        if let start = input.oosStart?.timeIntervalSinceReferenceDate, let end = strategy.last?.x, start <= end {
+            band = start...end
+        } else {
+            band = nil
+        }
+        let equity = NativeChartModel(lines: lines, xBand: band, yAxis: .multiple,
+                                      accessibilityContext: [String(localized: "净值")])
+        let drawdowns = active.map { NativeChartModel.Point(date: $0.date, value: $0.drawdown) }
+        let drawdown = NativeChartModel(lines: [.init(points: drawdowns, color: palette.lossColor, width: 1.2)],
+                                        area: .init(points: drawdowns, color: palette.lossColor.opacity(0.25)),
+                                        xAxis: .hidden, yAxis: .percent(digits: 0), includesZero: true)
+        let years = input.yearlyReturns.suffix(8)
+        let bars: [NativeChartModel.Bar] = years.enumerated().map { index, row in
+            .init(point: .init(x: Double(index), y: row.excessReturn),
+                  color: row.excessReturn >= 0 ? palette.gainColor : palette.lossColor, radius: 3)
+        }
+        let yearlyExcess = NativeChartModel(bars: bars, xAxis: .categories(years.map { String($0.year) }),
+                                            yAxis: .percent(digits: 0), includesZero: true,
+                                            accessibilityContext: [String(localized: "年份")])
+
+        // Keep the existing hover sample density while every observation remains available to Canvas.
+        let raw = input.preview ?? input.base
+        let hover = dated(raw, indices: plottedEquityIndices(raw)).filter { $0.equity.isFinite }
+        return StrategyCharts(runId: input.runId, equity: equity, drawdown: drawdown, yearlyExcess: yearlyExcess,
+                              hoverPoints: hover, hoverXs: hover.map { $0.date.timeIntervalSinceReferenceDate })
     }
 
     // MARK: Detail grid
 
-    private func detailGrid(run: BacktestRunSummary, points: [DatedEquity]) -> some View {
-        let dateAxis = String(localized: "日期")
-        let drawdownAxis = String(localized: "回撤")
-        return Grid(horizontalSpacing: 14, verticalSpacing: 14) {
+    private func detailGrid(run: BacktestRunSummary, charts: StrategyCharts) -> some View {
+        Grid(horizontalSpacing: 14, verticalSpacing: 14) {
             GridRow {
-                Panel(title: drawdownAxis) {
-                    Chart {
-                        AreaPlot(points, x: .value(dateAxis, \.date), y: .value(drawdownAxis, \.drawdown))
-                            .foregroundStyle(QB.loss.opacity(0.25))
-                        LinePlot(points, x: .value(dateAxis, \.date), y: .value(drawdownAxis, \.drawdown))
-                            .foregroundStyle(QB.loss)
-                            .lineStyle(StrokeStyle(lineWidth: 1.2))
-                    }
-                    .chartXAxis(.hidden)
-                    .chartYAxis {
-                        AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { v in
-                            AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                            AxisValueLabel {
-                                if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)).monospacedDigit() }
-                            }
-                        }
-                    }
-                    .frame(height: 120)
+                Panel(title: String(localized: "回撤")) {
+                    NativeChart(model: charts.drawdown, title: String(localized: "回撤"))
+                        .equatable()
+                        .frame(height: 120)
                 }
                 .gridCellColumns(2)
             }
@@ -772,23 +799,9 @@ struct OverviewView: View {
                 .frame(maxHeight: .infinity, alignment: .top)
 
                 Panel(title: String(localized: "逐年超额")) {
-                    let rows = Array(run.yearlyReturns.suffix(8))
-                    let yearAxis = String(localized: "年份")
-                    let excessAxis = String(localized: "超额")
-                    Chart(rows) { row in
-                        BarMark(x: .value(yearAxis, String(row.year)), y: .value(excessAxis, row.excessReturn))
-                            .foregroundStyle(QB.signColor(row.excessReturn))
-                            .cornerRadius(3)
-                    }
-                    .chartYAxis {
-                        AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
-                            AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                            AxisValueLabel {
-                                if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)).monospacedDigit() }
-                            }
-                        }
-                    }
-                    .frame(height: 130)
+                    NativeChart(model: charts.yearlyExcess, title: String(localized: "逐年超额"))
+                        .equatable()
+                        .frame(height: 130)
                 }
             }
         }
@@ -930,72 +943,47 @@ struct OverviewView: View {
         (0..<count).map { indices[$0 * indices.count / count] }
     }
 
-    private static func dated(_ raw: [EquityPoint]) -> [DatedEquity] {
-        plottedEquityIndices(raw).compactMap { index in
-            let p = raw[index]
-            guard let date = QB.date(p.date) else { return nil }
-            return DatedEquity(id: index, date: date, label: p.date, equity: p.equity, benchmark: p.benchmarkEquity, drawdown: p.drawdown)
+    private static func dated(_ raw: [EquityPoint], indices: [Int]? = nil) -> [DatedEquity] {
+        func point(_ index: Int) -> DatedEquity? {
+            let row = raw[index]
+            guard let date = QB.date(row.date) else { return nil }
+            return DatedEquity(date: date, label: row.date, equity: row.equity,
+                               benchmark: row.benchmarkEquity, drawdown: row.drawdown)
         }
-    }
-
-    fileprivate static func nearest(_ pts: [DatedEquity], to d: Date) -> DatedEquity? {
-        guard !pts.isEmpty else { return nil }
-        var lo = 0, hi = pts.count - 1
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if pts[mid].date < d { lo = mid + 1 } else { hi = mid }
-        }
-        if lo > 0, abs(pts[lo - 1].date.timeIntervalSince(d)) < abs(pts[lo].date.timeIntervalSince(d)) {
-            return pts[lo - 1]
-        }
-        return pts[lo]
+        let points = indices?.compactMap(point) ?? raw.indices.compactMap(point)
+        return points.sorted { $0.date < $1.date }
     }
 }
 
-/// Isolated equity chart card: hover state lives here and draws its crosshair in `.chartOverlay`
-/// so 120Hz cursor movement never rebuilds `Chart` marks or invalidates `OverviewView`.
 private struct EquityChartSection: View {
     let run: BacktestRunSummary
     let timezone: String
-    let basePoints: [DatedEquity]
-    let previewPoints: [DatedEquity]?
-    @State private var hovered: DatedEquity?
+    let charts: StrategyCharts
+    let isPreview: Bool
+    @State private var hoveredIndex: Int?
 
-    private var activePoints: [DatedEquity] { previewPoints ?? basePoints }
+    private var hovered: DatedEquity? {
+        guard let hoveredIndex, charts.hoverPoints.indices.contains(hoveredIndex) else { return nil }
+        return charts.hoverPoints[hoveredIndex]
+    }
 
     var body: some View {
-        let pts = activePoints
-        let dateAxis = String(localized: "日期")
-        let equityAxis = String(localized: "净值")
-        let seriesAxis = String(localized: "系列")
-        let benchmarkLabel = String(localized: "基准")
-        let baseLabel = String(localized: "原方案")
-        let strategyLabel = String(localized: "策略")
-        let startAxis = String(localized: "开始")
-        let endAxis = String(localized: "结束")
-        let oosStart: Date? = {
-            let first = run.snoopingGuard.oosWindow.first ?? ""
-            return first.isEmpty ? nil : QB.date(first)
-        }()
-        let lastDate = pts.last?.date
-        let shown = hovered ?? pts.last
-
-        return Panel(
+        Panel(
             title: String(localized: "净值曲线"),
-            detail: shown.map { point in
+            detail: (hovered ?? charts.hoverPoints.last).map { point in
                 let label = run.timeframe == "4h" ? QB.formatBarTime(point.label, timezone: timezone) : point.label
                 return String(localized: "\(label)  策略 \(QB.num(point.equity))  基准 \(QB.num(point.benchmark))")
             }
         ) {
             HStack(spacing: 14) {
-                if previewPoints != nil {
+                if isPreview {
                     LegendItem(label: String(localized: "沙盒预览"), color: QB.strategy)
-                    LegendItem(label: baseLabel, color: QB.strategy.opacity(0.42), dashed: true)
+                    LegendItem(label: String(localized: "原方案"), color: QB.strategy.opacity(0.42), dashed: true)
                 } else {
-                    LegendItem(label: strategyLabel, color: QB.strategy)
+                    LegendItem(label: String(localized: "策略"), color: QB.strategy)
                 }
-                LegendItem(label: benchmarkLabel, color: QB.benchmark, dashed: true)
-                if oosStart != nil, run.window?.outOfSample.first?.isEmpty == false {
+                LegendItem(label: String(localized: "基准"), color: QB.benchmark, dashed: true)
+                if charts.equity.xBand != nil {
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 2).fill(.primary.opacity(0.10)).frame(width: 12, height: 10)
                         Text("样本外区间").font(.caption).foregroundStyle(.secondary)
@@ -1003,90 +991,64 @@ private struct EquityChartSection: View {
                 }
             }
         } content: {
-            Chart {
-                if let oosStart, let lastDate, run.window?.outOfSample.first?.isEmpty == false {
-                    RectangleMark(
-                        xStart: .value(startAxis, oosStart),
-                        xEnd: .value(endAxis, lastDate)
-                    )
-                    .foregroundStyle(.primary.opacity(0.06))
+            // Only the overlay and header read hoveredIndex. The mark Canvas compares its cached model.
+            NativeChart(model: charts.equity, title: String(localized: "净值曲线"))
+                .equatable()
+                .overlay {
+                    EquityHoverLayer(model: charts.equity, xs: charts.hoverXs, hovered: hovered, index: $hoveredIndex)
                 }
+                .frame(height: 280)
+        }
+        .onChange(of: charts.equity) { _, _ in hoveredIndex = nil }
+        .onChange(of: run.runId) { _, _ in hoveredIndex = nil }
+    }
+}
 
-                LinePlot(pts, x: .value(dateAxis, \.date), y: .value(equityAxis, \.benchmark),
-                         series: .value(seriesAxis, benchmarkLabel))
-                    .foregroundStyle(QB.benchmark.opacity(0.7))
-                    .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+private struct EquityHoverLayer: View {
+    // Geometry is read only by pointer events. Resizing does not invalidate any view state.
+    private final class SizeCache {
+        var size = CGSize.zero
+    }
 
-                if previewPoints != nil {
-                    LinePlot(basePoints, x: .value(dateAxis, \.date), y: .value(equityAxis, \.equity),
-                             series: .value(seriesAxis, baseLabel))
-                        .foregroundStyle(QB.strategy.opacity(0.38))
-                        .lineStyle(StrokeStyle(lineWidth: 1.3, dash: [3, 3]))
-                }
+    let model: NativeChartModel
+    let xs: [Double]
+    let hovered: DatedEquity?
+    @Binding var index: Int?
+    @State private var geometry = SizeCache()
 
-                LinePlot(pts, x: .value(dateAxis, \.date), y: .value(equityAxis, \.equity),
-                         series: .value(seriesAxis, strategyLabel))
-                    .foregroundStyle(QB.strategy)
-                    .lineStyle(StrokeStyle(lineWidth: 2))
+    var body: some View {
+        Canvas { context, size in
+            guard let hovered else { return }
+            let plot = NativeChartPlot(size: size, model: model)
+            let x = plot.x(hovered.date.timeIntervalSinceReferenceDate)
+            let y = plot.y(hovered.equity)
+            let crosshair = Path { path in
+                path.move(to: CGPoint(x: x, y: plot.rect.minY))
+                path.addLine(to: CGPoint(x: x, y: plot.rect.maxY))
+                path.move(to: CGPoint(x: plot.rect.minX, y: y))
+                path.addLine(to: CGPoint(x: plot.rect.maxX, y: y))
             }
-            .chartXAxis {
-                AxisMarks(values: .stride(by: .year)) { _ in
-                    AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                    AxisValueLabel(format: .dateTime.year())
+            context.stroke(crosshair, with: .color(.primary.opacity(0.24)))
+            context.fill(Path(ellipseIn: CGRect(x: x - 3.5, y: y - 3.5, width: 7, height: 7)),
+                         with: .color(QB.strategy))
+        }
+        .accessibilityHidden(true)
+        .contentShape(Rectangle())
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { geometry.size = $0 }
+        .onContinuousHover { phase in
+            let nearest: Int?
+            switch phase {
+            case .active(let location):
+                let plot = NativeChartPlot(size: geometry.size, model: model)
+                if plot.rect.contains(location), let value = plot.value(atX: location.x) {
+                    nearest = NativeChartMath.nearestIndex(xs: xs, to: value)
+                } else {
+                    nearest = nil
                 }
+            case .ended:
+                nearest = nil
             }
-            .chartYAxis {
-                AxisMarks(position: .trailing) { v in
-                    AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                    AxisValueLabel {
-                        if let d = v.as(Double.self) { Text(String(format: "%.1f×", d)).monospacedDigit() }
-                    }
-                }
-            }
-            .chartOverlay { proxy in
-                GeometryReader { geo in
-                    let plotFrame = proxy.plotFrame.map { geo[$0] } ?? .zero
-                    ZStack(alignment: .topLeading) {
-                        Rectangle()
-                            .fill(.clear)
-                            .contentShape(Rectangle())
-                            .onContinuousHover { phase in
-                                switch phase {
-                                case .active(let loc):
-                                    let relX = loc.x - plotFrame.origin.x
-                                    if let d: Date = proxy.value(atX: relX) {
-                                        let hit = OverviewView.nearest(pts, to: d)
-                                        if hit?.id != hovered?.id {
-                                            hovered = hit
-                                        }
-                                    }
-                                case .ended:
-                                    if hovered != nil { hovered = nil }
-                                }
-                            }
-
-                        if let h = hovered,
-                           let px = proxy.position(forX: h.date),
-                           let py = proxy.position(forY: h.equity) {
-                            let x = plotFrame.origin.x + px
-                            let y = plotFrame.origin.y + py
-                            Path { path in
-                                path.move(to: CGPoint(x: x, y: plotFrame.minY))
-                                path.addLine(to: CGPoint(x: x, y: plotFrame.maxY))
-                            }
-                            .stroke(Color.primary.opacity(0.24), lineWidth: 1)
-                            .allowsHitTesting(false)
-
-                            Circle()
-                                .fill(QB.strategy)
-                                .frame(width: 7, height: 7)
-                                .position(x: x, y: y)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                }
-            }
-            .frame(height: 280)
+            if index != nearest { index = nearest }
         }
     }
 }

@@ -1,4 +1,3 @@
-import Charts
 import SwiftUI
 
 /// Series colors for side-by-side views, in list order.
@@ -148,6 +147,8 @@ struct RunCompareView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
 
+    @State private var equityChart = NativeChartModel(yAxis: .fixed2)
+
     private var runs: [BacktestRunSummary] {
         appState.compareRunIds.compactMap { id in appState.runs.first(where: { $0.runId == id }) }
     }
@@ -168,30 +169,25 @@ struct RunCompareView: View {
         runs.compactMap { effectiveWindow($0).first }.filter { !$0.isEmpty }.max()
     }
 
-    private struct Point {
-        let date: Date
-        let value: Double
+    private struct ChartInput: Equatable {
+        let start: String?
+        let names: [String]
+        let curves: [[EquityPoint]?]
     }
 
-    private struct Curve: Identifiable {
-        let id: String
-        let index: Int
-        let points: [Point]
-    }
-
-    private var equityCurves: [Curve] {
-        guard let start = commonStart else { return [] }
-        return runs.enumerated().compactMap { index, run in
-            guard let eq = appState.equityCurves[run.runId] else { return nil }
-            let tail = eq.filter { $0.date >= start }
-            guard let base = tail.first?.equity, base > 0 else { return nil }
-            let points = QB.equitySampleIndices(tail).compactMap { pointIndex -> Point? in
-                let point = tail[pointIndex]
-                guard let date = QB.date(point.date) else { return nil }
-                return Point(date: date, value: point.equity / base)
-            }
-            return Curve(id: run.runId, index: index, points: points)
+    private func refreshChart(_ input: ChartInput) {
+        let lines: [NativeChartModel.Line] = input.curves.enumerated().compactMap { index, curve in
+            guard let curve, let start = input.start,
+                  let base = curve.first(where: { $0.date >= start })?.equity,
+                  base.isFinite, base > 0 else { return nil }
+            let points = curve.compactMap { point -> NativeChartModel.Point? in
+                guard point.date >= start, let date = QB.date(point.date) else { return nil }
+                return .init(date: date, value: point.equity / base)
+            }.sorted { $0.x < $1.x }
+            return .init(points: points, color: ComparePalette.color(index), width: 1.6)
         }
+        let series = String(localized: "运行") + " " + input.names.joined(separator: ", ")
+        equityChart = NativeChartModel(lines: lines, yAxis: .fixed2, includesZero: false, accessibilityContext: [series])
     }
 
     var body: some View {
@@ -211,30 +207,19 @@ struct RunCompareView: View {
             .frame(maxWidth: 1100, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        .onChange(of: ChartInput(start: commonStart, names: runs.map(\.strategyName),
+                                 curves: runs.map { appState.equityCurves[$0.runId] }),
+                  initial: true) { _, input in
+            refreshChart(input)
+        }
     }
 
     private var curves: some View {
-        let curves = equityCurves
-        let dateAxis = String(localized: "日期")
-        let equityAxis = String(localized: "净值")
-        let runAxis = String(localized: "运行")
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("样本外净值").font(.headline)
-            Chart(curves) { curve in
-                LinePlot(curve.points, x: .value(dateAxis, \.date), y: .value(equityAxis, \.value),
-                         series: .value(runAxis, "\(curve.index + 1)"))
-                    .foregroundStyle(ComparePalette.color(curve.index))
-                    .lineStyle(StrokeStyle(lineWidth: 1.6))
-            }
-            .chartLegend(.hidden)
-            .chartYScale(domain: .automatic(includesZero: false))
-            .chartYAxis {
-                AxisMarks { _ in
-                    AxisGridLine()
-                    AxisValueLabel().font(.caption.monospacedDigit())
-                }
-            }
-            .frame(height: 300)
+            NativeChart(model: equityChart, title: String(localized: "样本外净值"))
+                .equatable()
+                .frame(height: 300)
         }
         .padding(16)
         .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))

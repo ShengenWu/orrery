@@ -1,24 +1,14 @@
 import AppKit
-import Charts
 import SwiftUI
 
 /// 因子: what the factor is (定义, independent of data) above how it did on one dataset (表现).
 struct FactorsView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
-    @State private var scopeWidth: CGFloat = 0
-    @State private var cachedMonthlyIc: [MonthIc] = []
-    @State private var cachedQuantileSeries: [Int: QuantileSeries] = [:]
-
-    private struct QuantileSeries {
-        let label: String
-        let points: [QuantilePoint]
-    }
-
-    private struct QuantilePoint {
-        let date: Date
-        let value: Double
-    }
+    @State private var isSingleRowScope = false
+    @State private var quantileChart = NativeChartModel(yAxis: .multiple)
+    @State private var icChart = NativeChartModel(yAxis: .fixed2)
+    @State private var annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
 
     /// Sequential palette: Q1 (lowest factor value) faint → Q5 (highest) strong.
     static let quantileColors: [Color] = (0..<5).map { i in
@@ -105,6 +95,7 @@ struct FactorsView: View {
             }
         }
         .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
+        .onChange(of: priceColorRaw) { _, _ in refreshCachedEval() }
         .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
             Task { await appState.syncUiContext() }
         }
@@ -168,7 +159,7 @@ struct FactorsView: View {
                             .foregroundStyle(.secondary)
                     }
                     keyNumbers(display.result)
-                    charts(display.result)
+                    charts
                 }
                 .opacity(isLoading ? 0.15 : (isPrevious ? 0.5 : 1))
                 .blur(radius: isLoading ? 2 : 0)
@@ -242,7 +233,7 @@ struct FactorsView: View {
         }
 
         return Group {
-            if scopeWidth >= Self.singleRowScopeMinimumWidth {
+            if isSingleRowScope {
                 HStack(spacing: 16) {
                     menus
                     windowPicker
@@ -259,7 +250,9 @@ struct FactorsView: View {
                 }
             }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { scopeWidth = $0 }
+        .onGeometryChange(for: Bool.self) {
+            $0.size.width >= Self.singleRowScopeMinimumWidth
+        } action: { isSingleRowScope = $0 }
     }
 
     private func reevaluate() {
@@ -291,7 +284,7 @@ struct FactorsView: View {
         }
     }
 
-    private func charts(_ ev: FactorEvaluation) -> some View {
+    private var charts: some View {
         VStack(alignment: .leading, spacing: 14) {
             ChartCard(title: String(localized: "分组净值")) {
                 HStack(spacing: 12) {
@@ -300,151 +293,76 @@ struct FactorsView: View {
                     }
                 }
             } content: {
-                quantileChart
+                NativeChart(model: quantileChart, title: String(localized: "分组净值"))
+                    .equatable()
+                    .frame(height: 260)
             }
 
             HStack(alignment: .top, spacing: 14) {
                 ChartCard(title: String(localized: "月度 Rank IC")) {
                     EmptyView()
                 } content: {
-                    icChart(ev)
+                    NativeChart(model: icChart, title: String(localized: "月度 Rank IC"))
+                        .equatable()
+                        .frame(height: 180)
                 }
                 ChartCard(title: String(localized: "分组年化")) {
                     EmptyView()
                 } content: {
-                    quantileBars(ev)
+                    NativeChart(model: annualizedChart, title: String(localized: "分组年化"))
+                        .equatable()
+                        .frame(height: 180)
                 }
             }
         }
     }
 
-    private func quantileBars(_ ev: FactorEvaluation) -> some View {
-        let groupAxis = String(localized: "分组")
-        let annualizedAxis = String(localized: "年化")
-        return Chart(Array(ev.quantileCagr.enumerated()), id: \.offset) { idx, cagr in
-            BarMark(x: .value(groupAxis, "Q\(idx + 1)"), y: .value(annualizedAxis, cagr))
-                .foregroundStyle(Self.quantileColors[min(idx, 4)])
-                .cornerRadius(3)
-                .annotation(position: cagr >= 0 ? .top : .bottom) {
-                    Text(QB.pct(cagr, digits: 1))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+    private func monthlyIc(_ ev: FactorEvaluation, palette: PriceColorMode) -> [NativeChartModel.Bar] {
+        var groups: [String: (sum: Double, count: Int)] = [:]
+        for point in ev.icSeries where point.value.isFinite {
+            let key = String(point.date.prefix(7))
+            let group = groups[key, default: (0, 0)]
+            groups[key] = (group.sum + point.value, group.count + 1)
         }
-        .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
-                AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                AxisValueLabel {
-                    if let d = v.as(Double.self) { Text(QB.pct(d, digits: 0)) }
-                }
-            }
-        }
-        .frame(height: 180)
-    }
-
-    private struct MonthIc {
-        let date: Date
-        let value: Double
-    }
-
-    private func monthlyIc(_ ev: FactorEvaluation) -> [MonthIc] {
-        var groups: [String: (Double, Int)] = [:]
-        for p in ev.icSeries where p.value.isFinite {
-            let key = String(p.date.prefix(7))
-            let g = groups[key] ?? (0, 0)
-            groups[key] = (g.0 + p.value, g.1 + 1)
-        }
-        return groups.keys.sorted().compactMap { k in
-            guard let d = QB.date(k + "-01"), let g = groups[k], g.1 > 0 else { return nil }
-            return MonthIc(date: d, value: g.0 / Double(g.1))
+        return groups.keys.sorted().compactMap { key in
+            guard let date = QB.date(key + "-01"), let group = groups[key] else { return nil }
+            let value = group.sum / Double(group.count)
+            return .init(point: .init(date: date, value: value), color: value >= 0 ? palette.gainColor : palette.lossColor)
         }
     }
 
     private func refreshCachedEval() {
         guard let ev = appState.factorEval else {
-            cachedMonthlyIc = []
-            cachedQuantileSeries = [:]
+            quantileChart = NativeChartModel(yAxis: .multiple)
+            icChart = NativeChartModel(yAxis: .fixed2)
+            annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
             return
         }
-        cachedMonthlyIc = monthlyIc(ev)
+        let lines: [NativeChartModel.Line] = (1...5).compactMap { quantile in
+            guard let curve = ev.quantileCurves.first(where: { $0.quantile == quantile }) else { return nil }
+            let points = curve.points.compactMap { point in
+                QB.date(point.date).map { NativeChartModel.Point(date: $0, value: point.value) }
+            }.sorted { $0.x < $1.x }
+            return .init(points: points, color: Self.quantileColors[quantile - 1],
+                         width: quantile == 1 || quantile == 5 ? 2 : 1.2)
+        }
+        let series = String(localized: "系列") + " " + ev.quantileCurves.map(\.label).joined(separator: ", ")
+        quantileChart = NativeChartModel(lines: lines, yAxis: .multiple, accessibilityContext: [series])
 
-        var series: [Int: QuantileSeries] = [:]
-        for curve in ev.quantileCurves {
-            let step = max(1, curve.points.count / 260)
-            var points: [QuantilePoint] = []
-            for i in stride(from: 0, to: curve.points.count, by: step) {
-                let p = curve.points[i]
-                if let d = QB.date(p.date) {
-                    points.append(QuantilePoint(date: d, value: p.value))
-                }
-            }
-            if let last = curve.points.last, (curve.points.count - 1) % step != 0, let d = QB.date(last.date) {
-                points.append(QuantilePoint(date: d, value: last.value))
-            }
-            series[curve.quantile] = QuantileSeries(label: curve.label, points: points)
-        }
-        cachedQuantileSeries = series
-    }
+        let palette = PriceColorMode(rawValue: priceColorRaw) ?? .greenUp
+        icChart = NativeChartModel(bars: monthlyIc(ev, palette: palette),
+                                   rule: .init(y: ev.meanRankIc, dash: [4, 3]),
+                                   yAxis: .fixed2, includesZero: true, barInterval: 28 * 86_400,
+                                   accessibilityContext: [String(localized: "月份"), String(localized: "IC")])
 
-    private func icChart(_ ev: FactorEvaluation) -> some View {
-        let monthAxis = String(localized: "月份")
-        let meanAxis = String(localized: "均值")
-        return Chart {
-            ForEach(cachedMonthlyIc.indices, id: \.self) { i in
-                let m = cachedMonthlyIc[i]
-                BarMark(x: .value(monthAxis, m.date, unit: .month), y: .value("IC", m.value))
-                    .foregroundStyle(m.value >= 0 ? QB.gain : QB.loss)
-            }
-            RuleMark(y: .value(meanAxis, ev.meanRankIc))
-                .foregroundStyle(.secondary)
-                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        let values = ev.quantileCagr.prefix(5)
+        let bars: [NativeChartModel.Bar] = values.enumerated().map { index, value in
+            .init(point: .init(x: Double(index), y: value), color: Self.quantileColors[index],
+                  radius: 3, annotation: value.isFinite ? QB.pct(value, digits: 1) : nil)
         }
-        .chartXAxis {
-            AxisMarks(values: .stride(by: .year, count: 2)) { _ in
-                AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                AxisValueLabel(format: .dateTime.year())
-            }
-        }
-        .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
-                AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                AxisValueLabel {
-                    if let d = v.as(Double.self) { Text(String(format: "%.2f", d)) }
-                }
-            }
-        }
-        .frame(height: 180)
-    }
-
-    private var quantileChart: some View {
-        let dateAxis = String(localized: "日期")
-        let equityAxis = String(localized: "净值")
-        let groupAxis = String(localized: "分组")
-        return Chart {
-            ForEach(1...5, id: \.self) { quantile in
-                if let series = cachedQuantileSeries[quantile] {
-                    LinePlot(series.points, x: .value(dateAxis, \.date), y: .value(equityAxis, \.value),
-                             series: .value(groupAxis, series.label))
-                        .foregroundStyle(Self.quantileColors[quantile - 1])
-                        .lineStyle(StrokeStyle(lineWidth: quantile == 1 || quantile == 5 ? 2 : 1.2))
-                }
-            }
-        }
-        .chartXAxis {
-            AxisMarks(values: .stride(by: .year)) { _ in
-                AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                AxisValueLabel(format: .dateTime.year())
-            }
-        }
-        .chartYAxis {
-            AxisMarks(position: .trailing) { v in
-                AxisGridLine().foregroundStyle(.primary.opacity(0.06))
-                AxisValueLabel {
-                    if let d = v.as(Double.self) { Text(String(format: "%.1f×", d)) }
-                }
-            }
-        }
-        .frame(height: 260)
+        annualizedChart = NativeChartModel(bars: bars, xAxis: .categories(values.indices.map { "Q\($0 + 1)" }),
+                                           yAxis: .percent(digits: 0), includesZero: true,
+                                           accessibilityContext: [String(localized: "分组")])
     }
 }
 

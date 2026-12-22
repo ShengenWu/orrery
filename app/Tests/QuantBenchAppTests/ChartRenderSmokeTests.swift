@@ -71,6 +71,27 @@ struct ChartRenderSmokeTests {
         try #require(pixels.columnsPainted(with: QB.loss) > 250, "Drawdown line must span the plot")
     }
 
+    @Test func overviewRefreshesWhenEquityValuesChangeWithoutChangingDates() async throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let (state, preferences) = try Self.fixture(in: directory.url)
+        let (run, curve) = try ChartFixtures.run(index: 0, count: 320)
+        try Self.select(run, curve: curve, in: state)
+        let controller = Self.host(OverviewView(), state: state, preferences: preferences)
+        await Self.layout(controller.view)
+        let before = try Self.rasterize(controller.view)
+        try #require(before.columnsPainted(with: Self.accent) > 400)
+        try #require(!before.hasRisesAndFalls(in: Self.accent))
+
+        let (_, replacement) = try ChartFixtures.run(index: 0, count: 320, preview: true)
+        try #require(replacement.map(\.date) == curve.map(\.date))
+        state.equityCurves[run.runId] = replacement
+        await Self.layout(controller.view)
+        let after = try Self.rasterize(controller.view)
+        #expect(after.columnsPainted(with: Self.accent) > 400)
+        #expect(after.hasRisesAndFalls(in: Self.accent))
+    }
+
     @Test func sandboxPreviewRasterizes() async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
@@ -146,28 +167,21 @@ struct ChartRenderSmokeTests {
         }
     }
 
-    @Test func vectorizedBarsDoNotUseCalendarUnits() throws {
-        let sample = """
-        /* Outer comment /* BarPlot(data, x: .value("Date", key, unit: .month)) */ " */
-        wrap(BarPlot(
-            data, x: .value("Date", key, unit: .month)
-        ))
-        BarPlot(data, x: projection("unit: .month"))
-        other(unit: .month)
-        BarPlot(data, transform: { other(unit: .month) })
-        """
-        #expect(try barPlotsWithUnit(in: sample) == [2])
-
+    @Test func sourcesHaveNoChartsImport() throws {
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources")
         let enumerator = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
         let files = enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
         try #require(!files.isEmpty)
+        let chartImport = try Regex(#"\bimport\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?Charts\b"#)
         let violations = try files.sorted(by: { $0.path < $1.path }).flatMap { file in
             let source = try String(contentsOf: file, encoding: .utf8)
-            return try barPlotsWithUnit(in: source).map { "\(file.lastPathComponent):\($0)" }
+            return source.matches(of: chartImport).map { match in
+                let line = 1 + source[..<match.range.lowerBound].count(where: \.isNewline)
+                return "\(file.lastPathComponent):\(line)"
+            }
         }
-        #expect(violations.isEmpty, "macOS 26 Charts BarPlot+Date unit 断言: \(violations.joined(separator: ", "))")
+        #expect(violations.isEmpty, "Charts imports in app/Sources: \(violations.joined(separator: ", "))")
     }
 
     private static func fixture(in directory: URL, host: String = "overview")
@@ -431,64 +445,4 @@ private final class ChartFixtureProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: error)
         }
     }
-}
-
-private func barPlotsWithUnit(in source: String) throws -> [Int] {
-    // Tokenize code separately from comments so punctuation in either cannot end a call.
-    let pattern = ##"""
-    \s+ | //[^\n]* | /\* |
-    (\x23*)(\"\"\"|\")(?:(?!\2\1)[^\\]|\\[\s\S])*\2\1 |
-    [\p{L}_][\p{L}\p{N}_]* | [^\s]
-    """##
-    let token = try NSRegularExpression(pattern: pattern, options: .allowCommentsAndWhitespace)
-    let commentMarker = try NSRegularExpression(pattern: #"/\*|\*/"#)
-    let text = source as NSString
-    var offset = 0
-    var commentDepth = 0
-    var parentheses = 0
-    var braces = 0
-    var calls: [(parentheses: Int, braces: Int, line: Int)] = []
-    var violations: Set<Int> = []
-    var previous = ""
-    var previousStart = 0
-    while offset < text.length {
-        let rest = NSRange(location: offset, length: text.length - offset)
-        if commentDepth > 0 {
-            guard let marker = commentMarker.firstMatch(in: source, range: rest) else { break }
-            offset = NSMaxRange(marker.range)
-            commentDepth += text.substring(with: marker.range) == "/*" ? 1 : -1
-            continue
-        }
-        guard let match = token.firstMatch(in: source, options: .anchored, range: rest) else { break }
-        offset = NSMaxRange(match.range)
-        let value = text.substring(with: match.range)
-        if value == "/*" {
-            commentDepth = 1
-            continue
-        }
-        if value.hasPrefix("//") || value.first?.isWhitespace == true { continue }
-        switch value {
-        case "(":
-            parentheses += 1
-            if previous == "BarPlot" {
-                let line = text.substring(to: previousStart).reduce(1) { $1.isNewline ? $0 + 1 : $0 }
-                calls.append((parentheses, braces, line))
-            }
-        case ")":
-            if calls.last?.parentheses == parentheses { calls.removeLast() }
-            parentheses -= 1
-        case "{":
-            braces += 1
-        case "}":
-            braces -= 1
-        case ":" where previous == "unit":
-            // A statement in a closure belongs to that closure, even when it is passed to a call.
-            violations.formUnion(calls.filter { $0.braces == braces }.map(\.line))
-        default:
-            break
-        }
-        previous = value
-        previousStart = match.range.location
-    }
-    return violations.sorted()
 }
