@@ -5,6 +5,14 @@ struct ChartReplayView: View {
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
     @State private var range: RangeChoice = .all
     @State private var brushMode = false
+    @State private var usesSingleControlRow = false
+    private let includesWebChart: Bool
+
+    static let singleRowControlsMinimumWidth: CGFloat = 1000
+
+    init(includesWebChart: Bool = true) {
+        self.includesWebChart = includesWebChart
+    }
 
     private var priceMode: PriceColorMode {
         PriceColorMode(rawValue: priceColorRaw) ?? .greenUp
@@ -57,38 +65,7 @@ struct ChartReplayView: View {
                         .padding(.bottom, 8)
                 }
                 Divider()
-                TradingViewChartWebView(
-                    isActive: appState.selectedTab == .chart,
-                    bundle: appState.replayBundle,
-                    focusRange: appState.chartFocusRange,
-                    selectedTradeId: appState.selectedTradeId,
-                    priceMode: priceMode,
-                    brushRange: appState.brushedRange,
-                    brushMode: brushMode,
-                    onVisibleRangeChanged: { from, to in
-                        Task { @MainActor in
-                            appState.visibleRange = [from, to]
-                            await appState.syncUiContext()
-                        }
-                    },
-                    onMarkerSelected: { tradeId, _ in
-                        Task { @MainActor in
-                            guard appState.replayBundle?.trades.contains(where: { $0.id == tradeId }) == true else { return }
-                            appState.selectedTradeId = tradeId
-                            await appState.syncUiContext()
-                        }
-                    },
-                    onBrush: { r in
-                        Task { @MainActor in
-                            let changedToSelection = (r != nil && r != appState.brushedRange)
-                            appState.brushedRange = r
-                            if changedToSelection {
-                                appState.gazePulseToken += 1
-                            }
-                            await appState.syncUiContext()
-                        }
-                    }
-                )
+                chartCanvas
             }
             .overlay(alignment: .topTrailing) {
                 if appState.isLoadingChart {
@@ -119,18 +96,76 @@ struct ChartReplayView: View {
         .onChange(of: range) { _, r in apply(r) }
     }
 
+    @ViewBuilder private var chartCanvas: some View {
+        if includesWebChart {
+            TradingViewChartWebView(
+                isActive: appState.selectedTab == .chart,
+                bundle: appState.replayBundle,
+                focusRange: appState.chartFocusRange,
+                selectedTradeId: appState.selectedTradeId,
+                priceMode: priceMode,
+                brushRange: appState.brushedRange,
+                brushMode: brushMode,
+                onVisibleRangeChanged: { from, to in
+                    Task { @MainActor in
+                        appState.visibleRange = [from, to]
+                        await appState.syncUiContext()
+                    }
+                },
+                onMarkerSelected: { tradeId, _ in
+                    Task { @MainActor in
+                        guard appState.replayBundle?.trades.contains(where: { $0.id == tradeId }) == true else { return }
+                        appState.selectedTradeId = tradeId
+                        await appState.syncUiContext()
+                    }
+                },
+                onBrush: { r in
+                    Task { @MainActor in
+                        let changedToSelection = (r != nil && r != appState.brushedRange)
+                        appState.brushedRange = r
+                        if changedToSelection {
+                            appState.gazePulseToken += 1
+                        }
+                        await appState.syncUiContext()
+                    }
+                }
+            )
+        } else {
+            Color.clear
+        }
+    }
+
     private var controls: some View {
-        return HStack(spacing: 14) {
+        let layout = usesSingleControlRow
+            ? AnyLayout(HStackLayout(spacing: 14))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+        return layout {
+            chartSelectors
+            replayControls
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: Bool.self) { proxy in
+            proxy.size.width >= Self.singleRowControlsMinimumWidth
+        } action: { fits in
+            usesSingleControlRow = fits
+        }
+    }
+
+    private var chartSelectors: some View {
+        HStack(spacing: 14) {
             Button {
                 appState.showSymbolSearch = true
             } label: {
                 HStack(spacing: 6) {
                     Text(verbatim: appState.selectedSymbol).font(.body.monospaced().weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Image(systemName: "chevron.down").font(.caption)
                 }
             }
             .buttonStyle(.borderless)
             .help("换一个标的（⌘K）")
+            .frame(maxWidth: 150)
 
             Picker("数据源", selection: Binding(
                 get: { appState.chartSourceId },
@@ -143,7 +178,8 @@ struct ChartReplayView: View {
                     Text(verbatim: s.name).tag(Optional(s.id))
                 }
             }
-            .fixedSize()
+            .frame(minWidth: 0, maxWidth: 210)
+            .clipped()
 
             if !appState.chartTimeframes.isEmpty {
                 Picker("周期", selection: Binding(
@@ -152,7 +188,8 @@ struct ChartReplayView: View {
                 )) {
                     ForEach(appState.chartTimeframes, id: \.self) { Text(verbatim: $0).monospacedDigit().tag($0) }
                 }
-                .fixedSize()
+                .frame(minWidth: 0, maxWidth: 100)
+                .clipped()
             }
 
             Picker("叠加策略", selection: Binding(
@@ -165,7 +202,8 @@ struct ChartReplayView: View {
                     Text(verbatim: "\(run.strategyName) · \(appState.universeName(run.universeId))").tag(Optional(run.runId))
                 }
             }
-            .frame(maxWidth: 300)
+            .frame(minWidth: 0, maxWidth: 300)
+            .clipped()
 
             Picker("副图因子", selection: $appState.chartFactorId) {
                 Text("无").tag(String?.none)
@@ -174,16 +212,21 @@ struct ChartReplayView: View {
                     Text(verbatim: f.name).tag(Optional(f.id))
                 }
             }
-            .frame(maxWidth: 240)
+            .frame(minWidth: 0, maxWidth: 240)
+            .clipped()
+        }
+    }
 
-            Spacer()
-
+    private var replayControls: some View {
+        HStack(spacing: 14) {
             if let b = appState.brushedRange, b.count == 2 {
                 HStack(spacing: 7) {
                     if appState.hasConfiguredAgentMCP || appState.agentWorking {
                         AgentGazeDot(pulseToken: appState.gazePulseToken)
                     }
                     Text(verbatim: "\(b[0]) – \(b[1])").monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Button {
                         clearBrush()
                     } label: {
@@ -194,6 +237,7 @@ struct ChartReplayView: View {
                 .font(.callout)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
+                .frame(maxWidth: 260)
                 .background(Color.accentColor.opacity(0.16), in: Capsule())
             }
 
@@ -204,14 +248,14 @@ struct ChartReplayView: View {
             .help("框选（或按住 Shift 拖动）")
 
             if let b = appState.replayBundle, b.isIntraday {
-                FactTag(text: String(localized: "\(b.frequency) · \(b.candles.count) 根"))
+                FactTag(text: String(localized: "\(b.frequency) · \(b.candles.count) 根"), truncates: true)
             } else {
                 Picker("区间", selection: $range) {
                     ForEach(RangeChoice.allCases) { Text($0.label).monospacedDigit().tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .fixedSize()
+                .frame(minWidth: 0, maxWidth: 180)
             }
         }
     }

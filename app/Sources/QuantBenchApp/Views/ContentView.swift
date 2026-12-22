@@ -18,14 +18,21 @@ struct ContentView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.openSettings) private var openSettings
     @AppStorage("settingsTab") private var settingsTab: String = SettingsTab.general.rawValue
-    @State private var showInspector = false
+    @State private var showInspector: Bool
     @State private var chartVisited = false
+    private let chartReplay: ChartReplayView
 
     static let minimumWindowWidth: CGFloat = 1180
     /// Rail is 64 wide, inset 12: content starts after it and never changes width.
     static let railWidth: CGFloat = 64
     static let railInset: CGFloat = 12
+    static let railButtonInset: CGFloat = 8
     static let contentLeading: CGFloat = railWidth + railInset * 2
+
+    init(showInspector: Bool = false, chartReplay: ChartReplayView = ChartReplayView()) {
+        _showInspector = State(initialValue: showInspector)
+        self.chartReplay = chartReplay
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -187,11 +194,7 @@ struct ContentView: View {
     /// Mount only the active SwiftUI workspace so offscreen Swift Charts/tables consume zero CPU,
     /// while keeping `ChartReplayView` (`WKWebView`) warm once visited so returning to K-line never reloads HTML.
     private var page: some View {
-        ZStack {
-            if chartVisited || appState.selectedTab == .chart {
-                ChartReplayView()
-                    .shown(appState.selectedTab == .chart)
-            }
+        ZStack(alignment: .topLeading) {
             switch appState.selectedTab {
             case .factors:
                 FactorsView()
@@ -200,9 +203,16 @@ struct ContentView: View {
             case .data:
                 DataView()
             case .chart:
-                EmptyView()
+                Color.clear.allowsHitTesting(false)
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(alignment: .topLeading) {
+            if chartVisited || appState.selectedTab == .chart {
+                chartReplay.shown(appState.selectedTab == .chart)
+            }
+        }
+        .clipped()
     }
 
     private func openSettings(at tab: SettingsTab?) {
@@ -363,7 +373,7 @@ private struct FloatingRailOverlay: View {
                 .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.settings: $0] }
             }
             .padding(.vertical, 12)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, ContentView.railButtonInset)
             .glassEffect(.regular.interactive(), in: .capsule)
             .overlay {
                 Capsule()

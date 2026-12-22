@@ -37,6 +37,8 @@ struct ResizableSidebar<Sidebar: View, Detail: View>: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar.frame(width: width)
+                .clipped()
+                .layoutPriority(1)
             Rectangle()
                 .fill(dividerHovered || dragTranslation != 0 ? Color.accentColor : Color(nsColor: .separatorColor))
                 .frame(width: 1)
@@ -63,6 +65,8 @@ struct ResizableSidebar<Sidebar: View, Detail: View>: View {
                     }
                 }
             detail
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .clipped()
         }
     }
 }

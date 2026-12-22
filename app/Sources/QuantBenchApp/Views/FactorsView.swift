@@ -79,6 +79,13 @@ struct FactorsView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            .overlay {
+                if !comparing, let factor = selectedFactor, let startedAt = appState.factorEvaluationStartedAt {
+                    evaluationProgress(factor, startedAt: startedAt)
+                        .id(startedAt)
+                        .allowsHitTesting(false)
+                }
+            }
         }
         .sheet(isPresented: $appState.showNewFactor) {
             NewFactorSheet(isPresented: $appState.showNewFactor)
@@ -136,12 +143,10 @@ struct FactorsView: View {
     // MARK: 表现
 
     private func performance(_ factor: FactorSpec) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let isLoading = appState.isEvaluating
+        return VStack(alignment: .leading, spacing: 16) {
             scopeControls
 
-            if let startedAt = appState.factorEvaluationStartedAt {
-                evaluationProgress(factor, startedAt: startedAt)
-            }
             if let err = appState.factorEvalError {
                 Label(err, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(QB.statusError)
@@ -150,37 +155,47 @@ struct FactorsView: View {
             }
             if let display = appState.displayedFactorEvaluation {
                 let isPrevious = display.key != appState.selectedFactorEvaluationKey
-                if isPrevious {
-                    Text("正在显示：\(display.factorName) · \(display.universeName) · \(display.window.label)")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Group {
+                VStack(alignment: .leading, spacing: 16) {
+                    if isPrevious && !isLoading {
+                        Text("正在显示：\(display.factorName) · \(display.universeName) · \(display.window.label)")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                     keyNumbers(display.result)
                     charts(display.result)
                 }
-                .opacity(isPrevious ? 0.5 : 1)
+                .opacity(isLoading ? 0.15 : (isPrevious ? 0.5 : 1))
+                .blur(radius: isLoading ? 2 : 0)
+                .allowsHitTesting(!isLoading)
+                .accessibilityHidden(isLoading)
             }
         }
     }
 
     private func evaluationProgress(_ factor: FactorSpec, startedAt: ContinuousClock.Instant) -> some View {
-        TimelineView(.periodic(from: .now, by: 1)) { _ in
-            let elapsed = startedAt.duration(to: .now)
-            let name = appState.universeName(appState.effectiveEvalUniverse?.id)
-            VStack(alignment: .leading, spacing: 5) {
-                if elapsed > .seconds(1) {
-                    Text("正在评估 \(factor.name) · \(name)… 已等待 \(elapsed.components.seconds) 秒")
-                } else {
-                    Text("正在评估 \(factor.name) · \(name)…")
+        VStack(spacing: 10) {
+            ProgressView()
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                let elapsed = startedAt.duration(to: .now)
+                let name = appState.universeName(appState.effectiveEvalUniverse?.id)
+                VStack(spacing: 5) {
+                    if elapsed >= .seconds(1) {
+                        Text("正在评估 \(factor.name) · \(name)… 已等待 \(elapsed.components.seconds) 秒")
+                    } else {
+                        Text("正在评估 \(factor.name) · \(name)…")
+                    }
+                    if elapsed > .seconds(3) {
+                        Text("首次计算需要读取全部行情，之后再打开会快很多")
+                    }
                 }
-                if elapsed > .seconds(3) {
-                    Text("首次计算需要读取全部行情，之后再打开会快很多")
-                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
         }
+        .padding(16)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, Self.detailHorizontalPadding)
     }
 
     /// 标的池 · 数据源 · 时间窗. Changing any of them re-evaluates.
@@ -209,7 +224,7 @@ struct FactorsView: View {
         }
         .pickerStyle(.segmented)
         .fixedSize()
-        let isLoading = appState.isEvaluating || appState.isCorrelating
+        let isLoading = comparing && appState.isCorrelating
 
         // Keep the fixed-size controls from widening the factor detail scroll view.
         return ViewThatFits(in: .horizontal) {
@@ -769,10 +784,10 @@ private struct FactorDefinition: View {
                     .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            HStack(spacing: 8) {
+            FlowLayout {
                 FactTag(text: factor.isCrossSectional ? String(localized: "截面") : String(localized: "时序"))
                 ForEach(factor.requires ?? [], id: \.self) { field in
-                    FactTag(text: field, mono: true)
+                    FactTag(text: field, mono: true, truncates: true)
                 }
             }
         }
