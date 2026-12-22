@@ -66,8 +66,10 @@ struct ResizableSidebar<Sidebar: View, Detail: View>: View {
                 }
             ProposalFillLayout {
                 detail
+                    .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.detailContent] = $1 }
             }
             .clipped()
+            .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.detailViewport] = $1 }
         }
         .preference(key: SidebarResizingKey.self, value: dragTranslation != nil)
     }

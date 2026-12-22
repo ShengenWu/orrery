@@ -99,6 +99,7 @@ struct OverviewView: View {
                         tradedSymbolsPanel(run: run)
                     }
                 }
+                .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.detailBody] = $1 }
                 .padding(24)
                 .frame(maxWidth: 1200, alignment: .leading)
                 .frame(maxWidth: .infinity)
@@ -216,6 +217,7 @@ struct OverviewView: View {
                         FactTag(text: recipe[index], truncates: true)
                     }
                 }
+                .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.strategyRecipe: $0] }
             }
         }
     }

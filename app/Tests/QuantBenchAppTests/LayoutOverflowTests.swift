@@ -50,16 +50,25 @@ struct LayoutOverflowTests {
     }
 
     @Test(arguments: [260, 300, 360])
-    func chartFitsWithInspectorColumn(_ inspectorWidth: Int) throws {
+    func chartFitsWithInspectorColumn(_ inspectorWidth: Int) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: .chart, in: directory.url)
         let available = Self.pageWidth - CGFloat(inspectorWidth)
-        let width = host(page(.chart), state: state, preferences: preferences)
-            .sizeThatFits(in: CGSize(width: available, height: Self.height)).width
+        let controller = host(page(.chart), state: state, preferences: preferences)
+        let proposal = CGSize(width: available, height: Self.height)
+        let width = controller.sizeThatFits(in: proposal).width
 
         print("Narrow layout [chart, \(inspectorWidth) pt inspector budget]: \(width) / \(available) pt")
         #expect(width > 0 && width <= available)
+        controller.view.setFrameSize(proposal)
+        controller.view.layoutSubtreeIfNeeded()
+        await Task.yield()
+        controller.view.layoutSubtreeIfNeeded()
+        #expect(controller.view.window == nil)
+        let controls = try chartControls(in: controller.view)
+        expectHorizontalContainment(controls, in: CGRect(origin: .zero, size: proposal),
+                                    label: "chart controls, \(inspectorWidth) pt inspector budget")
     }
 
     @Test(arguments: SidebarTab.allCases.map { ($0, false) } + [(.chart, true)])
@@ -92,6 +101,7 @@ struct LayoutOverflowTests {
         controller.view.setFrameSize(proposal)
         controller.view.layoutSubtreeIfNeeded()
         await Task.yield()
+        controller.view.layoutSubtreeIfNeeded()
 
         let viewport = try #require(pageFrames[.viewport])
         let content = try #require(pageFrames[tab == .chart ? .chart : .content])
@@ -104,6 +114,69 @@ struct LayoutOverflowTests {
         #expect(viewport.maxX == Self.windowWidth - inspectorWidth)
         #expect(content.width > 0)
         #expect(content.minX >= viewport.minX && content.maxX <= viewport.maxX)
+
+        if tab == .chart {
+            // The standalone budgets above lay out the native split directly at its proposed width.
+            if !showInspector {
+                expectHorizontalContainment(try chartControls(in: controller.view), in: viewport,
+                                            label: "chart controls")
+            }
+            return
+        }
+
+        let detailViewport = try #require(pageFrames[.detailViewport])
+        let detailContent = try #require(pageFrames[.detailContent])
+        #expect(detailViewport.minX == viewport.minX + 420 + ResizableSidebarPage.dividerWidth)
+        #expect(detailViewport.maxX == viewport.maxX)
+        expectHorizontalContainment(detailContent, in: detailViewport, label: "\(tab.rawValue) detail")
+
+        if tab == .data {
+            let fields = try dataDetailFields(in: controller.view, viewport: detailViewport)
+            expectHorizontalContainment(fields, in: detailViewport, label: "data detail document fields")
+        } else {
+            let body = try #require(pageFrames[.detailBody])
+            expectHorizontalContainment(body, in: detailViewport, label: "\(tab.rawValue) inner detail")
+            if tab == .strategies {
+                let recipe = try #require(pageFrames[.strategyRecipe])
+                expectHorizontalContainment(recipe, in: detailViewport, label: "strategies recipe")
+            }
+        }
+    }
+
+    private func expectHorizontalContainment(_ content: CGRect, in viewport: CGRect, label: String) {
+        let overflow = max(0, content.maxX - viewport.maxX)
+        let measurement = "\(label): viewport x \(viewport.minX)...\(viewport.maxX), "
+            + "content x \(content.minX)...\(content.maxX) (\(content.width) pt), right overflow \(overflow) pt"
+        print(measurement)
+        #expect(content.width.isFinite && content.width > 0, Comment(rawValue: measurement))
+        #expect(content.minX >= viewport.minX - 0.5, Comment(rawValue: measurement))
+        #expect(overflow <= 0.5, Comment(rawValue: measurement))
+    }
+
+    private func chartControls(in hostView: NSView) throws -> CGRect {
+        let split = try #require(descendants(of: hostView).compactMap { $0 as? NSSplitView }.first { !$0.isVertical })
+        let chartPane = try #require(split.arrangedSubviews.first)
+        let controls = descendants(of: chartPane).compactMap { $0 as? NSControl }
+            .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }
+        // Require both selector- and replay-row controls before using their union.
+        #expect(controls.contains { $0 is NSPopUpButton })
+        #expect(controls.contains { $0 is NSSegmentedControl })
+        return controls.reduce(CGRect.null) { $0.union($1.convert($1.bounds, to: hostView)) }
+    }
+
+    private func dataDetailFields(in hostView: NSView, viewport: CGRect) throws -> CGRect {
+        let scroll = try #require(descendants(of: hostView).compactMap { $0 as? NSScrollView }.first { scroll in
+            abs(scroll.convert(scroll.bounds, to: hostView).minX - viewport.minX) <= 0.5
+        })
+        let document = try #require(scroll.documentView)
+        let fields = descendants(of: document).compactMap { $0 as? NSTextField }
+            .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }
+        try #require(!fields.isEmpty)
+        return fields.reduce(CGRect.null) { $0.union($1.convert($1.bounds, to: hostView)) }
+    }
+
+    private func descendants(of view: NSView) -> [NSView] {
+        view.subviews.flatMap { [$0] + descendants(of: $0) }
     }
 
     private func host<V: View>(_ view: V, state: AppState, preferences: InMemoryTestPreferences)

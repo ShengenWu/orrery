@@ -64,6 +64,7 @@ struct FactorsView: View {
                         scopeControls
                         FactorCompareView()
                     }
+                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.detailBody: $0] }
                     .padding(.horizontal, Self.detailHorizontalPadding)
                     .padding(.vertical, 28)
                     .frame(maxWidth: 1000, alignment: .leading)
@@ -74,6 +75,7 @@ struct FactorsView: View {
                         Divider()
                         performance(factor)
                     }
+                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.detailBody: $0] }
                     .padding(.horizontal, Self.detailHorizontalPadding)
                     .padding(.vertical, 28)
                     .frame(maxWidth: 1000, alignment: .leading)
