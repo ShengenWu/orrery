@@ -12,14 +12,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShengenWu/quant-bench/releases"><strong>下载 macOS .dmg</strong></a> ·
+  <a href="https://github.com/ShengenWu/orrery/releases"><strong>下载 macOS .dmg</strong></a> ·
   <a href="#快速上手">快速上手</a> ·
   <a href="#从源码构建">从源码构建</a> ·
   <a href="#开发者">开发者</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShengenWu/quant-bench/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292f?logo=github" alt="GitHub Releases"></a>
+  <a href="https://github.com/ShengenWu/orrery/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292f?logo=github" alt="GitHub Releases"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563eb" alt="Apache-2.0"></a>
   <a href="#快速上手"><img src="https://img.shields.io/badge/macOS%2026%2B-Apple%20Silicon-31363f?logo=apple" alt="macOS 26+ · Apple Silicon"></a>
   <a href="#配置-mcp"><img src="https://img.shields.io/badge/MCP-stdio-087f70" alt="MCP · stdio"></a>
@@ -65,7 +65,7 @@
 
 需要运行 macOS 26 或更高版本的 Apple 芯片 Mac。发行包公开前，请先[从源码构建](#从源码构建)，然后按第 2 步中的源码版说明操作。
 
-发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) 下载 `Orrery-0.1.0-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖到「应用程序」，再推出磁盘映像。备用的 `Orrery-0.1.0-macos-arm64.zip` 仅包含 App。解压后将 `Orrery.app` 移入「应用程序」。
+发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/orrery/releases) 下载 `Orrery-0.1.0-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖到「应用程序」，再推出磁盘映像。备用的 `Orrery-0.1.0-macos-arm64.zip` 仅包含 App。解压后将 `Orrery.app` 移入「应用程序」。
 
 <details>
 <summary>首次打开、Gatekeeper 和 App 隔离路径</summary>
