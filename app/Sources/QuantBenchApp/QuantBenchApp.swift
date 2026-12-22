@@ -38,15 +38,10 @@ struct QuantBenchApp: App {
 
     var body: some Scene {
         WindowGroup("Orrery") {
-            ProposalFillLayout(minWidth: ContentView.minimumWindowWidth, minHeight: 740) {
-                ContentView().environmentObject(appState)
-            }
-            .clipped()
-            .preferredColorScheme(currentAppearance.preferredColorScheme)
-            .onAppear { appDelegate.onWillTerminate = { appState.shutdownEngine() } }
-            .task {
-                await appState.bootstrap()
-            }
+            OrreryRootView(appState: appState)
+                .preferredColorScheme(currentAppearance.preferredColorScheme)
+                .onAppear { appDelegate.onWillTerminate = { appState.shutdownEngine() } }
+                .task { await appState.bootstrap() }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
@@ -85,6 +80,16 @@ struct QuantBenchApp: App {
             SettingsView()
                 .environmentObject(appState)
                 .preferredColorScheme(currentAppearance.preferredColorScheme)
+        }
+    }
+}
+
+struct OrreryRootView: View {
+    let appState: AppState
+
+    var body: some View {
+        ProposalFillLayout(minWidth: ContentView.minimumWindowWidth, minHeight: 740) {
+            ContentView().environmentObject(appState)
         }
     }
 }

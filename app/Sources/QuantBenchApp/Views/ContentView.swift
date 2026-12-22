@@ -202,7 +202,7 @@ struct ContentView: View {
         }
     }
 
-    /// Mount only the active SwiftUI workspace so offscreen Swift Charts/tables consume zero CPU,
+    /// Mount only the active SwiftUI workspace so offscreen charts and tables consume zero CPU,
     /// while keeping `ChartReplayView` (`WKWebView`) warm once visited so returning to K-line never reloads HTML.
     private var page: some View {
         ProposalFillLayout {
@@ -226,7 +226,7 @@ struct ContentView: View {
                     .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.chart: $0] }
             }
         }
-        .clipped()
+        .clipShape(HorizontalClip())
         .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.viewport] = $1 }
     }
 
