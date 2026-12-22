@@ -247,6 +247,7 @@ private struct WidthBudget {
             uses[key] = [WidthBudget(145, Font(size: 10)), WidthBudget(105, .callout)]
         }
         uses["全部"] = [WidthBudget(71, Font(size: 13))]
+        uses["周期"] = [WidthBudget(92, Font(size: 12))]
         for key in ["保存中…", "保存为新运行", "重置"] {
             uses[key, default: []].append(WidthBudget(120, Font(size: 13)))
         }
@@ -652,6 +653,22 @@ private struct WidthBudget {
         // Chart range-selection button: 126 pt slot - 16 glyph - 8 label gap - 24 native pads, sharing the chart-control row with symbol and pickers.
         .init(78, Font(size: 13), [
             "框选",
+        ]),
+        // Indicators button: 112 pt slot minus 16 glyph, 8 gap and 24 native padding.
+        .init(64, Font(size: 13), [
+            "指标",
+        ]),
+        // Restore Defaults button: 144 pt slot minus 24 native padding.
+        .init(120, Font(size: 13), [
+            "恢复默认",
+        ]),
+        // Indicator editor labels share the 92 pt parameter field columns.
+        .init(92, Font(size: 12), [
+            "倍数", "快线", "慢线", "信号线",
+        ]),
+        // Library headings: (440 panel width minus 28 content insets minus 16 gap) / 2.
+        .init(198, Font(size: 12), [
+            "主图", "副图",
         ]),
         // Chart picker label allowance: the 240 pt lower-pane picker reserves 104 for its value, 24 for native arrows and 14 for gap/chrome.
         .init(98, Font(size: 13), [

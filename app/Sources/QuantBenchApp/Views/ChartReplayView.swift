@@ -3,12 +3,16 @@ import SwiftUI
 struct ChartReplayView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
+    @AppStorage("chartIndicators.v1") private var indicatorJSON = ""
+    @State private var showsIndicators = false
+    @State private var focusedIndicatorID: UUID?
     @State private var range: RangeChoice = .all
     @State private var brushMode = false
     @State private var usesSingleControlRow = false
     private let includesWebChart: Bool
 
     static let singleRowControlsMinimumWidth: CGFloat = 1000
+    static let indicatorButtonWidth: CGFloat = 112
 
     init(includesWebChart: Bool = true) {
         self.includesWebChart = includesWebChart
@@ -16,6 +20,13 @@ struct ChartReplayView: View {
 
     private var priceMode: PriceColorMode {
         PriceColorMode(rawValue: priceColorRaw) ?? .greenUp
+    }
+
+    private var indicatorConfig: Binding<IndicatorConfig> {
+        Binding(
+            get: { IndicatorConfig.load(indicatorJSON) },
+            set: { if let encoded = $0.encoded() { indicatorJSON = encoded } }
+        )
     }
 
     enum RangeChoice: String, CaseIterable, Identifiable {
@@ -94,6 +105,9 @@ struct ChartReplayView: View {
             if appState.selectedTab == .chart { Task { await appState.loadChart() } }
         }
         .onChange(of: range) { _, r in apply(r) }
+        .onChange(of: appState.selectedTab) { _, tab in
+            if tab != .chart { showsIndicators = false }
+        }
     }
 
     @ViewBuilder private var chartCanvas: some View {
@@ -106,6 +120,7 @@ struct ChartReplayView: View {
                 priceMode: priceMode,
                 brushRange: appState.brushedRange,
                 brushMode: brushMode,
+                indicators: indicatorConfig.wrappedValue,
                 onVisibleRangeChanged: { from, to in
                     Task { @MainActor in
                         appState.visibleRange = [from, to]
@@ -128,7 +143,8 @@ struct ChartReplayView: View {
                         }
                         await appState.syncUiContext()
                     }
-                }
+                },
+                onIndicatorAction: handleIndicatorAction
             )
         } else {
             Color.clear
@@ -247,6 +263,20 @@ struct ChartReplayView: View {
             .toggleStyle(.button)
             .help("框选（或按住 Shift 拖动）")
 
+            Button {
+                focusedIndicatorID = nil
+                showsIndicators.toggle()
+            } label: {
+                Label("指标", systemImage: "waveform.path")
+                    .font(.system(size: 13))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(maxWidth: Self.indicatorButtonWidth)
+            .popover(isPresented: $showsIndicators, arrowEdge: .bottom) {
+                IndicatorPanel(config: indicatorConfig, focusedID: $focusedIndicatorID)
+            }
+
             if let b = appState.replayBundle, b.isIntraday {
                 FactTag(text: String(localized: "\(b.frequency) · \(b.candles.count) 根"), truncates: true)
             } else {
@@ -257,6 +287,22 @@ struct ChartReplayView: View {
                 .labelsHidden()
                 .frame(minWidth: 0, maxWidth: 180)
             }
+        }
+    }
+
+    private func handleIndicatorAction(_ id: UUID, _ action: IndicatorAction) {
+        var config = indicatorConfig.wrappedValue
+        guard config.instances.contains(where: { $0.id == id }) else { return }
+        switch action {
+        case .toggle:
+            config.update(id) { $0.visible.toggle() }
+            indicatorConfig.wrappedValue = config
+        case .remove:
+            config.remove(id)
+            indicatorConfig.wrappedValue = config
+        case .settings:
+            focusedIndicatorID = id
+            showsIndicators = true
         }
     }
 
