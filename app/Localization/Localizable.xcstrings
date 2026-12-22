@@ -2440,6 +2440,29 @@
         }
       }
     },
+    "主图": {
+      "comment": "maxWidthPt: 198; font: 12 regular; Each template column holds (440 panel width minus 28 content insets minus 16 gap) / 2.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主图"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主圖"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Price pane"
+          }
+        }
+      }
+    },
     "买": {
       "comment": "maxWidthPt: 60; font: 13 regular; Trade table direction value: 72 minimum column - 12 native cell insets.",
       "localizations": {
@@ -3090,6 +3113,74 @@
         }
       }
     },
+    "信号线": {
+      "comment": "maxWidthPt: 92; font: 12 regular; Indicator editor label shares the 92 pt parameter field column.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "信号线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "訊號線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signal"
+          }
+        }
+      }
+    },
+    "倍数": {
+      "comment": "maxWidthPt: 92; font: 12 regular; Indicator editor label shares the 92 pt parameter field column.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "倍数"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "倍數"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Multiplier"
+          }
+        }
+      }
+    },
+    "倍数需在 %1$@–%2$@ 之间": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "倍数需在 %1$@–%2$@ 之间"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "倍數須介於 %1$@–%2$@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Multiplier must be between %1$@ and %2$@."
+          }
+        }
+      }
+    },
     "停止该引擎": {
       "comment": "maxWidthPt: 130; font: 13 regular; Status banner actions: 720 - 28 explicit margins - 20 HStack gaps - 18 close - 500 message reserve - 24 native control padding.",
       "localizations": {
@@ -3673,6 +3764,28 @@
         }
       }
     },
+    "删除": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove"
+          }
+        }
+      }
+    },
     "刷新": {
       "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
@@ -3714,6 +3827,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Top %@"
+          }
+        }
+      }
+    },
+    "副图": {
+      "comment": "maxWidthPt: 198; font: 12 regular; Each template column holds (440 panel width minus 28 content insets minus 16 gap) / 2.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "副图"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "副圖"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lower pane"
           }
         }
       }
@@ -4279,6 +4415,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "Timeframe"
+          }
+        }
+      }
+    },
+    "周期需在 %1$lld–%2$lld 之间": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "周期需在 %1$lld–%2$lld 之间"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "週期須介於 %1$lld–%2$lld"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Period must be between %1$lld and %2$lld."
+          }
+        }
+      }
+    },
+    "唐奇安通道": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "唐奇安通道"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "唐奇安通道"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Donchian Channel"
           }
         }
       }
@@ -5303,6 +5483,28 @@
         }
       }
     },
+    "尚未添加指标": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未添加指标"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未新增指標"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No indicators added"
+          }
+        }
+      }
+    },
     "展开全部 %lld 只标的": {
       "comment": "maxWidthPt: 170; font: 13 regular; Trade breakdown expansion button: 600 minimum canvas - 32 panel padding - 24 native chrome - 374 peer-space allocation; measures through 12,345 symbols.",
       "localizations": {
@@ -5720,6 +5922,28 @@
         }
       }
     },
+    "已添加": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已添加"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已新增"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Added"
+          }
+        }
+      }
+    },
     "已请求停止引擎，请在进程退出后重新打开工作区。": {
       "localizations": {
         "zh-Hans": {
@@ -5850,6 +6074,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "Default Market Source"
+          }
+        }
+      }
+    },
+    "布林带": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "布林带"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "布林通道"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bollinger Bands"
+          }
+        }
+      }
+    },
+    "平均真实波幅": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "平均真实波幅"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "平均真實波幅"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Average True Range"
           }
         }
       }
@@ -6458,6 +6726,51 @@
         }
       }
     },
+    "快线": {
+      "comment": "maxWidthPt: 92; font: 12 regular; Indicator editor label shares the 92 pt parameter field column.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fast"
+          }
+        }
+      }
+    },
+    "快线周期需小于慢线周期": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快线周期需小于慢线周期"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快線週期須小於慢線週期"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The fast period must be shorter than the slow period."
+          }
+        }
+      }
+    },
     "总敞口 %@": {
       "localizations": {
         "zh-Hans": {
@@ -6503,6 +6816,29 @@
         }
       }
     },
+    "恢复默认": {
+      "comment": "maxWidthPt: 120; font: 13 regular; Indicator panel restore button: 144 pt slot minus 24 native padding.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复默认"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢復預設"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore Defaults"
+          }
+        }
+      }
+    },
     "情绪": {
       "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
@@ -6522,6 +6858,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Sentiment"
+          }
+        }
+      }
+    },
+    "慢线": {
+      "comment": "maxWidthPt: 92; font: 12 regular; Indicator editor label shares the 92 pt parameter field column.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "慢线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "慢線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slow"
           }
         }
       }
@@ -6568,6 +6927,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Volume"
+          }
+        }
+      }
+    },
+    "成交量与均量线": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成交量与均量线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成交量與均量線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Volume and Volume Moving Averages"
           }
         }
       }
@@ -7140,6 +7521,73 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "指数平滑异同移动平均线": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指数平滑异同移动平均线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指數平滑異同移動平均線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moving Average Convergence Divergence"
+          }
+        }
+      }
+    },
+    "指数移动平均线": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指数移动平均线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指數移動平均線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exponential Moving Average"
+          }
+        }
+      }
+    },
+    "指标": {
+      "comment": "maxWidthPt: 64; font: 13 regular; Chart indicator button: 112 pt slot minus 16 glyph, 8 gap and 24 native padding.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指标"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指標"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indicators"
           }
         }
       }
@@ -8354,6 +8802,28 @@
         }
       }
     },
+    "显示": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "顯示"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show"
+          }
+        }
+      }
+    },
     "显示 Agent 批注与动态": {
       "localizations": {
         "zh-Hans": {
@@ -8797,6 +9267,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "View %@"
+          }
+        }
+      }
+    },
+    "柱 = DIF − DEA": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "柱 = DIF − DEA"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "柱狀值 = DIF − DEA"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Histogram = DIF − DEA"
           }
         }
       }
@@ -10120,6 +10612,28 @@
         }
       }
     },
+    "滚动成交量加权平均价": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滚动成交量加权平均价"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滾動成交量加權平均價"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rolling Volume-Weighted Average Price"
+          }
+        }
+      }
+    },
     "滞后 %lld 根开盘": {
       "comment": "maxWidthPt: 116; font: 12 regular mono; Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.",
       "localizations": {
@@ -10251,6 +10765,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Leave blank for an Orrery-managed engine. Takes effect after restart."
+          }
+        }
+      }
+    },
+    "相对强弱指标": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相对强弱指标"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相對強弱指標"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relative Strength Index"
           }
         }
       }
@@ -10544,6 +11080,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Strategy name"
+          }
+        }
+      }
+    },
+    "简单移动平均线": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "简单移动平均线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "簡單移動平均線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Simple Moving Average"
           }
         }
       }
@@ -11680,6 +12238,28 @@
         }
       }
     },
+    "超级趋势": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超级趋势"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超級趨勢"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SuperTrend"
+          }
+        }
+      }
+    },
     "超额": {
       "comment": "maxWidthPt: 49; font: 12 regular; RunCompareView excess-return column from the shared 446 pt metric allocation.",
       "localizations": {
@@ -12349,6 +12929,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "Limit Price"
+          }
+        }
+      }
+    },
+    "随机指标": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "随机指标"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隨機指標"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KDJ Stochastic Oscillator"
+          }
+        }
+      }
+    },
+    "隐藏": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隱藏"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide"
           }
         }
       }

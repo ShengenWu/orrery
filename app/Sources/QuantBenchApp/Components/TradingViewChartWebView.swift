@@ -1,6 +1,10 @@
 import SwiftUI
 import WebKit
 
+enum IndicatorAction: String {
+    case toggle, remove, settings
+}
+
 struct TradingViewChartWebView: NSViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
     var isActive: Bool = true
@@ -10,33 +14,46 @@ struct TradingViewChartWebView: NSViewRepresentable {
     var priceMode: PriceColorMode = .greenUp
     var brushRange: [String]? = nil
     var brushMode: Bool = false
+    var indicators: IndicatorConfig = .defaults
     let onVisibleRangeChanged: (String, String) -> Void
     let onMarkerSelected: (String, String) -> Void
     var onBrush: ([String]?) -> Void = { _ in }
+    var onIndicatorAction: (UUID, IndicatorAction) -> Void = { _, _ in }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            onVisibleRangeChanged: onVisibleRangeChanged,
-            onMarkerSelected: onMarkerSelected,
-            onBrush: onBrush
-        )
+    private static let messageNames = [
+        "onChartReady", "onVisibleRangeChanged", "onMarkerSelected", "onLog", "onBrush", "onIndicatorAction"
+    ]
+
+    private static var indicatorLabels: [String: String] {
+        var labels = [
+            "title": String(localized: "Orrery K 线图"),
+            "language": Bundle.main.preferredLocalizations.first ?? "zh-Hans",
+            "open": String(localized: "开"),
+            "high": String(localized: "高"),
+            "low": String(localized: "低"),
+            "close": String(localized: "收"),
+            "show": String(localized: "显示"),
+            "hide": String(localized: "隐藏"),
+            "remove": String(localized: "删除"),
+            "settings": String(localized: "设置"),
+            "macdHistogram": String(localized: "柱 = DIF − DEA")
+        ]
+        for kind in IndicatorKind.allCases { labels[kind.rawValue] = kind.name }
+        return labels
     }
 
-    func makeNSView(context: Context) -> WKWebView {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ChartContainer {
         let contentController = WKUserContentController()
-        contentController.add(context.coordinator, name: "onChartReady")
-        contentController.add(context.coordinator, name: "onVisibleRangeChanged")
-        contentController.add(context.coordinator, name: "onMarkerSelected")
-        contentController.add(context.coordinator, name: "onLog")
-        contentController.add(context.coordinator, name: "onBrush")
-        if let script = Self.legendLocalizationScript {
-            contentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd,
-                                                         forMainFrameOnly: true))
+        for name in Self.messageNames {
+            contentController.add(context.coordinator, name: name)
         }
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.websiteDataStore = .nonPersistent()
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.setValue(false, forKey: "drawsBackground")
@@ -46,106 +63,129 @@ struct TradingViewChartWebView: NSViewRepresentable {
         if let htmlURL = Bundle.module.url(forResource: "chart", withExtension: "html", subdirectory: "Resources/ChartWeb") {
             webView.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())
         }
-        return webView
+        return ChartContainer(webView: webView)
     }
 
-    private static var legendLocalizationScript: String? {
-        let labels = [
-            String(localized: "Orrery K 线图"),
-            String(localized: "开"), String(localized: "高"),
-            String(localized: "低"), String(localized: "收"),
-        ]
-        guard let data = try? JSONEncoder().encode(labels) else { return nil }
-        let json = String(decoding: data, as: UTF8.self)
-        // ChartWeb owns the crosshair and rewrites this legend on every update.
-        // Replace just its OHLC suffix, leaving symbols, dates and prices intact.
-        return #"""
-        (() => {
-            const [title, open, high, low, close] = \#(json);
-            document.title = title;
-            const legend = document.getElementById('legend');
-            if (!legend) return;
-            const localize = () => {
-                const text = legend.textContent;
-                const translation = text.replace(
-                    /   \u5f00 (\S+)   \u9ad8 (\S+)   \u4f4e (\S+)   \u6536 (\S+)$/,
-                    (_, o, h, l, c) => `   ${open} ${o}   ${high} ${h}   ${low} ${l}   ${close} ${c}`
-                );
-                if (translation !== text) legend.textContent = translation;
-            };
-            new MutationObserver(localize).observe(legend, { childList: true, characterData: true, subtree: true });
-            localize();
-        })();
-        """#
+    func updateNSView(_ nsView: ChartContainer, context: Context) {
+        let coordinator = context.coordinator
+        nsView.setActive(isActive)
+        coordinator.pendingIsActive = isActive
+        coordinator.pendingBundle = bundle
+        coordinator.pendingFocusRange = focusRange
+        coordinator.pendingSelectedTradeId = selectedTradeId
+        coordinator.pendingTheme = colorScheme == .dark ? "dark" : "light"
+        coordinator.pendingUpHex = priceMode.upHex
+        coordinator.pendingDownHex = priceMode.downHex
+        coordinator.pendingBrush = brushRange
+        coordinator.pendingBrushMode = brushMode
+        coordinator.pendingIndicators = indicators
+        coordinator.onVisibleRangeChanged = onVisibleRangeChanged
+        coordinator.onMarkerSelected = onMarkerSelected
+        coordinator.onBrush = onBrush
+        coordinator.onIndicatorAction = onIndicatorAction
+        coordinator.flushPending()
     }
 
-    func updateNSView(_ nsView: WKWebView, context: Context) {
-        context.coordinator.pendingBundle = bundle
-        context.coordinator.pendingFocusRange = focusRange
-        context.coordinator.pendingSelectedTradeId = selectedTradeId
-        context.coordinator.pendingTheme = colorScheme == .dark ? "dark" : "light"
-        context.coordinator.pendingUpHex = priceMode.upHex
-        context.coordinator.pendingDownHex = priceMode.downHex
-        context.coordinator.pendingBrush = brushRange
-        context.coordinator.pendingBrushMode = brushMode
-        if context.coordinator.isReady, isActive {
-            context.coordinator.flushPending()
+    static func dismantleNSView(_ nsView: ChartContainer, coordinator: Coordinator) {
+        let webView = nsView.webView
+        coordinator.pendingIsActive = false
+        coordinator.webView = nil
+        for name in messageNames {
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: name)
+        }
+        webView.evaluateJavaScript("window.qbChart?.dispose();", completionHandler: nil)
+        webView.stopLoading()
+    }
+
+    /// SwiftUI can lay out the retained container while another tab is visible.
+    /// The child keeps its last frame until the chart becomes active again.
+    final class ChartContainer: NSView {
+        let webView: WKWebView
+        private var isActive = false
+
+        init(webView: WKWebView) {
+            self.webView = webView
+            super.init(frame: .zero)
+            addSubview(webView)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        func setActive(_ active: Bool) {
+            guard active != isActive else { return }
+            isActive = active
+            resizeWebView()
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            resizeWebView()
+        }
+
+        private func resizeWebView() {
+            if isActive, webView.frame != bounds {
+                webView.frame = bounds
+            }
         }
     }
 
     final class Coordinator: NSObject, WKScriptMessageHandler {
         weak var webView: WKWebView?
-        var isReady = false
+        private var isReady = false
+        var pendingIsActive = false
         var pendingBundle: ChartBundle?
         var pendingFocusRange: [String]?
         var pendingSelectedTradeId: String?
-        var pendingTheme: String = "dark"
-        var pendingUpHex: String = PriceColorMode.greenHex
-        var pendingDownHex: String = PriceColorMode.redHex
+        var pendingTheme = "dark"
+        var pendingUpHex = PriceColorMode.greenHex
+        var pendingDownHex = PriceColorMode.redHex
         var pendingBrush: [String]?
         var pendingBrushMode = false
-        /// What the page shows now; the page itself reports drags, so only push changes made in Swift.
-        var shownBrush: [String]?
+        var pendingIndicators = IndicatorConfig.defaults
+
+        private var shownActive = false
+        private var shownBrush: [String]?
         private var shownBrushMode = false
         private var renderedBundle: ChartBundle?
-        private var lastFocusKey: String = ""
-        private var lastSelectedTradeId: String? = nil
-        private var lastPaletteKey: String = ""
+        private var renderedIndicators: IndicatorConfig?
+        private var lastFocusRange: [String]?
+        private var lastSelectedTradeId: String?
+        private var lastPaletteKey = ""
 
-        let onVisibleRangeChanged: (String, String) -> Void
-        let onMarkerSelected: (String, String) -> Void
-        let onBrush: ([String]?) -> Void
-
-        init(
-            onVisibleRangeChanged: @escaping (String, String) -> Void,
-            onMarkerSelected: @escaping (String, String) -> Void,
-            onBrush: @escaping ([String]?) -> Void
-        ) {
-            self.onVisibleRangeChanged = onVisibleRangeChanged
-            self.onMarkerSelected = onMarkerSelected
-            self.onBrush = onBrush
-        }
+        var onVisibleRangeChanged: (String, String) -> Void = { _, _ in }
+        var onMarkerSelected: (String, String) -> Void = { _, _ in }
+        var onBrush: ([String]?) -> Void = { _ in }
+        var onIndicatorAction: (UUID, IndicatorAction) -> Void = { _, _ in }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            switch message.name {
-            case "onChartReady":
+            guard webView != nil, message.frameInfo.isMainFrame else { return }
+            if message.name == "onChartReady" {
                 isReady = true
                 flushPending()
+                return
+            }
+            guard pendingIsActive else { return }
+            let payload = message.body as? [String: String] ?? [:]
+            switch message.name {
             case "onVisibleRangeChanged":
-                if let dict = message.body as? [String: String],
-                   let from = dict["from"], let to = dict["to"] {
+                if let from = payload["from"], let to = payload["to"] {
                     onVisibleRangeChanged(from, to)
                 }
             case "onMarkerSelected":
-                if let dict = message.body as? [String: String],
-                   let tradeId = dict["tradeId"], let time = dict["time"] {
+                if let tradeId = payload["tradeId"], let time = payload["time"] {
                     onMarkerSelected(tradeId, time)
                 }
             case "onBrush":
-                if let dict = message.body as? [String: String], let from = dict["from"], let to = dict["to"] {
-                    let r: [String]? = from.isEmpty ? nil : [from, to]
-                    shownBrush = r
-                    onBrush(r)
+                if let from = payload["from"], let to = payload["to"] {
+                    let range = from.isEmpty ? nil : [from, to]
+                    shownBrush = range
+                    onBrush(range)
+                }
+            case "onIndicatorAction":
+                if let rawID = payload["id"], let id = UUID(uuidString: rawID),
+                   let rawAction = payload["action"], let action = IndicatorAction(rawValue: rawAction) {
+                    onIndicatorAction(id, action)
                 }
             case "onLog":
                 print("[chart] \(message.body)")
@@ -155,54 +195,76 @@ struct TradingViewChartWebView: NSViewRepresentable {
         }
 
         func flushPending() {
-            guard let webView else { return }
+            guard isReady, let webView else { return }
+            var calls: [String] = []
+            func call(_ method: String, _ arguments: String...) {
+                calls.append("chart.\(method)(\(arguments.joined(separator: ", ")));")
+            }
+            func json<T: Encodable>(_ value: T) -> String? {
+                (try? JSONEncoder().encode(value)).map { String(decoding: $0, as: UTF8.self) }
+            }
+            defer {
+                if !calls.isEmpty {
+                    // The page coalesces indicator rendering after this batch, so
+                    // simultaneous bundle and parameter changes use the latest pair.
+                    let commands = calls.joined(separator: "\n")
+                    webView.evaluateJavaScript("if (window.qbChart) { const chart = window.qbChart; \(commands) }",
+                                               completionHandler: nil)
+                }
+            }
+
+            if pendingIsActive != shownActive {
+                shownActive = pendingIsActive
+                call("setVisible", String(pendingIsActive))
+            }
+            guard pendingIsActive else { return }
+
             let paletteKey = "\(pendingTheme)|\(pendingUpHex)|\(pendingDownHex)"
             if paletteKey != lastPaletteKey {
                 lastPaletteKey = paletteKey
-                webView.evaluateJavaScript(
-                    "window.qbChart && window.qbChart.setTheme('\(pendingTheme)', '\(pendingUpHex)', '\(pendingDownHex)');",
-                    completionHandler: nil
-                )
+                call("setTheme", "\"\(pendingTheme)\"", "\"\(pendingUpHex)\"", "\"\(pendingDownHex)\"")
             }
-            if pendingBundle != renderedBundle {
+            if pendingIndicators != renderedIndicators,
+               let settings = pendingIndicators.encoded(), let labels = json(TradingViewChartWebView.indicatorLabels) {
+                renderedIndicators = pendingIndicators
+                call("setIndicators", settings, labels)
+            }
+            let bundleChanged = pendingBundle != renderedBundle
+            if bundleChanged {
                 if let bundle = pendingBundle {
                     let labels = bundle.trades.reduce(into: [String: String]()) { labels, trade in
                         labels[trade.id] = "\(QB.tradeDirection(trade)) · \(QB.formatTradeReason(trade.reason))"
                     }
-                    let encoder = JSONEncoder()
-                    if let data = try? encoder.encode(bundle), let labelData = try? encoder.encode(labels) {
-                        let json = String(decoding: data, as: UTF8.self)
-                        let labelJSON = String(decoding: labelData, as: UTF8.self)
-                        webView.evaluateJavaScript("window.qbChart && window.qbChart.setBundle(\(json), \(labelJSON));", completionHandler: nil)
+                    if let data = json(bundle), let localized = json(labels) {
+                        call("setBundle", data, localized)
                         renderedBundle = bundle
                     }
                 } else {
-                    webView.evaluateJavaScript("window.qbChart && window.qbChart.setBundle({});", completionHandler: nil)
+                    call("setBundle", "{}")
                     renderedBundle = nil
                 }
-                lastFocusKey = ""
+                lastFocusRange = nil
             }
-            if pendingSelectedTradeId != lastSelectedTradeId {
+            if pendingSelectedTradeId != lastSelectedTradeId, let id = json(pendingSelectedTradeId) {
                 lastSelectedTradeId = pendingSelectedTradeId
-                let arg = pendingSelectedTradeId.map { "'\($0)'" } ?? "null"
-                webView.evaluateJavaScript("window.qbChart && window.qbChart.setSelectedTrade(\(arg));", completionHandler: nil)
+                call("setSelectedTrade", id)
             }
             if pendingBrushMode != shownBrushMode {
                 shownBrushMode = pendingBrushMode
-                webView.evaluateJavaScript("window.qbChart && window.qbChart.setBrushMode(\(pendingBrushMode));", completionHandler: nil)
+                call("setBrushMode", String(pendingBrushMode))
             }
-            if pendingBrush != shownBrush {
+            if bundleChanged || pendingBrush != shownBrush {
                 shownBrush = pendingBrush
-                let js = pendingBrush.map { "window.qbChart && window.qbChart.setBrush('\($0[0])', '\($0[1])');" }
-                    ?? "window.qbChart && window.qbChart.setBrush(null, null);"
-                webView.evaluateJavaScript(js, completionHandler: nil)
+                if let range = pendingBrush, range.count == 2, let from = json(range[0]), let to = json(range[1]) {
+                    call("setBrush", from, to)
+                } else {
+                    call("setBrush", "null", "null")
+                }
             }
-            if let range = pendingFocusRange, range.count == 2 {
-                let fkey = "\(range[0])|\(range[1])"
-                if fkey != lastFocusKey {
-                    lastFocusKey = fkey
-                    let js = "window.qbChart && window.qbChart.focusRange('\(range[0])', '\(range[1])');"
-                    webView.evaluateJavaScript(js, completionHandler: nil)
+            if pendingFocusRange != lastFocusRange {
+                lastFocusRange = pendingFocusRange
+                if let range = pendingFocusRange, range.count == 2, let from = json(range[0]), let to = json(range[1]) {
+                    call("focusRange", from, to)
                 }
             }
         }

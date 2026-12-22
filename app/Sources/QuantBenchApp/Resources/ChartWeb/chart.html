@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Orrery Chart</title>
+<title></title>
 <script src="lightweight-charts.standalone.production.js"></script>
+<script src="indicators.js"></script>
 <style>
   html, body {
     margin: 0;
@@ -49,57 +50,72 @@
     position: absolute;
     top: 6px;
     left: 12px;
+    right: 64px;
     z-index: 10;
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 10px;
+    width: fit-content;
+    max-width: calc(100% - 76px);
     font-size: 12px;
-    font-variant-numeric: tabular-nums;
     color: rgba(220, 226, 236, 0.82);
     pointer-events: none;
   }
-  #legend {
+  #legend, #trade-readout {
+    display: block;
     white-space: pre;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  #overlay-toggles {
+  #indicator-legend {
+    display: grid;
+    gap: 2px;
+    width: fit-content;
+    max-width: 100%;
+    max-height: min(39vh, 184px);
+    overflow-y: auto;
+    margin-top: 3px;
+    pointer-events: auto;
+    overscroll-behavior: contain;
+  }
+  .indicator-row {
     display: flex;
     align-items: center;
-    gap: 6px;
-    pointer-events: auto;
-  }
-  .ov-toggle {
-    appearance: none;
-    border: 1px solid rgba(128, 138, 156, 0.24);
-    background: rgba(128, 138, 156, 0.10);
-    color: inherit;
-    border-radius: 999px;
-    min-block-size: 24px;
-    padding: 2px 9px;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font: inherit;
+    width: fit-content;
+    max-width: 100%;
+    gap: 4px;
+    min-height: 21px;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: var(--indicator-background, rgba(20, 24, 32, 0.79));
     font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    cursor: pointer;
-    transition: opacity 0.15s ease, background-color 0.15s ease;
   }
-  .ov-toggle:hover {
-    background: rgba(128, 138, 156, 0.20);
+  .indicator-row[data-visible="false"] .indicator-readout {
+    opacity: 0.55;
   }
-  .ov-toggle[aria-pressed="false"] {
-    opacity: 0.42;
-  }
-  .ov-toggle:focus-visible {
-    outline: 2px solid #5c8cff;
-    outline-offset: 2px;
-  }
-  .ov-dot {
+  .indicator-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    flex-shrink: 0;
+    flex: none;
+  }
+  .indicator-readout {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .indicator-action {
+    appearance: none;
+    border: 0;
+    border-radius: 3px;
+    padding: 0;
+    width: 18px;
+    height: 18px;
+    flex: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .indicator-action:hover, .indicator-action:focus-visible {
+    background: rgba(125, 145, 178, 0.25);
   }
   #sub-legend {
     position: absolute;
@@ -119,7 +135,7 @@
   <div id="main-chart">
     <div id="legend-bar">
       <span id="legend"></span>
-      <div id="overlay-toggles"></div>
+      <div id="indicator-legend"></div>
       <span id="trade-readout"></span>
     </div>
     <div id="brush"></div>
@@ -133,11 +149,25 @@
   const legendBarEl = document.getElementById('legend-bar');
   const legendEl = document.getElementById('legend');
   const tradeReadoutEl = document.getElementById('trade-readout');
-  const overlayTogglesEl = document.getElementById('overlay-toggles');
+  const indicatorLegendEl = document.getElementById('indicator-legend');
   const subLegendEl = document.getElementById('sub-legend');
 
   let mainChart, candleSeries, volumeSeries;
-  let overlayEntries = []; // [{ id, name, color, visible, series, byTime, lastVal, valEl }]
+  const computeIndicator = IndicatorMath.createCache();
+  const indicatorEntries = new Map();
+  const listenerLifetime = new AbortController();
+  const listenerOptions = { signal: listenerLifetime.signal };
+  let config = { overlays: [], volume: {} };
+  let indicatorLabels = {};
+  let indicatorRenderQueued = false, indicatorDirty = false;
+  let theme = 'dark';
+  let visible = false;
+  let disposed = false;
+  let sizeObserver = null;
+  let fitFrame = null;
+  let candleTimes = [];
+  let candleIndices = new Map();
+  let legendTime = null, legendBar = null;
   let subChart, subLineSeries;
   let subMeta = null;      // { name, byTime, lastVal }
   let rawCandles = [];
@@ -212,7 +242,7 @@
   let brush = null;
   let dragStartX = null;
 
-  window.addEventListener('error', e => postSwift('onLog', 'JS error: ' + e.message + ' @' + e.lineno));
+  window.addEventListener('error', e => postSwift('onLog', 'JS error: ' + e.message + ' @' + e.lineno), listenerOptions);
 
   function postSwift(name, payload) {
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[name]) {
@@ -223,7 +253,6 @@
   let upColor = '#33b378';
   let downColor = '#e6544f';
   let currentSymbol = '';
-  let lastSummary = '';
 
   function hexAlpha(hex, alpha) {
     const h = hex.replace('#', '');
@@ -241,15 +270,15 @@
   }
 
   function updateLegendReadouts(timeKey, bar) {
-    if (bar) {
-      legendEl.textContent = `${currentSymbol}   ${timeKey}   开 ${bar.open.toFixed(2)}   高 ${bar.high.toFixed(2)}   低 ${bar.low.toFixed(2)}   收 ${bar.close.toFixed(2)}`;
-    } else {
-      legendEl.textContent = lastSummary;
-    }
-    overlayEntries.forEach(entry => {
-      const v = timeKey && entry.byTime.has(timeKey) ? entry.byTime.get(timeKey) : entry.lastVal;
-      entry.valEl.textContent = Number.isFinite(v) ? ` ${v.toFixed(2)}` : '';
-    });
+    legendTime = timeKey;
+    legendBar = bar;
+    const last = rawCandles[rawCandles.length - 1];
+    const readout = bar || last;
+    const time = bar ? timeKey : (last ? label(candleTimes[candleTimes.length - 1]) : '');
+    legendEl.textContent = readout
+      ? `${currentSymbol}   ${time}   ${indicatorLabels.open || ''} ${readout.open.toFixed(2)}   ${indicatorLabels.high || ''} ${readout.high.toFixed(2)}   ${indicatorLabels.low || ''} ${readout.low.toFixed(2)}   ${indicatorLabels.close || ''} ${readout.close.toFixed(2)}`
+      : currentSymbol;
+    updateIndicatorValues();
     if (subMeta) {
       const sv = timeKey && subMeta.byTime.has(timeKey) ? subMeta.byTime.get(timeKey) : subMeta.lastVal;
       subLegendEl.textContent = Number.isFinite(sv)
@@ -262,28 +291,248 @@
     if (!volumeSeries) return;
     const upFill = hexAlpha(upColor, 0.25);
     const downFill = hexAlpha(downColor, 0.25);
-    const vols = rawCandles.map(c => ({
-      time: tv(c.time),
-      value: c.volume,
-      color: c.close >= c.open ? upFill : downFill,
-    }));
-    volumeSeries.setData(vols);
+    volumeSeries.setData(rawCandles.map((candle, index) => Number.isFinite(candle.volume) ? {
+      time: candleTimes[index],
+      value: candle.volume,
+      color: candle.close >= candle.open ? upFill : downFill,
+    } : { time: candleTimes[index] }));
+  }
+
+  const shortNames = {
+    sma: 'SMA', ema: 'EMA', boll: 'BOLL', donchian: 'Donchian', vwap: 'VWAP', supertrend: 'SuperTrend',
+    volume: 'VOL MA', macd: 'MACD', rsi: 'RSI', atr: 'ATR', kdj: 'KDJ',
+  };
+
+  const palettes = {
+    dark: ['#78aaff', '#ffbe64', '#e995ef', '#5ad8c2', '#c4d967', '#ff8d81', '#ac99ff', '#72c6ed'],
+    light: ['#2358ba', '#965100', '#96379c', '#00796b', '#5e7100', '#bc483b', '#6946b4', '#006c92'],
+  };
+
+  function indicatorName({ kind, params: p }) {
+    const values = {
+      boll: [p.period, p.mult],
+      supertrend: [p.period, p.mult],
+      volume: [p.fast, p.slow],
+      macd: [p.fast, p.slow, p.signal],
+      kdj: [p.period, p.m1, p.m2],
+    }[kind] || [p.period];
+    return `${shortNames[kind]} ${values.join('/')}`;
+  }
+
+  function seriesSpecs(instance, result, base) {
+    const palette = palettes[theme];
+    const line = (key, color, extra = {}) => ({ key, color, ...extra });
+    switch (instance.kind) {
+      case 'boll':
+      case 'donchian':
+        return [line('middle', base), line('upper', hexAlpha(base, 0.63)), line('lower', hexAlpha(base, 0.63))];
+      case 'supertrend':
+        return [line('line', base, { pointColor: (_, index) => result.direction[index] === 1 ? base : hexAlpha(base, 0.6) })];
+      case 'volume':
+        return [
+          line('fast', palette[2], { enabled: config.volume.fastVisible }),
+          line('slow', palette[3], { enabled: config.volume.slowVisible }),
+        ];
+      case 'macd':
+        return [
+          { key: 'histogram', color: upColor, histogram: true,
+            pointColor: value => hexAlpha(value >= 0 ? upColor : downColor, 0.68) },
+          line('dif', palette[0]), line('dea', palette[1]),
+        ];
+      case 'kdj':
+        return [line('k', palette[0]), line('d', palette[1]), line('j', palette[2])];
+      default:
+        return [line('line', base)];
+    }
+  }
+
+  function scaleId(instance) {
+    if (instance.kind === 'volume') return 'volume';
+    return config.subPane?.id === instance.id ? 'indicator' : 'right';
+  }
+
+  function setPaneMargins() {
+    const hasSubPane = !!config.subPane?.visible;
+    mainChart.priceScale('right').applyOptions({ scaleMargins: { top: 0, bottom: hasSubPane ? 0.38 : 0.22 } });
+    volumeSeries.priceScale().applyOptions({ scaleMargins: { top: hasSubPane ? 0.64 : 0.80, bottom: hasSubPane ? 0.24 : 0 } });
+    if (config.subPane) {
+      mainChart.priceScale('indicator').applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
+    }
+  }
+
+  function addIndicatorSeries(spec, instance) {
+    const options = {
+      priceScaleId: scaleId(instance),
+      color: spec.color,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    };
+    if (spec.histogram) return mainChart.addHistogramSeries(options);
+    const series = mainChart.addLineSeries({ ...options, lineWidth: 1, crosshairMarkerVisible: false });
+    if (instance.kind === 'rsi') {
+      series.applyOptions({
+        autoscaleInfoProvider(original) {
+          const info = original();
+          if (info) {
+            info.priceRange.minValue = Math.min(30, info.priceRange.minValue);
+            info.priceRange.maxValue = Math.max(70, info.priceRange.maxValue);
+          }
+          return info;
+        },
+      });
+      for (const price of [30, 70]) {
+        series.createPriceLine({
+          price, color: 'rgba(135, 145, 163, 0.70)',
+          lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: false,
+        });
+      }
+    }
+    return series;
+  }
+
+  function updateIndicatorSeries(entry, instance, specs, result) {
+    const paintKey = `${theme}|${upColor}|${downColor}|${instance.colorIndex}`;
+    for (const spec of specs) {
+      const shown = instance.visible && spec.enabled !== false;
+      let channel = entry.series.get(spec.key);
+      if (!channel) {
+        channel = { api: addIndicatorSeries(spec, instance) };
+        entry.series.set(spec.key, channel);
+      }
+      if (channel.shown !== shown || channel.color !== spec.color) {
+        channel.api.applyOptions({ visible: shown, color: spec.color });
+        channel.shown = shown;
+        channel.color = spec.color;
+      }
+      if (entry.result !== result || (spec.pointColor && entry.paintKey !== paintKey)) {
+        // Plot warm-up and gaps as library whitespace points. v4 can bridge a
+        // gap between two defined values; make that connector transparent.
+        if (spec.histogram) {
+          channel.api.setData(result[spec.key].map((value, index) => value === null
+            ? { time: candleTimes[index] }
+            : { time: candleTimes[index], value, color: spec.pointColor(value, index) }));
+        } else {
+          const points = result[spec.key].map((value, index) => ({
+            time: candleTimes[index], value, color: spec.pointColor?.(value, index),
+          }));
+          channel.api.setData(lineData(points, { color: 'transparent' }));
+        }
+      }
+    }
+    entry.result = result;
+    entry.paintKey = paintKey;
+  }
+
+  function legendRow(entry, instance, color) {
+    const row = document.createElement('div');
+    row.className = 'indicator-row';
+    row.dataset.visible = instance.visible;
+    const dot = document.createElement('span');
+    dot.className = 'indicator-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    dot.style.backgroundColor = color;
+    const readout = document.createElement('span');
+    readout.className = 'indicator-readout';
+    const parameters = indicatorName(instance);
+    const fullName = indicatorLabels[instance.kind] || parameters;
+    readout.title = instance.kind === 'macd' ? `${fullName} · ${indicatorLabels.macdHistogram}` : fullName;
+    row.append(dot, readout);
+    entry.readout = readout;
+    entry.name = instance.kind === 'macd' ? `${parameters} · ${indicatorLabels.macdHistogram}` : parameters;
+    entry.visible = instance.visible;
+    for (const [action, icon, title] of [
+      ['toggle', instance.visible ? '👁' : '◌', instance.visible ? indicatorLabels.hide : indicatorLabels.show],
+      ['settings', '⚙', indicatorLabels.settings],
+      ['remove', '×', indicatorLabels.remove],
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'indicator-action';
+      button.textContent = icon;
+      button.title = title;
+      button.dataset.action = action;
+      button.dataset.indicatorId = instance.id;
+      button.setAttribute('aria-label', `${title} · ${parameters}`);
+      if (action === 'toggle') button.setAttribute('aria-pressed', String(instance.visible));
+      row.appendChild(button);
+    }
+    return row;
+  }
+
+  function updateIndicatorValues() {
+    const index = legendTime === null ? rawCandles.length - 1 : candleIndices.get(legendTime);
+    for (const { readout, name, visible, result, columns } of indicatorEntries.values()) {
+      const values = visible ? columns.map(([key, prefix]) => {
+        const value = result[key][index];
+        return Number.isFinite(value) ? `${prefix}${value.toFixed(2)}` : null;
+      }).filter(value => value !== null) : [];
+      readout.textContent = values.length ? `${name}  ${values.join(' / ')}` : name;
+    }
+  }
+
+  function requestIndicatorRender() {
+    indicatorDirty = true;
+    if (!visible || !mainChart || indicatorRenderQueued) return;
+    indicatorRenderQueued = true;
+    queueMicrotask(() => {
+      indicatorRenderQueued = false;
+      if (visible && mainChart && indicatorDirty) {
+        indicatorDirty = false;
+        renderIndicators();
+      }
+    });
+  }
+
+  function renderIndicators() {
+    const instances = [...config.overlays, config.volume.movingAverages, config.subPane].filter(Boolean);
+    const ids = new Set(instances.map(instance => instance.id));
+    for (const [id, entry] of indicatorEntries) {
+      if (ids.has(id)) continue;
+      for (const channel of entry.series.values()) mainChart.removeSeries(channel.api);
+      indicatorEntries.delete(id);
+    }
+    const focused = document.activeElement?.dataset;
+    let focusTarget;
+    const rows = document.createDocumentFragment();
+    for (const instance of instances) {
+      const entry = indicatorEntries.get(instance.id) || { series: new Map() };
+      indicatorEntries.set(instance.id, entry);
+      const result = computeIndicator(rawCandles, bundleGen, instance.kind, instance.params);
+      const palette = palettes[theme];
+      const color = palette[instance.colorIndex % palette.length];
+      const specs = seriesSpecs(instance, result, color);
+      updateIndicatorSeries(entry, instance, specs, result);
+      const columns = specs.filter(spec => spec.enabled !== false).map(spec => spec.key);
+      if (instance.kind === 'volume') columns.unshift('volume');
+      const prefixes = { dif: 'DIF ', dea: 'DEA ', k: 'K ', d: 'D ', j: 'J ' };
+      entry.columns = columns.map(key => [key, prefixes[key] || '']);
+      const row = legendRow(entry, instance, color);
+      if (focused?.indicatorId === instance.id) {
+        focusTarget = [...row.children].find(child => child.dataset.action === focused.action);
+      }
+      rows.appendChild(row);
+    }
+    indicatorLegendEl.replaceChildren(rows);
+    focusTarget?.focus({ preventScroll: true });
+    setPaneMargins();
+    updateLegendReadouts(legendTime, legendBar);
   }
 
   function seriesData(points, gapStyle) {
+    return lineData(points.map(point => ({ time: tv(point.date), value: point.value })), gapStyle);
+  }
+
+  function lineData(points, gapStyle) {
     let previous;
-    let gap = false;
     return points.map(point => {
-      const time = tv(point.date);
       if (!Number.isFinite(point.value)) {
-        gap = !!previous;
-        return { time };
+        if (previous) Object.assign(previous, gapStyle);
+        previous = null;
+        return { time: point.time };
       }
-      // Lightweight Charts v4 drops whitespace when drawing the line between values.
-      if (gap) Object.assign(previous, gapStyle);
-      previous = { time, value: point.value };
-      gap = false;
-      return previous;
+      if (point.color === undefined) delete point.color;
+      previous = point;
+      return point;
     });
   }
 
@@ -328,8 +577,7 @@
   }
 
   function init() {
-    const isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-    const colors = chartColors(isLight);
+    const colors = chartColors(theme === 'light');
     mainChart = LightweightCharts.createChart(mainEl, {
       autoSize: true,
       layout: { attributionLogo: false,
@@ -356,13 +604,12 @@
 
     volumeSeries = mainChart.addHistogramSeries({
       priceFormat: { type: 'volume' },
-      priceScaleId: '',
+      priceScaleId: 'volume',
+      priceLineVisible: false,
+      lastValueVisible: false,
     });
-    volumeSeries.priceScale().applyOptions({
-      scaleMargins: { top: 0.82, bottom: 0 },
-    });
-
     mainChart.subscribeCrosshairMove(param => {
+      if (!visible) return;
       hoveredTradeTime = param && param.time ? (intraday ? param.time : label(param.time)) : null;
       updateTradeReadout();
       if (!param || !param.time) {
@@ -375,7 +622,7 @@
     });
 
     mainChart.subscribeClick(param => {
-      if (!param || !param.time) return;
+      if (!visible || !param || !param.time) return;
       const t = intraday ? param.time : label(param.time);
       const sameBar = tradesByTime.get(t) || [];
       if (!sameBar.length) return;
@@ -387,31 +634,29 @@
     });
 
     mainChart.timeScale().subscribeVisibleTimeRangeChange(range => {
-      if (!range || !range.from || !range.to) return;
+      if (!visible || !range || !range.from || !range.to) return;
       clearTimeout(lastRangeTimer);
       lastRangeTimer = setTimeout(() => {
         postSwift('onVisibleRangeChanged', { from: label(range.from), to: label(range.to) });
       }, 300);
-      if (subChart) {
-        try { subChart.timeScale().setVisibleRange(range); } catch (e) {}
-      }
+      syncFactorRange(range);
       drawBrush();
     });
 
     // Range selection: Shift-drag, or any drag while brush mode is on.
     mainEl.addEventListener('mousedown', e => {
-      if (!(e.shiftKey || brushMode) || e.button !== 0) return;
-      if (e.target && e.target.closest && e.target.closest('#overlay-toggles')) return;
+      if (!visible || !(e.shiftKey || brushMode) || e.button !== 0) return;
+      if (e.target.closest?.('#indicator-legend')) return;
       dragStartX = localX(e);
       mainChart.applyOptions({ handleScroll: false, handleScale: false });
       showBand(dragStartX, dragStartX);
       e.preventDefault();
       e.stopPropagation();
-    }, true);
+    }, { ...listenerOptions, capture: true });
     window.addEventListener('mousemove', e => {
       if (dragStartX === null) return;
       showBand(dragStartX, localX(e));
-    });
+    }, listenerOptions);
     window.addEventListener('mouseup', e => {
       if (dragStartX === null) return;
       const x0 = Math.min(dragStartX, localX(e)), x1 = Math.max(dragStartX, localX(e));
@@ -420,7 +665,7 @@
       const t0 = timeAt(x0), t1 = timeAt(x1);
       if (x1 - x0 < 4 || !t0 || !t1 || t0 === t1) { setBrush(null, true); return; }
       setBrush({ from: t0, to: t1 }, true);
-    });
+    }, listenerOptions);
   }
 
   function localX(e) {
@@ -466,38 +711,132 @@
   let pendingThemeArgs = null;
   let pendingFocus = null;
   let pendingSelectedTrade = undefined;
-  let hiddenOverlayIds = new Set();
+  let pendingBrush = null;
 
-  function hasSize() { return mainEl.clientWidth > 0 && mainEl.clientHeight > 0; }
-
-  function ensureChart() {
-    if (mainChart || !hasSize()) return !!mainChart;
-    init();
-    if (pendingThemeArgs) { window.qbChart.setTheme(...pendingThemeArgs); }
-    if (pendingBundle) { const b = pendingBundle; pendingBundle = null; window.qbChart.setBundle(...b); }
-    if (pendingSelectedTrade !== undefined) { const s = pendingSelectedTrade; pendingSelectedTrade = undefined; window.qbChart.setSelectedTrade(s); }
-    if (pendingFocus) { const f = pendingFocus; pendingFocus = null; window.qbChart.focusRange(f[0], f[1]); }
-    return true;
+  function disconnectSizeObserver() {
+    sizeObserver?.disconnect();
+    sizeObserver = null;
   }
 
-  new ResizeObserver(() => { if (!mainChart) ensureChart(); }).observe(mainEl);
+  function resumeChartSizing(chart, element) {
+    // v4.2.3 ignores explicit resize while autoSize is on. Use the current
+    // layout once, then let the library install its normal ResizeObserver.
+    if (!element.clientWidth || !element.clientHeight || chart.autoSizeActive()) return;
+    chart.resize(element.clientWidth, element.clientHeight, true);
+    chart.applyOptions({ autoSize: true });
+  }
+
+  function syncFactorRange(range = mainChart?.timeScale().getVisibleRange()) {
+    if (!range || !subMeta) return;
+    try { subChart.timeScale().setVisibleRange(range); } catch (e) {}
+  }
+
+  function activateAtCurrentSize() {
+    if (!visible) return;
+    if (!mainEl.clientWidth || !mainEl.clientHeight) {
+      if (!sizeObserver) {
+        sizeObserver = new ResizeObserver(activateAtCurrentSize);
+        sizeObserver.observe(mainEl);
+      }
+      return;
+    }
+    disconnectSizeObserver();
+    if (!mainChart) init();
+    else {
+      resumeChartSizing(mainChart, mainEl);
+      if (subMeta) resumeChartSizing(subChart, subEl);
+    }
+    const chart = window.qbChart;
+    if (pendingThemeArgs) {
+      const args = pendingThemeArgs;
+      pendingThemeArgs = null;
+      chart.setTheme(...args);
+    }
+    if (pendingBundle) {
+      const args = pendingBundle;
+      pendingBundle = null;
+      chart.setBundle(...args);
+    }
+    if (pendingSelectedTrade !== undefined) {
+      const trade = pendingSelectedTrade;
+      pendingSelectedTrade = undefined;
+      chart.setSelectedTrade(trade);
+    }
+    if (pendingBrush) {
+      const args = pendingBrush;
+      pendingBrush = null;
+      chart.setBrush(...args);
+    }
+    if (pendingFocus) {
+      const args = pendingFocus;
+      pendingFocus = null;
+      chart.focusRange(...args);
+    }
+    if (indicatorDirty) requestIndicatorRender();
+    syncFactorRange();
+    drawBrush();
+  }
+
+  function setVisible(next) {
+    if (disposed || visible === next) return;
+    visible = next;
+    if (visible) {
+      activateAtCurrentSize();
+      return;
+    }
+    disconnectSizeObserver();
+    clearTimeout(lastRangeTimer);
+    if (fitFrame !== null) cancelAnimationFrame(fitFrame);
+    fitFrame = null;
+    if (dragStartX !== null) {
+      dragStartX = null;
+      mainChart.applyOptions({ handleScroll: true, handleScale: true });
+      drawBrush();
+    }
+    mainChart?.applyOptions({ autoSize: false });
+    subChart?.applyOptions({ autoSize: false });
+  }
+
+  indicatorLegendEl.addEventListener('click', event => {
+    const button = event.target.closest('button[data-action]');
+    if (!visible || !button) return;
+    event.stopPropagation();
+    postSwift('onIndicatorAction', { id: button.dataset.indicatorId, action: button.dataset.action });
+  }, listenerOptions);
 
   window.qbChart = {
+    setVisible,
+    dispose() {
+      setVisible(false);
+      disposed = true;
+      listenerLifetime.abort();
+      mainChart?.remove();
+      subChart?.remove();
+      mainChart = subChart = null;
+      indicatorEntries.clear();
+    },
+    setIndicators(settings, labels) {
+      config = settings;
+      indicatorLabels = labels;
+      document.title = labels.title;
+      document.documentElement.lang = labels.language;
+      requestIndicatorRender();
+    },
     setBrushMode(on) {
       brushMode = !!on;
       mainEl.style.cursor = brushMode ? 'crosshair' : '';
     },
     setBrush(from, to) {
-      if (!mainChart) return;
+      if (!visible || !mainChart) { pendingBrush = [from, to]; return; }
       setBrush(from && to ? { from: tv(from), to: tv(to) } : null, false);
     },
     setSelectedTrade(tradeId) {
-      if (!mainChart) { pendingSelectedTrade = tradeId; return; }
+      if (!visible || !mainChart) { pendingSelectedTrade = tradeId; return; }
       selectedTradeId = tradeId || null;
       refreshMarkers();
     },
     setBundle(bundle, labels = {}) {
-      if (!ensureChart()) { pendingBundle = [bundle, labels]; return; }
+      if (!visible || !mainChart) { pendingBundle = [bundle, labels]; return; }
       const nextTz = bundle.timezone || 'America/New_York';
       if (nextTz !== sourceTz) {
         sourceTz = nextTz;
@@ -508,63 +847,23 @@
       currentSymbol = bundle.symbol || '';
       mainChart.applyOptions({ timeScale: { timeVisible: intraday, secondsVisible: false } });
 
+      // Remove old timestamps before the time scale fits the incoming bundle.
+      for (const entry of indicatorEntries.values()) {
+        for (const channel of entry.series.values()) channel.api.setData([]);
+      }
+      volumeSeries.setData([]);
       rawCandles = bundle.candles || [];
-      const candles = rawCandles.map(c => ({
-        time: tv(c.time), open: c.open, high: c.high, low: c.low, close: c.close
+      candleTimes = rawCandles.map(candle => tv(candle.time));
+      candleIndices = new Map(candleTimes.map((time, index) => [label(time), index]));
+      const candles = rawCandles.map((c, index) => ({
+        time: candleTimes[index], open: c.open, high: c.high, low: c.low, close: c.close
       }));
       candleSeries.setData(candles);
       refreshVolumes();
-
-      // Overlays (SMA 20 / SMA 60) with accessible toggle buttons
-      overlayEntries.forEach(e => mainChart.removeSeries(e.series));
-      overlayEntries = [];
-      overlayTogglesEl.replaceChildren();
-      const palette = ['#78aaff', '#ffbe64', '#be8ce6'];
-      (bundle.overlays || []).forEach((ov, idx) => {
-        const color = palette[idx % palette.length];
-        const visible = !hiddenOverlayIds.has(ov.id);
-        const line = mainChart.addLineSeries({
-          color: color,
-          lineWidth: 1.2,
-          visible: visible,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const pts = ov.points || [];
-        const byTime = new Map();
-        pts.forEach(p => byTime.set(label(tv(p.date)), p.value));
-        const lastVal = pts.length ? pts[pts.length - 1].value : NaN;
-        line.setData(seriesData(pts, { color: 'transparent' }));
-
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'ov-toggle';
-        btn.setAttribute('aria-pressed', visible ? 'true' : 'false');
-
-        const dot = document.createElement('span');
-        dot.className = 'ov-dot';
-        dot.style.backgroundColor = color;
-        dot.setAttribute('aria-hidden', 'true');
-
-        const nameEl = document.createElement('span');
-        nameEl.textContent = ov.name;
-
-        const valEl = document.createElement('span');
-        btn.append(dot, nameEl, valEl);
-
-        const entry = { id: ov.id, name: ov.name, color, visible, series: line, byTime, lastVal, valEl };
-        btn.addEventListener('click', ev => {
-          ev.stopPropagation();
-          entry.visible = !entry.visible;
-          if (entry.visible) hiddenOverlayIds.delete(entry.id);
-          else hiddenOverlayIds.add(entry.id);
-          entry.series.applyOptions({ visible: entry.visible });
-          btn.setAttribute('aria-pressed', entry.visible ? 'true' : 'false');
-        });
-
-        overlayTogglesEl.appendChild(btn);
-        overlayEntries.push(entry);
-      });
+      bundleGen++;
+      // Swift supplies the indicator instances. The bundle's legacy overlays
+      // are deliberately unused, including their built-in SMA 20 and SMA 60.
+      requestIndicatorRender();
 
       // Trade markers + Agent annotations
       allTrades = bundle.trades || [];
@@ -584,8 +883,7 @@
         const sub = bundle.sub_series[0];
         subEl.style.display = 'block';
         if (!subChart) {
-          const isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-          const colors = chartColors(isLight);
+          const colors = chartColors(theme === 'light');
           subChart = LightweightCharts.createChart(subEl, {
             autoSize: true,
             layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: colors.text, fontSize: 10 },
@@ -600,7 +898,7 @@
             lineWidth: 1.5,
           });
           subChart.subscribeCrosshairMove(param => {
-            if (!subMeta) return;
+            if (!visible || !subMeta) return;
             if (!param || !param.time) {
               updateLegendReadouts(null, null);
               return;
@@ -610,6 +908,7 @@
             subLegendEl.textContent = Number.isFinite(sv) ? `${subMeta.name}   ${sv.toFixed(4)}` : subMeta.name;
           });
         }
+        resumeChartSizing(subChart, subEl);
         subChart.applyOptions({ timeScale: { timeVisible: intraday, secondsVisible: false } });
         const spts = sub.points || [];
         const byTime = new Map();
@@ -624,27 +923,27 @@
         }));
       } else {
         subMeta = null;
+        subChart?.applyOptions({ autoSize: false });
         subLegendEl.textContent = '';
         subEl.style.display = 'none';
       }
 
-      if (rawCandles.length) {
-        const last = rawCandles[rawCandles.length - 1];
-        lastSummary = `${currentSymbol}   ${label(tv(last.time))}   开 ${last.open.toFixed(2)}   高 ${last.high.toFixed(2)}   低 ${last.low.toFixed(2)}   收 ${last.close.toFixed(2)}`;
-      } else {
-        lastSummary = currentSymbol;
-      }
-      updateLegendReadouts(null, null);
+      legendTime = legendBar = null;
 
-      const gen = ++bundleGen;
+      const gen = bundleGen;
+      if (fitFrame !== null) cancelAnimationFrame(fitFrame);
       mainChart.timeScale().fitContent();
-      requestAnimationFrame(() => { if (focusGen !== gen) mainChart.timeScale().fitContent(); });
+      fitFrame = requestAnimationFrame(() => {
+        fitFrame = null;
+        if (visible && bundleGen === gen && focusGen !== gen) mainChart.timeScale().fitContent();
+      });
+      syncFactorRange();
       postSwift('onLog', `rendered ${bundle.symbol}: ${candles.length} bars, canvas ${mainEl.clientWidth}x${mainEl.clientHeight}`);
     },
 
     focusRange(fromDate, toDate) {
       if (!fromDate || !toDate) return;
-      if (!mainChart) { pendingFocus = [fromDate, toDate]; return; }
+      if (!visible || !mainChart) { pendingFocus = [fromDate, toDate]; return; }
       focusGen = bundleGen;
       try {
         const to = tv(toDate);
@@ -654,10 +953,11 @@
     },
 
     setTheme(mode, upHex, downHex) {
+      theme = mode;
       if (upHex) upColor = upHex;
       if (downHex) downColor = downHex;
-      if (!mainChart) { pendingThemeArgs = [mode, upColor, downColor]; return; }
-      const isLight = mode === 'light';
+      if (!visible || !mainChart) { pendingThemeArgs = [theme, upColor, downColor]; return; }
+      const isLight = theme === 'light';
       const colors = chartColors(isLight);
       const opts = {
         layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: colors.text },
@@ -677,14 +977,14 @@
       refreshMarkers();
       const fg = isLight ? 'rgba(24, 28, 36, 0.78)' : 'rgba(220, 226, 236, 0.82)';
       legendBarEl.style.color = fg;
+      legendBarEl.style.setProperty('--indicator-background', isLight ? 'rgba(255, 255, 255, 0.90)' : 'rgba(20, 24, 32, 0.79)');
       subLegendEl.style.color = fg;
+      requestIndicatorRender();
     }
   };
 
-  window.addEventListener('DOMContentLoaded', () => {
-    ensureChart();
-    postSwift('onChartReady', {});
-  });
+  window.addEventListener('DOMContentLoaded', () => postSwift('onChartReady', {}), { once: true, ...listenerOptions });
+  window.addEventListener('pagehide', () => window.qbChart.dispose(), { once: true, ...listenerOptions });
 })();
 </script>
 </body>
