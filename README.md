@@ -12,14 +12,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShengenWu/quant-bench/releases"><strong>Download macOS .dmg</strong></a> ·
+  <a href="https://github.com/ShengenWu/orrery/releases"><strong>Download macOS .dmg</strong></a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#build-from-source">Build from Source</a> ·
   <a href="#for-developers">For Developers</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShengenWu/quant-bench/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292f?logo=github" alt="GitHub Releases"></a>
+  <a href="https://github.com/ShengenWu/orrery/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292f?logo=github" alt="GitHub Releases"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563eb" alt="Apache-2.0"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/macOS%2026%2B-Apple%20Silicon-31363f?logo=apple" alt="macOS 26+ · Apple Silicon"></a>
   <a href="#configure-mcp"><img src="https://img.shields.io/badge/MCP-stdio-087f70" alt="MCP · stdio"></a>
@@ -65,7 +65,7 @@ Try asking **“Which other fills changed the position during this interval, and
 
 Use an Apple Silicon Mac running macOS 26 or later. Until the binaries are public, [build from source](#build-from-source) and use the source instructions in step 2.
 
-For a packaged release, download `Orrery-0.1.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/ShengenWu/quant-bench/releases) and verify it against `SHA256SUMS.txt`. Open the disk image, drag `Orrery.app` onto **Applications** and eject the image. The fallback `Orrery-0.1.0-macos-arm64.zip` contains only the app. Unzip it and move `Orrery.app` into **Applications**.
+For a packaged release, download `Orrery-0.1.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/ShengenWu/orrery/releases) and verify it against `SHA256SUMS.txt`. Open the disk image, drag `Orrery.app` onto **Applications** and eject the image. The fallback `Orrery-0.1.0-macos-arm64.zip` contains only the app. Unzip it and move `Orrery.app` into **Applications**.
 
 <details>
 <summary>First launch, Gatekeeper and App Translocation</summary>
