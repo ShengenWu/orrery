@@ -60,18 +60,19 @@ struct QuantBenchApp: App {
                 Menu("最近工作区") {
                     ForEach(appState.recentWorkspaces) { entry in
                         let path = (entry.path as NSString).abbreviatingWithTildeInPath
+                        let label = String(localized: "\(entry.name)（\(path)）")
                         if appState.isExternalEngine {
-                            Text(verbatim: "\(entry.name) · \(path)").foregroundStyle(.secondary)
+                            Text(verbatim: label).foregroundStyle(.secondary)
                         } else if appState.recentWorkspaceValidity[entry.path] == true {
                             Button { appState.openRecentWorkspace(entry) } label: {
-                                Text(verbatim: "\(entry.name) · \(path)")
+                                Text(verbatim: label)
                             }
                                 .disabled(appState.isCurrentWorkspace(entry.url))
                         } else {
                             Menu {
                                 Button("移除") { appState.removeRecentWorkspace(entry.path) }
                             } label: {
-                                Text(verbatim: "\(entry.name) · \(path)").foregroundStyle(.secondary)
+                                Text(verbatim: label).foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -1527,7 +1528,8 @@ final class AppState: ObservableObject {
             let time = aObj?["time"] as? String
             let title = (aObj?["title"] as? String) ?? String(localized: "K 线批注")
             recentAgentLog.insert(String(localized: "批注 \(sym)：\(title)"), at: 0)
-            recordAgentAction(AgentActionEvent(label: "\(sym) · \(title)", iconName: "text.bubble", target: .chart(symbol: sym, date: time)))
+            let label = String(localized: "\(sym)：\(title)")
+            recordAgentAction(AgentActionEvent(label: label, iconName: "text.bubble", target: .chart(symbol: sym, date: time)))
             workspaceTask { _ in await self.loadChart() }
         case "agent_activity":
             agentActivity(tool: obj["tool"] as? String, active: obj["active"] as? Bool ?? false)
@@ -1545,6 +1547,11 @@ final class AppState: ObservableObject {
         if recentAgentLog.count > 20 {
             recentAgentLog = Array(recentAgentLog.prefix(20))
         }
+    }
+
+    var agentWorkingLabel: String {
+        if let agentTool { return String(localized: "Agent 正在工作：\(agentTool)") }
+        return String(localized: "Agent 正在工作")
     }
 
     /// Calls overlap (an Agent may run several tools at once); the glow stays until all are done

@@ -117,7 +117,7 @@ enum QB {
         case "sell" where before > 0 && after < 0: direction = String(localized: "卖")
         default: direction = "—"
         }
-        return trade.partial == true ? String(localized: "\(direction) · 部分成交") : direction
+        return trade.partial == true ? String(localized: "\(direction)（部分成交）") : direction
     }
 
     static func equitySampleIndices(

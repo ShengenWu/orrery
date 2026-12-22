@@ -435,10 +435,10 @@
     readout.className = 'indicator-readout';
     const parameters = indicatorName(instance);
     const fullName = indicatorLabels[instance.kind] || parameters;
-    readout.title = instance.kind === 'macd' ? `${fullName} · ${indicatorLabels.macdHistogram}` : fullName;
+    readout.title = instance.kind === 'macd' ? `${fullName} ${indicatorLabels.macdHistogram}` : fullName;
     row.append(dot, readout);
     entry.readout = readout;
-    entry.name = instance.kind === 'macd' ? `${parameters} · ${indicatorLabels.macdHistogram}` : parameters;
+    entry.name = instance.kind === 'macd' ? `${parameters} ${indicatorLabels.macdHistogram}` : parameters;
     entry.visible = instance.visible;
     for (const [action, icon, title] of [
       ['toggle', instance.visible ? '👁' : '◌', instance.visible ? indicatorLabels.hide : indicatorLabels.show],
@@ -452,7 +452,7 @@
       button.title = title;
       button.dataset.action = action;
       button.dataset.indicatorId = instance.id;
-      button.setAttribute('aria-label', `${title} · ${parameters}`);
+      button.setAttribute('aria-label', `${title}, ${parameters}`);
       if (action === 'toggle') button.setAttribute('aria-pressed', String(instance.visible));
       row.appendChild(button);
     }

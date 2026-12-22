@@ -193,7 +193,9 @@ struct OverviewView: View {
                             FactTag(text: String(localized: "样本外 \(span(run.snoopingGuard.oosWindow, timezone: timezone))"))
                         }
                         if let origin = run.origin {
-                            FactTag(text: origin.kind == "equity" ? String(localized: "导入 · 净值") : String(localized: "导入 · 目标仓位"))
+                            FactTag(text: String(localized: "导入"))
+                                .help(origin.report ?? origin.path)
+                            FactTag(text: origin.kind == "equity" ? String(localized: "净值") : String(localized: "目标仓位"))
                                 .help(origin.report ?? origin.path)
                         }
                         if let parent = parentRun {
@@ -310,7 +312,7 @@ struct OverviewView: View {
             return equalWeights ? name : "\(name) ×\(weight)"
         }
         let p = spec.portfolio
-        tags.append("\(p.directionLabel) · \(p.selection?.label ?? "—") · \(p.weightingLabel) · \(p.rebalanceLabel)")
+        tags.append(contentsOf: [p.directionLabel, p.selection?.label ?? "—", p.weightingLabel, p.rebalanceLabel])
         if let exec = run.execution {
             tags.append(exec.summaryLabel)
         }
@@ -538,7 +540,7 @@ struct OverviewView: View {
         let rebalance = Group {
             if let schedule = baseRun.spec?.portfolio.rebalanceConfig?.schedule,
                let key = schedule.editableBarKey {
-                Stepper(key == "n" ? String(localized: "每 \(sandboxRebalanceBar) 根调仓") : String(localized: "调仓 · 第 \(sandboxRebalanceBar) 根"),
+                Stepper(key == "n" ? String(localized: "每 \(sandboxRebalanceBar) 根调仓") : String(localized: "调仓：第 \(sandboxRebalanceBar) 根"),
                         value: $sandboxRebalanceBar, in: 1...Int(UInt32.max))
                 .font(.callout.monospacedDigit())
                 .fixedSize()
@@ -609,7 +611,7 @@ struct OverviewView: View {
                 return .object(fields)
             }
         }
-        let note = String(localized: "沙盒调参 · 滑点 \(QB.num(sandboxSlippage, digits: 1)) bp")
+        let note = String(localized: "沙盒调参：滑点 \(QB.num(sandboxSlippage, digits: 1)) bp")
         let stratName = forCommit ? String(localized: "\(baseRun.strategyName) (调参)") : baseRun.strategyName
         let strategy = spec.sandboxStrategy(
             name: stratName, parentRunId: baseRun.runId, changeNote: note, signals: signals,
@@ -839,7 +841,7 @@ struct OverviewView: View {
 
         return Panel(
             title: String(localized: "交易标的明细"),
-            detail: summaries == nil ? nil : String(localized: "\(rows.count) 只标的 · \(totalTrades) 笔交易")
+            detail: summaries == nil ? nil : String(localized: "\(rows.count) 只标的，\(totalTrades) 笔交易")
         ) {
             if rows.count > 1 {
                 Picker("排序", selection: $symbolSort) {
@@ -1191,7 +1193,12 @@ private struct RecentTradeDetails: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("\(symbol) · 最近成交").font(.headline.monospacedDigit())
+            HStack(spacing: 6) {
+                Text(verbatim: symbol)
+                Text("最近成交")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.headline.monospacedDigit())
             if let error {
                 Text(error).foregroundStyle(QB.statusError)
             } else if let trades {

@@ -37,7 +37,7 @@ struct InstrumentSearchSheet: View {
                     Text(verbatim: hit.id).font(.body.monospaced().weight(.medium))
                     Text(verbatim: hit.name ?? "").foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
-                    Text(verbatim: hit.sources.map { appState.sourceName($0) }.joined(separator: " · "))
+                    Text(verbatim: hit.sources.map { appState.sourceName($0) }.joined(separator: String(localized: "，")))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

@@ -193,9 +193,11 @@ struct DataView: View {
 
                 FlowLayout {
                     sourceStatusBadge(s)
-                    FactTag(text: "\(s.market) · \(s.frequency)", truncates: true)
+                    FactTag(text: s.market, truncates: true)
+                    FactTag(text: s.frequency, truncates: true)
                     FactTag(text: s.adjustmentLabel, truncates: true)
-                    FactTag(text: "\(s.timezone) · \(s.currency)", truncates: true)
+                    FactTag(text: s.timezone, truncates: true)
+                    FactTag(text: s.currency, truncates: true)
                     Text(verbatim: s.id)
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
@@ -285,7 +287,7 @@ struct DataView: View {
                             HStack {
                                 Text(verbatim: sample.what).font(.callout.monospaced())
                                 Spacer()
-                                Text("\(sample.rows) 行 · \(sample.millis) ms")
+                                Text("\(sample.rows) 行（\(sample.millis) ms）")
                                     .font(.callout.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -482,10 +484,17 @@ private struct SourceRow: View {
                         .help("该市场的默认数据源：因子和策略未指定数据源时使用")
                 }
             }
-            Text("\(source.market) · \(source.frequency)\(source.coverage.map { String(localized: " · \($0.symbols) 只") } ?? "")")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(verbatim: source.market)
+                Text(verbatim: source.frequency)
+                    .foregroundStyle(.secondary)
+                if let coverage = source.coverage {
+                    Text("\(coverage.symbols) 只")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .lineLimit(1)
         }
         .padding(.vertical, 3)
     }
@@ -518,10 +527,13 @@ private struct UniverseRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text("\(universe.market) · \(universe.kind == "static" ? String(localized: "\(universe.symbols.count) 只") : universe.kindLabel)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(verbatim: universe.market)
+                Text(universe.kind == "static" ? String(localized: "\(universe.symbols.count) 只") : universe.kindLabel)
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .lineLimit(1)
         }
         .padding(.vertical, 3)
     }

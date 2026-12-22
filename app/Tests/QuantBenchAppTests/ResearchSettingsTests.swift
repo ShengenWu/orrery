@@ -75,7 +75,7 @@ struct ResearchSettingsTests {
             Issue.record("Expected HTTP \(status)")
         } catch {
             #expect((error as NSError).code == status)
-            #expect(OOSGrantDraft.errorMessage(error) == "\(status) · \(detail)")
+            #expect(OOSGrantDraft.errorMessage(error) == "\(status)：\(detail)")
         }
     }
 

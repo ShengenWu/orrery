@@ -129,11 +129,11 @@ struct StrategiesView: View {
         if !note.isEmpty && note != "Interactive UI run" {
             parts.append(note)
         } else if let p = run.spec?.portfolio {
-            parts.append("\(p.selection?.label ?? "—") · \(p.rebalanceLabel)")
+            parts.append(contentsOf: [p.selection?.label ?? "—", p.rebalanceLabel])
         } else if run.origin != nil {
             parts.append(String(localized: "导入"))
         }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: String(localized: "，"))
     }
 }
 

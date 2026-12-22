@@ -315,7 +315,7 @@ struct ExecutionConfig: Codable, Hashable {
     }
 
     var summaryLabel: String {
-        String(localized: "\(fillTimingLabel) · 摩擦 \(QB.num(totalCostBps, digits: 0)) bp")
+        String(localized: "\(fillTimingLabel)，摩擦 \(QB.num(totalCostBps, digits: 0)) bp")
     }
 }
 
@@ -470,15 +470,15 @@ struct StrategySpecSummary: Codable, Hashable {
         let fields = json["portfolio"]?.object ?? [:]
         var tags: [String] = []
         if specVersion == 2 { tags.append("V2") }
-        if json["subprocess"]?.isPresent == true { tags.append(String(localized: "子进程 · 只读")) }
-        if fields["select"]?.object?["type"]?.string == "rule" { tags.append(String(localized: "规则选股 · 只读")) }
-        if fields["sizing"]?.isPresent == true { tags.append(String(localized: "仓位计算 · 只读")) }
-        if fields["budget"]?.isPresent == true { tags.append(String(localized: "预算 · 只读")) }
-        if fields["scale"]?.isPresent == true { tags.append(String(localized: "加减仓 · 只读")) }
-        if fields["exit"]?.isPresent == true { tags.append(String(localized: "离场 · 只读")) }
-        if fields["overlay"]?.isPresent == true { tags.append(String(localized: "敞口调节 · 只读")) }
-        if executionOverrides["account"]?.isPresent == true { tags.append(String(localized: "账户 · 只读")) }
-        if executionOverrides["constraints"]?.isPresent == true { tags.append(String(localized: "市场约束 · 只读")) }
+        if json["subprocess"]?.isPresent == true { tags.append(String(localized: "子进程（只读）")) }
+        if fields["select"]?.object?["type"]?.string == "rule" { tags.append(String(localized: "规则选股（只读）")) }
+        if fields["sizing"]?.isPresent == true { tags.append(String(localized: "仓位计算（只读）")) }
+        if fields["budget"]?.isPresent == true { tags.append(String(localized: "预算（只读）")) }
+        if fields["scale"]?.isPresent == true { tags.append(String(localized: "加减仓（只读）")) }
+        if fields["exit"]?.isPresent == true { tags.append(String(localized: "离场（只读）")) }
+        if fields["overlay"]?.isPresent == true { tags.append(String(localized: "敞口调节（只读）")) }
+        if executionOverrides["account"]?.isPresent == true { tags.append(String(localized: "账户（只读）")) }
+        if executionOverrides["constraints"]?.isPresent == true { tags.append(String(localized: "市场约束（只读）")) }
         return tags
     }
 

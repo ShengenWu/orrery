@@ -41,8 +41,8 @@ import Testing
     }
 
     @Test func onlyTruePartialAppendsMarker() {
-        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: 0.25, partial: true)) == "减多 · 部分成交")
-        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: -0.25, partial: true)) == "卖 · 部分成交")
+        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: 0.25, partial: true)) == "减多（部分成交）")
+        #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: -0.25, partial: true)) == "卖（部分成交）")
         #expect(QB.tradeDirection(trade(side: "sell", before: 0.5, after: 0.25, partial: false)) == "减多")
     }
 

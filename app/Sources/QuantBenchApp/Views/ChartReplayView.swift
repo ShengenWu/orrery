@@ -215,7 +215,9 @@ struct ChartReplayView: View {
                 Text("不叠加").tag(String?.none)
                 Divider()
                 ForEach(overlayRuns) { run in
-                    Text(verbatim: "\(run.strategyName) · \(appState.universeName(run.universeId))").tag(Optional(run.runId))
+                    let label = [run.strategyName, appState.universeName(run.universeId)]
+                        .joined(separator: String(localized: "，"))
+                    Text(verbatim: label).tag(Optional(run.runId))
                 }
             }
             .frame(minWidth: 0, maxWidth: 300)
@@ -278,7 +280,10 @@ struct ChartReplayView: View {
             }
 
             if let b = appState.replayBundle, b.isIntraday {
-                FactTag(text: String(localized: "\(b.frequency) · \(b.candles.count) 根"), truncates: true)
+                HStack(spacing: 6) {
+                    FactTag(text: b.frequency, truncates: true)
+                    FactTag(text: String(localized: "\(b.candles.count) 根"), truncates: true)
+                }
             } else {
                 Picker("区间", selection: $range) {
                     ForEach(RangeChoice.allCases) { Text($0.label).monospacedDigit().tag($0) }
@@ -344,27 +349,26 @@ struct ChartReplayView: View {
                 Text("交易记录").font(.headline)
                 if let b = appState.replayBundle {
                     let countLabel = currentIndex.map { String(localized: "\($0 + 1) / \(trades.count) 笔") } ?? String(localized: "\(trades.count) 笔")
-                    if let total = b.totalTrades, total > b.trades.count {
-                        HStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: b.symbol)
+                        if let total = b.totalTrades, total > b.trades.count {
                             if appState.brushedRange?.count == 2 {
-                                Text(verbatim: "\(b.symbol) · \(countLabel)")
-                                Text(" · \(b.trades.count)/\(total)")
+                                Text(verbatim: countLabel)
+                                    .foregroundStyle(.secondary)
+                                Text("\(b.trades.count)/\(total)")
                                     .foregroundStyle(.orange)
                             } else {
-                                let truncated = currentIndex.map { String(localized: "\($0 + 1) / \(b.trades.count) 笔 · 共 \(total)") }
+                                let truncated = currentIndex.map { String(localized: "\($0 + 1) / \(b.trades.count) 笔（共 \(total)）") }
                                     ?? String(localized: "\(b.trades.count) / \(total) 笔")
-                                Text(verbatim: "\(b.symbol) · ")
                                 Text(truncated)
                                     .foregroundStyle(.orange)
                             }
+                        } else {
+                            Text(verbatim: countLabel)
+                                .foregroundStyle(.secondary)
                         }
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    } else {
-                        Text(verbatim: "\(b.symbol) · \(countLabel)")
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
                     }
+                    .font(.callout.monospacedDigit())
                 }
                 Spacer()
                 if !trades.isEmpty, appState.selectedTab == .chart {
