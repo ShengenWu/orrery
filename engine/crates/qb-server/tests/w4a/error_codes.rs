@@ -97,7 +97,7 @@ fn errors_keep_legacy_text_status_and_structured_string_params() {
             json!({"name": "ts_mean", "expected": "2", "got": "0"}),
         ),
         (
-            qb_dsl::analyze("ts_mean(close, volume)").unwrap_err(),
+            qb_dsl::analyze("ts_mean(close, TRUE)").unwrap_err(),
             "dsl_type_mismatch",
             json!({"detail": "ts_mean"}),
         ),

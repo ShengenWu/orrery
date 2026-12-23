@@ -905,7 +905,11 @@ fn extract_positive_window(func: &str, arg: &Expr) -> Result<Window, DslError> {
             "{} forbids negative window/lag (lookahead)",
             func
         ))),
-        _ => Err(DslError::WindowArgumentType { func: func.into() }),
+        Expr::Bool(_) => Err(DslError::WindowArgumentType { func: func.into() }),
+        _ => Err(DslError::InvalidArgs {
+            func: func.into(),
+            msg: "window/lag must be a positive integer or a duration literal".into(),
+        }),
     }
 }
 
