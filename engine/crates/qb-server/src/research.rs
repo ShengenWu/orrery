@@ -341,15 +341,20 @@ fn run_stats(
         None => equities.extend(curve.into_iter().map(|point| point.equity)),
         Some([start, end]) if !start.is_empty() && !end.is_empty() => {
             let bounds = bar_window_bounds(start, end)?;
+            let mut anchor = None;
             for point in curve {
-                if bounds.contains(&bar_window_bound(&point.date, false)?) {
+                let time = bar_window_bound(&point.date, false)?;
+                if time < bounds.start {
+                    anchor = Some(point.equity);
+                } else if bounds.contains(&time) {
+                    // Consume the prior NAV once, only for a nonempty window.
+                    equities.extend(anchor.take());
                     equities.push(point.equity);
                 }
             }
         }
         Some(_) => {}
     }
-    // The first selected point anchors the segment and produces no return.
     let returns: Vec<_> = equities
         .windows(2)
         .map(|pair| if pair[0] > 0.0 { pair[1] / pair[0] - 1.0 } else { 0.0 })

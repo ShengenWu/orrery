@@ -348,9 +348,9 @@ fn assert_close(actual: f64, expected: f64) {
 fn return_count(curve: &[EquityPoint], window: [&str; 2]) -> usize {
     curve
         .iter()
+        .skip(1) // Only the very first NAV has no preceding return base.
         .filter(|point| (window[0]..=window[1]).contains(&point.date.as_str()))
         .count()
-        .saturating_sub(1)
 }
 
 #[tokio::test]
@@ -539,7 +539,7 @@ async fn dsr_matches_segment_metrics_and_excludes_nonresearch_trials() {
 }
 
 #[tokio::test]
-async fn dsr_omits_undefined_numbers_and_never_borrows_a_segment_boundary_return() {
+async fn dsr_omits_undefined_numbers_and_includes_the_first_segment_return_once() {
     let fixture = Fixture::new();
     fixture
         .post(
@@ -592,13 +592,22 @@ async fn dsr_omits_undefined_numbers_and_never_borrows_a_segment_boundary_return
     insolvent.run_id = "insolvent".into();
     insolvent.window.in_sample[1] = "2024-03-18".into();
     store.save_run(&insolvent, &curve, &[]).unwrap();
+    let rf_bar = 1.12_f64.powf(1.0 / bars_per_year("US", Timeframe::D1)) - 1.0;
+    // 10 -> 1 gives -0.9, then 15 pairs of -2 and 0 (nonpositive base).
+    let mean = -30.9 / 31.0;
+    let variance: f64 = (60.81 - 31.0 * mean * mean) / 30.0;
+    let expected = (mean - rf_bar) / variance.sqrt();
     let body = fixture.dsr(&insolvent, "?segment=in_sample").await;
     let report: DsrReport = serde_json::from_value(body).unwrap();
-    assert_eq!(report.bars, 30);
-    let rf_bar = 1.12_f64.powf(1.0 / bars_per_year("US", Timeframe::D1)) - 1.0;
-    // The 30 returns alternate -2 and 0. The out-of-window anchor would add -0.9.
-    assert_close(
-        report.bar_sharpe.unwrap(),
-        (-1.0 - rf_bar) / (30.0_f64 / 29.0).sqrt(),
-    );
+    assert_eq!(report.bars, 31);
+    assert_close(report.bar_sharpe.unwrap(), expected);
+
+    insolvent.run_id = "insolvent-oos".into();
+    insolvent.window.out_of_sample = insolvent.window.in_sample.clone();
+    insolvent.window.in_sample = ["2024-02-01".into(), "2024-02-02".into()];
+    store.save_run(&insolvent, &curve, &[]).unwrap();
+    let body = fixture.dsr(&insolvent, "?segment=out_of_sample").await;
+    let report: DsrReport = serde_json::from_value(body).unwrap();
+    assert_eq!(report.bars, 31);
+    assert_close(report.bar_sharpe.unwrap(), expected);
 }
