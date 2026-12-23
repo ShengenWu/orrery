@@ -85,6 +85,7 @@ struct BundledLicenseTests {
         let bundle = try #require(Bundle(url: url))
         let licenses = BundledLicense.available(in: bundle)
         #expect(licenses.map(\.name) == ["LICENSE", "THIRD_PARTY_LICENSES"])
+        #expect(licenses.map { String(localized: $0.title) } == ["开源许可（Apache 2.0）", "第三方开源许可"])
         #expect(licenses.map { $0.url.deletingLastPathComponent().path } == [resources.path, resources.path])
     }
 }

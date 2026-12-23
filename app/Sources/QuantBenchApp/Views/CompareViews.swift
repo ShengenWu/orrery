@@ -125,7 +125,7 @@ struct FactorCompareView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .cardSurface()
     }
 
     private func cell(_ v: Double?, diagonal: Bool) -> some View {
@@ -222,7 +222,7 @@ struct RunCompareView: View {
                 .frame(height: 300)
         }
         .padding(16)
-        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .cardSurface()
     }
 
     private struct Column {
@@ -308,7 +308,7 @@ struct RunCompareView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .cardSurface()
     }
 
     private func span(_ w: [String]) -> String {

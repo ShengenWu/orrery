@@ -59,12 +59,21 @@ struct LocalizationCatalogTests {
             }
         }
 
-        let chart = Catalog.appDirectory.appendingPathComponent("Sources/QuantBenchApp/Resources/ChartWeb/chart.html")
-        let html = try String(contentsOf: chart, encoding: .utf8)
-        let markup = try chartMarkupWithoutComments(html)
+        let markup = try chartMarkupWithoutComments()
         for line in markup.split(whereSeparator: \.isNewline) where line.contains("·") {
             Issue.record("ChartWeb/chart.html has a middle dot in \(line.trimmingCharacters(in: .whitespaces))")
         }
+    }
+
+    @Test func chartLegendUsesNoEmojiGlyphs() throws {
+        let markup = try chartMarkupWithoutComments()
+        for scalar in Set(markup.unicodeScalars).sorted() where scalar.properties.isEmojiPresentation
+            || (0x2600...0x27BF).contains(scalar.value) || scalar.value == 0x25CC {
+            Issue.record("ChartWeb/chart.html contains \(scalar) (\(String(format: "U+%04X", scalar.value)))")
+        }
+
+        let icons = try #require(markup.range(of: #"\bconst\s+ICONS\s*=\s*\{[^}]*\}"#, options: .regularExpression))
+        #expect(markup[icons].ranges(of: #"stroke="currentColor""#).count == 4)
     }
 
     @Test func navigationTitlesHaveNoOrreryPrefix() throws {
@@ -76,7 +85,9 @@ struct LocalizationCatalogTests {
         }
     }
 
-    private func chartMarkupWithoutComments(_ html: String) throws -> String {
+    private func chartMarkupWithoutComments() throws -> String {
+        let chart = Catalog.appDirectory.appendingPathComponent("Sources/QuantBenchApp/Resources/ChartWeb/chart.html")
+        let html = try String(contentsOf: chart, encoding: .utf8)
         let sections = try NSRegularExpression(
             pattern: #"<!--[\s\S]*?-->|<script\b[^>]*>([\s\S]*?)</script\s*>|<style\b[^>]*>([\s\S]*?)</style\s*>"#,
             options: .caseInsensitive

@@ -103,19 +103,26 @@
   }
   .indicator-action {
     appearance: none;
+    display: inline-grid;
+    place-items: center;
     border: 0;
-    border-radius: 3px;
+    border-radius: 5px;
     padding: 0;
-    width: 18px;
-    height: 18px;
+    width: 20px;
+    height: 20px;
     flex: none;
     background: transparent;
     color: inherit;
-    font: inherit;
+    opacity: .72;
     cursor: pointer;
   }
   .indicator-action:hover, .indicator-action:focus-visible {
-    background: rgba(125, 145, 178, 0.25);
+    background: rgba(125, 145, 178, .18);
+    opacity: 1;
+  }
+  .indicator-action svg {
+    display: block;
+    pointer-events: none;
   }
   #sub-legend {
     position: absolute;
@@ -151,6 +158,13 @@
   const tradeReadoutEl = document.getElementById('trade-readout');
   const indicatorLegendEl = document.getElementById('indicator-legend');
   const subLegendEl = document.getElementById('sub-legend');
+
+  const ICONS = {
+    eye: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M1 8c2-3 4.5-4.5 7-4.5S13 5 15 8c-2 3-4.5 4.5-7 4.5S3 11 1 8Z"/><circle cx="8" cy="8" r="2"/></svg>',
+    eyeSlash: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M1 8c2-3 4.5-4.5 7-4.5S13 5 15 8c-2 3-4.5 4.5-7 4.5S3 11 1 8Z"/><circle cx="8" cy="8" r="2"/><path d="M2 2l12 12"/></svg>',
+    gear: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2 4h1.5m3 0H14M2 8h7.5m3 0H14M2 12h3.5m3 0H14"/><circle cx="5" cy="4" r="1.5"/><circle cx="11" cy="8" r="1.5"/><circle cx="7" cy="12" r="1.5"/></svg>',
+    xmark: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m4 4 8 8m0-8-8 8"/></svg>',
+  };
 
   let mainChart, candleSeries, volumeSeries;
   const computeIndicator = IndicatorMath.createCache();
@@ -441,14 +455,14 @@
     entry.name = instance.kind === 'macd' ? `${parameters} ${indicatorLabels.macdHistogram}` : parameters;
     entry.visible = instance.visible;
     for (const [action, icon, title] of [
-      ['toggle', instance.visible ? '👁' : '◌', instance.visible ? indicatorLabels.hide : indicatorLabels.show],
-      ['settings', '⚙', indicatorLabels.settings],
-      ['remove', '×', indicatorLabels.remove],
+      ['toggle', instance.visible ? 'eye' : 'eyeSlash', instance.visible ? indicatorLabels.hide : indicatorLabels.show],
+      ['settings', 'gear', indicatorLabels.settings],
+      ['remove', 'xmark', indicatorLabels.remove],
     ]) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'indicator-action';
-      button.textContent = icon;
+      button.innerHTML = ICONS[icon];
       button.title = title;
       button.dataset.action = action;
       button.dataset.indicatorId = instance.id;

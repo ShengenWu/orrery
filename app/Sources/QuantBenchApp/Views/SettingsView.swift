@@ -68,13 +68,15 @@ private struct GeneralSettings: View {
                     Link("TradingView Lightweight Charts™", destination: URL(string: "https://www.tradingview.com/lightweight-charts/")!)
                 }
                 ForEach(BundledLicense.available(), id: \.name) { license in
-                    LabeledContent(license.name) {
+                    LabeledContent {
                         Button("查看") {
                             let workspace = NSWorkspace.shared
                             guard let editor = workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else { return }
                             workspace.open([license.url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
                         }
-                        .accessibilityLabel("查看 \(license.name)")
+                        .accessibilityLabel("查看 \(String(localized: license.title))")
+                    } label: {
+                        Text(license.title)
                     }
                 }
             }
@@ -122,11 +124,17 @@ enum AppRestart {
 
 struct BundledLicense {
     let name: String
+    let title: LocalizedStringResource
     let url: URL
 
     static func available(in bundle: Bundle = .main) -> [BundledLicense] {
-        ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"].compactMap { name in
-            bundle.url(forResource: name, withExtension: nil).map { BundledLicense(name: name, url: $0) }
+        let titles = [
+            ("LICENSE", LocalizedStringResource("开源许可（Apache 2.0）")),
+            ("NOTICE", LocalizedStringResource("版权与署名声明")),
+            ("THIRD_PARTY_LICENSES", LocalizedStringResource("第三方开源许可"))
+        ]
+        return titles.compactMap { name, title in
+            bundle.url(forResource: name, withExtension: nil).map { BundledLicense(name: name, title: title, url: $0) }
         }
     }
 }

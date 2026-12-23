@@ -62,41 +62,44 @@ struct ChartReplayView: View {
     }
 
     var body: some View {
-        VSplitView {
-            VStack(spacing: 0) {
-                controls
+        VStack(spacing: 0) {
+            controls
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.chartControls: $0] }
+            if let runTimeframe = appState.chartRunTimeframe, appState.chartTimeframe != runTimeframe {
+                Text("切换周期后不显示成交标记")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                if let runTimeframe = appState.chartRunTimeframe, appState.chartTimeframe != runTimeframe {
-                    Text("切换周期后不显示成交标记")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                }
-                Divider()
-                chartCanvas
+                    .padding(.bottom, 8)
             }
-            .overlay(alignment: .topTrailing) {
-                if appState.isLoadingChart {
-                    ProgressView().controlSize(.small).padding(10)
+            VSplitView {
+                VStack(spacing: 0) {
+                    Divider()
+                    chartCanvas
                 }
-            }
-            .overlay {
-                if let err = appState.chartError {
-                    ContentUnavailableView {
-                        Label("无法加载 \(appState.selectedSymbol)", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(err).textSelection(.enabled)
+                .overlay(alignment: .topTrailing) {
+                    if appState.isLoadingChart {
+                        ProgressView().controlSize(.small).padding(10)
                     }
-                    .background(.background)
                 }
-            }
-            .frame(minHeight: 360, idealHeight: 520)
+                .overlay {
+                    if let err = appState.chartError {
+                        ContentUnavailableView {
+                            Label("无法加载 \(appState.selectedSymbol)", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(err).textSelection(.enabled)
+                        }
+                        .background(.background)
+                    }
+                }
+                .frame(minHeight: 360, idealHeight: 520)
 
-            tradesTable
-                .frame(minHeight: 140, idealHeight: 220)
+                tradesTable
+                    .frame(minHeight: 140, idealHeight: 220)
+            }
         }
         .onChange(of: appState.selectedSymbol) { _, _ in
             appState.brushedRange = nil

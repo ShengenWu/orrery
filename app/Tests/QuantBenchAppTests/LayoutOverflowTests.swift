@@ -154,10 +154,13 @@ struct LayoutOverflowTests {
     }
 
     private func chartControls(in hostView: NSView) throws -> CGRect {
-        let split = try #require(descendants(of: hostView).compactMap { $0 as? NSSplitView }.first { !$0.isVertical })
-        let chartPane = try #require(split.arrangedSubviews.first)
-        let controls = descendants(of: chartPane).compactMap { $0 as? NSControl }
-            .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }
+        let views = descendants(of: hostView)
+        let split = try #require(views.compactMap { $0 as? NSSplitView }.first { !$0.isVertical })
+        let splitTop = split.convert(split.bounds, to: hostView).minY
+        let controls = views.compactMap { $0 as? NSControl }.filter { control in
+            !control.isDescendant(of: split) && !control.isHiddenOrHasHiddenAncestor && !control.bounds.isEmpty
+                && control.convert(control.bounds, to: hostView).maxY <= splitTop + 0.5
+        }
         // Require both selector- and replay-row controls before using their union.
         #expect(controls.contains { $0 is NSPopUpButton })
         #expect(controls.contains { $0 is NSSegmentedControl })

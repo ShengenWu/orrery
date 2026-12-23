@@ -60,6 +60,7 @@ enum QB {
     static let caution = Color.orange
     static let statusOk = PriceColorMode.green
     static let statusError = PriceColorMode.red
+    static let cardRadius: CGFloat = 12
 
     static var priceMode: PriceColorMode {
         let raw = UserDefaults.standard.string(forKey: "priceColorMode") ?? PriceColorMode.greenUp.rawValue
@@ -275,6 +276,30 @@ struct VerdictLabel: View {
     }
 }
 
+struct CardSurface: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: QB.cardRadius, style: .continuous)
+        if colorScheme == .light {
+            content
+                .background(Color.black.opacity(0.045), in: shape)
+                .overlay {
+                    shape.strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            content.background(.fill.quinary, in: shape)
+        }
+    }
+}
+
+extension View {
+    func cardSurface() -> some View {
+        modifier(CardSurface())
+    }
+}
+
 // MARK: - Panel
 
 /// Plain content panel: a sentence-case title, optional trailing detail, and a quiet fill.
@@ -302,7 +327,7 @@ struct Panel<Content: View, Accessory: View>: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .cardSurface()
     }
 }
 
@@ -376,7 +401,7 @@ struct MetricTile: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .cardSurface()
     }
 }
 

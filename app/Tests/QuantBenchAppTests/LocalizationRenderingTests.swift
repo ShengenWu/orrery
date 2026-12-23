@@ -326,6 +326,9 @@ private struct WidthBudget {
     }
 
     static let groups: [WidthBudget] = [
+        .init(420, Font(size: 13), [
+            "开源许可（Apache 2.0）", "版权与署名声明", "第三方开源许可",
+        ]),
         // Data sidebar status: 220 - 32 list insets - 7 dot - 18 gaps - 70 source name - 12 default-badge inset reserve.
         .init(81, Font(size: 10), [
             "不可用", "冲突",
