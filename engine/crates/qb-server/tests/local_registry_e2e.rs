@@ -907,7 +907,9 @@ async fn assert_sweeps_reject_disabled_source(
             router, Method::POST, "/api/v1/sweeps", "application/json",
             sweep.to_string().into_bytes(), StatusCode::CONFLICT, Some("agent"),
         ).await;
-        assert_eq!(error, json!({"error": detail}));
+        assert_eq!(error["error"], detail);
+        assert_eq!(error["error_code"], "source_disabled");
+        assert_eq!(error["params"], json!({"source_id": "vendor", "status": "conflict"}));
     }
     assert!(state.store.list_sweeps().unwrap().is_empty());
     assert_eq!(run_ids(), runs_before, "a rejected sweep must not create child runs");
