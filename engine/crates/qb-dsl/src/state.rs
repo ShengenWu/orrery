@@ -286,6 +286,10 @@ impl Scalar {
                 match name.as_str() {
                     "+" => a,
                     "abs" => a.abs(),
+                    "sqrt" => a.sqrt(),
+                    "exp" => super::finite_exp(a),
+                    "tanh" => a.tanh(),
+                    "pow" => super::safe_pow(a, b),
                     "log" if a > 0.0 => a.ln(),
                     "sign" if a.is_finite() => f64::from(a > 0.0) - f64::from(a < 0.0),
                     "min" => a.min(b),
@@ -624,9 +628,28 @@ mod tests {
     }
 
     #[test]
+    fn new_math_evaluates_state() {
+        for (formula, expected) in [
+            ("sqrt(portfolio.nav)", 10.0),
+            ("exp(pos.side)", 1.0_f64.exp()),
+            ("tanh(pos.side)", 1.0_f64.tanh()),
+            ("pow(pos.side + 1, 3)", 8.0),
+            ("pow(-pos.side, 0.5)", f64::NAN),
+            ("exp(portfolio.nav * 100)", f64::NAN),
+        ] {
+            let expr = compile_stateful(formula, "US", Timeframe::D1).unwrap();
+            let result = expr.eval_scalar(0, Some(0), &[], 1, &TestState);
+            assert!(result == expected || result.is_nan() && expected.is_nan(), "{formula}: {result}");
+        }
+    }
+
+    #[test]
     fn forbidden_state_locations_and_direct_eval() {
         for formula in [
             "ts_mean(pos.return, 5)",
+            "ts_decay_linear(pos.return, 5)",
+            "ts_argmax(pos.return, 5)",
+            "ts_argmin(pos.return, 5)",
             "cs_rank(pos.mfe)",
             "group_rank(pos.return, sector)",
             "tf(\"1w\", portfolio.nav)",

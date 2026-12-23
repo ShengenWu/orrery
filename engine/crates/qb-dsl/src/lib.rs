@@ -1667,6 +1667,9 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let x = self.eval_numeric(&args[0], name)?;
                 let result = match name {
                     "abs" => unary(&x, f64::abs),
+                    "sqrt" => unary(&x, f64::sqrt),
+                    "exp" => unary(&x, finite_exp),
+                    "tanh" => unary(&x, f64::tanh),
                     "log" => unary(&x, |x| if x > 0.0 { x.ln() } else { f64::NAN }),
                     _ => unary(&x, |x| {
                         if !x.is_finite() {
@@ -1686,10 +1689,10 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 check_arity(name, args, 2)?;
                 let a = self.eval_numeric(&args[0], name)?;
                 let b = self.eval_numeric(&args[1], name)?;
-                let result = if name == "min" {
-                    binary(&a, &b, f64::min)
-                } else {
-                    binary(&a, &b, f64::max)
+                let result = match name {
+                    "min" => binary(&a, &b, f64::min),
+                    "pow" => binary(&a, &b, safe_pow),
+                    _ => binary(&a, &b, f64::max),
                 };
                 Ok(result.into())
             }
@@ -1922,10 +1925,37 @@ impl BinOp {
     }
 }
 
+fn finite_exp(x: f64) -> f64 {
+    let result = x.exp();
+    if result.is_finite() { result } else { f64::NAN }
+}
+
+fn safe_pow(x: f64, y: f64) -> f64 {
+    if (x < 0.0 && y.fract() != 0.0) || (x == 0.0 && y < 0.0) {
+        return f64::NAN;
+    }
+    let result = x.powf(y);
+    if result.is_finite() { result } else { f64::NAN }
+}
+
+fn rolling_decay(x: &NumericValue<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
+    (0..dates * symbols).into_par_iter().map(|i| {
+        let t = i / symbols;
+        if t + 1 < window { return f64::NAN; }
+        let mut sum = 0.0;
+        for k in 0..window {
+            let v = x.at((t - k) * symbols + i % symbols);
+            if v.is_nan() { return f64::NAN; }
+            sum += v * (window - k) as f64;
+        }
+        sum / ((window as f64) * (window as f64 + 1.0) / 2.0)
+    }).collect()
+}
+
 fn rolling_intraday(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
     // A window must produce the same bits regardless of the fine panel's start
     // or Rayon partition. Start each accumulator at the first bar of its window.
-    if matches!(name, "ts_min" | "ts_max") {
+    if matches!(name, "ts_min" | "ts_max" | "ts_argmin" | "ts_argmax" | "ts_decay_linear") {
         return rolling(name, x, dates, symbols, window);
     }
     let alpha = 2.0 / (window as f64 + 1.0);
@@ -1967,6 +1997,7 @@ fn rolling_intraday(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usi
 }
 
 fn rolling(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
+    if name == "ts_decay_linear" { return rolling_decay(x, dates, symbols, window); }
     let mut out = vec![f64::NAN; dates * symbols];
     if out.is_empty() {
         return out;
@@ -1999,6 +2030,7 @@ fn rolling(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usize, windo
                 "ts_sum" => (0..window).fold(0.0, |sum, _| sum + v),
                 "ts_mean" => (0..window).fold(0.0, |sum, _| sum + v) / window as f64,
                 "ts_std" => 0.0,
+                "ts_argmin" | "ts_argmax" => 0.0,
                 _ => v,
             };
             out[(window - 1) * symbols..].fill(result);
@@ -2019,8 +2051,10 @@ fn rolling(name: &str, x: &NumericValue<'_>, dates: usize, symbols: usize, windo
             let first = idx * block;
             let history = first.saturating_sub(window - 1);
             match name {
-                "ts_min" => rolling_extreme(input, rows, symbols, window, first, history, f64::min),
-                "ts_max" => rolling_extreme(input, rows, symbols, window, first, history, f64::max),
+                "ts_min" => rolling_extreme(input, rows, symbols, window, first, history, f64::min, false),
+                "ts_max" => rolling_extreme(input, rows, symbols, window, first, history, f64::max, false),
+                "ts_argmin" => rolling_extreme(input, rows, symbols, window, first, history, f64::min, true),
+                "ts_argmax" => rolling_extreme(input, rows, symbols, window, first, history, f64::max, true),
                 _ => rolling_sum(
                     input,
                     rows,
@@ -2216,6 +2250,7 @@ fn rolling_extreme(
     first: usize,
     history: usize,
     extreme: impl Fn(f64, f64) -> f64,
+    return_offset: bool,
 ) {
     let min_samples = window.div_ceil(2);
     let mut queues = vec![VecDeque::<(usize, f64)>::new(); symbols];
@@ -2242,7 +2277,7 @@ fn rolling_extreme(
                 // Reuse the operator's tie behavior, including the sign of a zero.
                 while queue
                     .back()
-                    .is_some_and(|&(_, old)| extreme(old, v).to_bits() == v.to_bits())
+                    .is_some_and(|&(_, old)| (return_offset && old == v) || extreme(old, v).to_bits() == v.to_bits())
                 {
                     queue.pop_back();
                 }
@@ -2250,7 +2285,8 @@ fn rolling_extreme(
             }
             if t + 1 >= window && *count >= min_samples {
                 if let Some(row) = &mut output {
-                    row[s] = queue.front().unwrap().1;
+                    let &(index, value) = queue.front().unwrap();
+                    row[s] = if return_offset { (t - index) as f64 } else { value };
                 }
             }
         }
@@ -2871,6 +2907,78 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn new_operators_match_independent_references() {
+        let values = vec![-4.0, 1.0, 3.0, 2.0, 3.0, f64::NAN, 1.0, 3.0,
+            2.0, 0.0, 2.0, 4.0, 1.0, 4.0, 5.0, 1.0, 2.0, 3.0];
+        let p = reference_panel(2, values.clone(), vec![true; values.len()]);
+        for (name, reference) in [
+            ("sqrt", f64::sqrt as fn(f64) -> f64),
+            ("exp", |x: f64| { let v = x.exp(); if v.is_finite() { v } else { f64::NAN } }),
+            ("tanh", f64::tanh),
+        ] {
+            let expected: Vec<_> = values.iter().copied().map(reference).collect();
+            assert_cells(&eval(&p, &format!("{name}(close)")).unwrap(), &expected, name);
+        }
+        let expected: Vec<_> = values.iter().map(|x| x * x).collect();
+        assert_cells(&eval(&p, "pow(close, 2)").unwrap(), &expected, "pow");
+        for name in ["ts_decay_linear", "ts_argmax", "ts_argmin"] {
+            for w in [1_usize, 2, 3, 5, 10] {
+                let mut expected = vec![f64::NAN; values.len()];
+                for t in w - 1..p.n_dates() {
+                    for symbol in 0..2 {
+                        let window: Vec<_> = (0..w).map(|age| values[(t-age)*2+symbol]).collect();
+                        expected[t*2+symbol] = if name == "ts_decay_linear" {
+                            if window.iter().any(|v| v.is_nan()) { f64::NAN } else {
+                                window.iter().enumerate().map(|(age, v)| v * (w-age) as f64).sum::<f64>() / ((w as f64) * (w as f64+1.0) / 2.0)
+                            }
+                        } else {
+                            let valid: Vec<_> = window.iter().enumerate().filter(|(_,v)| v.is_finite()).collect();
+                            if valid.len() < w.div_ceil(2) { f64::NAN } else {
+                                let mut best = valid[0];
+                                for &candidate in &valid[1..] {
+                                    if (name == "ts_argmax" && candidate.1 > best.1) || (name == "ts_argmin" && candidate.1 < best.1) { best = candidate; }
+                                }
+                                best.0 as f64
+                            }
+                        };
+                    }
+                }
+                let expr = format!("{name}(close, {w})");
+                assert_cells(&eval(&p, &expr).unwrap(), &expected, &expr);
+                let duration = format!("{name}(close, '{w}d')");
+                assert_cells(&eval(&p, &duration).unwrap(), &expected, &duration);
+            }
+            for formula in [format!("{name}(close, -1)"), format!("{name}(ts_delay(close, -1), 2)")] {
+                assert!(matches!(parse(&formula), Err(DslError::LookaheadForbidden(_))), "{formula}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_rolling_supports_timeframe_windows() {
+        let daily = tf_panel(Timeframe::D1, &[1, 2, 3, 4, 5, 6], &["US:A"], &[1.0, 3.0, 2.0, 3.0, 1.0, 4.0]);
+        let weekly = tf_panel(Timeframe::W1, &[1, 2, 3, 4, 5, 6], &["US:A"], &[1.0, 3.0, 2.0, 3.0, 1.0, 4.0]);
+        let ctx = EvalContext { coarse_panels: BTreeMap::from([(Timeframe::W1, &weekly)]), ..Default::default() };
+        for name in ["ts_decay_linear", "ts_argmax", "ts_argmin"] {
+            assert_cells(&eval(&daily, &format!("{name}(close, '1w')")).unwrap(),
+                &eval(&daily, &format!("{name}(close, 5)")).unwrap(), name);
+            assert_cells(&eval_with_context(&daily, &format!("tf('1w', {name}(close, '2w'))"), &ctx).unwrap(),
+                &eval_with_context(&daily, &format!("tf('1w', {name}(close, 2))"), &ctx).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn new_math_domain_boundaries() {
+        let p = reference_panel(1, vec![1.0], vec![true]);
+        for formula in ["sqrt(-1)", "exp(1000)", "pow(-2, 0.5)", "pow(0, -1)", "pow(1e200, 2)", "pow(-1e200, 3)"] {
+            assert!(eval(&p, formula).unwrap()[0].is_nan(), "{formula}");
+        }
+        for (formula, expected) in [("sqrt(0)", 0.0), ("pow(-2, 3)", -8.0), ("pow(0, 0)", 1.0), ("exp(0)", 1.0)] {
+            assert_eq!(eval(&p, formula).unwrap()[0], expected, "{formula}");
+        }
     }
 
     #[test]
