@@ -65,14 +65,14 @@
 
 需要运行 macOS 26 或更高版本的 Apple 芯片 Mac。发行包公开前，请先[从源码构建](#从源码构建)，然后按第 2 步中的源码版说明操作。
 
-发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/orrery/releases) 下载 `Orrery-0.1.0-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖到「应用程序」，再推出磁盘映像。备用的 `Orrery-0.1.0-macos-arm64.zip` 仅包含 App。解压后将 `Orrery.app` 移入「应用程序」。
+发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/orrery/releases) 下载 `Orrery-0.1.1-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖到「应用程序」，再推出磁盘映像。备用的 `Orrery-0.1.1-macos-arm64.zip` 仅包含 App。解压后将 `Orrery.app` 移入「应用程序」。
 
 <details>
 <summary>首次打开、Gatekeeper 和 App 隔离路径</summary>
 
 请从「应用程序」启动 Orrery。如果 macOS 将 App 放在临时隔离路径中运行（App Translocation），Orrery 会停用添加 Agent 客户端的功能。点提示框中的「打开『应用程序』文件夹」，将下载目录或磁盘映像中的原始 App 拖入，再从「应用程序」重新打开。
 
-若 Gatekeeper 拦截临时签名（ad-hoc）版本，请先核实来源并校验文件。确认可信后，参照 [Apple 的指引](https://support.apple.com/zh-cn/102445)，前往「系统设置 → 隐私与安全性 → 仍要打开」。
+若 Gatekeeper 拦截临时签名（ad-hoc）版本，请核实来源并校验文件。尝试打开 App 后，前往「系统设置 → 隐私与安全性」，点击「仍要打开」，再确认「打开」。[Apple 支持](https://support.apple.com/zh-cn/102445)
 
 </details>
 
@@ -112,7 +112,7 @@ qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
 QB_NO_LAUNCH=1 ./app/scripts/run-app.sh
 ```
 
-构建后可继续[快速上手](#快速上手)。如果只需独立命令行工具，下面的命令会生成 `engine/target/release/qb`。对应的发行包为 `qb-0.1.0-macos-arm64.tar.gz`。
+构建后可继续[快速上手](#快速上手)。如果只需独立命令行工具，下面的命令会生成 `engine/target/release/qb`。对应的发行包为 `qb-0.1.1-macos-arm64.tar.gz`。
 
 ```sh
 cargo build --locked --release --manifest-path engine/Cargo.toml --bin qb
@@ -120,13 +120,13 @@ cargo build --locked --release --manifest-path engine/Cargo.toml --bin qb
 
 ### 配置 MCP
 
-从 Agent 卡片复制配置，或直接为支持的客户端添加配置，再由客户端加载。手动配置时，让客户端通过标准输入输出运行以下命令。将 `qb` 换成可执行文件的完整路径，工作区指向 Orrery 当前打开的目录。
+从 Agent 卡片复制配置，或直接为支持的客户端添加配置，再由客户端加载。手动配置时，让客户端通过标准输入输出运行以下命令。将 `qb` 换成可执行文件的完整路径。推荐使用 `--follow-app`，让 MCP 随 Orrery 切换当前工作区。
 
 ```sh
-qb mcp --workspace /path/to/demo-workspace
+qb mcp --follow-app
 ```
 
-切换工作区后请同步更新客户端配置。单独使用 MCP 时，先运行 `qb serve --workspace /path/to/demo-workspace`。外接引擎时使用 `qb mcp --engine-url <url>`。
+单独使用 MCP 时，先运行 `qb serve --workspace /path/to/demo-workspace`，再使用 `qb mcp --workspace /path/to/demo-workspace`。外接引擎时使用 `qb mcp --engine-url <url>`。
 
 - **研究工具**支持通过 MCP 或本地 API 扫描参数、在样本内做滚动检验、改变成交假设。Deflated Sharpe 报告会按假设族和整个工作区已记录的试验数分别校正。对于保存了证据且输入仍可取得的回测，可以重跑并核对结果，定位数据发生变化的标的。
 - **样本外额度**可在「设置 → 研究」中增加。为未归档的假设选择「批准更多…」并填写理由。命令行等效操作为 `qb hypothesis grant-oos <id> --reason '…'`。
@@ -140,14 +140,14 @@ qb mcp --workspace /path/to/demo-workspace
 python -m pip install -e sdk/python
 ```
 
-使用虚拟环境时，在启动引擎前将 `QB_PYTHON` 指向该环境的解释器。匹配版本的 wheel 发布后，也可执行 `python -m pip install ./quant_bench-0.1.0-py3-none-any.whl`。
+使用虚拟环境时，在启动引擎前将 `QB_PYTHON` 指向该环境的解释器。匹配版本的 wheel 发布后，也可执行 `python -m pip install ./quant_bench-0.1.1-py3-none-any.whl`。
 
 ### 本地打包发行版
 
 准备干净的工作树、与 Rust 和 Python 版本一致的本地标签、带有 `rust-docs` 的固定 Rust 工具链，以及已缓存的 Cargo 依赖。使用已安装 `pip` 和 setuptools 77 或更高版本的 Python 3.11+，可用 `QB_PYTHON` 指定解释器。在工作树之外选择一个新目录，确保其父目录已存在。
 
 ```sh
-./app/scripts/package-release.sh --tag v0.1.0 --out /tmp/orrery-v0.1.0
+./app/scripts/package-release.sh --tag v0.1.1 --out /tmp/orrery-v0.1.1
 ```
 
 脚本从标签构建，默认给 App 和命令行工具做临时签名。它会以只读方式挂载 DMG、验证应用、在可写副本上运行演示回测，再卸载映像。六份产物包括 DMG、备用 ZIP、命令行压缩包、Python wheel、`BUILDINFO.txt` 和 `SHA256SUMS.txt`。设置 `QB_SIGN_IDENTITY` 可使用 Developer ID 签名，包括 DMG。如需公证，再将 `QB_NOTARY_KEYCHAIN_PROFILE` 设为已配置的钥匙串配置名。

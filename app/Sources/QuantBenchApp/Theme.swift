@@ -176,7 +176,19 @@ enum QB {
     private static let barTime = Date.ISO8601FormatStyle()
     private static let fractionalBarTime = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let utc = TimeZone(secondsFromGMT: 0)!
-    private static let barTimeFormatters = OSAllocatedUnfairLock(initialState: [TimeZone: DateFormatter]())
+    enum BarTimeStyle: Equatable, Hashable {
+        case date
+        case intraday(TimeZone)
+
+        init(timeframe: String?, timezone: String?) {
+            switch timeframe {
+            case nil, "", "1d", "1w": self = .date
+            default: self = .intraday(timezone.flatMap(TimeZone.init(identifier:)) ?? QB.utc)
+            }
+        }
+    }
+
+    private static let barTimeFormatters = OSAllocatedUnfairLock(initialState: [BarTimeStyle: DateFormatter]())
 
     static func date(_ s: String) -> Date? {
         parseBarTime(s)
@@ -200,17 +212,29 @@ enum QB {
         return (try? barTime.parse(s)) ?? (try? fractionalBarTime.parse(s))
     }
 
-    static func formatBarTime(_ raw: String, timezone: String?) -> String {
-        if raw.utf8.count == 10 { return raw }
-        guard let date = parseBarTime(raw) else { return raw }
-        let zone = timezone.flatMap(TimeZone.init(identifier:)) ?? utc
+    static func formatBarTime(_ raw: String, timeframe: String? = "4h", timezone: String?) -> String {
+        formatBarTime(raw, style: BarTimeStyle(timeframe: timeframe, timezone: timezone))
+    }
+
+    static func formatBarTime(_ raw: String, style: BarTimeStyle) -> String {
+        guard raw.utf8.count != 10, let date = parseBarTime(raw) else { return raw }
+        return formatBarTime(date, style: style)
+    }
+
+    static func formatBarTime(_ date: Date, style: BarTimeStyle) -> String {
         let formatter = barTimeFormatters.withLock { formatters in
-            if let formatter = formatters[zone] { return formatter }
+            if let formatter = formatters[style] { return formatter }
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = zone
-            formatter.dateFormat = "yyyy-MM-dd HH:mm"
-            formatters[zone] = formatter
+            switch style {
+            case .date:
+                formatter.timeZone = utc
+                formatter.dateFormat = "yyyy-MM-dd"
+            case .intraday(let zone):
+                formatter.timeZone = zone
+                formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            }
+            formatters[style] = formatter
             return formatter
         }
         return formatter.string(from: date)

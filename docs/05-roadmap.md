@@ -113,7 +113,7 @@
 - [x] **执行假设显式披露**：运行结果列出 `execution_assumptions` 与已知局限（[13](13-strategy-spec-v2-blueprint.md) §5.6）。
 - [x] **结论稳定性检验**：同一规则在不同信号时点、价格口径、成本假设下重跑并比较持仓重合度与绩效区间；以 QuantDinger 对照为首个案例（[12](12-quantdinger-hands-on-comparison.md) §4、[11](11-agent-native-criteria-and-research-gaps.md) §3.6）。
 
-## M9：开源打磨与上线
+## M9：v0.1.0 开源打磨与上线（已完成）
 - [x] macOS Release App 内嵌 arm64 引擎，自动拉起并托管引擎子进程，支持打开工作区并在重启后切换。
 - [x] 支持 macOS App 内多工作区（Workspace）热切换。
 - [x] 为原生 App 补充 Swift `testTarget`，将仓外 App 逻辑回归纳入 `swift test`。
@@ -125,13 +125,13 @@
 
 ---
 
-## v0.1.1：流畅度、缓存与 MCP 体验补丁
-- [ ] 页面边框拖拽卡顿。隐藏时固定 ChartReplayView 的 WKWebView frame，JS setVisible(false) 停 autoSize，实时缩放冻结 AgentGlow，ViewThatFits 改宽度阈值，用 xctrace 验收 hitch < 5 ms/s、无单帧 > 33 ms。
-- [ ] PanelCache single-flight 防并发重复建面板。新增 POST /api/v1/panel/warm 复用 FactorEvalRequest，零 Schema 改动，在工作区连接与切换范围后防抖 500 ms 静默只读预热共享行情面板。
-- [ ] 引擎 factor_evals 轻量预键 light_key，目标是重启 App 后全市场命中由约 6.4 s 降至毫秒级，不写新行不增 trial。
-- [ ] MCP 紧凑摘要。evaluate_factor 等默认 include_series: false 避免撑爆上下文，补同源 get_guide(topic)、qb://guides/write-strategy、list_datasets，转义 qb hypothesis list 表格中的制表符与换行。
-- [ ] 引擎报错结构化 error_code 与全链路简繁英三语翻译。
-- [ ] UI 与工程微修。Agent 卡片磨砂底板加深、核对成交时间戳 20:00 vs 00:00 口径、因子页加载指示器占位防折行抖动、中英 README Gatekeeper 支持页链接统一、排查 Rust rust-objcopy @rpath/libLLVM.dylib 告警、后续版本递增 CFBundleVersion。
+## v0.1.1：流畅度、缓存与 MCP 体验补丁（已完成）
+- [x] 页面边框拖拽卡顿。隐藏时固定 ChartReplayView 的 WKWebView frame，JS setVisible(false) 停 autoSize，实时缩放冻结 AgentGlow，按宽度阈值切换布局，用 xctrace 验收 hitch < 5 ms/s、无单帧 > 33 ms。
+- [x] PanelCache single-flight 防并发重复建面板。新增 POST /api/v1/panel/warm 复用 FactorEvalRequest，零 Schema 改动，在工作区连接与切换范围后防抖 500 ms 静默只读预热共享行情面板。
+- [x] 引擎 factor_evals 轻量预键 light_key，目标是重启 App 后全市场命中由约 6.4 s 降至毫秒级，不写新行不增 trial。
+- [x] MCP 紧凑摘要。evaluate_factor 等默认 include_series: false 避免撑爆上下文，补同源 get_guide(topic)、qb://guides/write-strategy、list_datasets，转义 qb hypothesis list 表格中的制表符与换行。新增 `qb mcp --follow-app`，随 App 切换工作区。
+- [x] 引擎报错结构化 error_code 与全链路简繁英三语翻译。
+- [x] UI 与工程微修。Agent 卡片磨砂底板加深、日线和周线成交日期用 UTC，盘中成交时间用数据源时区。因子页加载指示器占位防折行抖动、中英 README Gatekeeper 支持页链接统一、排查 Rust rust-objcopy @rpath/libLLVM.dylib 告警、后续版本递增 CFBundleVersion。
 
 ## v0.2：研究图谱、高并发多 Agent/GP 引擎与量化纵深
 - [ ] Git 式全局研究谱系图 DAG。基于 Hypothesis、Factor.parent_factor_id、Run.parent_run_id 可视化因子派生与策略演化树，含参数/公式 Diff、Verdict 红绿标与失败分支，任意两节点一键进多曲线对比。

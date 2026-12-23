@@ -73,7 +73,9 @@ struct OverviewView: View {
                 let activeSummary = preview?.summary ?? run
                 let chartInput = ChartInput(runId: run.runId, base: appState.equityCurves[run.runId] ?? [],
                                             preview: preview?.equityCurve, yearlyReturns: activeSummary.yearlyReturns,
-                                            oosStart: Self.oosStart(activeSummary), priceColorRaw: priceColorRaw)
+                                            oosStart: Self.oosStart(activeSummary), priceColorRaw: priceColorRaw,
+                                            barTimeStyle: .init(timeframe: activeSummary.timeframe,
+                                                                timezone: appState.sourceTimezone(activeSummary.sourceId)))
                 VStack(alignment: .leading, spacing: 20) {
                     header(run)
 
@@ -141,7 +143,7 @@ struct OverviewView: View {
     private func header(_ run: BacktestRunSummary) -> some View {
         let parentRun = run.parentRunId.flatMap { pid in appState.runs.first(where: { $0.runId == pid }) }
         let childRuns = appState.runs.filter { $0.parentRunId == run.runId }
-        let timezone = run.timeframe == "4h" ? appState.sourceTimezone(run.sourceId) : nil
+        let timezone = appState.sourceTimezone(run.sourceId)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
@@ -182,13 +184,13 @@ struct OverviewView: View {
                         if let tf = run.timeframe, tf != "1d" { FactTag(text: tf) }
                         if let w = run.window {
                             if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
-                                FactTag(text: String(localized: "样本内 \(span(w.inSample, timezone: timezone))"))
-                                FactTag(text: String(localized: "样本外 \(span(w.outOfSample, timezone: timezone))"))
+                                FactTag(text: String(localized: "样本内 \(span(w.inSample, timeframe: run.timeframe, timezone: timezone))"))
+                                FactTag(text: String(localized: "样本外 \(span(w.outOfSample, timeframe: run.timeframe, timezone: timezone))"))
                             } else {
-                                FactTag(text: String(localized: "区间 \(span(w.inSample, timezone: timezone))"))
+                                FactTag(text: String(localized: "区间 \(span(w.inSample, timeframe: run.timeframe, timezone: timezone))"))
                             }
                         } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
-                            FactTag(text: String(localized: "样本外 \(span(run.snoopingGuard.oosWindow, timezone: timezone))"))
+                            FactTag(text: String(localized: "样本外 \(span(run.snoopingGuard.oosWindow, timeframe: run.timeframe, timezone: timezone))"))
                         }
                         if let origin = run.origin {
                             FactTag(text: String(localized: "导入"))
@@ -202,7 +204,7 @@ struct OverviewView: View {
                         if !childRuns.isEmpty {
                             lineageChildrenMenu(run: run, children: childRuns)
                         }
-                        DsrTags(client: appState.client, runId: run.runId)
+                        DsrTags(client: appState.client, runId: run.runId, runIds: appState.runs.map(\.runId))
                             .id(run.runId)
                             .id(appState.workspaceGeneration)
                     }
@@ -320,8 +322,8 @@ struct OverviewView: View {
         return tags
     }
 
-    private func span(_ w: [String], timezone: String?) -> String {
-        let labels = timezone.map { zone in w.map { QB.formatBarTime($0, timezone: zone) } } ?? w
+    private func span(_ w: [String], timeframe: String?, timezone: String?) -> String {
+        let labels = w.map { QB.formatBarTime($0, timeframe: timeframe, timezone: timezone) }
         return labels.joined(separator: " – ")
     }
 
@@ -727,6 +729,7 @@ struct OverviewView: View {
         let yearlyReturns: [YearlyReturnRow]
         let oosStart: Date?
         let priceColorRaw: String
+        let barTimeStyle: QB.BarTimeStyle
     }
 
     private static func oosStart(_ run: BacktestRunSummary) -> Date? {
@@ -756,12 +759,13 @@ struct OverviewView: View {
         } else {
             band = nil
         }
-        let equity = NativeChartModel(lines: lines, xBand: band, yAxis: .multiple,
+        let equity = NativeChartModel(lines: lines, xBand: band, yAxis: .multiple, timeAxisGranularity: input.barTimeStyle,
                                       accessibilityContext: [String(localized: "净值")])
         let drawdowns = active.map { NativeChartModel.Point(date: $0.date, value: $0.drawdown) }
         let drawdown = NativeChartModel(lines: [.init(points: drawdowns, color: palette.lossColor, width: 1.2)],
                                         area: .init(points: drawdowns, color: palette.lossColor.opacity(0.25)),
-                                        xAxis: .hidden, yAxis: .percent(digits: 0), includesZero: true)
+                                        xAxis: .hidden, yAxis: .percent(digits: 0),
+                                        timeAxisGranularity: input.barTimeStyle, includesZero: true)
         let years = input.yearlyReturns.suffix(8)
         let bars: [NativeChartModel.Bar] = years.enumerated().map { index, row in
             .init(point: .init(x: Double(index), y: row.excessReturn),
@@ -894,7 +898,7 @@ struct OverviewView: View {
                     ForEach(displayedRows) { row in
                         TradedSymbolRow(
                             row: row, maxAbsPnl: maxAbsPnl,
-                            runId: run.runId, timezone: appState.sourceTimezone(run.sourceId)
+                            runId: run.runId, timeframe: run.timeframe, timezone: appState.sourceTimezone(run.sourceId)
                         ) {
                             appState.openChartForRun(run, symbol: row.symbol)
                         }
@@ -966,7 +970,7 @@ private struct EquityChartSection: View {
         Panel(
             title: String(localized: "净值曲线"),
             detail: charts.lastPoint.map { point in
-                let label = run.timeframe == "4h" ? QB.formatBarTime(point.label, timezone: timezone) : point.label
+                let label = QB.formatBarTime(point.label, timeframe: run.timeframe, timezone: timezone)
                 return String(localized: "\(label)  策略 \(QB.num(point.equity))  基准 \(QB.num(point.benchmark))")
             }
         ) {
@@ -998,6 +1002,7 @@ private struct TradedSymbolRow: View {
     let row: RunSymbolSummary
     let maxAbsPnl: Double
     let runId: String
+    let timeframe: String?
     let timezone: String
     let action: () -> Void
     @State private var isHovered = false
@@ -1075,7 +1080,7 @@ private struct TradedSymbolRow: View {
             Button("最近成交") { showTradeDetails = true }
         }
         .popover(isPresented: $showTradeDetails) {
-            RecentTradeDetails(runId: runId, symbol: row.symbol, count: row.tradeCount, timezone: timezone)
+            RecentTradeDetails(runId: runId, symbol: row.symbol, count: row.tradeCount, timeframe: timeframe, timezone: timezone)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -1087,6 +1092,7 @@ private struct RecentTradeDetails: View {
     let runId: String
     let symbol: String
     let count: Int
+    let timeframe: String?
     let timezone: String
     @State private var trades: [TradeRecord]?
     @State private var error: String?
@@ -1106,7 +1112,7 @@ private struct RecentTradeDetails: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
                     ForEach(trades) { trade in
                         GridRow {
-                            Text(QB.formatBarTime(trade.date, timezone: timezone))
+                            Text(QB.formatBarTime(trade.date, timeframe: timeframe, timezone: timezone))
                             Text(QB.tradeDirection(trade))
                             Text(QB.num(trade.price)).gridColumnAlignment(.trailing)
                             Text(QB.formatTradeReason(trade.reason)).help(trade.reason)
@@ -1140,6 +1146,12 @@ private struct RecentTradeDetails: View {
 struct DsrTags: View {
     let client: EngineClient
     let runId: String
+    var runIds: [String] = []
+
+    private struct RefreshID: Equatable {
+        let runId: String
+        let runIds: [String]
+    }
     @State private var report: RunDsr?
     @State private var showingDetails = false
 
@@ -1161,7 +1173,7 @@ struct DsrTags: View {
                 .popover(isPresented: $showingDetails) { details(report) }
             }
         }
-        .task(id: runId) {
+        .task(id: RefreshID(runId: runId, runIds: runIds)) {
             report = nil
             showingDetails = false
             let result = try? await client.fetchRunDsr(runId: runId)

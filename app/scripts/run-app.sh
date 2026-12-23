@@ -7,6 +7,11 @@ REPO_DIR="$(cd "$APP_DIR/.." && pwd)"
 CONFIG="${QB_BUILD_CONFIG:-release}"
 BUNDLE="${QB_BUNDLE_OUT:-$APP_DIR/.build/Orrery.app}"
 SIGN_IDENTITY="${QB_SIGN_IDENTITY:--}"
+BUILD_NUMBER="${QB_BUILD_NUMBER:-1}"
+if ! [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Expected a positive integer QB_BUILD_NUMBER" >&2
+  exit 1
+fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/engine/target}"
 
 CARGO_MANIFEST="$REPO_DIR/engine/Cargo.toml"
@@ -100,7 +105,7 @@ cat > "$BUNDLE/Contents/Info.plist" << EOF
   <key>CFBundleShortVersionString</key>
   <string>$VERSION</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>$BUILD_NUMBER</string>
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
   <key>CFBundleIconFile</key>

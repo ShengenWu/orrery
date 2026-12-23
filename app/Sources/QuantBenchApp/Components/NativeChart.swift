@@ -67,6 +67,7 @@ struct NativeChartModel: Equatable {
     let rule: Rule?
     let xBand: ClosedRange<Double>?
     let xAxis: XAxis
+    let timeAxisGranularity: QB.BarTimeStyle
     let yAxis: YAxis
     let includesZero: Bool
     let barInterval: Double?
@@ -75,15 +76,26 @@ struct NativeChartModel: Equatable {
     let hasAnnotations: Bool
     let accessibilityValue: String
 
+    func hoverHeading(at x: Double) -> String? {
+        switch xAxis {
+        case .categories(let labels):
+            guard let index = Int(exactly: x), labels.indices.contains(index) else { return nil }
+            return labels[index]
+        case .time, .hidden:
+            return QB.formatBarTime(Date(timeIntervalSinceReferenceDate: x), style: timeAxisGranularity)
+        }
+    }
+
     init(lines: [Line] = [], area: Area? = nil, bars: [Bar] = [], rule: Rule? = nil,
          xBand: ClosedRange<Double>? = nil, xAxis: XAxis = .time, yAxis: YAxis,
-         includesZero: Bool = false, barInterval: Double? = nil, accessibilityContext: [String] = []) {
+         timeAxisGranularity: QB.BarTimeStyle = .date, includesZero: Bool = false, barInterval: Double? = nil, accessibilityContext: [String] = []) {
         self.lines = lines
         self.area = area
         self.bars = bars
         self.rule = rule.flatMap { $0.y.isFinite ? $0 : nil }
         self.xBand = xBand
         self.xAxis = xAxis
+        self.timeAxisGranularity = timeAxisGranularity
         self.yAxis = yAxis
         self.includesZero = includesZero
         self.barInterval = barInterval
@@ -395,16 +407,7 @@ struct NativeChart: View, Equatable {
             context.fill(Path(ellipseIn: dot), with: .color(mark.color))
         }
 
-        let heading: String
-        switch model.xAxis {
-        case .categories(let labels):
-            guard let index = Int(exactly: nearest.point.x), labels.indices.contains(index) else { return }
-            heading = labels[index]
-        case .time, .hidden:
-            var style = Date.FormatStyle.dateTime.year().month().day().hour().minute()
-            style.timeZone = NativeChartMath.utc
-            heading = Date(timeIntervalSinceReferenceDate: nearest.point.x).formatted(style)
-        }
+        guard let heading = model.hoverHeading(at: nearest.point.x) else { return }
         var rows = [Text(verbatim: heading)]
         for offset in stride(from: 0, to: min(snapped.count, 6), by: 2) {
             var row = AttributedString()

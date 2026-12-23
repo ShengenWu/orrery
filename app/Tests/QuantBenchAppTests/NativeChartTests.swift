@@ -7,6 +7,20 @@ struct NativeChartTests {
     private typealias Point = NativeChartModel.Point
     private typealias Math = NativeChartMath
 
+    @Test func hoverHeadingUsesExplicitBarTimeGranularity() throws {
+        let midnight = try #require(QB.date("2024-07-08T00:00:00Z")).timeIntervalSinceReferenceDate
+        let noon = midnight + 43_200
+        for timeframe in ["1d", "1w"] {
+            let chart = NativeChartModel(yAxis: .fixed2,
+                                         timeAxisGranularity: .init(timeframe: timeframe, timezone: "America/New_York"))
+            #expect(chart.hoverHeading(at: midnight) == "2024-07-08")
+            #expect(chart.hoverHeading(at: noon) == "2024-07-08")
+        }
+        let intraday = NativeChartModel(yAxis: .fixed2,
+                                        timeAxisGranularity: .init(timeframe: "4h", timezone: "UTC"))
+        #expect(intraday.hoverHeading(at: midnight) == "2024-07-08 00:00")
+    }
+
     @Test func niceTicksUseReadableSteps() {
         #expect(Math.niceTicks(min: 0, max: 10, desired: 5) == [0, 2.5, 5, 7.5, 10])
         #expect(Math.niceTicks(min: -8, max: 8, desired: 5) == [-5, 0, 5])
