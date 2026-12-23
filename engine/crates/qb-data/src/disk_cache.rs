@@ -131,17 +131,31 @@ impl ReadCache {
         let Some(first) = batches.first() else { return Ok(()) };
         let dir = data.parent().unwrap();
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let tmp = data.with_extension(format!("arrow.tmp{}", std::process::id()));
-        {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let suffix = format!("tmp{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let tmp = data.with_extension(format!("arrow.{suffix}"));
+        let tmp_meta = meta.with_extension(format!("json.{suffix}"));
+        let write_result = (|| -> Result<()> {
             let file = fs::File::create(&tmp)?;
             let mut w = FileWriter::try_new(file, &first.schema())?;
             for b in batches {
                 w.write(b)?;
             }
             w.finish()?;
+            Ok(())
+        })();
+        if write_result.is_err() { let _ = fs::remove_file(&tmp); }
+        write_result?;
+        // Serialize only publication so two writers cannot leave the winning
+        // Arrow file paired with the other writer's warning count.
+        static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        {
+            let _publish = PUBLISH.lock().unwrap();
+            fs::rename(&tmp, &data)?;
+            fs::write(&tmp_meta, serde_json::to_vec(&Meta { version: CACHE_FORMAT_VERSION, warnings })?)?;
+            fs::rename(&tmp_meta, &meta)?;
         }
-        fs::write(&meta, serde_json::to_vec(&Meta { version: CACHE_FORMAT_VERSION, warnings })?)?;
-        fs::rename(&tmp, &data)?;
         self.prune();
         Ok(())
     }
@@ -211,6 +225,28 @@ mod tests {
         let d = std::env::temp_dir().join(format!("qb-read-cache-{}-{}", std::process::id(), name));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn concurrent_put_same_key() {
+        let dir = dir("parallel");
+        let cache = ReadCache::at(dir.clone(), 1 << 30);
+        let key = ReadCache::key(&[b"same"]);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let put = |n| {
+                start.wait();
+                cache.put(&key, &[batch(n as f64), batch(2.0)], n).unwrap();
+            };
+            let a = scope.spawn(move || put(1));
+            put(3);
+            a.join().unwrap();
+        });
+        let (batches, warnings) = cache.get(&key).unwrap();
+        assert!(matches!(warnings, 1 | 3));
+        assert_eq!(batches, [batch(warnings as f64), batch(2.0)]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

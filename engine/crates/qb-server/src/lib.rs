@@ -1900,6 +1900,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/sources/{id}/instruments", get(list_instruments))
         .route("/api/v1/universes", get(list_universes).post(register_universe))
         .route("/api/v1/universes/{id}", axum::routing::delete(remove_universe))
+        .route("/api/v1/panel/warm", post(warm_panel))
         .route("/api/v1/registry/reload", post(reload_registry))
         .route("/api/v1/cache", get(get_read_cache).delete(clear_read_cache))
         .route("/api/v1/factors", get(list_factors).post(register_factor))
@@ -2111,6 +2112,65 @@ async fn remove_universe(State(st): State<Arc<EngineState>>, AxPath(id): AxPath<
     })
     .await?;
     Ok((registry_warning_headers(&warnings), Json(serde_json::json!({ "ok": true }))))
+}
+
+type WarmJob = Box<dyn FnOnce() + Send>;
+
+struct WarmQueue {
+    running: bool,
+    pending: Option<WarmJob>,
+}
+
+// Process-wide queue assumes one engine per process. Warm keys cover basic bar
+// panels only; extra dataset fields or extra_symbols use different cache keys.
+static WARM_QUEUE: Mutex<WarmQueue> = Mutex::new(WarmQueue { running: false, pending: None });
+
+fn schedule_warm(job: Option<WarmJob>) {
+    let mut queue = WARM_QUEUE.lock().unwrap();
+    let superseded = std::mem::replace(&mut queue.pending, job);
+    let start = !queue.running && queue.pending.is_some();
+    queue.running |= start;
+    drop(queue);
+    drop(superseded);
+    if start {
+        tokio::task::spawn_blocking(|| loop {
+            let job = {
+                let mut queue = WARM_QUEUE.lock().unwrap();
+                let Some(job) = queue.pending.take() else {
+                    // No enqueue can interleave between observing empty and exiting.
+                    queue.running = false;
+                    return;
+                };
+                job
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                tracing::debug!("panel warm aborted");
+            }
+        });
+    }
+}
+
+async fn warm_panel(
+    State(st): State<Arc<EngineState>>, Json(req): Json<FactorEvalRequest>,
+) -> Result<StatusCode, ApiError> {
+    let binding = st.bind(req.universe_id.as_deref(), req.source_id.as_deref()).map_err(operation_error)?;
+    let (start, end) = match req.window {
+        Some([s, e]) => (Some(shift_date(&s, WARMUP_DAYS).map_err(operation_error)?), Some(e)),
+        None => (None, None),
+    };
+    let key = st.data.plan_panel_warm(
+        binding.source_id, binding.universe_id, start, end, req.timeframe,
+    ).map_err(operation_error)?;
+    let Some(key) = key else {
+        schedule_warm(None);
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    schedule_warm(Some(Box::new(move || {
+        if let Err(error) = st.data.warm_panel(key) {
+            tracing::debug!(%error, "panel warm failed");
+        }
+    })));
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn reload_registry(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
@@ -3192,6 +3252,90 @@ done
                 universe_id: Some("pool".into()), source_id: Some("prices".into()),
                 forward_days: 1, quantiles: 2, ..Default::default()
             }
+        }
+
+        #[test]
+        fn concurrent_panel_requests_build_once() {
+            let (_workspace, state) = fixture();
+            let start = std::sync::Barrier::new(8);
+            let counts = Counts::default();
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                    tracing::subscriber::with_default(counts.clone(), || {
+                        start.wait();
+                        state.data.panel("prices", &UniverseSel::Registered("pool".into()), None, None, &[]).unwrap()
+                    })
+                })).collect();
+                let panels: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+                assert!(panels.iter().all(|p| Arc::ptr_eq(p, &panels[0])));
+            });
+            assert_eq!(counts.panels(), 1);
+        }
+
+        async fn post_warm(
+            mut service: impl axum::ServiceExt<axum::extract::Request, Response = Response, Error = std::convert::Infallible>,
+            req: FactorEvalRequest,
+        ) -> StatusCode {
+            let request = axum::extract::Request::post("/api/v1/panel/warm")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&req).unwrap())).unwrap();
+            std::future::poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+            let response = service.call(request).await.unwrap();
+            let status = response.status();
+            assert!(to_bytes(response.into_body(), 1024).await.unwrap().is_empty(), "{status}");
+            status
+        }
+
+        #[tokio::test]
+        async fn warm_is_read_only_and_only_builds_latest_pending_panel() {
+            let (_workspace, state) = fixture();
+            let router = build_router(state.clone());
+            let counts = || (
+                state.store.list_runs().unwrap().len(),
+                state.store.list_factor_evals(None, None).unwrap().len(),
+                serde_json::to_value(state.store.trial_counts().unwrap()).unwrap(),
+            );
+            let before = counts();
+            let mut huge = request();
+            huge.window = Some(["0100-01-01".into(), "9999-01-01".into()]);
+            state.data.update_registry(|registry| {
+                let mut pool = registry.universes["pool"].clone();
+                pool.symbols.extend((0..50).map(|i| format!("US:T{i}")));
+                registry.universes.insert("large".into(), pool);
+                Ok(())
+            }).unwrap();
+            huge.universe_id = Some("large".into());
+            assert_eq!(post_warm(router.clone(), huge).await, StatusCode::NO_CONTENT);
+            assert!(!WARM_QUEUE.lock().unwrap().running);
+
+            // Hold the sole worker until all three HTTP responses have arrived.
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            schedule_warm(Some(Box::new(move || {
+                started.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(10)).unwrap();
+            })));
+            tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
+            let bounded = |end: &str| FactorEvalRequest {
+                window: Some([START.into(), end.into()]), ..request()
+            };
+            for end in ["2024-01-03", "2024-01-04", END] {
+                assert_eq!(post_warm(router.clone(), bounded(end)).await, StatusCode::ACCEPTED);
+            }
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while WARM_QUEUE.lock().unwrap().running {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(post_warm(router, bounded(END)).await, StatusCode::NO_CONTENT);
+            for end in ["2024-01-03", "2024-01-04"] {
+                assert!(state.data.plan_panel_warm(
+                    "prices".into(), "pool".into(), Some(shift_date(START, WARMUP_DAYS).unwrap()),
+                    Some(end.into()), None,
+                ).unwrap().is_some());
+            }
+            assert_eq!(counts(), before);
         }
 
         fn evaluate(

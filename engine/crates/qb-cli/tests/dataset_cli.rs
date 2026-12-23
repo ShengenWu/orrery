@@ -114,8 +114,11 @@ print(f'{sys.executable} Python {sys.version.split()[0]} PyArrow {pa.__version__
     let engine =
         qb_server::EngineState::load_with_registry(&workspace.0, &workspace.registry()).unwrap();
     assert!(engine.data.list_datasets().unwrap().is_empty());
-    let first =
-        registered(workspace.register(&arrow, &["--workspace", workspace.0.to_str().unwrap()]));
+    let output = workspace.register(&arrow, &["--workspace", workspace.0.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&output.stderr).lines().any(|line|
+        line == "没有发现运行中的引擎，App 下次刷新时会读到改动"
+    ));
+    let first = registered(output);
     assert_eq!(first.source, "cli");
     assert_eq!(first.row_count, 3);
     assert_eq!(first.fields, ["my_sector"]);
@@ -131,8 +134,26 @@ print(f'{sys.executable} Python {sys.version.split()[0]} PyArrow {pa.__version__
         sha256_hex(&fs::read(dir.join("data.parquet")).unwrap())
     );
 
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (reloaded, observed) = std::sync::mpsc::channel();
+    let root = workspace.0.clone();
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(workspace.0.join("custom state/daemon.json"), serde_json::json!({"port":port}).to_string()).unwrap();
+    let server = runtime.spawn(async move {
+        let app = axum::Router::new()
+            .route("/api/v1/workspace", axum::routing::get(move || async move {
+                axum::Json(serde_json::json!({"root_dir": root}))
+            }))
+            .route("/api/v1/registry/reload", axum::routing::post(move || async move {
+                reloaded.send(()).unwrap();
+            }));
+        axum::serve(listener, app).await.unwrap();
+    });
     let second =
         registered(workspace.register(&parquet, &["--source", "vendor", "--name", "My groups"]));
+    observed.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    server.abort();
     assert_eq!(second.source, "vendor");
     assert_eq!(second.name.as_deref(), Some("My groups"));
     assert_eq!(first.created_at, second.created_at);
