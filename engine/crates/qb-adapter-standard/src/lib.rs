@@ -11,11 +11,13 @@ mod tests;
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    ArrowDictionaryKeyType, Date32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
-    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, Date32Type, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow_array::{Array, DictionaryArray, LargeStringArray, RecordBatch, StringArray};
+use arrow_array::{
+    Array, DictionaryArray, Float64Array, LargeStringArray, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, TimeUnit};
 use chrono::NaiveDate;
 use parquet::arrow::ProjectionMask;
@@ -50,8 +52,25 @@ struct DirectoryIndex {
     instruments: Vec<InstrumentEntry>,
 }
 
-type EmitRow<'a> =
-    dyn for<'batch> FnMut(&str, Ts, &Bar, &dyn Fn(&str) -> Option<&'batch str>) -> Result<()> + 'a;
+const MAX_EXTRA_FIELDS: usize = 64;
+const CSV_SAMPLE_ROWS: usize = 1000;
+const MAX_EXACT_INTEGER: u64 = 1 << 53;
+
+enum ColumnKind {
+    Numeric,
+    Category,
+    Unsupported(DataType),
+    Other,
+}
+
+type EmitRow<'a> = dyn for<'batch> FnMut(
+        &str,
+        Ts,
+        &Bar,
+        &dyn Fn(&str) -> Option<f64>,
+        &dyn Fn(&str) -> Option<&'batch str>,
+    ) -> Result<()>
+    + 'a;
 
 pub struct StandardAdapter {
     root: PathBuf,
@@ -99,7 +118,8 @@ impl StandardAdapter {
                 memberships: Vec::new(),
             },
         };
-        (adapter.desc.fields, adapter.desc.categorical_fields) = adapter.detect_fields()?;
+        (adapter.desc.fields, adapter.desc.categorical_fields) =
+            adapter.detect_fields(|warning| eprintln!("warning: {warning}"))?;
         Ok(adapter)
     }
 
@@ -163,7 +183,7 @@ impl StandardAdapter {
                 fixed.as_deref(),
                 &[],
                 None,
-                &mut |symbol, ts, _, _| {
+                &mut |symbol, ts, _, _, _| {
                     let date = ts_date_string(ts);
                     let (start, end) = ranges
                         .entry(symbol.to_string())
@@ -203,25 +223,23 @@ impl StandardAdapter {
         Ok(index)
     }
 
-    fn detect_fields(&self) -> Result<(Vec<String>, Vec<String>)> {
+    fn detect_fields(&self, mut warn: impl FnMut(String)) -> Result<(Vec<String>, Vec<String>)> {
         let first = self.data_files()?.into_iter().next().unwrap().path;
-        let mut categorical_fields = Vec::new();
-        let cols: Vec<String> = if ext(&first).as_deref() == Some("parquet") {
+        let columns = if ext(&first).as_deref() == Some("parquet") {
             let builder = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&first)?)?;
-            let mut seen = HashSet::new();
-            for field in builder.schema().fields() {
-                let name = field.name();
-                if !is_reserved_field(name) && is_category_type(field.data_type()) && seen.insert(name) {
-                    categorical_fields.push(name.clone());
-                }
-            }
-            builder.schema().fields().iter().map(|f| f.name().clone()).collect()
+            builder
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| (field.name().clone(), parquet_column_kind(field.data_type())))
+                .collect()
         } else {
-            csv::Reader::from_path(&first)?.headers()?.iter().map(str::to_string).collect()
+            csv_columns(&first)?
         };
+        let cols: Vec<_> = columns.iter().map(|(name, _)| name.as_str()).collect();
         let mut fields = Vec::new();
         for f in REQUIRED_FIELDS {
-            if !cols.iter().any(|c| c == f) {
+            if !cols.contains(&f) {
                 bail!(
                     "{}: missing required column '{}' (columns: {})",
                     first.display(),
@@ -232,18 +250,58 @@ impl StandardAdapter {
             fields.push(f.to_string());
         }
         for f in OPTIONAL_FIELDS {
-            if cols.iter().any(|c| c == f) {
+            if cols.contains(&f) {
                 fields.push(f.to_string());
             }
         }
-        if !cols.iter().any(|c| c == "ts") {
+        if !cols.contains(&"ts") {
             bail!("{}: missing required column 'ts'", first.display());
         }
-        if self.layout == Layout::Long && !cols.iter().any(|c| c == "symbol") {
+        if self.layout == Layout::Long && !cols.contains(&"symbol") {
             bail!(
                 "{}: layout 'long' requires a 'symbol' column",
                 first.display()
             );
+        }
+        let mut categorical_fields = Vec::new();
+        let mut seen = HashSet::new();
+        let mut extra_count = 0;
+        for (name, kind) in &columns {
+            let name = name.as_str();
+            let reason = if !seen.insert(name) {
+                "duplicate column name"
+            } else if matches!(name, "ts" | "symbol") || Bar::is_standard(name) {
+                continue;
+            } else if matches!(kind, ColumnKind::Category) && !is_reserved_field(name) {
+                // Keep the existing Parquet category naming rules.
+                categorical_fields.push(name.to_string());
+                continue;
+            } else if !valid_extra_name(name) {
+                "invalid column name"
+            } else if is_reserved_field(name) || matches!(name, "member" | "date" | "time") {
+                "reserved column name"
+            } else {
+                match kind {
+                    ColumnKind::Unsupported(data_type) => {
+                        warn(format!(
+                            "{}: skipping column {name:?}: unsupported type {data_type:?}",
+                            first.display()
+                        ));
+                        continue;
+                    }
+                    ColumnKind::Numeric if extra_count < MAX_EXTRA_FIELDS => {
+                        fields.push(name.to_string());
+                        extra_count += 1;
+                        continue;
+                    }
+                    ColumnKind::Numeric => "64 extension columns already registered",
+                    _ => continue,
+                }
+            };
+            warn(format!(
+                "{}: skipping column {name:?}: {reason}",
+                first.display()
+            ));
         }
         Ok((fields, categorical_fields))
     }
@@ -264,7 +322,7 @@ impl StandardAdapter {
     ) -> Result<()> {
         match ext(p).as_deref() {
             Some("parquet") => self.scan_parquet(p, fixed_symbol, fields, prune, f),
-            Some("csv") => self.scan_csv(p, fixed_symbol, f),
+            Some("csv") => self.scan_csv(p, fixed_symbol, fields, f),
             _ => Ok(()),
         }
     }
@@ -291,10 +349,30 @@ impl StandardAdapter {
                 category_fields.push(name.as_str());
             }
         }
+        let numeric_fields: Vec<_> = fields
+            .iter()
+            .filter(|name| !Bar::is_standard(name) && self.desc.fields.contains(name))
+            .map(String::as_str)
+            .collect();
         let reader = parquet_reader(builder, fixed_symbol, fields, prune)?;
+        let mut warned = HashSet::new();
         for batch in reader {
             let batch = batch?;
-            emit_batch(&batch, fixed_symbol, p, &category_fields, f)?;
+            let mut extras = BTreeMap::new();
+            for &name in &numeric_fields {
+                if let Some(column) = batch.column_by_name(name) {
+                    let (values, imprecise) = extra_array(column.as_ref())
+                        .with_context(|| format!("{}: column {name:?}", p.display()))?;
+                    if imprecise && warned.insert(name) {
+                        eprintln!(
+                            "warning: {}: column {name:?} contains integers with absolute value above 2^53; conversion to f64 may lose precision",
+                            p.display()
+                        );
+                    }
+                    extras.insert(name, values);
+                }
+            }
+            emit_batch(&batch, fixed_symbol, p, &category_fields, &extras, f)?;
         }
         Ok(())
     }
@@ -320,9 +398,9 @@ impl StandardAdapter {
                 fixed.as_deref(),
                 fields,
                 prune.then_some(req),
-                &mut |symbol, ts, bar, category| {
+                &mut |symbol, ts, bar, extra, category| {
                     if req.wants_symbol(symbol) && req.wants_date_str(&ts_date_string(ts)) {
-                        emit(symbol, ts, bar, category)?;
+                        emit(symbol, ts, bar, extra, category)?;
                     }
                     Ok(())
                 },
@@ -335,6 +413,7 @@ impl StandardAdapter {
         &self,
         p: &Path,
         fixed_symbol: Option<&str>,
+        fields: &[String],
         f: &mut EmitRow<'_>,
     ) -> Result<()> {
         let mut rdr = csv::Reader::from_path(p)?;
@@ -342,10 +421,10 @@ impl StandardAdapter {
         let pos = |n: &str| headers.iter().position(|h| h == n);
         let i_ts = pos("ts").ok_or_else(|| anyhow!("{}: missing 'ts' column", p.display()))?;
         let i_sym = pos("symbol");
-        let idx: Vec<(&str, Option<usize>)> = REQUIRED_FIELDS
+        let idx: BTreeMap<_, _> = fields
             .iter()
-            .chain(OPTIONAL_FIELDS.iter())
-            .map(|n| (*n, pos(n)))
+            .filter(|name| self.desc.fields.contains(name))
+            .filter_map(|name| pos(name).map(|index| (name.as_str(), index)))
             .collect();
         let daily = self.desc.frequency == "1d";
         for (line, rec) in rdr.records().enumerate() {
@@ -373,18 +452,13 @@ impl StandardAdapter {
                 })?;
                 Ts::Millis(dt.timestamp_millis())
             };
-            let num = |name: &str| -> f64 {
-                idx.iter()
-                    .find(|(n, _)| *n == name)
-                    .and_then(|(_, i)| *i)
-                    .and_then(|i| rec.get(i))
+            let value = |name: &str| -> Option<f64> {
+                idx.get(name)
+                    .and_then(|&i| rec.get(i))
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(f64::NAN)
             };
-            let opt = |name: &str| -> Option<f64> {
-                let v = num(name);
-                if v.is_nan() { None } else { Some(v) }
-            };
+            let num = |name: &str| value(name).unwrap_or(f64::NAN);
+            let opt = |name: &str| value(name).filter(|v| !v.is_nan());
             let bar = Bar {
                 open: num("open"),
                 high: num("high"),
@@ -401,7 +475,7 @@ impl StandardAdapter {
                 (None, Some(i)) => rec.get(i).unwrap_or("").to_string(),
                 (None, None) => bail!("{}: missing 'symbol' column", p.display()),
             };
-            f(&sym, ts, &bar, &|_| None)?;
+            f(&sym, ts, &bar, &value, &|_| None)?;
         }
         Ok(())
     }
@@ -438,6 +512,95 @@ fn ext(p: &Path) -> Option<String> {
     p.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
+}
+
+fn valid_extra_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn csv_columns(path: &Path) -> Result<Vec<(String, ColumnKind)>> {
+    let mut reader = csv::Reader::from_path(path)?;
+    let headers = reader.headers()?.clone();
+    let mut numeric = vec![true; headers.len()];
+    for row in reader.records().take(CSV_SAMPLE_ROWS) {
+        for (is_numeric, cell) in numeric.iter_mut().zip(row?.iter()) {
+            let cell = cell.trim();
+            *is_numeric = *is_numeric && (cell.is_empty() || cell.parse::<f64>().is_ok());
+        }
+    }
+    Ok(headers
+        .iter()
+        .zip(numeric)
+        .map(|(name, numeric)| {
+            let kind = if numeric {
+                ColumnKind::Numeric
+            } else {
+                ColumnKind::Other
+            };
+            (name.to_string(), kind)
+        })
+        .collect())
+}
+
+fn parquet_column_kind(data_type: &DataType) -> ColumnKind {
+    match data_type {
+        DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => ColumnKind::Numeric,
+        DataType::Decimal32(..)
+        | DataType::Decimal64(..)
+        | DataType::Decimal128(..)
+        | DataType::Decimal256(..)
+        | DataType::Boolean => ColumnKind::Unsupported(data_type.clone()),
+        data_type if is_category_type(data_type) => ColumnKind::Category,
+        _ => ColumnKind::Other,
+    }
+}
+
+fn extra_array(column: &dyn Array) -> Result<(Float64Array, bool)> {
+    macro_rules! cast {
+        ($ty:ty, $convert:expr) => {
+            column
+                .as_primitive::<$ty>()
+                .iter()
+                .map(|value| value.map($convert))
+                .collect()
+        };
+    }
+    let mut imprecise = false;
+    let array = match column.data_type() {
+        DataType::Float16 => cast!(Float16Type, |value| value.to_f64()),
+        DataType::Float32 => cast!(Float32Type, f64::from),
+        DataType::Float64 => column.as_primitive::<Float64Type>().clone(),
+        DataType::Int8 => cast!(Int8Type, f64::from),
+        DataType::Int16 => cast!(Int16Type, f64::from),
+        DataType::Int32 => cast!(Int32Type, f64::from),
+        DataType::Int64 => cast!(Int64Type, |value: i64| {
+            imprecise |= value.unsigned_abs() > MAX_EXACT_INTEGER;
+            value as f64
+        }),
+        DataType::UInt8 => cast!(UInt8Type, f64::from),
+        DataType::UInt16 => cast!(UInt16Type, f64::from),
+        DataType::UInt32 => cast!(UInt32Type, f64::from),
+        DataType::UInt64 => cast!(UInt64Type, |value| {
+            imprecise |= value > MAX_EXACT_INTEGER;
+            value as f64
+        }),
+        other => bail!("expected an extension numeric type, got {other:?}"),
+    };
+    Ok((array, imprecise))
 }
 
 fn is_category_type(data_type: &DataType) -> bool {
@@ -582,6 +745,7 @@ fn emit_batch(
     fixed_symbol: Option<&str>,
     p: &Path,
     category_fields: &[&str],
+    extras: &BTreeMap<&str, Float64Array>,
     f: &mut EmitRow<'_>,
 ) -> Result<()> {
     let ts_col = batch
@@ -604,7 +768,7 @@ fn emit_batch(
             Some(c.as_string::<i32>().clone())
         }
     };
-    let mut cols: BTreeMap<&str, arrow_array::PrimitiveArray<Float64Type>> = BTreeMap::new();
+    let mut cols: BTreeMap<&str, Float64Array> = BTreeMap::new();
     for name in REQUIRED_FIELDS.iter().chain(OPTIONAL_FIELDS.iter()) {
         if let Some(c) = batch.column_by_name(name) {
             if c.data_type() != &DataType::Float64 {
@@ -650,7 +814,12 @@ fn emit_batch(
         let category = |name: &str| {
             categories.iter().find(|(field, _)| *field == name).and_then(|(_, values)| values.get(i))
         };
-        f(sym, ts[i], &bar, &category)?;
+        let extra = |name: &str| {
+            extras
+                .get(name)
+                .and_then(|a| (!a.is_null(i)).then(|| a.value(i)))
+        };
+        f(sym, ts[i], &bar, &extra, &category)?;
     }
     Ok(())
 }
@@ -675,14 +844,13 @@ impl Adapter for StandardAdapter {
 
     fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> Result<()> {
         let fields = sink.fields().to_vec();
-        if self.desc.categorical_fields.iter().any(|name| fields.contains(name)) {
-            self.read_rows(req, &fields, true, &mut |symbol, ts, bar, category| {
-                sink.push_with_categories(symbol, ts, bar, |_| None, category)
-            })
-        } else {
-            self.read_rows(req, &fields, true, &mut |symbol, ts, bar, _| {
-                sink.push(symbol, ts, bar)
-            })
-        }
+        self.read_rows(
+            req,
+            &fields,
+            true,
+            &mut |symbol, ts, bar, extra, category| {
+                sink.push_with_categories(symbol, ts, bar, extra, category)
+            },
+        )
     }
 }
