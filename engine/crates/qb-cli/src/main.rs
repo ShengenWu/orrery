@@ -50,6 +50,9 @@ enum Commands {
         engine_url: Option<String>,
         #[arg(long, conflicts_with = "engine_url")]
         workspace: Option<PathBuf>,
+        /// Follow the active workspace or external engine selected in Orrery.
+        #[arg(long, conflicts_with_all = ["workspace", "engine_url"])]
+        follow_app: bool,
     },
     /// Export all core JSON Schemas to a directory (for Swift / Agent tooling).
     ExportSchemas {
@@ -307,8 +310,12 @@ fn main() -> Result<()> {
         }
         Commands::Workspace(command) => workspace_cmd(command),
         Commands::Hypothesis(command) => tokio::runtime::Runtime::new()?.block_on(hypothesis::run(command)),
-        Commands::Mcp { engine_url, workspace } => tokio::runtime::Runtime::new()?.block_on(async {
-            if let Some(workspace) = &workspace {
+        Commands::Mcp { engine_url, workspace, follow_app } => tokio::runtime::Runtime::new()?.block_on(async {
+            if follow_app {
+                qb_mcp::run_stdio_mcp_following_app(|workspace| async move {
+                    resolve_workspace_engine(&workspace).await
+                }).await
+            } else if let Some(workspace) = &workspace {
                 qb_mcp::run_stdio_mcp_with_resolver(|| resolve_workspace_engine(workspace)).await
             } else {
                 qb_mcp::run_stdio_mcp(engine_url.unwrap_or_else(|| format!("http://127.0.0.1:{DEFAULT_PORT}"))).await
