@@ -89,9 +89,6 @@ private struct GeneralSettings: View {
                     }
                 }
             }
-            Button("重播开场动画") {
-                NotificationCenter.default.post(name: FloatingRailOverlay.replayIntroNotification, object: nil)
-            }.buttonStyle(.link)
         }
         .formStyle(.grouped)
     }

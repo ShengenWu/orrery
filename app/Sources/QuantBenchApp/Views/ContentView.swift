@@ -16,7 +16,7 @@ struct RailAnchorKey: PreferenceKey {
 
 /// Layout bounds read by the windowless overflow tests.
 struct PageBoundsKey: PreferenceKey {
-    enum Part { case content, chart, chartControls, viewport, detailContent, detailViewport, detailBody, strategyRecipe }
+    enum Part { case content, chart, chartControls, viewport, detailContent, detailViewport, detailBody, strategyHeader, strategyArchive, strategyRecipe }
 
     static let defaultValue: [Part: Anchor<CGRect>] = [:]
     static func reduce(value: inout [Part: Anchor<CGRect>], nextValue: () -> [Part: Anchor<CGRect>]) {
@@ -226,16 +226,7 @@ struct FloatingRailOverlay: View {
     @AppStorage("launchIntroPlayed") private var launchIntroPlayed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var introCompleted = false
-    @State private var introID = UUID()
     @State private var landingPulseToken: Int?
-
-    static let replayIntroNotification = Notification.Name("OrreryReplayLaunchIntro")
-
-    private func triggerReplay() {
-        launchIntroPlayed = false
-        introID = UUID()
-        introCompleted = false
-    }
 
     var body: some View {
         let introCompleted = self.introCompleted || launchIntroPlayed
@@ -314,8 +305,7 @@ struct FloatingRailOverlay: View {
                             targetCenter: agentCenter,
                             isLit: appState.hasConfiguredAgentMCP || appState.agentWorking,
                             isReady: appState.initialLoadDone,
-                            onFinished: { [id = introID] completed in
-                                guard id == introID else { return }
+                            onFinished: { completed in
                                 if completed { launchIntroPlayed = true }
                                 self.introCompleted = true
                                 if completed && !reduceMotion {
@@ -326,7 +316,6 @@ struct FloatingRailOverlay: View {
                                 withAnimation(.easeOut(duration: 0.4)) { appState.introFinished = true }
                             }
                         )
-                        .id(introID)
                         .transition(.opacity)
                     }
                 }
@@ -338,13 +327,6 @@ struct FloatingRailOverlay: View {
                 self.introCompleted = true
                 appState.introFinished = true
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: Self.replayIntroNotification)) { _ in
-            triggerReplay()
-        }
-        .onChange(of: launchIntroPlayed) { _, played in
-            guard !played && introCompleted else { return }
-            triggerReplay()
         }
         .task(id: toast) {
             guard let toast, let deadline = toast.deadline else { return }

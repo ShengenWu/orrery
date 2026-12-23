@@ -180,12 +180,12 @@ struct ChartInteractionTests {
         for scheme in [ColorScheme.dark, .light] {
             let colors = FactorsView.quantileRGB(scheme)
             let expected = scheme == .dark
-                ? [0xD98A80, 0xB39A7E, 0x8A96A8, 0x3FB6C6, 0x4C8DFF]
-                : [0xB5584D, 0x8A6F52, 0x5F6B7D, 0x178A99, 0x1F5FD6]
+                ? [0xFF5A52, 0xFF9F0A, 0x98989D, 0x32D5E8, 0x0A84FF]
+                : [0xE6544F, 0xF59E0B, 0x8E8E93, 0x00A5B5, 0x007AFF]
             #expect(colors == expected)
             let reference = scheme == .dark
-                ? [7.151, 12.734, 20.421, 25.973, 8.511, 14.657, 23.468, 10.145, 15.261, 15.706]
-                : [8.930, 15.314, 21.874, 29.039, 9.312, 14.311, 25.068, 9.733, 16.243, 16.791]
+                ? [16.332, 20.349, 34.960, 37.631, 20.364, 28.223, 40.758, 17.517, 20.736, 23.498]
+                : [18.401, 18.381, 29.601, 36.213, 20.878, 28.097, 41.607, 11.256, 21.616, 17.913]
             var index = 0
             let labs = colors.map(lab)
             for i in labs.indices {

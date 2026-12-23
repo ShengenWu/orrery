@@ -96,15 +96,15 @@ struct WindowHitTestingTests {
         #expect(after > before, "Detail scroll offset after wheel: \(before) -> \(after)")
     }
 
-    private enum Replay: CaseIterable {
-        case preferenceChange, notificationAfterPlayback, notificationAfterSkip
+    private enum Launch: CaseIterable {
+        case play, skip, command, alreadyPlayed
     }
 
-    @Test(arguments: Replay.allCases)
-    private func replayMountsOnce(_ replay: Replay) async throws {
+    @Test(arguments: Launch.allCases)
+    private func launchIntroBehavior(_ launch: Launch) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
-        let startPlayed = replay != .notificationAfterSkip
+        let startPlayed = launch == .alreadyPlayed
         let preferences = InMemoryTestPreferences(values: ["launchIntroPlayed": startPlayed])
         let state = makeState(in: directory, preferences: preferences)
         var mounts = 0
@@ -118,44 +118,29 @@ struct WindowHitTestingTests {
             })
         defer { close(window) }
         let content = try #require(window.contentView)
-        if !startPlayed {
+        if launch == .skip || launch == .command {
             try await wait(in: content, "First intro mounts") { mounted && self.introInput(in: content) != nil }
             let input = try #require(introInput(in: content))
-            let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            let flags: NSEvent.ModifierFlags = launch == .command ? .command : []
+            let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
                                                     timestamp: 0, windowNumber: window.windowNumber, context: nil,
                                                     characters: "a", charactersIgnoringModifiers: "a",
                                                     isARepeat: false, keyCode: 0))
-            #expect(input.handle(key) == nil)
+            let result = input.handle(key)
+            if launch == .command { #expect(result === key) } else { #expect(result == nil) }
         }
-        try await wait(in: content, "Initial intro settles") { state.introFinished && !mounted }
-        #expect(preferences.object(forKey: "launchIntroPlayed") as? Bool == startPlayed)
-        let priorMounts = startPlayed ? 0 : 1
-        #expect(mounts == priorMounts)
-
-        if replay == .preferenceChange {
+        try await wait(in: content, "Initial intro settles") {
+            state.introFinished && !mounted && self.introInput(in: content) == nil
+        }
+        #expect(preferences.object(forKey: "launchIntroPlayed") as? Bool == (startPlayed || launch == .play))
+        if startPlayed {
             setPlayed(false, in: preferences)
-        } else {
-            NotificationCenter.default.post(name: FloatingRailOverlay.replayIntroNotification, object: nil)
-        }
-        try await wait(in: content, "Replay mounts") { mounted && self.introInput(in: content) != nil }
-        let replayInput = try #require(introInput(in: content))
-        for _ in 0..<8 {
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .seconds(1))
             content.layoutSubtreeIfNeeded()
-            #expect(introInput(in: content) === replayInput)
         }
-        try await wait(in: content, "Replay completes") { !mounted }
-        #expect(mounts == priorMounts + 1)
-        #expect(preferences.object(forKey: "launchIntroPlayed") as? Bool == true)
-
-        // Exercise the false-to-true change with the intro already displayed.
-        setPlayed(false, in: preferences)
-        try await wait(in: content, "Intro mounts after clearing the preference") { mounted }
-        setPlayed(true, in: preferences)
-        try await Task.sleep(for: .milliseconds(80))
-        content.layoutSubtreeIfNeeded()
-        #expect(mounts == priorMounts + 2)
+        #expect(mounts == (startPlayed ? 0 : 1))
         #expect(!mounted)
+        #expect(state.introFinished)
         #expect(introInput(in: content) == nil)
     }
 

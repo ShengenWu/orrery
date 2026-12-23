@@ -15,8 +15,8 @@ struct FactorsView: View {
 
     static func quantileRGB(_ scheme: ColorScheme) -> [Int] {
         scheme == .dark
-            ? [0xD98A80, 0xB39A7E, 0x8A96A8, 0x3FB6C6, 0x4C8DFF]
-            : [0xB5584D, 0x8A6F52, 0x5F6B7D, 0x178A99, 0x1F5FD6]
+            ? [0xFF5A52, 0xFF9F0A, 0x98989D, 0x32D5E8, 0x0A84FF]
+            : [0xE6544F, 0xF59E0B, 0x8E8E93, 0x00A5B5, 0x007AFF]
     }
 
     private var quantileColors: [Color] {
@@ -479,7 +479,7 @@ struct FactorRow: View, Equatable {
                     Text(verbatim: factor.name)
                         .font(.body.weight(.medium))
                         .lineLimit(1)
-                    AgentBadge(creator: factor.createdBy)
+                    CreatorBadge(creator: factor.createdBy)
                     Spacer()
                     Text(verbatim: FactorCategory.name(factor.categoryTag))
                         .font(.caption)
@@ -790,7 +790,7 @@ private struct FactorDefinition: View {
                 Text(verbatim: factor.name)
                     .font(.largeTitle.weight(.semibold))
                     .textSelection(.enabled)
-                AgentBadge(creator: factor.createdBy)
+                CreatorBadge(creator: factor.createdBy, style: .detail)
                 Text(verbatim: FactorCategory.name(factor.categoryTag))
                     .font(.callout.weight(.medium))
                     .foregroundStyle(Color.accentColor)

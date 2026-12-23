@@ -173,7 +173,7 @@ struct RunRow: View, Equatable {
                     Text(verbatim: run.strategyName)
                         .font(.body.weight(.medium))
                         .lineLimit(1)
-                    AgentBadge(creator: run.createdBy)
+                    CreatorBadge(creator: run.createdBy)
                 }
                 if !subtitle.isEmpty {
                     Text(subtitle)
