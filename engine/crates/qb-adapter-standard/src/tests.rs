@@ -974,6 +974,94 @@ fn csv_inference_stops_at_the_sample_boundary() {
 }
 
 #[test]
+fn csv_precision_check_compares_decimal_integer_magnitudes() {
+    for raw in [
+        "9007199254740993",
+        "-9007199254740993",
+        "+0009007199254740993",
+        "-10000000000000000000000000000000000000000",
+    ] {
+        assert!(csv_integer_exceeds_precision(raw), "{raw}");
+    }
+    for raw in [
+        "",
+        "0",
+        "-000",
+        "9007199254740991",
+        "9007199254740992",
+        "-9007199254740992",
+        "+0009007199254740992",
+        "9007199254740993.0",
+        "-9.007199254740993e15",
+        "9007199254740993abc",
+        "+-9007199254740993",
+    ] {
+        assert!(!csv_integer_exceeds_precision(raw), "{raw}");
+    }
+}
+
+#[test]
+fn csv_precision_warnings_are_projected_and_deduplicated_per_file_and_column() {
+    use std::cell::RefCell;
+
+    let dir = TempDir::new();
+    let paths = [dir.0.join("first.csv"), dir.0.join("second.csv")];
+    for path in &paths {
+        fs::write(
+            path,
+            "symbol,ts,open,high,low,close,volume,positive,negative,ignored,non_integer\n\
+             US:A,2024-01-02,10,10,10,9007199254740993,200,9007199254740992,-9007199254740992,9007199254740993,9007199254740993.0\n\
+             US:A,2024-01-03,10,10,10,9007199254740993,200, +0009007199254740993 ,-9007199254740993,9007199254740993,9.007199254740993e15\n\
+             US:A,2024-01-04,10,10,10,9007199254740993,200,9007199254740993,-9007199254740993,9007199254740993,\n",
+        )
+        .unwrap();
+    }
+    let adapter = adapter(&dir, "long", "1d");
+    let scan = |path: &Path, names: &[&str]| {
+        let fields: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+        let warnings = RefCell::new(Vec::new());
+        adapter
+            .scan_csv(
+                path,
+                None,
+                &fields,
+                &mut |_, ts, bar, extra, _| {
+                    assert_eq!(bar.close, MAX_EXACT_INTEGER as f64);
+                    assert_eq!(extra("ignored"), None);
+                    if names.contains(&"positive") {
+                        assert_eq!(extra("positive"), Some(MAX_EXACT_INTEGER as f64));
+                        assert_eq!(extra("negative"), Some(-(MAX_EXACT_INTEGER as f64)));
+                        let expected_non_integer =
+                            (ts != Ts::Date(day("2024-01-04"))).then_some(MAX_EXACT_INTEGER as f64);
+                        assert_eq!(extra("non_integer"), expected_non_integer);
+                        if ts == Ts::Date(day("2024-01-02")) {
+                            assert!(warnings.borrow().is_empty());
+                        }
+                    } else {
+                        assert_eq!(extra("positive"), None);
+                    }
+                    Ok(())
+                },
+                |warning| warnings.borrow_mut().push(warning),
+            )
+            .unwrap();
+        warnings.into_inner()
+    };
+
+    for path in &paths {
+        assert!(scan(path, &["close"]).is_empty());
+        let warnings = scan(path, &["close", "positive", "negative", "non_integer"]);
+        assert_eq!(
+            warnings,
+            [
+                integer_precision_warning(path, "positive"),
+                integer_precision_warning(path, "negative"),
+            ]
+        );
+    }
+}
+
+#[test]
 fn parquet_precision_warning_checks_integer_values_before_casting() {
     use arrow_array::{Int64Array, UInt64Array};
 

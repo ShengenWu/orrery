@@ -26,6 +26,7 @@ use qb_adapter_sdk::{
     Adapter, AdapterArgs, Bar, BarSink, InstrumentEntry, NaturalOrder, OPTIONAL_FIELDS,
     REQUIRED_FIELDS, ReadRequest, SourceDescription, Ts, date_from_days, is_reserved_field,
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -322,7 +323,9 @@ impl StandardAdapter {
     ) -> Result<()> {
         match ext(p).as_deref() {
             Some("parquet") => self.scan_parquet(p, fixed_symbol, fields, prune, f),
-            Some("csv") => self.scan_csv(p, fixed_symbol, fields, f),
+            Some("csv") => self.scan_csv(p, fixed_symbol, fields, f, |warning| {
+                eprintln!("warning: {warning}");
+            }),
             _ => Ok(()),
         }
     }
@@ -364,10 +367,7 @@ impl StandardAdapter {
                     let (values, imprecise) = extra_array(column.as_ref())
                         .with_context(|| format!("{}: column {name:?}", p.display()))?;
                     if imprecise && warned.insert(name) {
-                        eprintln!(
-                            "warning: {}: column {name:?} contains integers with absolute value above 2^53; conversion to f64 may lose precision",
-                            p.display()
-                        );
+                        eprintln!("warning: {}", integer_precision_warning(p, name));
                     }
                     extras.insert(name, values);
                 }
@@ -415,6 +415,7 @@ impl StandardAdapter {
         fixed_symbol: Option<&str>,
         fields: &[String],
         f: &mut EmitRow<'_>,
+        warn: impl Fn(String),
     ) -> Result<()> {
         let mut rdr = csv::Reader::from_path(p)?;
         let headers = rdr.headers()?.clone();
@@ -424,7 +425,10 @@ impl StandardAdapter {
         let idx: BTreeMap<_, _> = fields
             .iter()
             .filter(|name| self.desc.fields.contains(name))
-            .filter_map(|name| pos(name).map(|index| (name.as_str(), index)))
+            .filter_map(|name| {
+                let index = pos(name)?;
+                Some((name.as_str(), (index, Cell::new(!Bar::is_standard(name)))))
+            })
             .collect();
         let daily = self.desc.frequency == "1d";
         for (line, rec) in rdr.records().enumerate() {
@@ -452,10 +456,20 @@ impl StandardAdapter {
                 })?;
                 Ts::Millis(dt.timestamp_millis())
             };
+            let raw_value = |name: &str| {
+                let (index, check_precision) = idx.get(name)?;
+                Some((rec.get(*index)?.trim(), check_precision))
+            };
             let value = |name: &str| -> Option<f64> {
-                idx.get(name)
-                    .and_then(|&i| rec.get(i))
-                    .and_then(|v| v.trim().parse().ok())
+                raw_value(name).and_then(|(raw, _)| raw.parse().ok())
+            };
+            let extra = |name: &str| -> Option<f64> {
+                let (raw, check_precision) = raw_value(name)?;
+                if check_precision.get() && csv_integer_exceeds_precision(raw) {
+                    warn(integer_precision_warning(p, name));
+                    check_precision.set(false);
+                }
+                raw.parse().ok()
             };
             let num = |name: &str| value(name).unwrap_or(f64::NAN);
             let opt = |name: &str| value(name).filter(|v| !v.is_nan());
@@ -475,7 +489,7 @@ impl StandardAdapter {
                 (None, Some(i)) => rec.get(i).unwrap_or("").to_string(),
                 (None, None) => bail!("{}: missing 'symbol' column", p.display()),
             };
-            f(&sym, ts, &bar, &value, &|_| None)?;
+            f(&sym, ts, &bar, &extra, &|_| None)?;
         }
         Ok(())
     }
@@ -520,6 +534,24 @@ fn valid_extra_name(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
         && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn csv_integer_exceeds_precision(raw: &str) -> bool {
+    // Compare decimal magnitudes directly, including integers wider than u64.
+    const LIMIT: &str = "9007199254740992"; // 2^53
+    let digits = raw
+        .strip_prefix(['+', '-'])
+        .unwrap_or(raw)
+        .trim_start_matches('0');
+    (digits.len() > LIMIT.len() || (digits.len() == LIMIT.len() && digits > LIMIT))
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn integer_precision_warning(path: &Path, name: &str) -> String {
+    format!(
+        "{}: column {name:?} contains integers with absolute value above 2^53; conversion to f64 may lose precision",
+        path.display()
+    )
 }
 
 fn csv_columns(path: &Path) -> Result<Vec<(String, ColumnKind)>> {
