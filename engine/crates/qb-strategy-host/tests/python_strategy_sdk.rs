@@ -131,6 +131,7 @@ fn schema(hello: &Handshake) -> SchemaRef {
         &hello.fields,
         &hello.categorical_fields,
         &hello.factors,
+        false,
     )
 }
 

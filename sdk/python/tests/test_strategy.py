@@ -33,6 +33,7 @@ SCHEMA = pa.schema([
     pa.field("industry", pa.string()),
     pa.field("score", pa.float64()),
 ])
+MASKED_SCHEMA = SCHEMA.append(pa.field("in_universe", pa.bool_(), nullable=False))
 
 
 def line(kind, **fields):
@@ -140,7 +141,8 @@ class StrategyTest(unittest.TestCase):
         self.assertEqual(status, 0, stderr)
         self.assertEqual(messages, [
             {"type": "handshake_ack", "protocol_version": 1, "capability": "target_weights",
-             "declared_params": ["n"], "code_version": "v1", "packages": ["abc==1", "zzz==2"]},
+             "declared_params": ["n"], "code_version": "v1", "packages": ["abc==1", "zzz==2"],
+             "features": ["in_universe_column"]},
             {"type": "target_weights", "weights": {"A": 0.5}, "reasons": {"A": "example"},
              "next_wakeup_bars": 2},
             {"type": "end_ack", "diagnostics": {"steps": 1}},
@@ -187,6 +189,8 @@ class StrategyTest(unittest.TestCase):
         for ctx, (times, latest, members) in zip(strategy.bars, expected, strict=True):
             with self.subTest(bar=ctx.bar_range):
                 self.assertEqual(ctx.window().schema, SCHEMA)
+                with self.assertRaisesRegex(ValueError, "membership mask unavailable"):
+                    ctx.window(only_members=True)
                 self.assertEqual(ctx.latest().schema, SCHEMA)
                 self.assertEqual(ctx.window()["ts"].cast(pa.int32()).to_pylist(), times)
                 self.assertEqual(ctx.latest()["symbol"].to_pylist(), latest)
@@ -194,6 +198,60 @@ class StrategyTest(unittest.TestCase):
                 self.assertLess(ctx.window().get_total_buffer_size(), 4096)
         self.assertEqual(strategy.bars[2].membership_added, ["C"])
         self.assertEqual(strategy.bars[2].membership_removed, ["A"])
+
+    def test_masked_window_filters_at_each_rows_timestamp(self):
+        strategy = Recorder()
+        rows = [
+            (*row("A", 0), False), (*row("B", 0), True),
+            (*row("A", 1), True), (*row("B", 1), False),
+        ]
+        payload = (
+            handshake() + bar(0, 1, added=["A"])
+            + arrow(rows, schema=MASKED_SCHEMA) + end(1)
+        )
+        status, _, stderr = self.session(strategy, payload)
+        self.assertEqual(status, 0, stderr)
+        ctx = strategy.bars[0]
+        self.assertEqual(ctx.members, {"A"})
+        self.assertEqual(ctx.window().schema, MASKED_SCHEMA)
+        self.assertEqual(ctx.window()["in_universe"].to_pylist(), [False, True, True, False])
+        filtered = ctx.window(only_members=True)
+        self.assertEqual(filtered["symbol"].to_pylist(), ["B", "A"])
+        self.assertEqual(filtered["ts"].cast(pa.int32()).to_pylist(), [0, 1])
+        self.assertEqual(ctx.latest()["in_universe"].to_pylist(), [True, False])
+
+    def test_rejects_changes_to_the_first_stream_schema(self):
+        for first, second in [(SCHEMA, MASKED_SCHEMA), (MASKED_SCHEMA, SCHEMA)]:
+            with self.subTest(first=first):
+                self.assert_error(
+                    Recorder(),
+                    handshake() + bar(0, 0) + arrow(schema=first)
+                    + bar(1, 1) + arrow(schema=second),
+                    "Arrow schema mismatch",
+                )
+        self.assert_error(
+            Recorder(),
+            handshake() + bar(0, 0)
+            + arrow(schema=MASKED_SCHEMA.set(5, pa.field("in_universe", pa.bool_()))),
+            "Arrow schema mismatch",
+        )
+        self.assert_error(
+            Recorder(),
+            handshake() + bar(0, 0) + arrow([(*row("A", 0), None)], schema=MASKED_SCHEMA),
+            "Arrow in_universe must be non-null",
+        )
+
+    def test_legacy_field_named_in_universe_is_preserved(self):
+        legacy = SCHEMA.set(2, pa.field("in_universe", pa.float64()))
+        strategy = Recorder()
+        status, _, stderr = self.session(
+            strategy, handshake(fields=["in_universe", "industry"])
+            + bar(0, 0) + arrow([row("A", 0)], schema=legacy) + end(0),
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(strategy.bars[0].window()["in_universe"].to_pylist(), [10.0])
+        with self.assertRaisesRegex(ValueError, "membership mask unavailable"):
+            strategy.bars[0].window(only_members=True)
 
     def test_empty_h4_window_uses_timestamp_schema(self):
         strategy = Recorder()

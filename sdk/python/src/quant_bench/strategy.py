@@ -18,6 +18,9 @@ import pyarrow as pa
 from .adapter import _protocol_stdout
 
 
+_IN_UNIVERSE_FIELD = pa.field("in_universe", pa.bool_(), nullable=False)
+
+
 @dataclass
 class PositionSnapshot:
     quantity: float
@@ -69,9 +72,18 @@ class BarContext:
     _window: pa.Table = field(repr=False)
     _latest: pa.Table = field(repr=False)
 
-    def window(self) -> pa.Table:
-        """Return all rows for up to lookback_bars + 1 timestamps, oldest first."""
-        return self._window
+    def window(self, *, only_members: bool = False) -> pa.Table:
+        """Return up to lookback_bars + 1 timestamps of rows, oldest first.
+
+        With only_members, filter by membership at each row's timestamp.
+        Raise ValueError if the host has not supplied a membership mask.
+        """
+        if not only_members:
+            return self._window
+        index = self._window.schema.get_field_index(_IN_UNIVERSE_FIELD.name)
+        if index < 0 or self._window.schema.field(index) != _IN_UNIVERSE_FIELD:
+            raise ValueError("universe membership mask unavailable; use an engine that supplies in_universe")
+        return self._window.filter(self._window.column(index))
 
     def latest(self) -> pa.Table:
         """Return all rows at the newest buffered timestamp."""
@@ -156,7 +168,7 @@ class Strategy(ABC):
         return None
 
 
-def _bar_schema(ctx: StartContext) -> pa.Schema:
+def _bar_schema(ctx: StartContext, *, include_membership: bool = False) -> pa.Schema:
     ts_type = {"1d": pa.date32(), "1w": pa.date32(), "4h": pa.timestamp("ms", "UTC")}
     categorical = set(ctx.categorical_fields)
     return pa.schema([
@@ -165,21 +177,33 @@ def _bar_schema(ctx: StartContext) -> pa.Schema:
         *(pa.field(name, pa.string() if name in categorical else pa.float64())
           for name in ctx.fields),
         *(pa.field(name, pa.float64()) for name in ctx.factors),
+        *([_IN_UNIVERSE_FIELD] if include_membership else []),
     ])
 
 
 class _BarWindow:
-    def __init__(self, schema: pa.Schema, capacity: int):
-        self._schema = schema
-        self._capacity = capacity
+    def __init__(self, ctx: StartContext):
+        self._schema = _bar_schema(ctx)
+        self._first_stream_schemas = [self._schema]
+        if _IN_UNIVERSE_FIELD.name not in self._schema.names:
+            self._first_stream_schemas.append(_bar_schema(ctx, include_membership=True))
+        self._capacity = ctx.lookback_bars + 1
         self._batches: dict[int, list[pa.RecordBatch]] = {}
-        self._ts_storage = pa.int32() if pa.types.is_date32(schema.field("ts").type) else pa.int64()
+        self._ts_storage = pa.int32() if pa.types.is_date32(self._schema.field("ts").type) else pa.int64()
 
     def read_stream(self, stream: BinaryIO) -> None:
         with pa.ipc.open_stream(stream) as reader:
-            if not reader.schema.equals(self._schema):
-                raise ValueError(f"Arrow schema mismatch: expected {self._schema}, got {reader.schema}")
+            # The first stream confirms the feature. Legacy engines ignore the ACK feature list.
+            expected = self._first_stream_schemas or [self._schema]
+            if reader.schema not in expected:
+                raise ValueError(f"Arrow schema mismatch: expected {expected}, got {reader.schema}")
+            self._schema = reader.schema
+            self._first_stream_schemas.clear()
+            last_column = len(self._schema) - 1
+            has_mask = self._schema.field(last_column) == _IN_UNIVERSE_FIELD
             for batch in reader:
+                if has_mask and batch.column(last_column).null_count:
+                    raise ValueError("Arrow in_universe must be non-null")
                 self._append(batch)
 
     def _append(self, batch: pa.RecordBatch) -> None:
@@ -260,7 +284,7 @@ def _serve(strategy: Strategy, stdin: BinaryIO, stdout: BinaryIO) -> None:
     start = StartContext(**hello)
     if type(start.lookback_bars) is not int or start.lookback_bars < 0:
         raise ValueError("lookback_bars must be a nonnegative integer")
-    window = _BarWindow(_bar_schema(start), start.lookback_bars + 1)
+    window = _BarWindow(start)
     capability = strategy.capability
     if capability not in ("target_weights", "orders"):
         raise ValueError(f"unsupported strategy capability {capability!r}")
@@ -269,7 +293,7 @@ def _serve(strategy: Strategy, stdin: BinaryIO, stdout: BinaryIO) -> None:
     _write_message(
         stdout, "handshake_ack", protocol_version=1, capability=capability,
         declared_params=list(strategy.declared_params), code_version=strategy.code_version,
-        packages=packages,
+        packages=packages, features=["in_universe_column"],
     )
 
     last_pushed_bar = None

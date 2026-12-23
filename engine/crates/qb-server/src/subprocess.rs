@@ -3,7 +3,8 @@
 use crate::{ApiError, EngineState, blocking};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::{
-    ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray,
+    ArrayRef, BooleanArray, Date32Array, Float64Array, RecordBatch, StringArray,
+    TimestampMillisecondArray,
 };
 use arrow_schema::SchemaRef;
 use axum::{Json, extract::State, http::StatusCode};
@@ -17,10 +18,10 @@ use qb_schema::{
     Timeframe, TradeRecord, sha256_hex,
 };
 use qb_strategy_host::{
-    BarHeader, End, Handshake, HostConfig, HostError, PROTOCOL_VERSION, PendingStrategyHost,
-    PortfolioSnapshot, PositionSnapshot, StepDecision, StrategyCapability, StrategyHost,
-    StrategyOrder, StrategyOrderKind, StrategyProcessControl, StrategyTimeInForce,
-    bar_slice_schema, hash_packages, validate_params,
+    BarHeader, End, Handshake, HostConfig, HostError, IN_UNIVERSE_COLUMN, IN_UNIVERSE_COLUMN_FEATURE,
+    PROTOCOL_VERSION, PendingStrategyHost, PortfolioSnapshot, PositionSnapshot, StepDecision,
+    StrategyCapability, StrategyHost, StrategyOrder, StrategyOrderKind, StrategyProcessControl,
+    StrategyTimeInForce, bar_slice_schema, hash_packages, validate_params,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,6 +34,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+const MISSING_MEMBERSHIP_WARNING: &str = "Strategy SDK is too old to provide the in_universe mask in historical windows. Selecting symbols without the mask risks universe membership look-ahead bias.";
 
 const CONFIG_FILE: &str = "strategy.toml";
 const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
@@ -102,13 +105,18 @@ impl RegisteredStrategy {
     }
 }
 
-/// Request-local state for the last trust check at publication.
+/// Request-local subprocess state for publication.
 pub(super) struct RunAuthorization {
     grant: WorkspaceGrant,
     stderr: String,
+    include_membership: bool,
 }
 
 impl RunAuthorization {
+    pub(super) fn membership_warning(&self) -> Option<&'static str> {
+        (!self.include_membership).then_some(MISSING_MEMBERSHIP_WARNING)
+    }
+
     pub(super) fn check(
         &self,
         st: &EngineState,
@@ -419,6 +427,10 @@ impl LocalStrategy {
         let mut columns = BTreeSet::from(["symbol", "ts"]);
         for column in config.fields.iter().chain(&config.factors) {
             ensure!(
+                column != IN_UNIVERSE_COLUMN,
+                "strategy field or factor '{IN_UNIVERSE_COLUMN}' is reserved for the membership mask; rename it"
+            );
+            ensure!(
                 !column.is_empty() && columns.insert(column.as_str()),
                 "invalid or duplicate strategy field or factor"
             );
@@ -643,6 +655,7 @@ struct Worker<'a> {
 enum Column<'a> {
     Numeric(&'a [f64]),
     Categorical(&'a qb_data::panel::CategoricalColumn),
+    Membership,
 }
 
 impl Worker<'_> {
@@ -677,6 +690,9 @@ impl Worker<'_> {
                                 .map(|idx| values[idx].is_finite().then_some(values[idx]))
                                 .collect::<Float64Array>(),
                         ),
+                        Column::Membership => Arc::new(BooleanArray::from(
+                            rows().map(|idx| self.panel.member[idx]).collect::<Vec<_>>(),
+                        )),
                         Column::Categorical(values) => {
                             Arc::new(rows().map(|idx| values.get(idx)).collect::<StringArray>())
                         }
@@ -853,7 +869,6 @@ impl LocalStrategy {
         for factor in self.factors() {
             columns.push(Column::Numeric(factors[factor]));
         }
-        let schema = bar_slice_schema(panel.timeframe, self.fields(), &categorical, self.factors());
         ensure!(panel.n_symbols() > 0, "strategy panel has no symbols");
         let mut members = vec![false; panel.n_symbols()];
         for row in panel.member.chunks_exact(panel.n_symbols()) {
@@ -913,7 +928,7 @@ impl LocalStrategy {
         let mut host = pending
             .start()
             .map_err(|error| fail(error.into(), &[], &[], ""))?;
-        let negotiation = (|| -> Result<()> {
+        let negotiation = (|| -> Result<bool> {
             check_grant(&grant)?;
             let ack = host.handshake(&hello)?;
             check_grant(&grant)?;
@@ -940,11 +955,16 @@ impl LocalStrategy {
             );
             (self.snapshot.deps, self.snapshot.deps_hash) = hash_packages(&packages);
             self.snapshot.code_version = ack.code_version;
-            check_grant(&grant)
+            check_grant(&grant)?;
+            Ok(ack
+                .features
+                .iter()
+                .any(|feature| feature == IN_UNIVERSE_COLUMN_FEATURE))
         })();
-        if let Err(error) = negotiation {
-            return Err(fail(error, &[], &[], &host.stop_with_stderr()));
-        }
+        let include_membership = match negotiation {
+            Ok(include_membership) => include_membership,
+            Err(error) => return Err(fail(error, &[], &[], &host.stop_with_stderr())),
+        };
         if let Some(replay) = replay
             && let Err(error) = replay.check_strategy_snapshot(&self.snapshot)
         {
@@ -954,6 +974,16 @@ impl LocalStrategy {
             } else {
                 fail(error, &[], &[], &tail)
             });
+        }
+        let schema = bar_slice_schema(
+            panel.timeframe,
+            &hello.fields,
+            &hello.categorical_fields,
+            &hello.factors,
+            include_membership,
+        );
+        if include_membership {
+            columns.push(Column::Membership);
         }
         let mut worker = Worker {
             host,
@@ -1001,7 +1031,11 @@ impl LocalStrategy {
             .as_mut()
             .expect("subprocess run")
             .params = self.snapshot.params.clone();
-        let authorization = RunAuthorization { grant, stderr };
+        let authorization = RunAuthorization {
+            grant,
+            stderr,
+            include_membership,
+        };
         authorization.check(st, &out, persist)?;
         Ok((out, self.snapshot, authorization))
     }

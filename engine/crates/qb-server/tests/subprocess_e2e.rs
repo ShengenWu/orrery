@@ -8,9 +8,11 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use chrono::NaiveDate;
+use qb_data::UniverseSel;
 use qb_server::{EngineState, build_router};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     future::poll_fn,
     io::Write,
@@ -94,6 +96,7 @@ while IFS= read -r request; do
     case "$request" in
         *'"op":"describe"'*) cat "$3/description.json" ;;
         *'"op":"instruments"'*) cat "$3/instruments.json" ;;
+        *'"op":"membership"'*) cat "$3/membership.json" ;;
         *'"op":"read"'*)
             printf '%s\n' '{"ok":true,"stream":true}'
             cat "$3/bars.arrow"
@@ -109,11 +112,21 @@ done
                 "timezone": "America/New_York", "currency": "USD", "adjustment": "raw",
                 "path": root, "adapter": adapter,
             }},
-            "universes": {"test": {"market": "US", "type": "static", "symbols": ["US:A", "US:B"]}},
+            "universes": {
+                "test": {"market": "US", "type": "static", "symbols": ["US:A", "US:B"]},
+                "pit": {"market": "US", "type": "membership", "source": "test"},
+            },
         }))
         .unwrap();
         fs::write(&registry_path, toml::to_string(&registry).unwrap()).unwrap();
         for (name, result) in [
+            (
+                "membership.json",
+                json!([
+                    {"symbol": "US:A", "start": "2024-01-02"},
+                    {"symbol": "US:B", "start": "2024-01-04", "end": "2024-01-09"},
+                ]),
+            ),
             (
                 "description.json",
                 json!({
@@ -385,6 +398,10 @@ while True:
     bar = message["bar_index"]
     first, last = message["bar_range"]
     assert bar == last
+    expected_fields = [pa.field("symbol", pa.string(), nullable=False),
+                       pa.field("ts", pa.date32(), nullable=False)]
+    expected_fields += [pa.field(name, pa.float64()) for name in hello["fields"] + hello["factors"]]
+    assert frame.schema.serialize().to_pybytes() == pa.schema(expected_fields).serialize().to_pybytes()
     assert sorted(set(frame.column("symbol").to_pylist())) == ["US:A", "US:B"]
     assert len(set(frame.column("ts").to_pylist())) == last - first + 1
     if "mom" in hello["factors"]:
@@ -668,6 +685,129 @@ async fn targets_orders_preview_incremental_stream_and_parameter_count() {
         .find(|row| row["context"]["portfolio"]["bar_label"] == "2024-01-05")
         .unwrap();
     assert_eq!(latest["context"]["positions"]["US:A"]["quantity"], 4.0);
+}
+
+const MEMBERSHIP_WARNING: &str = "Strategy SDK is too old to provide the in_universe mask in historical windows. Selecting symbols without the mask risks universe membership look-ahead bias.";
+
+async fn membership_warning_count(f: &Fixture, summary: &Value) -> usize {
+    let id = summary["run_id"].as_str().unwrap();
+    let evidence = f.get(&format!("{RUNS}/{id}/evidence")).await;
+    evidence["execution_assumptions"]["known_limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.as_str() == Some(MEMBERSHIP_WARNING))
+        .count()
+}
+
+#[tokio::test]
+async fn python_sdk_stream_matches_panel_membership() {
+    if !isolated("python_sdk_stream_matches_panel_membership") {
+        return;
+    }
+    let f = Fixture::new();
+    f.trust(true);
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sdk/python/src");
+    let sdk = serde_json::to_string(sdk.to_str().unwrap()).unwrap();
+    let source = format!(
+        "import sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, {sdk})\n{MASK_WORKER}"
+    );
+    f.worker("mask", &source, CONFIG);
+    let mut request = run("mask");
+    request["universe_id"] = json!("pit");
+    let saved = f.post(RUNS, request, StatusCode::CREATED).await;
+
+    let panel = f
+        .state
+        .data
+        .panel(
+            "test",
+            &UniverseSel::Registered("pit".into()),
+            Some("2024-01-02"),
+            Some("2024-01-12"),
+            &["US:SPY".into()],
+        )
+        .unwrap();
+    let mut seen = BTreeSet::new();
+    let dates: Vec<_> = (0..panel.bars.len()).map(|t| panel.bar_label(t)).collect();
+    for row in f.trace() {
+        let (date, symbol, member): (String, String, bool) =
+            serde_json::from_value(row).unwrap();
+        let t = dates.iter().position(|label| label == &date).unwrap();
+        let s = panel.symbol_to_idx[&symbol];
+        assert_eq!(member, panel.member[panel.idx(t, s)], "{date} {symbol}");
+        seen.insert((t, s));
+    }
+    assert_eq!(seen.len(), panel.bars.len() * 2);
+    let b = panel.symbol_to_idx["US:B"];
+    assert!(!panel.member[panel.idx(0, b)]);
+    assert!(panel.member[panel.idx(2, b)]);
+    assert!(!panel.member[panel.idx(panel.bars.len() - 1, b)]);
+    assert_eq!(membership_warning_count(&f, &saved).await, 0);
+}
+
+const MASK_WORKER: &str = r#"
+import json
+from pathlib import Path
+
+import pyarrow as pa
+from quant_bench.strategy import Strategy, Targets, run_strategy
+
+class Recorder(Strategy):
+    def on_bar(self, ctx):
+        table = ctx.window()
+        assert table.schema.field("in_universe") == pa.field("in_universe", pa.bool_(), nullable=False)
+        rows = list(zip(*(table[name].to_pylist() for name in ["ts", "symbol", "in_universe"])))
+        assert ctx.window(only_members=True).num_rows == sum(member for _, _, member in rows)
+        with (Path.cwd().parent.parent / "trace.jsonl").open("a") as trace:
+            for ts, symbol, member in rows:
+                print(json.dumps([ts.isoformat(), symbol, member]), file=trace)
+        return Targets({})
+
+run_strategy(Recorder)
+"#;
+
+#[tokio::test]
+async fn legacy_ack_records_one_membership_warning_in_evidence() {
+    if !isolated("legacy_ack_records_one_membership_warning_in_evidence") {
+        return;
+    }
+    let f = Fixture::new();
+    f.trust(true);
+    f.worker("legacy", WORKER, CONFIG);
+    let saved = f.post(RUNS, run("legacy"), StatusCode::CREATED).await;
+    assert_eq!(membership_warning_count(&f, &saved).await, 1);
+    assert_eq!(membership_warning_count(&f, &saved).await, 1, "repeat read");
+
+    let id = saved["run_id"].as_str().unwrap();
+    let replay = f
+        .post(&format!("{RUNS}/{id}/replay"), json!({}), StatusCode::CREATED)
+        .await;
+    assert_eq!(replay["evidence_verified"], true);
+    assert_eq!(replay["reproduced"], true);
+    assert_eq!(membership_warning_count(&f, &replay["summary"]).await, 1);
+    assert_eq!(membership_warning_count(&f, &saved).await, 1, "original after replay");
+}
+
+#[tokio::test]
+async fn rejects_reserved_membership_column_in_strategy_config() {
+    if !isolated("rejects_reserved_membership_column_in_strategy_config") {
+        return;
+    }
+    let f = Fixture::new();
+    f.trust(true);
+    for config in [
+        CONFIG.replace("'close'", "'in_universe'"),
+        format!("{CONFIG}factors = ['in_universe']\n"),
+    ] {
+        f.worker("conflict", WORKER, &config);
+        let error = f.post(RUNS, run("conflict"), StatusCode::BAD_REQUEST).await;
+        assert_eq!(
+            error["error"],
+            "strategy field or factor 'in_universe' is reserved for the membership mask; rename it",
+        );
+        assert!(!f.root().join("started").exists());
+    }
 }
 
 #[tokio::test]

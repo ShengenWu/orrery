@@ -444,6 +444,7 @@ impl RunCapture {
                 .iter()
                 .chain(filters)
                 .chain(expressions.panel_inputs().map(|inline| &inline.factor)),
+            authorization.as_ref().and_then(|run| run.membership_warning()),
         )?;
         let (source_snapshot, redacted_keys) = redact_source_entry(source);
         let panel = shared.map_or(panel, |shared| &shared.panel);
@@ -555,6 +556,7 @@ fn execution_assumptions<'a>(
     summary: &BacktestRunSummary,
     source: &SourceEntry,
     factors: impl Iterator<Item = &'a FactorSpec>,
+    membership_warning: Option<&str>,
 ) -> Result<(ExecutionAssumptionsSummary, ExecutionAssumptionsFull)> {
     let execution = &summary.execution;
     let accounting = execution
@@ -592,6 +594,11 @@ fn execution_assumptions<'a>(
     }
     if execution.account.is_some() && execution.constraints.is_none() {
         limitations.push("市场约束（涨跌停/T+1/整手/最小成交额）未启用".into());
+    }
+    if let Some(warning) = membership_warning
+        && !limitations.iter().any(|existing| existing == warning)
+    {
+        limitations.push(warning.into());
     }
     let has_financing = execution.cash_rate_annual != 0.0
         || execution.borrow_rate_annual.is_some()

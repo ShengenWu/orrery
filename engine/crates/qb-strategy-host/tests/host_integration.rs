@@ -113,6 +113,7 @@ fn schema(handshake: &Handshake) -> arrow_schema::SchemaRef {
         &handshake.fields,
         &handshake.categorical_fields,
         &handshake.factors,
+        false,
     )
 }
 

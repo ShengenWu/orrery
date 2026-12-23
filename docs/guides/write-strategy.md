@@ -39,6 +39,12 @@ qb strategy scaffold --lang python --template pairs --name my_pairs
 
 默认的 `target_weights` 模式返回 `Targets`。引擎按生效的执行配置撮合目标权重，最早在下一根 bar 成交。要输出订单，声明 `capability = "orders"` 并返回 `Orders`，同时使用 `accounting = "shares"`。订单从下一根 bar 开始参与撮合。
 
+## 成分掩码
+
+协商成功后，`ctx.window()` 和 `ctx.latest()` 的末列为不可空的布尔列 `in_universe`，表示标的在该行 `ts` 时是否属于标的池。回看窗口可能包含标的入池前或出池后的历史行。按历史时点选股前，应保留 `in_universe == True` 的行。使用 `ctx.window(only_members=True)` 可按各行的历史时点筛选。若要在当前 bar 生成候选标的，使用 `ctx.members` 确认当前成员。
+
+`ctx.window()` 默认保留全部行。旧引擎发送的 Arrow 数据没有成分掩码，仍可读取原始窗口。此时调用 `ctx.window(only_members=True)` 会抛出 `ValueError`。在尚未收到首个 Arrow 数据流时也会抛出该错误。若 SDK 未声明掩码支持，运行证据会提示成分前视风险。请在 `strategy.toml` 中为自定义字段或因子使用其他名称，`in_universe` 为保留列名。
+
 ## 授信、重放与排查失败
 
 核对工作区和策略代码后，通过 App 弹窗或 `qb workspace trust --workspace <目录>` 授信。未授信的回测在启动策略前返回 HTTP 409。在 macOS 上，长回测期间执行 `qb workspace untrust --workspace <目录>` 会通知引擎终止在途策略与本地适配器的进程组，被中断的请求返回 HTTP 409。调用 `setsid` 新建会话的后代进程可以脱离原进程组。授信代码以引擎用户的系统权限执行。[工作区信任契约](../02-contract-and-agent-protocol.md#工作区信任模型)
