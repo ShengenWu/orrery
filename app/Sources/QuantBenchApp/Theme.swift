@@ -409,6 +409,7 @@ struct MetricTile: View {
     let label: String
     let value: String
     var color: Color = .primary
+    var detail: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -418,6 +419,9 @@ struct MetricTile: View {
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
+            if let detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)

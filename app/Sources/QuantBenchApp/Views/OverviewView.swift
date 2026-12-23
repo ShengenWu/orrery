@@ -41,6 +41,7 @@ struct OverviewView: View {
     @State private var symbolSort: SymbolSort = .pnl
     @State private var showAllSymbols = false
 
+    @State private var dsrReport: RunDsr?
     @State private var cachedCharts: StrategyCharts?
 
     // Live Sandbox state
@@ -83,7 +84,7 @@ struct OverviewView: View {
                         sandboxPanel(baseRun: run)
                     }
 
-                    keyNumbers(activeSummary)
+                    keyNumbers(activeSummary, saved: run)
                     if let lastPoint = (chartInput.preview ?? chartInput.base).last { accountNumbers(lastPoint) }
 
                     if let charts = cachedCharts, charts.runId == run.runId {
@@ -101,6 +102,7 @@ struct OverviewView: View {
                     if run.origin?.kind != "equity" {
                         tradedSymbolsPanel(run: run)
                     }
+                    archive(run)
                 }
                 .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.detailBody] = $1 }
                 .padding(24)
@@ -141,10 +143,6 @@ struct OverviewView: View {
     // MARK: Header
 
     private func header(_ run: BacktestRunSummary) -> some View {
-        let parentRun = run.parentRunId.flatMap { pid in appState.runs.first(where: { $0.runId == pid }) }
-        let childRuns = appState.runs.filter { $0.parentRunId == run.runId }
-        let timezone = appState.sourceTimezone(run.sourceId)
-
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 Text(verbatim: run.strategyName)
@@ -152,7 +150,6 @@ struct OverviewView: View {
                     .lineLimit(1)
                     .textSelection(.enabled)
 
-                AgentBadge(creator: run.createdBy)
                 verdictMenu(run)
 
                 Spacer()
@@ -177,54 +174,112 @@ struct OverviewView: View {
                 }
             }
             HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        if run.universeId != nil { FactTag(text: appState.universeName(run.universeId)) }
-                        if run.sourceId != nil { FactTag(text: appState.sourceName(run.sourceId)) }
-                        if let tf = run.timeframe, tf != "1d" { FactTag(text: tf) }
-                        if let w = run.window {
-                            if w.outOfSample.count == 2, !w.outOfSample[0].isEmpty {
-                                FactTag(text: String(localized: "样本内 \(span(w.inSample, timeframe: run.timeframe, timezone: timezone))"))
-                                FactTag(text: String(localized: "样本外 \(span(w.outOfSample, timeframe: run.timeframe, timezone: timezone))"))
-                            } else {
-                                FactTag(text: String(localized: "区间 \(span(w.inSample, timeframe: run.timeframe, timezone: timezone))"))
-                            }
-                        } else if run.snoopingGuard.oosWindow.count == 2, !run.snoopingGuard.oosWindow[0].isEmpty {
-                            FactTag(text: String(localized: "样本外 \(span(run.snoopingGuard.oosWindow, timeframe: run.timeframe, timezone: timezone))"))
-                        }
-                        if let origin = run.origin {
-                            FactTag(text: String(localized: "导入"))
-                                .help(origin.report ?? origin.path)
-                            FactTag(text: origin.kind == "equity" ? String(localized: "净值") : String(localized: "目标仓位"))
-                                .help(origin.report ?? origin.path)
-                        }
-                        if let parent = parentRun {
-                            lineageParentChip(run: run, parent: parent)
-                        }
-                        if !childRuns.isEmpty {
-                            lineageChildrenMenu(run: run, children: childRuns)
-                        }
-                        DsrTags(client: appState.client, runId: run.runId, runIds: appState.runs.map(\.runId))
-                            .id(run.runId)
-                            .id(appState.workspaceGeneration)
-                    }
+                if CreatorBadge.displayName(run.createdBy) != nil {
+                    CreatorBadge(creator: run.createdBy, style: .detail)
+                    Text("创建")
                 }
-                Text(run.runId)
+                Text(verbatim: [run.universeId.map { appState.universeName($0) }, sample(run, full: false)]
+                    .compactMap { $0 }.joined(separator: "  "))
+                    .lineLimit(1).truncationMode(.tail).layoutPriority(1)
+                Spacer(minLength: 0)
+                Text(verbatim: run.runId)
                     .font(.caption.monospaced())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .truncationMode(.middle)
                     .textSelection(.enabled)
             }
-            if let recipe = recipeTags(run), !recipe.isEmpty {
-                FlowLayout {
-                    ForEach(recipe.indices, id: \.self) { index in
-                        FactTag(text: recipe[index], truncates: true)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+        .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.strategyHeader: $0] }
+    }
+
+    private func sample(_ run: BacktestRunSummary, full: Bool) -> String? {
+        let zone = appState.sourceTimezone(run.sourceId)
+        let oos = run.window?.outOfSample ?? run.snoopingGuard.oosWindow
+        let training = run.window.map { span($0.inSample, timeframe: run.timeframe, timezone: zone) }
+        if oos.count == 2, !oos[0].isEmpty {
+            let test = String(localized: "样本外 \(span(oos, timeframe: run.timeframe, timezone: zone))")
+            if full, let training { return String(localized: "样本内 \(training)") + "  " + test }
+            return test
+        }
+        return training.map { String(localized: "区间 \($0)") }
+    }
+
+    private func archiveRow<Content: View>(_ key: LocalizedStringKey, @ViewBuilder value: () -> Content) -> some View {
+        GridRow(alignment: .top) {
+            Text(key).foregroundStyle(.secondary).fixedSize()
+            value().frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func archive(_ run: BacktestRunSummary) -> some View {
+        let parent = run.parentRunId.flatMap { id in appState.runs.first { $0.runId == id } }
+        let children = appState.runs.filter { $0.parentRunId == run.runId }
+        let data = [run.universeId.map { appState.universeName($0) },
+                    run.sourceId.map { appState.sourceName($0) }, run.timeframe].compactMap { $0 }
+        return Panel(title: String(localized: "策略配置与运行档案")) {
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 9) {
+                archiveRow("创建者") {
+                    if CreatorBadge.displayName(run.createdBy) != nil {
+                        CreatorBadge(creator: run.createdBy, style: .detail)
+                    } else {
+                        Text("手动")
                     }
                 }
-                .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.strategyRecipe: $0] }
+                Divider()
+                archiveRow("数据范围") {
+                    FlowLayout {
+                        ForEach(data.indices, id: \.self) { Text(verbatim: data[$0]).lineLimit(1) }
+                        if let origin = run.origin {
+                            Text(origin.kind == "equity" ? String(localized: "导入：净值") : String(localized: "导入：目标仓位"))
+                                .help(origin.report ?? origin.path)
+                        } else if data.isEmpty { Text(verbatim: "—") }
+                    }
+                }
+                Divider()
+                archiveRow("样本划分") { Text(verbatim: sample(run, full: true) ?? "—") }
+                Divider()
+                archiveRow("信号配方") {
+                    let recipe = recipeTags(run) ?? []
+                    FlowLayout {
+                        if recipe.isEmpty { Text(verbatim: "—") }
+                        ForEach(recipe.indices, id: \.self) { index in
+                            Text(verbatim: recipe[index]).lineLimit(1).help(recipe[index])
+                        }
+                    }
+                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.strategyRecipe: $0] }
+                }
+                Divider()
+                archiveRow("组合执行") {
+                    let p = run.spec?.portfolio
+                    let values = [p?.directionLabel, p?.selection?.label, p?.weightingLabel,
+                                  p?.rebalanceLabel, run.execution?.summaryLabel].compactMap { $0 }
+                    Text(verbatim: values.isEmpty ? "—" : values.joined(separator: "  "))
+                }
+                if parent != nil || !children.isEmpty {
+                    Divider()
+                    archiveRow("实验血缘") {
+                        FlowLayout {
+                            if let parent { lineageParentLinks(run: run, parent: parent) }
+                            if !children.isEmpty { lineageChildrenMenu(run: run, children: children) }
+                        }
+                    }
+                }
+                Divider()
+                archiveRow("过拟合审计") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        let trials = dsrReport?.runId == run.runId ? dsrReport?.global.nTrials : nil
+                        Text(verbatim: DsrCard.subtitle(trials, run.snoopingGuard))
+                        let warnings = run.snoopingGuard.complianceWarnings
+                        ForEach(warnings.indices, id: \.self) { Text(verbatim: warnings[$0]).foregroundStyle(QB.caution) }
+                    }
+                }
             }
+            .font(.callout)
         }
+        .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.strategyArchive] = $1 }
     }
 
     private func verdictMenu(_ run: BacktestRunSummary) -> some View {
@@ -238,14 +293,14 @@ struct OverviewView: View {
             VerdictLabel(verdict: run.verdict)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
-                .background(.fill.quaternary, in: Capsule())
+                .background(VerdictLabel(verdict: run.verdict).color.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
         .help(run.verdictReason.isEmpty ? String(localized: "标记研究结论") : run.verdictReason)
     }
 
-    private func lineageParentChip(run: BacktestRunSummary, parent: BacktestRunSummary) -> some View {
+    private func lineageParentLinks(run: BacktestRunSummary, parent: BacktestRunSummary) -> some View {
         HStack(spacing: 6) {
             Button {
                 appState.selectedRunId = parent.runId
@@ -261,26 +316,41 @@ struct OverviewView: View {
                         .lineLimit(1)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.link)
             .help("跳转至父实验 \(parent.runId)")
 
-            Divider().frame(height: 11)
-
-            Button("对比") {
+            Button("与父实验对比") {
                 Task { await appState.compareRuns([parent.runId, run.runId]) }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.link)
             .foregroundStyle(Color.accentColor)
         }
         .font(.callout)
         .foregroundStyle(.secondary)
         .padding(.horizontal, 9)
         .padding(.vertical, 3)
-        .overlay(Capsule().strokeBorder(.separator))
     }
 
     private func lineageChildrenMenu(run: BacktestRunSummary, children: [BacktestRunSummary]) -> some View {
         Menu {
+            LineageCommands(run: run, children: children)
+        } label: {
+            Text("衍生 \(children.count)")
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    struct LineageCommands: View {
+        @EnvironmentObject var appState: AppState
+        let run: BacktestRunSummary
+        let children: [BacktestRunSummary]
+
+        var body: some View {
             ForEach(children) { child in
                 Button("\(child.strategyName) (\(QB.signedPct(child.metrics.outOfSample.cagr, digits: 1)))") {
                     appState.selectedRunId = child.runId
@@ -294,32 +364,17 @@ struct OverviewView: View {
             Button("与全部衍生实验对比") {
                 Task { await appState.compareRuns([run.runId] + children.map(\.runId)) }
             }
-        } label: {
-            Text("衍生 \(children.count)")
-                .font(.callout.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3)
-                .overlay(Capsule().strokeBorder(.separator))
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
     }
 
     private func recipeTags(_ run: BacktestRunSummary) -> [String]? {
         guard run.origin == nil, let spec = run.spec else { return nil }
         let weights = spec.signals.map { QB.num($0.weight, digits: 2) }
         let equalWeights = Set(weights).count <= 1
-        var tags = zip(spec.signals, weights).map { signal, weight in
+        return zip(spec.signals, weights).map { signal, weight in
             let name = appState.factors.first(where: { $0.id == signal.factorId })?.name ?? signal.factorId
             return equalWeights ? name : "\(name) ×\(weight)"
         }
-        let p = spec.portfolio
-        tags.append(contentsOf: [p.directionLabel, p.selection?.label ?? "—", p.weightingLabel, p.rebalanceLabel])
-        if let exec = run.execution {
-            tags.append(exec.summaryLabel)
-        }
-        return tags
     }
 
     private func span(_ w: [String], timeframe: String?, timezone: String?) -> String {
@@ -327,27 +382,40 @@ struct OverviewView: View {
         return labels.joined(separator: " – ")
     }
 
-    private func keyNumbers(_ run: BacktestRunSummary) -> some View {
+    private func keyNumbers(_ run: BacktestRunSummary, saved: BacktestRunSummary) -> some View {
         let oos = run.metrics.outOfSample
         let inSample = run.metrics.inSample
         let benchOos = run.metrics.benchmarkOos
         let excess = oos.cagr - benchOos.cagr
-        let bench = run.benchmark.flatMap { $0.isEmpty ? nil : $0 }.map { $0.split(separator: ":").last.map(String.init) ?? $0 } ?? String(localized: "基准")
         let equityOnly = run.origin?.kind == "equity"
+        return VStack(alignment: .leading, spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 10)], spacing: 10) {
+                MetricTile(label: String(localized: "样本外年化"), value: QB.signedPct(oos.cagr), color: QB.signColor(oos.cagr),
+                           detail: String(localized: "基准同期") + " " + QB.signedPct(benchOos.cagr))
+                MetricTile(label: String(localized: "样本外夏普"), value: QB.num(oos.sharpe),
+                           detail: String(localized: "样本内年化") + " " + QB.signedPct(inSample.cagr))
+                MetricTile(label: String(localized: "样本外最大回撤"), value: QB.pct(oos.maxDd), color: QB.loss,
+                           detail: String(localized: "年化波动") + " " + QB.pct(oos.annualVol, digits: 1))
+                DsrCard(client: appState.client, runId: saved.runId, runIds: appState.runs.map(\.runId),
+                        audit: saved.snoopingGuard, report: $dsrReport)
+                    .id(saved.runId)
+                    .id(appState.workspaceGeneration)
+            }
+            FlowLayout(spacing: 16) {
+                statistic("超额年化", QB.signedPct(excess))
+                statistic("索提诺", QB.num(oos.sortino))
+                statistic("卡玛", QB.num(oos.calmar))
+                statistic("年化换手", equityOnly ? "—" : String(format: "%.1f×", run.metrics.full.turnoverAnnual))
+                statistic("胜率", equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
+                statistic("交易次数", equityOnly ? "—" : "\(run.metrics.full.tradeCount)")
+            }
+        }
+    }
 
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
-            MetricTile(label: String(localized: "样本外年化"), value: QB.signedPct(oos.cagr), color: QB.signColor(oos.cagr))
-            MetricTile(label: String(localized: "\(bench) 同期"), value: QB.signedPct(benchOos.cagr))
-            MetricTile(label: String(localized: "样本外超额"), value: QB.signedPct(excess), color: QB.signColor(excess))
-            MetricTile(label: String(localized: "样本内年化"), value: QB.signedPct(inSample.cagr), color: QB.signColor(inSample.cagr))
-            MetricTile(label: String(localized: "样本外夏普"), value: QB.num(oos.sharpe))
-            MetricTile(label: String(localized: "样本外索提诺"), value: QB.num(oos.sortino))
-            MetricTile(label: String(localized: "样本外卡玛"), value: QB.num(oos.calmar))
-            MetricTile(label: String(localized: "样本外年化波动"), value: QB.pct(oos.annualVol, digits: 1))
-            MetricTile(label: String(localized: "样本外最大回撤"), value: QB.pct(oos.maxDd), color: QB.loss)
-            MetricTile(label: String(localized: "年化换手"), value: equityOnly ? "—" : String(format: "%.1f×", run.metrics.full.turnoverAnnual))
-            MetricTile(label: String(localized: "胜率"), value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
-            MetricTile(label: String(localized: "交易次数"), value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)")
+    private func statistic(_ label: LocalizedStringKey, _ value: String) -> some View {
+        HStack(spacing: 5) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: value).font(.callout.monospacedDigit())
         }
     }
 
@@ -439,7 +507,7 @@ struct OverviewView: View {
                 if let spec = baseRun.spec, !spec.readOnlySandboxTags.isEmpty {
                     ScrollView(.horizontal) {
                         HStack(spacing: 6) {
-                            ForEach(spec.readOnlySandboxTags, id: \.self) { FactTag(text: $0) }
+                            ForEach(spec.readOnlySandboxTags, id: \.self) { Text(verbatim: $0).font(.callout).foregroundStyle(.secondary) }
                         }
                     }
                     .scrollIndicators(.hidden)
@@ -1143,7 +1211,7 @@ private struct RecentTradeDetails: View {
     }
 }
 
-struct DsrTags: View {
+struct DsrCard: View {
     let client: EngineClient
     let runId: String
     var runIds: [String] = []
@@ -1152,27 +1220,50 @@ struct DsrTags: View {
         let runId: String
         let runIds: [String]
     }
-    @State private var report: RunDsr?
+    let audit: SnoopingGuard
+    @Binding var report: RunDsr?
     @State private var showingDetails = false
 
-    static func tint(_ report: RunDsr) -> Color {
-        if let value = report.effectiveDsr, value >= 0.95, report.reason?.isEmpty ?? true {
-            return .secondary
-        }
-        return QB.caution.opacity(0.85)
+    static func isFlagged(_ report: RunDsr) -> Bool {
+        (report.effectiveDsr ?? 0) < 0.95 || !(report.reason ?? "").isEmpty
+    }
+
+    static func subtitle(_ trials: Int?, _ audit: SnoopingGuard) -> String {
+        let count = trials.map { String(localized: "试错 \($0) 次") } ?? String(localized: "试错 — 次")
+        let access = audit.isTrulyUnseen ? String(localized: "首次未见")
+            : String(localized: "样本外查看 \(Int(clamping: audit.oosAccessCount)) 次")
+        return count + " " + access
     }
 
     var body: some View {
-        ZStack {
-            if let report, report.runId == runId {
-                HStack(spacing: 8) {
-                    chip("DSR \(Self.number(report.effectiveDsr))")
-                    chip(String(localized: "试错 \(report.global.nTrials) 次"))
+        let current = report?.runId == runId ? report : nil
+        let flagged = current.map(Self.isFlagged) ?? false
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        Button { showingDetails = true } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("防过拟合 DSR")
+                    Spacer()
+                    Image(systemName: "info.circle").font(.caption)
                 }
-                .foregroundStyle(Self.tint(report))
-                .popover(isPresented: $showingDetails) { details(report) }
+                .font(.callout).foregroundStyle(.secondary)
+                Text(verbatim: Self.number(current?.effectiveDsr))
+                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(flagged ? QB.caution : Color.primary)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                Text(verbatim: Self.subtitle(current?.global.nTrials, audit))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
             }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.fill.quinary, in: shape)
+            .background(flagged ? QB.caution.opacity(0.08) : Color.clear, in: shape)
+            .overlay { if flagged { shape.strokeBorder(QB.caution.opacity(0.35), lineWidth: 1) } }
+            .contentShape(shape)
         }
+        .buttonStyle(.plain)
+        .disabled(current == nil)
+        .popover(isPresented: $showingDetails) { if let current { details(current) } }
         .task(id: RefreshID(runId: runId, runIds: runIds)) {
             report = nil
             showingDetails = false
@@ -1183,19 +1274,6 @@ struct DsrTags: View {
 
     private static func number(_ value: Double?) -> String {
         value.map { QB.num($0) } ?? "—"
-    }
-
-    private func chip(_ text: String) -> some View {
-        Button { showingDetails = true } label: {
-            Text(verbatim: text)
-                .font(.callout.monospacedDigit())
-                .fixedSize()
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3)
-                .overlay(Capsule().strokeBorder())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
     }
 
     private func details(_ report: RunDsr) -> some View {

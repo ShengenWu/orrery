@@ -509,7 +509,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "register_factor",
-            "description": "Register a DSL factor ({type: \"dsl\", expression}) or a Parquet/CSV artifact ({type: \"artifact\", path, date_col?, symbol_col?, value_col?}). Set parent_factor_id when deriving it from a registered factor. Factors never bind data. 写公式前先读 qb://guides/factor-dsl",
+            "description": "Register a DSL factor ({type: \"dsl\", expression}) or a Parquet/CSV artifact ({type: \"artifact\", path, date_col?, symbol_col?, value_col?}). Set parent_factor_id when deriving it from a registered factor. Factors never bind data. 写公式前先读 qb://guides/factor-dsl Set created_by to your own name (for example \"Claude\" or \"Codex\"); it defaults to \"Agent\".",
             "inputSchema": factor_input_schema
         },
         {
@@ -524,12 +524,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "import_run",
-            "description": "Import a result computed outside the engine. weights: CSV with `date` + one column per instrument (target weight decided at that close) -> replayed by the engine on a registered source (curve, trades, costs, K-line markers). equity: CSV with `date` + an equity or daily-return column -> metrics recomputed, no trades. `window.out_of_sample` may be omitted for single-window runs. Read prompt import_research for the workflow.",
+            "description": "Import a result computed outside the engine. weights: CSV with `date` + one column per instrument (target weight decided at that close) -> replayed by the engine on a registered source (curve, trades, costs, K-line markers). equity: CSV with `date` + an equity or daily-return column -> metrics recomputed, no trades. `window.out_of_sample` may be omitted for single-window runs. Read prompt import_research for the workflow. Set created_by to your own name (for example \"Claude\" or \"Codex\"); it defaults to \"Agent\".",
             "inputSchema": import_input_schema
         },
         {
             "name": "run_backtest",
-            "description": "Run a strategy on universe x source x window with strict T+1 execution and an optional IS/OOS split. An OOS run spends one access from the hypothesis. Each new hypothesis includes one access by default. Further access requires human approval.",
+            "description": "Run a strategy on universe x source x window with strict T+1 execution and an optional IS/OOS split. An OOS run spends one access from the hypothesis. Each new hypothesis includes one access by default. Further access requires human approval. Set created_by to your own name (for example \"Claude\" or \"Codex\"); it defaults to \"Agent\".",
             "inputSchema": backtest_input_schema
         },
         {
@@ -1027,15 +1027,31 @@ fn kv_args(v: Option<&Value>) -> Vec<String> {
     out
 }
 
+fn normalize_creator(value: Option<&Value>) -> String {
+    let raw = value.and_then(Value::as_str).unwrap_or_default();
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let limited: String = clean.trim().chars().take(64).collect();
+    let name = limited.trim_end();
+    let key = name.to_ascii_lowercase();
+    if matches!(key.as_str(), "" | "user" | "engine" | "python" | "import" | "import:cli" | "qb bench" | "test" | "fixture")
+        || key.starts_with("human:") || key.starts_with("system:")
+    {
+        "Agent".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
 async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut args: Value) -> Result<Value> {
     // The engine copies run provenance from the nested strategy.
     let creator = match name {
-        "register_factor" | "create_factor" => args.as_object_mut(),
+        "register_factor" | "create_factor" | "import_run" => args.as_object_mut(),
         "run_backtest" => args.get_mut("strategy").and_then(Value::as_object_mut),
         _ => None,
     };
     if let Some(spec) = creator {
-        spec.insert("created_by".into(), json!("agent:mcp"));
+        let name = normalize_creator(spec.get("created_by"));
+        spec.insert("created_by".into(), json!(name));
     }
     let include_series = if matches!(name, "evaluate_factor" | "factor_correlation" | "get_chart_bundle") {
         match args.as_object_mut().and_then(|args| args.remove("include_series")) {
@@ -1219,13 +1235,7 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
             request(reqwest::Method::POST, target).json(&body).send().await?
         }
         "get_trial_counts" => get("/api/v1/trials").send().await?,
-        "import_run" => {
-            let mut body = args.clone();
-            if body.get("created_by").is_none() {
-                body["created_by"] = json!("import:agent");
-            }
-            post("/api/v1/runs/import").json(&body).send().await?
-        }
+        "import_run" => post("/api/v1/runs/import").json(&args).send().await?,
         "list_runs" => get("/api/v1/runs").send().await?,
         "create_sweep" => post("/api/v1/sweeps").json(&args).send().await?,
         "list_sweeps" => get("/api/v1/sweeps").send().await?,
@@ -1805,6 +1815,18 @@ mod tests {
     }
 
     #[test]
+    fn creator_names_are_normalized_before_identity_checks() {
+        assert_eq!(normalize_creator(None), "Agent");
+        assert_eq!(normalize_creator(Some(&json!(7))), "Agent");
+        for raw in [" ", "user", "Human:UI", "system:seed", "ENGINE", "Python", "import", "import:cli",
+                    "qb bench", "Test", "fixture", "\n \t", "us\ner", &format!("user{}x", " ".repeat(60))] {
+            assert_eq!(normalize_creator(Some(&json!(raw))), "Agent", "{raw:?}");
+        }
+        assert_eq!(normalize_creator(Some(&json!("  Co\ndex "))), "Codex");
+        assert_eq!(normalize_creator(Some(&json!("星".repeat(65)))), "星".repeat(64));
+    }
+
+    #[test]
     fn tool_schemas_are_strong_and_mcp_compatible() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
@@ -1845,7 +1867,7 @@ mod tests {
         assert_eq!(props["max_combinations"]["maximum"], 256);
 
         let rf = arr.iter().find(|t| t["name"] == "register_factor").unwrap();
-        assert!(rf["description"].as_str().unwrap().ends_with("写公式前先读 qb://guides/factor-dsl"));
+        assert!(rf["description"].as_str().unwrap().contains("写公式前先读 qb://guides/factor-dsl"));
         let src_props = &rf["inputSchema"]["properties"]["source"]["properties"];
         assert_eq!(src_props["type"]["enum"], json!(["dsl", "artifact"]));
         assert!(rf["inputSchema"]["properties"].get("requires").is_none());
@@ -1949,9 +1971,10 @@ mod tests {
             ("replay_run", "POST /api/v1/runs/saved/replay", json!({"run_id":"saved","allow_artifact_drift":true}), Some(json!({"allow_artifact_drift":true}))),
             ("replay_run", "POST /api/v1/runs/saved/replay", json!({"run_id":"saved","allow_strategy_drift":true}), Some(json!({"allow_artifact_drift":false,"allow_strategy_drift":true}))),
             ("list_local_strategies", "GET /api/v1/strategies/local", json!({}), None),
-            ("run_backtest", "POST /api/v1/runs", json!({"strategy":{"created_by":"user"}}), Some(json!({"strategy":{"created_by":"agent:mcp"}}))),
-            ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent","created_by":"agent:mcp"}))),
-            ("create_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent","created_by":"agent:mcp"}))),
+            ("run_backtest", "POST /api/v1/runs", json!({"strategy":{"created_by":"Claude"}}), Some(json!({"strategy":{"created_by":"Claude"}}))),
+            ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent","created_by":" Codex "}), Some(json!({"id":"child","parent_factor_id":"parent","created_by":"Codex"}))),
+            ("create_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent","created_by":"Agent"}))),
+            ("import_run", "POST /api/v1/runs/import", json!({}), Some(json!({"created_by":"Agent"}))),
             ("set_verdict", "PATCH /api/v1/runs/saved/verdict", json!({"run_id":"saved","verdict":"unreviewed"}), Some(json!({"run_id":"saved","verdict":"unreviewed"}))),
         ];
         let client_fixtures = fixtures.clone();

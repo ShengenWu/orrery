@@ -334,6 +334,7 @@ private struct WidthBudget {
         "展开全部 %lld 只标的": [12_345],
         "每 %lld 根调仓": [4_294_967_295 as Int64],
         "试错 %lld 次": [999_999],
+        "样本外查看 %lld 次": [999_999],
         "滞后 %lld 根均价": [390],
         "滞后 %lld 根开盘": [390],
         "滞后 %lld 根收盘": [390],
@@ -362,6 +363,16 @@ private struct WidthBudget {
     }
 
     static let groups: [WidthBudget] = [
+        .init(152, Font(size: 13), [
+            "创建", "创建者", "手动", "数据范围",
+            "导入：净值", "导入：目标仓位", "样本划分", "信号配方",
+            "组合执行", "实验血缘", "过拟合审计", "与父实验对比",
+            "基准同期", "超额年化", "索提诺", "防过拟合 DSR",
+            "试错 — 次", "首次未见", "样本外查看 %lld 次",
+        ]),
+        .init(260, Font(size: 13), [
+            "策略配置与运行档案",
+        ]),
         .init(170, Font(size: 13), [
             "有效 DSR", "同族 DSR", "全局 DSR", "同族试错次数",
             "全局试错次数", "同族夏普阈值", "全局夏普阈值", "原因",
@@ -610,7 +621,7 @@ private struct WidthBudget {
         // Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.
         .init(105, Font(size: 12), [
             "可用", "待检查", "无法读取", "不叠加", "不复权", "全收益",
-            "拆股调整", "截面", "时序", "净值", "目标仓位", "默认数据源",
+            "拆股调整", "截面", "时序", "净值", "默认数据源",
             "默认标的池",
         ]),
         // Register Source price adjustment pop-up: 560 - 40 sheet margins - 140 form label rail - 34 pop-up chrome - 120 form-side reservation.
@@ -698,7 +709,7 @@ private struct WidthBudget {
         .init(100, Font(size: 13), ["接入 Agent"]),
         // Acknowledgments view button: 640 - 48 grouped outer margins - 36 row insets - 440 license-title and gap reserve - 30 native button edges.
         .init(86, Font(size: 13), [
-            "查看", "重播开场动画",
+            "查看",
         ]),
         // Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.
         .init(144, Font(size: 13), [

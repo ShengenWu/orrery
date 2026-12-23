@@ -174,7 +174,7 @@ private final class DsrAndDeleteProtocol: URLProtocol {
 
 @MainActor
 struct RunFactTests {
-    private func client() -> EngineClient {
+    func client() -> EngineClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [DsrAndDeleteProtocol.self]
         let client = EngineClient(configuration: configuration)
@@ -186,42 +186,65 @@ struct RunFactTests {
         let client = client()
         let good = try await client.fetchRunDsr(runId: "good")
         #expect(good.family.nTrials == 3 && good.global.nTrials == 12)
-        #expect(DsrTags.tint(good) == .secondary)
+        #expect(!DsrCard.isFlagged(good))
         let missing = try await client.fetchRunDsr(runId: "study/one", segment: "out_of_sample")
         #expect(missing.effectiveDsr == nil)
-        #expect(DsrTags.tint(missing) == QB.caution.opacity(0.85))
+        #expect(DsrCard.isFlagged(missing))
         let flagged = RunDsr(runId: "good", segment: "full", family: good.family, global: good.global,
                              effectiveDsr: 0.99, reason: "flag")
-        #expect(DsrTags.tint(flagged) == QB.caution.opacity(0.85))
+        #expect(DsrCard.isFlagged(flagged))
+        let low = RunDsr(runId: "good", segment: "full", family: good.family, global: good.global,
+                         effectiveDsr: 0.94, reason: nil)
+        #expect(DsrCard.isFlagged(low))
         try await client.deleteSource(id: "example")
         try await client.deleteUniverse(id: "example")
         await #expect(throws: Error.self) { try await client.deleteSource(id: "unknown") }
     }
 
-    @Test func failedRunDoesNotRetainPreviousTags() async throws {
+    @Test func dsrCardReservesHeightDuringLoading() async throws {
         let client = client()
-        let controller = NSHostingController(rootView: DsrTags(client: client, runId: "good"))
-        let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 300, height: 50),
+        let audit = SnoopingGuard(oosWindow: [], oosAccessCount: 3, isTrulyUnseen: false, complianceWarnings: [])
+        var result: RunDsr?
+        let binding = Binding<RunDsr?>(get: { result }, set: { result = $0 })
+        func card(_ id: String) -> DsrCard {
+            DsrCard(client: client, runId: id, audit: audit, report: binding)
+        }
+        let controller = NSHostingController(rootView: card("good"))
+        let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 180, height: 140),
                               styleMask: .borderless, backing: .buffered, defer: true)
         window.contentViewController = controller
         defer { window.contentViewController = nil }
-        func width() -> CGFloat {
+        func size() -> CGSize {
             controller.view.layoutSubtreeIfNeeded()
-            return controller.sizeThatFits(in: CGSize(width: 300, height: 50)).width
+            return controller.sizeThatFits(in: CGSize(width: 180, height: 140))
         }
+        let initial = size()
+        #expect(initial.width > 0 && initial.height > 0)
+        let metric = NSHostingController(rootView: MetricTile(label: "样本外年化", value: "0%", detail: "基准同期 0%"))
+        let reference = metric.sizeThatFits(in: CGSize(width: 180, height: 140))
+        #expect(initial.height == reference.height)
         let deadline = ContinuousClock.now + .seconds(5)
-        while width() == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(width() > 0)
-        controller.rootView = DsrTags(client: client, runId: "missing")
-        #expect(width() == 0)
-        try await Task.sleep(for: .milliseconds(120))
-        #expect(width() == 0)
+        while result == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(result?.runId == "good")
+        controller.rootView = card("good")
+        #expect(size() == initial)
+        controller.rootView = card("missing")
+        #expect(size() == initial)
+        let reset = ContinuousClock.now + .seconds(5)
+        while result != nil && ContinuousClock.now < reset { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(result == nil)
         #expect(!window.isVisible)
     }
 
     @Test func provenanceAndBuiltInUniverse() {
-        for creator in ["agent", "agent:mcp", "import:agent"] { #expect(AgentBadge.matches(creator)) }
-        for creator in ["user", "import:other", "myagent"] { #expect(!AgentBadge.matches(creator)) }
+        let cases: [(String, String?)] = [
+            (" ", nil), ("USER", nil), ("engine", nil), ("Python", nil), ("import", nil),
+            ("QB bench", nil), ("test", nil), ("Fixture", nil), ("Human:UI", nil), ("system:seed", nil),
+            ("import:cli", nil), ("import:other", nil), ("Agent", "Agent"), ("agent:mcp", "Agent"),
+            ("IMPORT:agent", "Agent"), ("Claude", "Claude"), (" Codex ", "Codex"), ("星云", "星云"),
+            ("myagent", "myagent"), ("agentic", "agentic")
+        ]
+        for (raw, expected) in cases { #expect(CreatorBadge.displayName(raw) == expected) }
         func universe(_ id: String, source: String?) -> UniverseInfo {
             UniverseInfo(id: id, name: id, market: "US", kind: "all", source: source, membership: nil, symbols: [])
         }

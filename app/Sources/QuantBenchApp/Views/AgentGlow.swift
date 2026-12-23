@@ -207,25 +207,6 @@ struct AgentRingHitShape: Shape {
     }
 }
 
-struct AgentBadge: View {
-    let creator: String
-
-    static func matches(_ creator: String) -> Bool {
-        creator.hasPrefix("agent") || creator == "import:agent"
-    }
-
-    var body: some View {
-        if Self.matches(creator) {
-            Text(verbatim: "Agent")
-                .font(.caption2)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.accentColor.opacity(0.12), in: Capsule())
-                .fixedSize()
-        }
-    }
-}
-
 struct AgentCardBacking: View {
     @Environment(\.colorScheme) private var scheme
 

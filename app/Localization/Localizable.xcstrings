@@ -155,28 +155,6 @@
         }
       }
     },
-    "%@ 同期": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ 同期"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ 同期"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ over the same period"
-          }
-        }
-      }
-    },
     "%@ 至 %@": {
       "localizations": {
         "zh-Hans": {
@@ -2674,6 +2652,29 @@
         }
       }
     },
+    "与父实验对比": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与父实验对比"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "與父實驗比較"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare with parent"
+          }
+        }
+      }
+    },
     "主图": {
       "comment": "maxWidthPt: 198; font: 12 regular; Each template column holds (440 panel width minus 28 content insets minus 16 gap) / 2.",
       "localizations": {
@@ -3366,6 +3367,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Signal"
+          }
+        }
+      }
+    },
+    "信号配方": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "信号配方"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "訊號配方"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signal recipe"
           }
         }
       }
@@ -4067,6 +4091,29 @@
         }
       }
     },
+    "创建": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "建立"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "created"
+          }
+        }
+      }
+    },
     "创建标的池": {
       "comment": "maxWidthPt: 156; font: 13 regular; Compact sheet footers: narrowest 440 - 40 margins - 2 × 24 native chrome - 16 gap leaves 336 for a 156 pt title and its 180 pt peer.",
       "localizations": {
@@ -4086,6 +4133,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Create Universe"
+          }
+        }
+      }
+    },
+    "创建者": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建者"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "建立者"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Creator"
           }
         }
       }
@@ -5303,6 +5373,29 @@
         }
       }
     },
+    "基准同期": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "基准同期"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "基準同期"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Benchmark"
+          }
+        }
+      }
+    },
     "基本面": {
       "comment": "maxWidthPt: 88; font: 10 regular; FactorRow category: 220 - 32 list insets - 18 compare button - 8 outer gap - 8 inner gap - 66 factor-name sample. Preset capsules add 16 pt; detail capsules add 18 pt.",
       "localizations": {
@@ -5876,24 +5969,25 @@
         }
       }
     },
-    "对比": {
+    "实验血缘": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "对比"
+            "value": "实验血缘"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "比較"
+            "value": "實驗血緣"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Compare"
+            "value": "Run lineage"
           }
         }
       }
@@ -5917,6 +6011,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "Imported"
+          }
+        }
+      }
+    },
+    "导入：净值": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入：净值"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯入：淨值"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported equity"
+          }
+        }
+      }
+    },
+    "导入：目标仓位": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入：目标仓位"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯入：目標部位"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported target weights"
           }
         }
       }
@@ -7570,6 +7710,29 @@
         }
       }
     },
+    "手动": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手动"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手動"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manual"
+          }
+        }
+      }
+    },
     "打开": {
       "comment": "maxWidthPt: 144; font: 13 regular; Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.",
       "localizations": {
@@ -7661,6 +7824,29 @@
         }
       }
     },
+    "数据范围": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据范围"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料範圍"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data scope"
+          }
+        }
+      }
+    },
     "有效 DSR": {
       "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
       "localizations": {
@@ -7680,6 +7866,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Effective DSR"
+          }
+        }
+      }
+    },
+    "样本划分": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "样本划分"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "樣本劃分"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sample split"
           }
         }
       }
@@ -7726,6 +7935,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "OOS max DD"
+          }
+        }
+      }
+    },
+    "样本外查看 %lld 次": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "样本外查看 %lld 次"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "樣本外檢視 %lld 次"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OOS views %lld"
           }
         }
       }
@@ -7798,8 +8030,77 @@
         }
       }
     },
+    "策略配置与运行档案": {
+      "comment": "maxWidthPt: 260; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "策略配置与运行档案"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "策略設定與執行檔案"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Strategy configuration and run record"
+          }
+        }
+      }
+    },
+    "索提诺": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "索提诺"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "索提諾"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sortino"
+          }
+        }
+      }
+    },
+    "组合执行": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组合执行"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "組合執行"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Portfolio execution"
+          }
+        }
+      }
+    },
     "试错 %lld 次": {
-      "comment": "maxWidthPt: 112; font: 12 regular mono; Trials chip with 18 pt horizontal padding in the scrolling facts row.",
+      "comment": "maxWidthPt: 112; font: 12 regular mono; Trial count in the DSR card and archive.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -7817,6 +8118,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "Trials %lld"
+          }
+        }
+      }
+    },
+    "试错 — 次": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "试错 — 次"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "試錯 — 次"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trials —"
+          }
+        }
+      }
+    },
+    "超额年化": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超额年化"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超額年化"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Excess CAGR"
+          }
+        }
+      }
+    },
+    "过拟合审计": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "过拟合审计"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "過度擬合稽核"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overfitting audit"
           }
         }
       }
@@ -10250,28 +10620,6 @@
         }
       }
     },
-    "样本外卡玛": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "样本外卡玛"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "樣本外卡瑪"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Out-of-sample Calmar"
-          }
-        }
-      }
-    },
     "样本外夏普": {
       "localizations": {
         "zh-Hans": {
@@ -10313,72 +10661,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "OOS CAGR"
-          }
-        }
-      }
-    },
-    "样本外年化波动": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "样本外年化波动"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "樣本外年化波動"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "OOS Ann. Vol."
-          }
-        }
-      }
-    },
-    "样本外索提诺": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "样本外索提诺"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "樣本外索提諾"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "OOS Sortino"
-          }
-        }
-      }
-    },
-    "样本外超额": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "样本外超额"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "樣本外超額"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "OOS Excess Return"
           }
         }
       }
@@ -11453,29 +11735,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Leave blank for an Orrery-managed engine. Takes effect after restart."
-          }
-        }
-      }
-    },
-    "目标仓位": {
-      "comment": "maxWidthPt: 105; font: 12 regular; Data/factor fact badges: 600 pt minimum detail canvas - 3 × 18 capsule padding - 4 × 8 gaps - 409 peers/identifier reserve.",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "目标仓位"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "目標持倉"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Target positions"
           }
         }
       }
@@ -13486,29 +13745,6 @@
         }
       }
     },
-    "重播开场动画": {
-      "comment": "maxWidthPt: 86; font: 13 regular; Uses the existing Settings button width budget.",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重播开场动画"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重播開場動畫"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Replay Intro"
-          }
-        }
-      }
-    },
     "通用": {
       "comment": "maxWidthPt: 122; font: 13 regular; Three tabs in 640 pt Settings: 640 - 2 × 24 window/tab margins - 12 group gaps; reserve 16 icon + 8 gap + 2 × 12 native padding per tab.",
       "localizations": {
@@ -13663,6 +13899,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Threshold ≥ %@"
+          }
+        }
+      }
+    },
+    "防过拟合 DSR": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "防过拟合 DSR"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "防過度擬合 DSR"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overfitting DSR"
           }
         }
       }
@@ -13842,6 +14101,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Quota %@ → %@"
+          }
+        }
+      }
+    },
+    "首次未见": {
+      "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首次未见"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首次未見"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unseen"
           }
         }
       }

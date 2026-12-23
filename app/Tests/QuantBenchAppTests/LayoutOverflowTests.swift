@@ -111,6 +111,8 @@ struct LayoutOverflowTests {
             let body = try #require(pageFrames[.detailBody])
             expectHorizontalContainment(body, in: detailViewport, label: "\(tab.rawValue) inner detail")
             if tab == .strategies {
+                expectHorizontalContainment(try #require(pageFrames[.strategyHeader]), in: detailViewport, label: "strategies header")
+                expectHorizontalContainment(try #require(pageFrames[.strategyArchive]), in: detailViewport, label: "strategies archive")
                 let recipe = try #require(pageFrames[.strategyRecipe])
                 expectHorizontalContainment(recipe, in: detailViewport, label: "strategies recipe")
             }
@@ -170,7 +172,7 @@ struct LayoutOverflowTests {
         }
     }
 
-    private func fixture(tab: SidebarTab, in directory: URL) throws -> (AppState, InMemoryTestPreferences) {
+    func fixture(tab: SidebarTab, in directory: URL, client: EngineClient? = nil) throws -> (AppState, InMemoryTestPreferences) {
         let widths: [String: Any] = Dictionary(uniqueKeysWithValues: ResizableSidebarPage.allCases.map {
             ($0.widthKey, 420.0)
         })
@@ -180,7 +182,7 @@ struct LayoutOverflowTests {
                              engineManager: EngineProcessManager(binaryURL: directory.appendingPathComponent("qb"),
                                                                  logURL: directory.appendingPathComponent("engine.log"),
                                                                  symlinkURL: directory.appendingPathComponent("bin/qb")),
-                             defaultWorkspaceURL: directory, environment: [:], detectMCPStatuses: { [] })
+                             client: client, defaultWorkspaceURL: directory, environment: [:], detectMCPStatuses: { [] })
         let source = try decodeWire(SourceInfo.self, from: """
         {"id":"\(longName)","name":"\(longName)","market":"US","frequency":"1d","timezone":"America/New_York",
          "currency":"USD","adjustment":"\(longName)","path":"fixtures/prices","adapter":"csv",
@@ -201,7 +203,9 @@ struct LayoutOverflowTests {
         }
         state.selectedFactorId = state.factors.first?.id
         let run = try fixtureRun(source: source, universe: universe, factors: state.factors)
-        state.runs = [run]
+        let parent = try fixtureRun(source: source, universe: universe, factors: state.factors, id: "parent", parent: nil)
+        let child = try fixtureRun(source: source, universe: universe, factors: state.factors, id: "child", parent: run.runId)
+        state.runs = [parent, run, child]
         state.selectedRunId = run.runId
         let equityStart = try #require(QB.date("2025-01-01"))
         state.equityCurves[run.runId] = (0..<520).map { index in
@@ -217,7 +221,8 @@ struct LayoutOverflowTests {
         return (state, preferences)
     }
 
-    private func fixtureRun(source: SourceInfo, universe: UniverseInfo, factors: [FactorSpec]) throws -> BacktestRunSummary {
+    private func fixtureRun(source: SourceInfo, universe: UniverseInfo, factors: [FactorSpec],
+                            id: String = "layout-run", parent: String? = "parent") throws -> BacktestRunSummary {
         let signals = factors.enumerated().map { index, factor in
             "{\"factor_id\":\"\(factor.id)\",\"weight\":\(Double(index + 1) / 36)}"
         }.joined(separator: ",")
@@ -228,10 +233,10 @@ struct LayoutOverflowTests {
         let metrics = PerformanceMetrics(totalReturn: 0, cagr: 0, annualVol: 0, sharpe: 0, sortino: 0,
                                          maxDd: 0, calmar: 0, turnoverAnnual: 0, winRate: 0, tradeCount: 0)
         return BacktestRunSummary(
-            runId: "layout-run", strategyId: spec.id, strategyName: spec.name,
+            runId: id, strategyId: spec.id, strategyName: spec.name,
             universeId: universe.id, sourceId: source.id, timeframe: "1d", window: nil, benchmark: nil,
-            execution: nil, parentRunId: nil, sweepId: nil, purpose: nil, hypothesisId: nil,
-            changeNote: "", createdAt: "2026-01-01", createdBy: "test", verdict: "unreviewed", verdictReason: "",
+            execution: nil, parentRunId: parent, sweepId: nil, purpose: nil, hypothesisId: nil,
+            changeNote: "", createdAt: "2026-01-01", createdBy: "Claude", verdict: "unreviewed", verdictReason: "",
             snoopingGuard: SnoopingGuard(oosWindow: [], oosAccessCount: 0, isTrulyUnseen: true, complianceWarnings: []),
             metrics: RunMetricsBundle(full: metrics, inSample: metrics, outOfSample: metrics,
                                       benchmarkFull: metrics, benchmarkOos: metrics),
