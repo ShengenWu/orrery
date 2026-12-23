@@ -77,6 +77,13 @@ use Function::{
 /// Operators recognized by the factor DSL's function lookup, including prefix `+`.
 pub const OPERATORS: &[OperatorDoc] = &[
     OperatorDoc::new("+", UnaryPlus, "+x", "一元正号，保留数值 `x`。", "+close"),
+    OperatorDoc::new("sqrt", UnaryMath, "sqrt(x)", "平方根，负值返回 `NaN`。", "sqrt(close)"),
+    OperatorDoc::new("exp", UnaryMath, "exp(x)", "指数函数，非有限结果返回 `NaN`。", "exp(ret)"),
+    OperatorDoc::new("tanh", UnaryMath, "tanh(x)", "双曲正切。", "tanh(ret)"),
+    OperatorDoc::new("pow", BinaryMath, "pow(x, y)", "幂函数，定义域错误或非有限结果返回 `NaN`。", "pow(close, 2)"),
+    OperatorDoc::new("ts_decay_linear", Rolling, "ts_decay_linear(x, n)", "最近窗口线性加权均值，最近值权重最大；窗口含缺失值时返回 `NaN`。", "ts_decay_linear(close, 20)"),
+    OperatorDoc::new("ts_argmax", Rolling, "ts_argmax(x, n)", "最近窗口最大值距今的根数，并列时取最近值；有效值不足窗口一半时返回 `NaN`。", "ts_argmax(close, 20)"),
+    OperatorDoc::new("ts_argmin", Rolling, "ts_argmin(x, n)", "最近窗口最小值距今的根数，并列时取最近值；有效值不足窗口一半时返回 `NaN`。", "ts_argmin(close, 20)"),
     OperatorDoc::new("abs", UnaryMath, "abs(x)", "取绝对值。", "abs(ret)"),
     OperatorDoc::new(
         "log",
@@ -333,6 +340,7 @@ mod tests {
         let expected = HashSet::from([
             "+",
             "abs",
+            "sqrt", "exp", "tanh", "pow", "ts_decay_linear", "ts_argmax", "ts_argmin",
             "log",
             "sign",
             "min",
