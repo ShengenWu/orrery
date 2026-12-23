@@ -229,24 +229,12 @@ struct FloatingRailOverlay: View {
     @State private var introID = UUID()
     @State private var landingPulseToken: Int?
 
-    private struct ReplayTarget: NSViewRepresentable {
-        let replay: () -> Void
+    static let replayIntroNotification = Notification.Name("OrreryReplayLaunchIntro")
 
-        final class TargetView: NSView {
-            var replay: (() -> Void)?
-        }
-
-        func makeNSView(context: Context) -> TargetView { TargetView() }
-        func updateNSView(_ view: TargetView, context: Context) { view.replay = replay }
-
-        static func find(in view: NSView) -> TargetView? {
-            (view as? TargetView) ?? view.subviews.lazy.compactMap { find(in: $0) }.first
-        }
-    }
-
-    static func replayIntroInFrontWindow() {
-        NSApp.orderedWindows.lazy.compactMap { $0.contentView.flatMap { ReplayTarget.find(in: $0) } }
-            .first?.replay?()
+    private func triggerReplay() {
+        launchIntroPlayed = false
+        introID = UUID()
+        introCompleted = false
     }
 
     var body: some View {
@@ -351,12 +339,12 @@ struct FloatingRailOverlay: View {
                 appState.introFinished = true
             }
         }
-        .background {
-            ReplayTarget {
-                launchIntroPlayed = false
-                introID = UUID()
-                self.introCompleted = false
-            }
+        .onReceive(NotificationCenter.default.publisher(for: Self.replayIntroNotification)) { _ in
+            triggerReplay()
+        }
+        .onChange(of: launchIntroPlayed) { _, played in
+            guard !played && introCompleted else { return }
+            triggerReplay()
         }
         .task(id: toast) {
             guard let toast, let deadline = toast.deadline else { return }
