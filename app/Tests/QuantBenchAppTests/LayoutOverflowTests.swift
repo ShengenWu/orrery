@@ -49,37 +49,15 @@ struct LayoutOverflowTests {
         #expect(width > 0 && width <= Self.pageWidth)
     }
 
-    @Test(arguments: [260, 300, 360])
-    func chartFitsWithInspectorColumn(_ inspectorWidth: Int) async throws {
-        let directory = try TemporaryTestDirectory()
-        defer { directory.remove() }
-        let (state, preferences) = try fixture(tab: .chart, in: directory.url)
-        let available = Self.pageWidth - CGFloat(inspectorWidth)
-        let controller = host(page(.chart), state: state, preferences: preferences)
-        let proposal = CGSize(width: available, height: Self.height)
-        let width = controller.sizeThatFits(in: proposal).width
-
-        print("Narrow layout [chart, \(inspectorWidth) pt inspector budget]: \(width) / \(available) pt")
-        #expect(width > 0 && width <= available)
-        controller.view.setFrameSize(proposal)
-        controller.view.layoutSubtreeIfNeeded()
-        await Task.yield()
-        controller.view.layoutSubtreeIfNeeded()
-        #expect(controller.view.window == nil)
-        let controls = try chartControls(in: controller.view)
-        expectHorizontalContainment(controls, in: CGRect(origin: .zero, size: proposal),
-                                    label: "chart controls, \(inspectorWidth) pt inspector budget")
-    }
-
-    @Test(arguments: SidebarTab.allCases.map { ($0, false) } + [(.chart, true)])
-    func pageAndRailStayWithinWindowBounds(_ tab: SidebarTab, showInspector: Bool) async throws {
+    @Test(arguments: SidebarTab.allCases)
+    func pageAndRailStayWithinWindowBounds(_ tab: SidebarTab) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: tab, in: directory.url)
         var railMinX: CGFloat?
         var pageFrames: [PageBoundsKey.Part: CGRect] = [:]
         let root = ProposalFillLayout(minWidth: ContentView.minimumWindowWidth, minHeight: Self.height) {
-            ContentView(showInspector: showInspector, chartReplay: ChartReplayView(includesWebChart: false))
+            ContentView(chartReplay: ChartReplayView(includesWebChart: false))
                 .overlayPreferenceValue(RailAnchorKey.self) { anchors in
                     GeometryReader { _ in
                         Color.clear.onGeometryChange(for: CGFloat?.self) { geometry in
@@ -105,22 +83,18 @@ struct LayoutOverflowTests {
 
         let viewport = try #require(pageFrames[.viewport])
         let content = try #require(pageFrames[tab == .chart ? .chart : .content])
-        let inspectorWidth: CGFloat = showInspector ? 300 : 0
         print("Narrow layout [\(tab.rawValue) shell]: page \(content), clip \(viewport), rail minX \(String(describing: railMinX))")
         #expect(controller.view.window == nil)
         #expect(railMinX == 12)
         #expect(viewport.minX == Self.windowWidth - Self.pageWidth)
-        #expect(viewport.width == Self.pageWidth - inspectorWidth)
-        #expect(viewport.maxX == Self.windowWidth - inspectorWidth)
+        #expect(viewport.width == Self.pageWidth)
+        #expect(viewport.maxX == Self.windowWidth)
         #expect(content.width > 0)
         #expect(content.minX >= viewport.minX && content.maxX <= viewport.maxX)
 
         if tab == .chart {
-            // The standalone budgets above lay out the native split directly at its proposed width.
-            if !showInspector {
-                expectHorizontalContainment(try chartControls(in: controller.view), in: viewport,
-                                            label: "chart controls")
-            }
+            expectHorizontalContainment(try chartControls(in: controller.view), in: viewport,
+                                        label: "chart controls")
             return
         }
 

@@ -6,6 +6,9 @@ import WebKit
 @Suite(.serialized)
 @MainActor
 struct ChartWebBridgeTests {
+    private static let annotatedBarIndex = 270
+    private static let unannotatedBarIndex = 280
+
     @Test func reloadRestoresChartBeforeActivationOrBundleChange() async throws {
         let chart = ChartHarness()
         defer { chart.close() }
@@ -142,6 +145,84 @@ struct ChartWebBridgeTests {
         #expect(thirds, "Repeating 3001/3 mean must round to integer shares: \(thirdsRows)")
     }
 
+    @Test(arguments: ["1d", "5m"])
+    func annotationTooltipFollowsCrosshair(_ frequency: String) async throws {
+        let chart = ChartHarness()
+        defer { chart.close() }
+        let bundle = try fixture(symbol: "ANNOTATED", frequency: frequency, annotated: true)
+        try await chart.load(bundle: bundle, active: false)
+        // Observe the real chart API so the DOM mousemove below can target the exact bar.
+        _ = try await chart.webView.evaluateJavaScript("""
+            (() => {
+                const library = window.LightweightCharts;
+                window.LightweightCharts = {
+                    ...library,
+                    createChart(...args) {
+                        const chart = window.__testChart = library.createChart(...args);
+                        chart.subscribeCrosshairMove(event => { window.__testCrosshairTime = event.time; });
+                        return chart;
+                    }
+                };
+            })();
+            """)
+        chart.setActive(true)
+        let rendered = try await chart.wait(until: chart.deadline) {
+            guard chart.logs.contains(where: { $0.hasPrefix("rendered ANNOTATED: 300 bars") }) else { return false }
+            // v4.2.3 filters mouse events as touch emulation for the document's first 500 ms.
+            return try await chart.webView.evaluateJavaScript("performance.now() >= 500") as? Bool == true
+        }
+        try #require(rendered)
+        #expect(try await chart.annotationTooltip().hidden)
+
+        func hoverBar(_ index: Int) async throws {
+            let time = bundle.candles[index].time
+            // These fixtures are in January. The source clock is EST, five hours west of UTC.
+            let chartTime = bundle.isIntraday ? String(try #require(Int(time)) - 5 * 3600) : "'\(time)'"
+            try await chart.moveCrosshair(to: chartTime)
+        }
+
+        try await hoverBar(Self.annotatedBarIndex)
+        let tooltip = try await chart.annotationTooltip()
+        #expect(!tooltip.hidden, "The crosshair must show annotations on the hovered \(frequency) bar")
+        #expect(tooltip.texts == bundle.annotations.flatMap { [$0.title, $0.body] })
+        #expect(!tooltip.hasMarkup, "HTML-like annotation text must remain literal text")
+
+        _ = try await chart.webView.evaluateJavaScript("qbChart.setTheme('light');")
+        try await hoverBar(Self.annotatedBarIndex)
+        let themed = try await chart.annotationTooltip()
+        #expect(!themed.hidden)
+        #expect(themed.background != tooltip.background && themed.foreground != tooltip.foreground)
+
+        try await hoverBar(Self.unannotatedBarIndex)
+        #expect(try await chart.annotationTooltip().hidden)
+        try await hoverBar(Self.annotatedBarIndex)
+        _ = try await chart.webView.evaluateJavaScript("""
+            document.querySelector('#main-chart').dispatchEvent(new MouseEvent('mouseleave'));
+            """)
+        #expect(try await chart.annotationTooltip().hidden)
+
+        try await hoverBar(Self.annotatedBarIndex)
+        chart.setActive(false)
+        #expect(try await chart.annotationTooltip().hidden)
+        chart.setActive(true)
+        try await hoverBar(Self.annotatedBarIndex)
+        chart.coordinator.pendingBundle = try fixture(symbol: "UNANNOTATED", frequency: frequency)
+        chart.coordinator.flushPending()
+        let replaced = try await chart.wait(until: chart.deadline) {
+            chart.logs.contains { $0.hasPrefix("rendered UNANNOTATED: 300 bars") }
+        }
+        try #require(replaced)
+        let cleared = try await chart.annotationTooltip()
+        #expect(cleared.hidden && cleared.texts.isEmpty)
+        try await hoverBar(Self.annotatedBarIndex)
+        let lastHover = try await chart.annotationTooltip()
+        #expect(lastHover.hidden)
+        #expect(lastHover.errors.isEmpty)
+        #expect(!chart.logs.contains { $0.hasPrefix("JS error:") })
+        #expect(chart.webView.window == nil)
+        print("Annotation tooltip [\(frequency)]: \(tooltip.texts.count / 2) annotations, plain text \(!tooltip.hasMarkup), JS errors \(lastHover.errors.count), windowless \(chart.webView.window == nil)")
+    }
+
     private func assertNormalLegend(_ legend: ChartHarness.Legend, phase: String) throws {
         let measurement = "\(phase): \(legend.rows) legend rows, \(legend.icons) SVGs, "
             + "\(legend.canvases) canvases, \(legend.errors.count) JS errors, readouts \(legend.readouts)"
@@ -154,12 +235,15 @@ struct ChartWebBridgeTests {
         #expect(legend.errors.isEmpty)
     }
 
-    private func fixture(symbol: String, volumeBase: Double = 1_000, repeatingMean: Bool = false) throws -> ChartBundle {
+    private func fixture(symbol: String, volumeBase: Double = 1_000, repeatingMean: Bool = false,
+                         frequency: String = "1d", annotated: Bool = false) throws -> ChartBundle {
         let firstDay = Date(timeIntervalSince1970: 1_704_067_200)
+        let intraday = frequency != "1d"
         let candles = (0..<300).map { index in
-            let day = firstDay.addingTimeInterval(Double(index) * 86_400)
+            let day = firstDay.addingTimeInterval(intraday ? 14.5 * 3600 + Double(index) * 300 : Double(index) * 86_400)
+            let time = intraday ? String(Int(day.timeIntervalSince1970)) : String(day.ISO8601Format().prefix(10))
             let price = 50 + Double(index) / 10
-            return OhlcvBar(time: String(day.ISO8601Format().prefix(10)), open: price, high: price + 2,
+            return OhlcvBar(time: time, open: price, high: price + 2,
                             low: price - 1, close: price + 1, volume: repeatingMean ? (index == 299 ? 1001 : 1000) : volumeBase + Double(index), dividend: 0)
         }
         let runID = "fixture-strategy-run"
@@ -171,17 +255,32 @@ struct ChartWebBridgeTests {
                                weightDelta: isBuy ? 1 : -1, realizedPnlPct: nil, holdingDays: nil,
                                reason: "fixture", quantity: nil, partial: nil)
         }
-        let data = try JSONEncoder().encode(FixtureBundle(symbol: symbol, run_id: runID, candles: candles, trades: trades))
+        var annotations: [ChartAnnotation] = []
+        if annotated {
+            let time = candles[Self.annotatedBarIndex].time
+            let alternateTime = intraday ? Date(timeIntervalSince1970: try #require(Double(time))).ISO8601Format() : time
+            annotations = [
+                ChartAnnotation(id: "first", runId: runID, symbol: symbol, time: time, author: "fixture",
+                                severity: "info", title: "Risk review", body: "<b data-fixture-markup>Literal body</b>\nSecond line",
+                                createdAt: firstDay.ISO8601Format()),
+                ChartAnnotation(id: "second", runId: runID, symbol: symbol, time: alternateTime, author: "fixture",
+                                severity: "warning", title: "Follow-up", body: "Volume > prior close & trend confirmed.",
+                                createdAt: firstDay.ISO8601Format())
+            ]
+        }
+        let data = try JSONEncoder().encode(FixtureBundle(frequency: frequency, symbol: symbol, run_id: runID,
+                                                          candles: candles, trades: trades, annotations: annotations))
         return try JSONDecoder().decode(ChartBundle.self, from: data)
     }
 
     private struct FixtureBundle: Encodable {
         let source_id = "fixture-daily"
+        let frequency: String
         let symbol: String
         let run_id: String
         let candles: [OhlcvBar]
         let trades: [TradeRecord]
-        let annotations: [ChartAnnotation] = []
+        let annotations: [ChartAnnotation]
         let overlays: [SubSeries] = []
         let sub_series: [SubSeries] = []
     }
@@ -197,6 +296,15 @@ private final class ChartHarness: NSObject, WKScriptMessageHandler {
         let beforeReload: Bool
         let readouts: [String]
         let priceReadout: String
+    }
+
+    struct AnnotationTooltip: Decodable {
+        let hidden: Bool
+        let texts: [String]
+        let hasMarkup: Bool
+        let background: String
+        let foreground: String
+        let errors: [String]
     }
 
     let coordinator = TradingViewChartWebView.Coordinator()
@@ -225,12 +333,12 @@ private final class ChartHarness: NSObject, WKScriptMessageHandler {
         container.setFrameSize(NSSize(width: 800, height: 480))
     }
 
-    func load(bundle: ChartBundle) async throws {
+    func load(bundle: ChartBundle, active: Bool = true) async throws {
         let html = try #require(Bundle.module.url(forResource: "chart", withExtension: "html",
                                                   subdirectory: "Resources/ChartWeb"))
         coordinator.pendingBundle = bundle
         coordinator.pendingIndicators.overlays = [IndicatorInstance(kind: .sma)]
-        setActive(true)
+        setActive(active)
         try #require(webView.window == nil)
         let limit = clock.now + .seconds(20)
         try #require(webView.loadFileURL(html, allowingReadAccessTo: html.deletingLastPathComponent()) != nil)
@@ -276,6 +384,45 @@ private final class ChartHarness: NSObject, WKScriptMessageHandler {
             });
             """)
         return try JSONDecoder().decode(Legend.self, from: Data(try #require(result as? String).utf8))
+    }
+
+    func moveCrosshair(to chartTime: String) async throws {
+        let reachedBar = try await webView.evaluateJavaScript("""
+            (() => {
+                const x = window.__testChart.timeScale().timeToCoordinate(\(chartTime));
+                const pane = document.querySelector('#main-chart .tv-lightweight-charts tr:first-child td:nth-child(2) canvas:last-child');
+                if (!pane || x === null) throw new Error('Missing chart bar or plot canvas');
+                const bounds = pane.getBoundingClientRect();
+                const position = { clientX: bounds.left + x, clientY: bounds.top + bounds.height / 2 };
+                pane.dispatchEvent(new MouseEvent('mouseenter', position));
+                pane.dispatchEvent(new MouseEvent('mousemove', { ...position, bubbles: true }));
+                const expected = window.__testChart.timeScale().coordinateToTime(x);
+                const actual = window.__testCrosshairTime ?? null;
+                return JSON.stringify({ expected, actual, time: \(chartTime), x, paneWidth: bounds.width });
+            })();
+            """)
+        let details = try #require(reachedBar as? String)
+        let values = try #require(JSONSerialization.jsonObject(with: Data(details.utf8)) as? [String: NSObject])
+        try #require(values["expected"] == values["actual"] && !(values["actual"] is NSNull),
+                     "The real chart crosshair must reach the requested bar: \(details)")
+    }
+
+    func annotationTooltip() async throws -> AnnotationTooltip {
+        let result = try await webView.evaluateJavaScript("""
+            (() => {
+                const tooltip = document.querySelector('#annotation-tooltip');
+                const style = getComputedStyle(tooltip);
+                return JSON.stringify({
+                    hidden: tooltip.hidden || !tooltip.getBoundingClientRect().width,
+                    texts: [...tooltip.querySelectorAll('section > *')].map(node => node.textContent),
+                    hasMarkup: !!tooltip.querySelector('[data-fixture-markup]'),
+                    background: style.backgroundColor,
+                    foreground: style.color,
+                    errors: window.__errs
+                });
+            })();
+            """)
+        return try JSONDecoder().decode(AnnotationTooltip.self, from: Data(try #require(result as? String).utf8))
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

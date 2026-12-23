@@ -44,15 +44,18 @@ struct DataView: View {
                 .background(.background)
             }
         }
-        .sheet(isPresented: $appState.showRegisterSource) {
-            RegisterSourceSheet(isPresented: $appState.showRegisterSource) { newId in
-                selection = .source(newId)
-            }
-        }
-        .sheet(isPresented: $appState.showRegisterUniverse) {
-            RegisterUniverseSheet(isPresented: $appState.showRegisterUniverse) { newId in
-                selection = .universe(newId)
-            }
+        .sheet(isPresented: Binding(
+            get: { appState.dataCreateTab != nil },
+            set: { if !$0 { appState.dataCreateTab = nil } }
+        )) {
+            DataCreateSheet(
+                tab: Binding(
+                    get: { appState.dataCreateTab ?? .source },
+                    set: { appState.dataCreateTab = $0 }
+                ),
+                onClose: { appState.dataCreateTab = nil },
+                onRegistered: { selection = $0 }
+            )
         }
         .task {
             ensureSelection()
@@ -150,7 +153,7 @@ struct DataView: View {
                 ContentUnavailableView {
                     Label(sources.isEmpty ? String(localized: "尚未注册数据源") : String(localized: "选择一项数据资产"), systemImage: "internaldrive")
                 } actions: {
-                    Button("注册数据源") { appState.showRegisterSource = true }
+                    Button("注册数据源") { appState.dataCreateTab = .source }
                 }
                 .padding(.top, 120)
             }
@@ -539,11 +542,119 @@ private struct UniverseRow: View {
     }
 }
 
+struct DataCreateBoundsKey: PreferenceKey {
+    enum Part: Hashable { case tab(DataCreateTab), actions(DataCreateTab) }
+
+    static let defaultValue: [Part: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [Part: Anchor<CGRect>], nextValue: () -> [Part: Anchor<CGRect>]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+struct DataCreateSheet: View {
+    @Binding var tab: DataCreateTab
+    var localizationBundle: Bundle = .main
+    let onClose: () -> Void
+    var onRegistered: (DataView.Selection) -> Void = { _ in }
+    @State private var isSaving = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                tabButton(.source, title: Text("数据源", bundle: localizationBundle), icon: "internaldrive")
+                tabButton(.universe, title: Text("标的池", bundle: localizationBundle), icon: "list.bullet.rectangle")
+            }
+            .padding(.vertical, 12)
+            .disabled(isSaving)
+
+            Divider()
+
+            ZStack {
+                formPage(.source) {
+                    RegisterSourceSheet(isSaving: $isSaving, isActive: tab == .source,
+                                        localizationBundle: localizationBundle, onClose: onClose) {
+                        onRegistered(.source($0))
+                    }
+                }
+                formPage(.universe) {
+                    RegisterUniverseSheet(isSaving: $isSaving, isActive: tab == .universe,
+                                          localizationBundle: localizationBundle, onClose: onClose) {
+                        onRegistered(.universe($0))
+                    }
+                }
+            }
+        }
+        .frame(width: 560, height: 500)
+    }
+
+    private func tabButton(_ option: DataCreateTab, title: Text, icon: String) -> some View {
+        Button { tab = option } label: {
+            Label { title } icon: { Image(systemName: icon) }
+                .font(.system(size: 13))
+                .fixedSize()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(tab == option ? Color.accentColor.opacity(0.15) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(tab == option ? .isSelected : [])
+        .anchorPreference(key: DataCreateBoundsKey.self, value: .bounds) { [.tab(option): $0] }
+    }
+
+    private func formPage(_ option: DataCreateTab, @ViewBuilder content: () -> some View) -> some View {
+        let isActive = tab == option
+        return content()
+            .opacity(isActive ? 1 : 0)
+            .allowsHitTesting(isActive)
+            .disabled(!isActive)
+            .accessibilityHidden(!isActive)
+    }
+}
+
+private struct DataCreateForm<Fields: View>: View {
+    let tab: DataCreateTab
+    let isActive: Bool
+    let canSave: Bool
+    let localizationBundle: Bundle
+    let saveTitle: Text
+    let onClose: () -> Void
+    let save: () async -> Void
+    @ViewBuilder let fields: () -> Fields
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14, content: fields)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+
+            HStack {
+                Button(action: onClose) { Text("取消", bundle: localizationBundle) }
+                    .keyboardShortcut(isActive ? .cancelAction : nil)
+                Button { Task { await save() } } label: { saveTitle }
+                    .keyboardShortcut(isActive ? .defaultAction : nil)
+                    .disabled(!canSave)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .anchorPreference(key: DataCreateBoundsKey.self, value: .bounds) { [.actions(tab): $0] }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding([.horizontal, .bottom], 20)
+        }
+    }
+}
+
 /// Register a source: path + market + frequency facts, then the engine checks a sample before keeping it.
 private struct RegisterSourceSheet: View {
     @EnvironmentObject var appState: AppState
-    @Binding var isPresented: Bool
-    var onRegistered: (String) -> Void = { _ in }
+    @Binding var isSaving: Bool
+    let isActive: Bool
+    let localizationBundle: Bundle
+    let onClose: () -> Void
+    let onRegistered: (String) -> Void
 
     @State private var id = ""
     @State private var name = ""
@@ -558,16 +669,18 @@ private struct RegisterSourceSheet: View {
     @State private var adapterPath = ""
     @State private var report: ValidationReport?
     @State private var errorMsg: String?
-    @State private var isSaving = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field { case id, name, path, timezone, currency, adapterPath }
 
     enum AdapterKind: String, CaseIterable, Identifiable {
         case standard = "已是标准格式"
         case custom = "自定义适配器"
 
-        var label: String {
+        func label(in bundle: Bundle) -> String {
             switch self {
-            case .standard: return String(localized: "已是标准格式")
-            case .custom: return String(localized: "自定义适配器")
+            case .standard: return String(localized: "已是标准格式", bundle: bundle)
+            case .custom: return String(localized: "自定义适配器", bundle: bundle)
             }
         }
         var id: String { rawValue }
@@ -581,48 +694,66 @@ private struct RegisterSourceSheet: View {
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("注册数据源").font(.title3.weight(.semibold))
-
+        DataCreateForm(
+            tab: .source, isActive: isActive,
+            canSave: !isSaving && !id.isEmpty && !path.isEmpty && (adapterKind == .standard || !adapterPath.isEmpty),
+            localizationBundle: localizationBundle,
+            saveTitle: isSaving ? Text("检查中…", bundle: localizationBundle) : Text("检查并注册", bundle: localizationBundle),
+            onClose: onClose, save: save
+        ) {
             Form {
-                TextField("ID", text: $id, prompt: Text("例如 tushare_cn_daily"))
-                TextField("名称", text: $name, prompt: Text("例如 Tushare A 股日线"))
+                TextField(String(localized: "ID", bundle: localizationBundle), text: $id,
+                          prompt: Text("例如 tushare_cn_daily", bundle: localizationBundle))
+                    .focused($focusedField, equals: .id)
+                TextField(String(localized: "名称", bundle: localizationBundle), text: $name,
+                          prompt: Text("例如 Tushare A 股日线", bundle: localizationBundle))
+                    .focused($focusedField, equals: .name)
                 HStack {
-                    TextField("数据位置", text: $path, prompt: Text("文件夹或文件的绝对路径"))
-                    Button("选择…") { if let p = pick(directory: true) { path = p } }
+                    TextField(String(localized: "数据位置", bundle: localizationBundle), text: $path,
+                              prompt: Text("文件夹或文件的绝对路径", bundle: localizationBundle))
+                        .focused($focusedField, equals: .path)
+                    Button { if let p = pick(directory: true) { path = p } } label: {
+                        Text("选择…", bundle: localizationBundle)
+                    }
                 }
-                Picker("市场", selection: $market) {
+                Picker(String(localized: "市场", bundle: localizationBundle), selection: $market) {
                     ForEach(["US", "CN", "HK", "CRYPTO"], id: \.self) { Text(verbatim: $0).tag($0) }
                 }
                 .onChange(of: market) { _, m in
                     if let d = Self.marketDefaults[m] { timezone = d.0; currency = d.1 }
                 }
-                Picker("频率", selection: $frequency) {
-                    Text("日线 (1d)").tag("1d")
-                    Text("1 小时 (1h)").tag("1h")
-                    Text("5 分钟 (5m)").tag("5m")
-                    Text("1 分钟 (1m)").tag("1m")
+                Picker(String(localized: "频率", bundle: localizationBundle), selection: $frequency) {
+                    Text("日线 (1d)", bundle: localizationBundle).tag("1d")
+                    Text("1 小时 (1h)", bundle: localizationBundle).tag("1h")
+                    Text("5 分钟 (5m)", bundle: localizationBundle).tag("5m")
+                    Text("1 分钟 (1m)", bundle: localizationBundle).tag("1m")
                 }
-                TextField("时区", text: $timezone)
-                TextField("币种", text: $currency)
-                Picker("复权口径", selection: $adjustment) {
-                    Text("不复权").tag("raw")
-                    Text("拆股调整").tag("split")
-                    Text("全收益（含分红再投）").tag("total_return")
+                TextField(String(localized: "时区", bundle: localizationBundle), text: $timezone)
+                    .focused($focusedField, equals: .timezone)
+                TextField(String(localized: "币种", bundle: localizationBundle), text: $currency)
+                    .focused($focusedField, equals: .currency)
+                Picker(String(localized: "复权口径", bundle: localizationBundle), selection: $adjustment) {
+                    Text("不复权", bundle: localizationBundle).tag("raw")
+                    Text("拆股调整", bundle: localizationBundle).tag("split")
+                    Text("全收益（含分红再投）", bundle: localizationBundle).tag("total_return")
                 }
-                Picker("格式", selection: $adapterKind) {
-                    ForEach(AdapterKind.allCases) { Text($0.label).tag($0) }
+                Picker(String(localized: "格式", bundle: localizationBundle), selection: $adapterKind) {
+                    ForEach(AdapterKind.allCases) { Text($0.label(in: localizationBundle)).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 if adapterKind == .standard {
-                    Picker("文件组织", selection: $layout) {
-                        Text("每个标的一个文件").tag("per_symbol")
-                        Text("一张长表（含 symbol 列）").tag("long")
+                    Picker(String(localized: "文件组织", bundle: localizationBundle), selection: $layout) {
+                        Text("每个标的一个文件", bundle: localizationBundle).tag("per_symbol")
+                        Text("一张长表（含 symbol 列）", bundle: localizationBundle).tag("long")
                     }
                 } else {
                     HStack {
-                        TextField("适配器", text: $adapterPath, prompt: Text("适配器 Rust 工程目录或可执行文件"))
-                        Button("选择…") { if let p = pick(directory: true) { adapterPath = p } }
+                        TextField(String(localized: "适配器", bundle: localizationBundle), text: $adapterPath,
+                                  prompt: Text("适配器 Rust 工程目录或可执行文件", bundle: localizationBundle))
+                            .focused($focusedField, equals: .adapterPath)
+                        Button { if let p = pick(directory: true) { adapterPath = p } } label: {
+                            Text("选择…", bundle: localizationBundle)
+                        }
                     }
                 }
             }
@@ -630,7 +761,7 @@ private struct RegisterSourceSheet: View {
 
             if let r = report, !r.ok {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("检查未通过，未注册：").font(.callout.weight(.medium))
+                    Text("检查未通过，未注册：", bundle: localizationBundle).font(.callout.weight(.medium))
                     ForEach(r.errors.prefix(6), id: \.self) { e in
                         Text(verbatim: "• \(e)").font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
                     }
@@ -639,17 +770,10 @@ private struct RegisterSourceSheet: View {
             if let errorMsg {
                 Text(errorMsg).font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
             }
-
-            HStack {
-                Spacer()
-                Button("取消") { isPresented = false }.keyboardShortcut(.cancelAction)
-                Button(isSaving ? String(localized: "检查中…") : String(localized: "检查并注册")) { Task { await save() } }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(isSaving || id.isEmpty || path.isEmpty || (adapterKind == .custom && adapterPath.isEmpty))
-            }
         }
-        .padding(20)
-        .frame(width: 560)
+        .onChange(of: isActive) { _, active in
+            if !active { focusedField = nil }
+        }
     }
 
     private func pick(directory: Bool) -> String? {
@@ -661,6 +785,7 @@ private struct RegisterSourceSheet: View {
     }
 
     private func save() async {
+        guard isActive, !isSaving else { return }
         isSaving = true
         defer { isSaving = false }
         let trimmedId = id.trimmingCharacters(in: .whitespaces)
@@ -690,7 +815,7 @@ private struct RegisterSourceSheet: View {
                 guard appState.isCurrentGeneration(generation) else { return }
                 onRegistered(trimmedId)
                 appState.statusBanner = String(localized: "已注册数据源 \(name.isEmpty ? trimmedId : name)（\(r.instruments) 个标的）")
-                isPresented = false
+                onClose()
             }
         } catch {
             errorMsg = error.localizedDescription
@@ -701,8 +826,11 @@ private struct RegisterSourceSheet: View {
 /// Create or update a universe (`static` symbol list, `membership` PIT table, or `all` instruments of a source).
 private struct RegisterUniverseSheet: View {
     @EnvironmentObject var appState: AppState
-    @Binding var isPresented: Bool
-    var onRegistered: (String) -> Void = { _ in }
+    @Binding var isSaving: Bool
+    let isActive: Bool
+    let localizationBundle: Bundle
+    let onClose: () -> Void
+    let onRegistered: (String) -> Void
 
     @State private var id = ""
     @State private var name = ""
@@ -712,7 +840,9 @@ private struct RegisterUniverseSheet: View {
     @State private var sourceId: String = ""
     @State private var membershipName = ""
     @State private var errorMsg: String?
-    @State private var isSaving = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field { case id, name, symbols, membership }
 
     private var marketSources: [SourceInfo] {
         let all = appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
@@ -720,37 +850,49 @@ private struct RegisterUniverseSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("新建标的池").font(.title3.weight(.semibold))
-
+        DataCreateForm(
+            tab: .universe, isActive: isActive,
+            canSave: !isSaving && !id.trimmingCharacters(in: .whitespaces).isEmpty && (kind == "static" || !sourceId.isEmpty),
+            localizationBundle: localizationBundle,
+            saveTitle: isSaving ? Text("保存中…", bundle: localizationBundle) : Text("创建标的池", bundle: localizationBundle),
+            onClose: onClose, save: save
+        ) {
             Form {
-                TextField("ID", text: $id, prompt: Text("例如 us_tech_core"))
-                TextField("名称", text: $name, prompt: Text("例如 美股核心科技池"))
-                Picker("市场", selection: $market) {
+                TextField(String(localized: "ID", bundle: localizationBundle), text: $id,
+                          prompt: Text("例如 us_tech_core", bundle: localizationBundle))
+                    .focused($focusedField, equals: .id)
+                TextField(String(localized: "名称", bundle: localizationBundle), text: $name,
+                          prompt: Text("例如 美股核心科技池", bundle: localizationBundle))
+                    .focused($focusedField, equals: .name)
+                Picker(String(localized: "市场", bundle: localizationBundle), selection: $market) {
                     ForEach(["US", "CN", "HK", "CRYPTO"], id: \.self) { Text(verbatim: $0).tag($0) }
                 }
                 .onChange(of: market) { _, _ in
                     sourceId = marketSources.first?.id ?? ""
                 }
-                Picker("类型", selection: $kind) {
-                    Text("固定列表").tag("static")
-                    Text("时点成分").tag("membership")
-                    Text("数据源全部标的").tag("all")
+                Picker(String(localized: "类型", bundle: localizationBundle), selection: $kind) {
+                    Text("固定列表", bundle: localizationBundle).tag("static")
+                    Text("时点成分", bundle: localizationBundle).tag("membership")
+                    Text("数据源全部标的", bundle: localizationBundle).tag("all")
                 }
                 .pickerStyle(.segmented)
 
                 if kind == "static" {
-                    TextField("标的列表", text: $symbolsText, prompt: Text("逗号或空格分隔，如 US:AAPL, US:MSFT"))
+                    TextField(String(localized: "标的列表", bundle: localizationBundle), text: $symbolsText,
+                              prompt: Text("逗号或空格分隔，如 US:AAPL, US:MSFT", bundle: localizationBundle))
                         .font(.body.monospaced())
+                        .focused($focusedField, equals: .symbols)
                 } else {
-                    Picker("数据源", selection: $sourceId) {
+                    Picker(String(localized: "数据源", bundle: localizationBundle), selection: $sourceId) {
                         ForEach(marketSources) { s in
                             Text(verbatim: s.name).tag(s.id)
                         }
                     }
                     if kind == "membership" {
-                        TextField("成分表名", text: $membershipName, prompt: Text("例如 sp500"))
+                        TextField(String(localized: "成分表名", bundle: localizationBundle), text: $membershipName,
+                                  prompt: Text("例如 sp500", bundle: localizationBundle))
                             .font(.body.monospaced())
+                            .focused($focusedField, equals: .membership)
                     }
                 }
             }
@@ -759,23 +901,18 @@ private struct RegisterUniverseSheet: View {
             if let errorMsg {
                 Text(errorMsg).font(.callout).foregroundStyle(QB.statusError).textSelection(.enabled)
             }
-
-            HStack {
-                Spacer()
-                Button("取消") { isPresented = false }.keyboardShortcut(.cancelAction)
-                Button(isSaving ? String(localized: "保存中…") : String(localized: "创建标的池")) { Task { await save() } }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(isSaving || id.trimmingCharacters(in: .whitespaces).isEmpty || (kind != "static" && sourceId.isEmpty))
-            }
         }
-        .padding(20)
-        .frame(width: 520)
-        .onAppear {
-            if sourceId.isEmpty { sourceId = marketSources.first?.id ?? "" }
+        .onChange(of: isActive, initial: true) { _, active in
+            if active {
+                if sourceId.isEmpty { sourceId = marketSources.first?.id ?? "" }
+            } else {
+                focusedField = nil
+            }
         }
     }
 
     private func save() async {
+        guard isActive, !isSaving else { return }
         isSaving = true
         defer { isSaving = false }
         let trimmedId = id.trimmingCharacters(in: .whitespaces)
@@ -814,7 +951,7 @@ private struct RegisterUniverseSheet: View {
             guard appState.isCurrentGeneration(generation) else { return }
             onRegistered(info.id)
             appState.statusBanner = String(localized: "已创建标的池 \(info.name)")
-            isPresented = false
+            onClose()
         } catch {
             errorMsg = error.localizedDescription
         }

@@ -38,6 +38,7 @@ struct SafeAreaLayoutTests {
         window.toolbar = NSToolbar(identifier: "SafeAreaLayoutTests")
         window.toolbarStyle = .unified
         window.contentViewController = controller
+        window.setContentSize(NSSize(width: 1180, height: 800))
         defer {
             #expect(window.isVisible == false)
             window.close()
@@ -86,6 +87,7 @@ struct SafeAreaLayoutTests {
         window.toolbar = NSToolbar(identifier: "SafeAreaLayoutTests.chart")
         window.toolbarStyle = .unified
         window.contentViewController = controller
+        window.setContentSize(NSSize(width: 1180, height: 800))
         defer {
             #expect(window.isVisible == false)
             window.close()

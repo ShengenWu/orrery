@@ -28,7 +28,6 @@ struct ContentView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.openSettings) private var openSettings
     @AppStorage("settingsTab") private var settingsTab: String = SettingsTab.general.rawValue
-    @State private var showInspector: Bool
     @State private var chartVisited = false
     private let chartReplay: ChartReplayView
 
@@ -39,8 +38,7 @@ struct ContentView: View {
     static let railButtonInset: CGFloat = 8
     static let contentLeading: CGFloat = railWidth + railInset * 2
 
-    init(showInspector: Bool = false, chartReplay: ChartReplayView = ChartReplayView()) {
-        _showInspector = State(initialValue: showInspector)
+    init(chartReplay: ChartReplayView = ChartReplayView()) {
         self.chartReplay = chartReplay
     }
 
@@ -93,14 +91,6 @@ struct ContentView: View {
         .modifier(LiveResize())
         .animation(.easeInOut(duration: 0.7), value: appState.agentWorking)
         .navigationTitle(appState.introFinished ? appState.selectedTab.title : "")
-        .inspector(isPresented: Binding(
-            get: { showInspector && appState.selectedTab == .chart },
-            set: { showInspector = $0 }
-        )) {
-            InspectorPanel()
-                .id(appState.workspaceGeneration)
-                .inspectorColumnWidth(min: 260, ideal: 300, max: 360)
-        }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button {
@@ -126,8 +116,9 @@ struct ContentView: View {
                 case .chart:
                     EmptyView()
                 case .data:
-                    Button { appState.showRegisterUniverse = true } label: { Text("新建标的池") }
-                    Button { appState.showRegisterSource = true } label: { Label("注册数据源", systemImage: "plus") }
+                    Button { appState.dataCreateTab = .source } label: { Label("新建", systemImage: "plus") }
+                        .labelStyle(.iconOnly)
+                        .help("注册数据源或新建标的池")
                 }
                 if appState.initialLoadDone && !appState.isConnected {
                     Button {
@@ -140,14 +131,6 @@ struct ContentView: View {
                     }
                     .help("打开设置查看引擎连接")
                 }
-                if appState.selectedTab == .chart {
-                    Button {
-                        withAnimation(.snappy) { showInspector.toggle() }
-                    } label: {
-                        Label("Agent 批注", systemImage: "sidebar.right")
-                    }
-                    .help(showInspector ? String(localized: "隐藏 Agent 批注") : String(localized: "显示 Agent 批注与动态"))
-                }
               }
             }
         }
@@ -156,7 +139,6 @@ struct ContentView: View {
         }
         .onChange(of: appState.workspaceGeneration) { _, _ in
             chartVisited = appState.selectedTab == .chart
-            showInspector = false
         }
         .onChange(of: appState.selectedTab) { _, newTab in
             if newTab == .chart { chartVisited = true }
@@ -576,39 +558,5 @@ struct StatusBanner: View {
         .padding(.vertical, 8)
         .background(.regularMaterial, in: Capsule())
         .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
-    }
-}
-
-struct InspectorPanel: View {
-    @EnvironmentObject var appState: AppState
-
-    var body: some View {
-        Form {
-            if let bundle = appState.replayBundle, !bundle.annotations.isEmpty {
-                Section("Agent 批注：\(bundle.symbol)") {
-                    ForEach(bundle.annotations) { ann in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(verbatim: ann.title).font(.callout.weight(.medium))
-                                Spacer()
-                                Text(verbatim: ann.time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                            Text(verbatim: ann.body).font(.callout).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-
-            Section("Agent 动态") {
-                if appState.recentAgentLog.isEmpty {
-                    Text("暂无").foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(appState.recentAgentLog.prefix(8).enumerated()), id: \.offset) { _, line in
-                        Text(line).font(.callout)
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
     }
 }
