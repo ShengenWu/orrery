@@ -39,6 +39,12 @@ Subclass `quant_bench.strategy.Strategy` and call `run_strategy` in the script e
 
 Use `Targets` for the default `target_weights` capability. The engine applies targets using the effective execution configuration, at the earliest on the next bar. For `orders`, declare `capability = "orders"`, return `Orders`, and use `accounting = "shares"`. These orders become eligible on the next bar.
 
+## Universe Membership Mask
+
+When the engine supplies the mask, `ctx.window()` and `ctx.latest()` end with a non-nullable Boolean column, `in_universe`. It indicates whether the symbol belonged to the universe at the row's `ts`. The lookback window may contain rows from before a symbol joined or after it left. Before selecting symbols at a historical timestamp, keep rows where `in_universe == True`. Use `ctx.window(only_members=True)` to apply this filter at each row's timestamp. For candidate selection on the current bar, use `ctx.members` to confirm current membership.
+
+By default, `ctx.window()` retains all rows. Older engines send Arrow data without a membership mask. The raw window remains readable, and `ctx.window(only_members=True)` raises `ValueError`. The helper also raises this error before the first Arrow stream arrives. If the SDK does not advertise mask support, run evidence warns of membership look-ahead risk. Choose a different name for custom fields or factors in `strategy.toml` because `in_universe` is reserved.
+
 ## Trust, replay, and diagnose failures
 
 Review the workspace and strategy, then grant trust via the app prompt or `qb workspace trust --workspace <dir>`. An untrusted run returns HTTP 409 before launching the strategy. On macOS, `qb workspace untrust --workspace <dir>` during a long run tells the running engine to terminate its strategy and local adapter process groups. The interrupted request returns HTTP 409. A descendant that creates a new session with `setsid` can escape group termination. Trusted code runs with the engine user's OS permissions. [Workspace trust contract](../02-contract-and-agent-protocol.md#工作区信任模型)

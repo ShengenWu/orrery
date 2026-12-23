@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const IN_UNIVERSE_COLUMN_FEATURE: &str = "in_universe_column";
+pub const IN_UNIVERSE_COLUMN: &str = "in_universe";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_PARAMS_BYTES: usize = 64 * 1024;
 
@@ -110,6 +112,8 @@ pub struct HandshakeAck {
     pub declared_params: Vec<String>,
     pub code_version: Option<String>,
     pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +176,7 @@ pub fn bar_slice_schema(
     fields: &[String],
     categorical_fields: &[String],
     factors: &[String],
+    include_membership: bool,
 ) -> SchemaRef {
     let ts = match timeframe {
         Timeframe::D1 | Timeframe::W1 => DataType::Date32,
@@ -194,6 +199,9 @@ pub fn bar_slice_schema(
             .iter()
             .map(|name| Field::new(name, DataType::Float64, true)),
     );
+    if include_membership {
+        columns.push(Field::new(IN_UNIVERSE_COLUMN, DataType::Boolean, false));
+    }
     Arc::new(Schema::new(columns))
 }
 
@@ -362,6 +370,7 @@ mod tests {
             declared_params: vec!["lambda".into()],
             code_version: Some("sha".into()),
             packages: vec!["pyarrow==24.0.0".into()],
+            features: vec![IN_UNIVERSE_COLUMN_FEATURE.into()],
         });
         assert_eq!(
             round_trip(&ack, "handshake_ack")["capability"],
@@ -442,6 +451,7 @@ mod tests {
                 &["close".into(), "sector".into()],
                 &["sector".into()],
                 &["mom".into()],
+                false,
             );
             assert_eq!(
                 schema.as_ref(),
@@ -454,6 +464,42 @@ mod tests {
                 ])
             );
         }
+    }
+
+    #[test]
+    fn legacy_ack_preserves_schema_ipc_bytes() {
+        let ack = serde_json::from_str::<WorkerMessage>(
+            r#"{"type":"handshake_ack","protocol_version":1,"capability":"target_weights",
+                "declared_params":[],"code_version":null,"packages":[]}"#,
+        )
+        .unwrap();
+        let WorkerMessage::HandshakeAck(ack) = ack else {
+            panic!("expected handshake_ack");
+        };
+        assert!(ack.features.is_empty());
+        let schema = bar_slice_schema(
+            Timeframe::D1,
+            &["close".into(), "sector".into()],
+            &["sector".into()],
+            &["mom".into()],
+            ack.features
+                .iter()
+                .any(|feature| feature == IN_UNIVERSE_COLUMN_FEATURE),
+        );
+        let original = Schema::new(vec![
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("ts", DataType::Date32, false),
+            Field::new("close", DataType::Float64, true),
+            Field::new("sector", DataType::Utf8, true),
+            Field::new("mom", DataType::Float64, true),
+        ]);
+        let ipc = |schema: &Schema| {
+            let mut bytes = Vec::new();
+            let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut bytes, schema).unwrap();
+            writer.finish().unwrap();
+            bytes
+        };
+        assert_eq!(ipc(&schema), ipc(&original));
     }
 
     #[test]
