@@ -24,7 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -355,7 +355,71 @@ impl ResolvedEvents {
     }
 }
 
+// Register while still holding the cache lock. Wait and compute only after
+// releasing it (and any registry guard). Generation Arcs stay alive in callers.
+struct Flight<T> {
+    result: Mutex<Option<Result<Arc<T>, String>>>,
+    ready: Condvar,
+}
+
+struct Leader<T, F: FnOnce()> {
+    flight: Arc<Flight<T>>,
+    retire: Option<F>,
+}
+
+impl<T, F: FnOnce()> Leader<T, F> {
+    fn publish(&mut self, result: Result<Arc<T>, String>) {
+        if let Some(retire) = self.retire.take() {
+            let mut slot = self.flight.result.lock().unwrap();
+            *slot = Some(result);
+            // Retire before a woken waiter can retry. Joiners never acquire
+            // this result lock until they have released the cache lock.
+            retire();
+            drop(slot);
+            self.flight.ready.notify_all();
+        }
+    }
+
+    fn run(mut self, compute: impl FnOnce() -> Result<Arc<T>>) -> Result<Arc<T>> {
+        let result = compute();
+        self.publish(result.as_ref().map(Arc::clone).map_err(|e| format!("{e:#}")));
+        result
+    }
+}
+
+impl<T, F: FnOnce()> Drop for Leader<T, F> {
+    fn drop(&mut self) {
+        if self.retire.is_some() {
+            self.publish(Err("cache computation aborted".into()));
+        }
+    }
+}
+
+type Flights<K, T> = HashMap<K, Arc<Flight<T>>>;
+
+impl<T> Flight<T> {
+    fn join<K: Eq + std::hash::Hash, F: FnOnce()>(
+        flights: &mut Flights<K, T>, key: K, retire: F,
+    ) -> Result<Leader<T, F>, Arc<Self>> {
+        use std::collections::hash_map::Entry;
+        match flights.entry(key) {
+            Entry::Occupied(entry) => Err(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                let flight = Arc::new(Self { result: Mutex::new(None), ready: Condvar::new() });
+                entry.insert(flight.clone());
+                Ok(Leader { flight, retire: Some(retire) })
+            }
+        }
+    }
+
+    fn wait(&self) -> Result<Arc<T>> {
+        let result = self.ready.wait_while(self.result.lock().unwrap(), |r| r.is_none()).unwrap();
+        result.as_ref().unwrap().clone().map_err(anyhow::Error::msg)
+    }
+}
+
 struct PanelCache {
+    flights: Flights<(usize, PanelKey), CachedPanel>,
     capacity_bytes: usize,
     used_bytes: usize,
     tick: u64,
@@ -600,6 +664,7 @@ struct FactorEntry {
 }
 
 struct FactorCacheState {
+    flights: Flights<(Vec<usize>, FactorKey), Vec<f64>>,
     generation: Arc<()>,
     tick: u64,
     bytes: usize,
@@ -634,6 +699,7 @@ impl FactorCache {
         Self {
             capacity_bytes,
             state: Mutex::new(FactorCacheState {
+                flights: HashMap::new(),
                 generation: Arc::new(()),
                 tick: 0,
                 bytes: 0,
@@ -680,9 +746,6 @@ impl FactorCache {
         artifact_path: Option<&Path>,
         compute: impl FnOnce() -> Result<Vec<f64>>,
     ) -> Result<Arc<Vec<f64>>> {
-        if self.capacity_bytes == 0 {
-            return Ok(Arc::new(compute()?));
-        }
         let artifact = match artifact_path.map(ArtifactVersion::read).transpose() {
             Ok(version) => version,
             // Let the normal factor reader report any errors for unstatable artifacts.
@@ -693,50 +756,60 @@ impl FactorCache {
             Arc::ptr_eq(&panel.generation, generation)
                 && coarse.iter().all(|(_, p)| Arc::ptr_eq(&p.generation, generation))
         };
-        {
+        let generations = std::iter::once(panel).chain(coarse.iter().map(|(_, p)| *p))
+            .map(|p| Arc::as_ptr(&p.generation) as usize).collect();
+        let id = (generations, key.clone());
+        let flight = {
             let mut state = self.state.lock().unwrap();
-            if current(&state.generation) {
-                if let Some(matrix) = state.get(&key) {
+            if current(&state.generation) && let Some(matrix) = state.get(&key) {
+                return Ok(matrix);
+            }
+            Flight::join(&mut state.flights, id.clone(), || {
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).flights.remove(&id);
+            })
+        };
+        let leader = match flight {
+            Ok(leader) => leader,
+            Err(flight) => return flight.wait(),
+        };
+        leader.run(|| {
+            let matrix = Arc::new(compute()?);
+            let bytes = matrix.capacity() * size_of::<f64>();
+            if bytes == 0 || bytes > self.capacity_bytes {
+                return Ok(matrix);
+            }
+            if let Some(path) = artifact_path {
+                if ArtifactVersion::read(path).ok() != key.artifact {
                     return Ok(matrix);
                 }
             }
-        }
-        let matrix = Arc::new(compute()?);
-        let bytes = matrix.capacity() * size_of::<f64>();
-        if bytes == 0 || bytes > self.capacity_bytes {
-            return Ok(matrix);
-        }
-        if let Some(path) = artifact_path {
-            if ArtifactVersion::read(path).ok() != key.artifact {
+            let mut state = self.state.lock().unwrap();
+            if !current(&state.generation) {
                 return Ok(matrix);
             }
-        }
-        let mut state = self.state.lock().unwrap();
-        if !current(&state.generation) {
-            return Ok(matrix);
-        }
-        if let Some(existing) = state.get(&key) {
-            return Ok(existing);
-        }
-        let mut released = 0;
-        state.entries.retain(|key, entry| {
-            let live = key.build.0.strong_count() != 0
-                && key.coarse_builds.iter().all(|(_, build)| build.0.strong_count() != 0);
-            if !live {
-                released += entry.bytes;
+            if let Some(existing) = state.get(&key) {
+                return Ok(existing);
             }
-            live
-        });
-        state.bytes -= released;
-        while state.bytes > self.capacity_bytes - bytes {
-            let oldest = state.entries.iter().min_by_key(|(_, entry)| entry.used).unwrap().0.clone();
-            state.bytes -= state.entries.remove(&oldest).unwrap().bytes;
-        }
-        state.tick += 1;
-        let used = state.tick;
-        state.entries.insert(key, FactorEntry { matrix: matrix.clone(), bytes, used });
-        state.bytes += bytes;
-        Ok(matrix)
+            let mut released = 0;
+            state.entries.retain(|key, entry| {
+                let live = key.build.0.strong_count() != 0
+                    && key.coarse_builds.iter().all(|(_, build)| build.0.strong_count() != 0);
+                if !live {
+                    released += entry.bytes;
+                }
+                live
+            });
+            state.bytes -= released;
+            while state.bytes > self.capacity_bytes - bytes {
+                let oldest = state.entries.iter().min_by_key(|(_, entry)| entry.used).unwrap().0.clone();
+                state.bytes -= state.entries.remove(&oldest).unwrap().bytes;
+            }
+            state.tick += 1;
+            let used = state.tick;
+            state.entries.insert(key, FactorEntry { matrix: matrix.clone(), bytes, used });
+            state.bytes += bytes;
+            Ok(matrix)
+        })
     }
 }
 
@@ -1211,7 +1284,7 @@ impl DataManager {
             handles: Mutex::new(HashMap::new()),
             read_publish: RwLock::new(()),
             read_put: Mutex::new(()),
-            cache: Mutex::new(PanelCache { capacity_bytes: cap_mb << 20, used_bytes: 0, tick: 0, entries: HashMap::new() }),
+            cache: Mutex::new(PanelCache { flights: HashMap::new(), capacity_bytes: cap_mb << 20, used_bytes: 0, tick: 0, entries: HashMap::new() }),
             factors: FactorCache::from_env(),
             reads: ReadCache::open(),
             fresh_reads,
@@ -2468,6 +2541,70 @@ impl DataManager {
         self.factor_panel_with_inputs(source_id, universe, start, end, extra_symbols, fields, timeframe, warning, pinned, None)
     }
 
+    /// Check only in-memory metadata. Probing an adapter here could block behind
+    /// a running build. The worker also checks the actual footprint before admission.
+    pub fn plan_panel_warm(
+        &self, source_id: String, universe: String, start: Option<String>,
+        end: Option<String>, timeframe: Option<Timeframe>,
+    ) -> Result<Option<PanelKey>> {
+        let layers = self.registry.read().unwrap();
+        let reg = &layers.effective;
+        let source = reg.source(&source_id)?;
+        let pool = reg.universe(&universe)?;
+        let native = NativeFrequency::parse(&source.frequency)?.timeframe();
+        let timeframe = timeframe.or(native).context("explicit timeframe required")?;
+        ensure!(!native.is_some_and(|n| n > timeframe), "timeframe finer than source");
+        let key = PanelKey {
+            source_id, universe, timeframe, start, end, extra_symbols: vec![],
+            fields: vec![], datasets: vec![], event_sources: vec![],
+        };
+        let cache = self.cache.lock().unwrap();
+        if cache.entries.contains_key(&key) {
+            return Ok(None);
+        }
+        // Estimate the base columns in MarketPanel::approx_bytes. For unbounded
+        // history or dynamic universes prefer observed dimensions, falling back
+        // to ten trading years and 1000 instruments on a cold start.
+        let sample = cache.entries.iter().find(|(k, _)|
+            k.universe == key.universe && k.source_id == key.source_id && k.timeframe == timeframe
+        ).map(|(_, (p, _))| &p.panel);
+        let symbols = if pool.kind == UniverseKind::Static {
+            pool.symbols.len()
+        } else {
+            sample.map_or(1000, |p| p.n_symbols())
+        };
+        let bars = match (&key.start, &key.end) {
+            (Some(start), Some(end)) => {
+                let range = bar_window_bounds(start, end)?;
+                let days = ((range.end - range.start) as usize).div_ceil(86_400_000);
+                match timeframe {
+                    Timeframe::H4 => days * 6,
+                    Timeframe::D1 => days,
+                    Timeframe::W1 => days.div_ceil(7),
+                }
+            }
+            _ => sample.map_or(match timeframe {
+                Timeframe::H4 => 15120, Timeframe::D1 => 2520, Timeframe::W1 => 520,
+            }, |p| p.n_dates()),
+        };
+        let approx_bytes = bars.saturating_mul(symbols.saturating_mul(89).saturating_add(32))
+            .saturating_add(symbols.saturating_mul(48));
+        if approx_bytes > cache.capacity_bytes / 2 {
+            tracing::debug!(approx_bytes, "skipping panel warm above half the cache budget");
+            return Ok(None);
+        }
+        Ok(Some(key))
+    }
+
+    pub fn warm_panel(&self, key: PanelKey) -> Result<()> {
+        self.load_panel(
+            &key.source_id, &UniverseSel::Registered(key.universe), key.start.as_deref(),
+            key.end.as_deref(), &[], &[], Some(key.timeframe), &mut DividendWarning::default(),
+            None, None, true,
+        )?;
+        Ok(())
+    }
+
     /// Use the event routing resolved before the run's Dataset and OOS checks.
     pub fn factor_panel_with_inputs(
         &self,
@@ -2481,6 +2618,23 @@ impl DataManager {
         warning: &mut DividendWarning,
         pinned: Option<&PinnedDatasets>,
         resolved: Option<&ResolvedEvents>,
+    ) -> Result<FactorPanel> {
+        self.load_panel(source_id, universe, start, end, extra_symbols, fields, timeframe, warning, pinned, resolved, false)
+    }
+
+    fn load_panel(
+        &self,
+        source_id: &str,
+        universe: &UniverseSel,
+        start: Option<&str>,
+        end: Option<&str>,
+        extra_symbols: &[String],
+        fields: &[String],
+        timeframe: Option<Timeframe>,
+        warning: &mut DividendWarning,
+        pinned: Option<&PinnedDatasets>,
+        resolved: Option<&ResolvedEvents>,
+        warming: bool,
     ) -> Result<FactorPanel> {
         let registered_universe = match universe {
             UniverseSel::Registered(id) => Some(id.as_str()),
@@ -2574,7 +2728,8 @@ impl DataManager {
         source_fields.retain(|field| !resolved.contains_field(field));
         key.event_sources = event_projections.keys().map(|&id| (id.to_owned(), resolved.sources[id].1.clone())).collect();
         let check_events = |layers: &RegistryLayers| resolved.check_sources(layers, event_projections.keys().copied());
-        {
+        let id = (Arc::as_ptr(&generation) as usize, key.clone());
+        let flight = {
             let layers = self.registry.read().unwrap();
             layers.check_panel_sources(source_id, entry, registered_universe)?;
             check_grants()?;
@@ -2585,223 +2740,236 @@ impl DataManager {
                     return Ok(FactorPanel { cached, generation });
                 }
             }
-        }
-        let (start_ms, end_exclusive) = match (start, end) {
-            (Some(start), Some(end)) => {
-                let range = bar_window_bounds(start, end)?;
-                (Some(range.start), Some(range.end))
-            }
-            (start, end) => (
-                start.map(|start| bar_window_bound(start, false)).transpose()?,
-                end.map(|end| bar_window_bound(end, true)).transpose()?,
-            ),
+            Flight::join(&mut cache.flights, id.clone(), || {
+                self.cache.lock().unwrap_or_else(|e| e.into_inner()).flights.remove(&id);
+            })
         };
-        // The read protocol takes inclusive date bounds. Use the UTC dates that
-        // overlap the requested instants and enforce the exact window in the builder.
-        let date = |millis| chrono::DateTime::from_timestamp_millis(millis).unwrap().date_naive().to_string();
-        let input_start = if needs_resample {
-            start_ms.map(|start| input_window_start(start, key.timeframe)).transpose()?
-        } else {
-            start_ms
-        };
-        let start_date = input_start.map(date);
-        let end_date = end_exclusive.map(|end| date(end - 1));
-        let desc = match desc {
-            Some(desc) => desc,
-            None => handle.describe(source_id)?,
-        };
-        let t0 = std::time::Instant::now();
+        let cached = match flight {
+            Err(flight) => flight.wait()?,
+            Ok(leader) => leader.run(|| {
+                let (start_ms, end_exclusive) = match (start, end) {
+                    (Some(start), Some(end)) => {
+                        let range = bar_window_bounds(start, end)?;
+                        (Some(range.start), Some(range.end))
+                    }
+                    (start, end) => (
+                        start.map(|start| bar_window_bound(start, false)).transpose()?,
+                        end.map(|end| bar_window_bound(end, true)).transpose()?,
+                    ),
+                };
+                // The read protocol takes inclusive date bounds. Use the UTC dates that
+                // overlap the requested instants and enforce the exact window in the builder.
+                let date = |millis| chrono::DateTime::from_timestamp_millis(millis).unwrap().date_naive().to_string();
+                let input_start = if needs_resample {
+                    start_ms.map(|start| input_window_start(start, key.timeframe)).transpose()?
+                } else {
+                    start_ms
+                };
+                let start_date = input_start.map(date);
+                let end_date = end_exclusive.map(|end| date(end - 1));
+                let desc = match desc {
+                    Some(desc) => desc,
+                    None => handle.describe(source_id)?,
+                };
+                let t0 = std::time::Instant::now();
 
-        // Which symbols to read, and who is a member when.
-        let universe_id = &key.universe;
-        let mut membership = None;
-        let mut membership_source = None;
-        let mut universe_kind = UniverseKind::Static;
-        let mut universe_name = None;
-        let overlaps = |start: &str, end: Option<&str>| {
-            end_date.as_deref().is_none_or(|bound| start <= bound)
-                && start_date.as_deref().is_none_or(|bound| end.is_none_or(|end| end >= bound))
-        };
-        let read_symbols = match universe {
-            UniverseSel::Symbols(list) => {
-                for symbol in list {
-                    check_market(symbol, &entry.market)?;
+                // Which symbols to read, and who is a member when.
+                let universe_id = &key.universe;
+                let mut membership = None;
+                let mut membership_source = None;
+                let mut universe_kind = UniverseKind::Static;
+                let mut universe_name = None;
+                let overlaps = |start: &str, end: Option<&str>| {
+                    end_date.as_deref().is_none_or(|bound| start <= bound)
+                        && start_date.as_deref().is_none_or(|bound| end.is_none_or(|end| end >= bound))
+                };
+                let read_symbols = match universe {
+                    UniverseSel::Symbols(list) => {
+                        for symbol in list {
+                            check_market(symbol, &entry.market)?;
+                        }
+                        Some(list.clone())
+                    }
+                    UniverseSel::Registered(_) | UniverseSel::Frozen { .. } => {
+                        let u = reg.universe(universe_id)?;
+                        ensure!(
+                            u.market == entry.market,
+                            "universe '{}' is in market {} but source '{}' is {}",
+                            universe_id, u.market, source_id, entry.market,
+                        );
+                        universe_kind = u.kind;
+                        universe_name = u.name.clone();
+                        let member_source = u.source.as_deref().unwrap_or(source_id);
+                        let member_handle = dependency.as_ref().map_or(&handle, |(_, dependency)| dependency);
+                        match (u.kind, universe) {
+                            (UniverseKind::Membership, _) => {
+                                let name = u.membership.as_deref().unwrap_or(universe_id);
+                                let mut ranges = if let UniverseSel::Frozen { snapshot, .. } = universe {
+                                    membership_source = snapshot.membership_source.clone();
+                                    snapshot.membership_ranges.as_deref().context("missing frozen membership ranges")?
+                                        .iter().filter(|row| overlaps(&row.start, row.end.as_deref())).cloned().collect()
+                                } else {
+                                    membership_source = Some(MembershipSource { source_id: member_source.into(), name: name.into() });
+                                    member_handle.membership(member_source, name)?.iter()
+                                        .filter(|row| overlaps(&row.start, row.end.as_deref()))
+                                        .map(|row| MembershipRange { symbol: row.symbol.clone(), start: row.start.clone(), end: row.end.clone() })
+                                        .collect::<Vec<_>>()
+                                };
+                                ensure!(!ranges.is_empty(), "universe '{}' has no members in the requested window", universe_id);
+                                ranges.sort_unstable();
+                                ranges.dedup();
+                                let symbols = ranges.iter().map(|row| row.symbol.clone()).collect();
+                                membership = Some(ranges);
+                                Some(symbols)
+                            }
+                            (UniverseKind::All, _) if member_source == source_id => None,
+                            (_, UniverseSel::Frozen { snapshot, auxiliary_symbols }) => {
+                                Some(auxiliary_symbols.get(&key.timeframe).unwrap_or(&snapshot.symbols).clone())
+                            }
+                            (UniverseKind::Static, _) => Some(u.symbols.clone()),
+                            (UniverseKind::All, _) => Some(member_handle.instruments(member_source)?.iter()
+                                .filter(|row| overlaps(&row.start, Some(&row.end)))
+                                .map(|row| row.symbol.clone()).collect()),
+                        }
+                    }
+                };
+                let members: Option<BTreeSet<_>> = read_symbols.as_ref().map(|symbols| symbols.iter().cloned().collect());
+                let membership_by_symbol = membership.as_ref().map(|ranges| {
+                    let mut by_symbol: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::new();
+                    for row in ranges {
+                        by_symbol.entry(&row.symbol).or_default().push((&row.start, row.end.as_deref()));
+                    }
+                    by_symbol
+                });
+                let read_symbols = read_symbols.map(|mut v| {
+                    v.extend(extras.iter().cloned());
+                    v.sort();
+                    v.dedup();
+                    v
+                });
+
+                let mut fields: Vec<String> = ["open", "high", "low", "close", "volume"].iter().map(|s| s.to_string()).collect();
+                for opt in ["vwap", "dividend", "amount", "split_ratio"] {
+                    let read_by_default = matches!(opt, "vwap" | "dividend") || needs_resample;
+                    if read_by_default && desc.fields.iter().any(|f| f == opt) && !source_fields.iter().any(|f| f == opt) {
+                        fields.push(opt.to_string());
+                    }
                 }
-                Some(list.clone())
-            }
-            UniverseSel::Registered(_) | UniverseSel::Frozen { .. } => {
-                let u = reg.universe(universe_id)?;
-                ensure!(
-                    u.market == entry.market,
-                    "universe '{}' is in market {} but source '{}' is {}",
-                    universe_id, u.market, source_id, entry.market,
+                let missing: Vec<&String> = source_fields.iter()
+                    .filter(|f| !desc.fields.contains(f) && !desc.categorical_fields.contains(f))
+                    .collect();
+                if !missing.is_empty() {
+                    bail!(
+                        "source '{}' has no field {} (numeric fields: {}; categorical fields: {})",
+                        source_id,
+                        missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                        desc.fields.join(", "),
+                        desc.categorical_fields.join(", ")
+                    );
+                }
+                fields.extend(source_fields.iter().cloned());
+                let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
+                check_grants()?;
+                let (batches, warning_count) = self.read_cached(source_id, &handle, &req, &generation)?;
+
+                // Fine intraday sources share the H4 Arrow layout, preserving the original UTC millis.
+                let (mut builder, dividend_warnings) = builder_for_source(
+                    source_id, &entry, native.timeframe().unwrap_or(Timeframe::H4), warning, |builder| {
+                        for b in &batches {
+                            builder.add_batch_in_range(b, input_start, end_exclusive)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                let mut incomplete = Vec::new();
+                let resample_warnings = if needs_resample {
+                    resample(
+                        &mut builder, &entry.market, native, key.timeframe, start_ms,
+                        &entry.field_aggregations, &mut incomplete,
+                    )?
+                } else {
+                    0
+                };
+                let mut panel = builder.finish(
+                    source_id,
+                    &entry.name,
+                    universe_id,
+                    &entry.market,
+                    entry.adjustment != "raw",
+                    |sym, date| {
+                        if let Some(map) = &membership_by_symbol {
+                            return map.get(sym).is_some_and(|ranges| {
+                                ranges.iter().any(|(start, end)| *start <= date && end.is_none_or(|end| date <= end))
+                            });
+                        }
+                        members.as_ref().is_none_or(|members| members.contains(sym))
+                    },
+                    warning_count + dividend_warnings + resample_warnings,
+                )?;
+                panel.timezone = entry.timezone.clone();
+                panel.bars_per_year_override = entry.bars_per_year.get(&key.timeframe).copied();
+                if panel.n_symbols() == 0 || panel.n_dates() == 0 {
+                    bail!("source '{}' returned no bars for universe '{}' in {:?}..{:?}", source_id, universe_id, start, end);
+                }
+                for dataset in datasets {
+                    dataset.add_to_panel(&mut panel)?;
+                }
+                let mut event_sources = BTreeMap::new();
+                for (&id, fields) in &event_projections {
+                    let (handle, _) = &resolved.sources[id];
+                    resolved.check_sources(&self.registry.read().unwrap(), [id])?;
+                    (|| -> Result<()> {
+                        let window = events::Window::new(&panel, &handle.entry)?;
+                        let req = window.request(&panel, fields)?;
+                        let batches = handle.call(id, |process| process.read(&req))?;
+                        events::align_events(&mut panel, &handle.entry, &window, fields, &batches)
+                    })().with_context(|| format!("event source '{id}'"))?;
+                    event_sources.insert(id.to_owned(), handle.entry.clone());
+                }
+                tracing::info!(
+                    "built panel {}/{}: {} dates x {} symbols in {:.0} ms",
+                    source_id,
+                    universe_id,
+                    panel.n_dates(),
+                    panel.n_symbols(),
+                    t0.elapsed().as_secs_f64() * 1e3
                 );
-                universe_kind = u.kind;
-                universe_name = u.name.clone();
-                let member_source = u.source.as_deref().unwrap_or(source_id);
-                let member_handle = dependency.as_ref().map_or(&handle, |(_, dependency)| dependency);
-                match (u.kind, universe) {
-                    (UniverseKind::Membership, _) => {
-                        let name = u.membership.as_deref().unwrap_or(universe_id);
-                        let mut ranges = if let UniverseSel::Frozen { snapshot, .. } = universe {
-                            membership_source = snapshot.membership_source.clone();
-                            snapshot.membership_ranges.as_deref().context("missing frozen membership ranges")?
-                                .iter().filter(|row| overlaps(&row.start, row.end.as_deref())).cloned().collect()
+                let symbols = members.map_or_else(|| panel.symbols.clone(), |members| members.into_iter().collect());
+                let universe = UniverseSnapshot {
+                    id: universe_id.clone(),
+                    kind: universe_kind.as_str().into(),
+                    market: entry.market.clone(),
+                    name: universe_name,
+                    membership_sha256: Some(membership_sha256(&symbols, membership.as_deref())?),
+                    symbols,
+                    membership_ranges: membership,
+                    membership_source,
+                };
+                let dataset_versions = key.datasets.iter().map(|(id, sha256)| {
+                    DatasetSnapshot { id: id.clone(), sha256: sha256.clone() }
+                }).collect();
+                let mut cached = Arc::new(CachedPanel {
+                    panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions, event_sources, incomplete,
+                });
+                let layers = self.registry.read().unwrap();
+                layers.check_panel_sources(source_id, entry, registered_universe)?;
+                check_grants()?;
+                check_events(&layers)?;
+                let mut cache = self.cache.lock().unwrap();
+                if Arc::ptr_eq(&generation, &self.factors.generation()) {
+                    if let Some(existing) = cache.get(&key) {
+                        cached = existing;
+                    } else {
+                        if warming && cached.approx_bytes() > cache.capacity_bytes / 2 {
+                            tracing::debug!("skipping oversized warm panel admission");
                         } else {
-                            membership_source = Some(MembershipSource { source_id: member_source.into(), name: name.into() });
-                            member_handle.membership(member_source, name)?.iter()
-                                .filter(|row| overlaps(&row.start, row.end.as_deref()))
-                                .map(|row| MembershipRange { symbol: row.symbol.clone(), start: row.start.clone(), end: row.end.clone() })
-                                .collect::<Vec<_>>()
-                        };
-                        ensure!(!ranges.is_empty(), "universe '{}' has no members in the requested window", universe_id);
-                        ranges.sort_unstable();
-                        ranges.dedup();
-                        let symbols = ranges.iter().map(|row| row.symbol.clone()).collect();
-                        membership = Some(ranges);
-                        Some(symbols)
+                            cache.put(key, cached.clone());
+                        }
                     }
-                    (UniverseKind::All, _) if member_source == source_id => None,
-                    (_, UniverseSel::Frozen { snapshot, auxiliary_symbols }) => {
-                        Some(auxiliary_symbols.get(&key.timeframe).unwrap_or(&snapshot.symbols).clone())
-                    }
-                    (UniverseKind::Static, _) => Some(u.symbols.clone()),
-                    (UniverseKind::All, _) => Some(member_handle.instruments(member_source)?.iter()
-                        .filter(|row| overlaps(&row.start, Some(&row.end)))
-                        .map(|row| row.symbol.clone()).collect()),
                 }
-            }
+                Ok(cached)
+            })?,
         };
-        let members: Option<BTreeSet<_>> = read_symbols.as_ref().map(|symbols| symbols.iter().cloned().collect());
-        let membership_by_symbol = membership.as_ref().map(|ranges| {
-            let mut by_symbol: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::new();
-            for row in ranges {
-                by_symbol.entry(&row.symbol).or_default().push((&row.start, row.end.as_deref()));
-            }
-            by_symbol
-        });
-        let read_symbols = read_symbols.map(|mut v| {
-            v.extend(extras.iter().cloned());
-            v.sort();
-            v.dedup();
-            v
-        });
-
-        let mut fields: Vec<String> = ["open", "high", "low", "close", "volume"].iter().map(|s| s.to_string()).collect();
-        for opt in ["vwap", "dividend", "amount", "split_ratio"] {
-            let read_by_default = matches!(opt, "vwap" | "dividend") || needs_resample;
-            if read_by_default && desc.fields.iter().any(|f| f == opt) && !source_fields.iter().any(|f| f == opt) {
-                fields.push(opt.to_string());
-            }
-        }
-        let missing: Vec<&String> = source_fields.iter()
-            .filter(|f| !desc.fields.contains(f) && !desc.categorical_fields.contains(f))
-            .collect();
-        if !missing.is_empty() {
-            bail!(
-                "source '{}' has no field {} (numeric fields: {}; categorical fields: {})",
-                source_id,
-                missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-                desc.fields.join(", "),
-                desc.categorical_fields.join(", ")
-            );
-        }
-        fields.extend(source_fields.iter().cloned());
-        let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
-        check_grants()?;
-        let (batches, warning_count) = self.read_cached(source_id, &handle, &req, &generation)?;
-
-        // Fine intraday sources share the H4 Arrow layout, preserving the original UTC millis.
-        let (mut builder, dividend_warnings) = builder_for_source(
-            source_id, &entry, native.timeframe().unwrap_or(Timeframe::H4), warning, |builder| {
-                for b in &batches {
-                    builder.add_batch_in_range(b, input_start, end_exclusive)?;
-                }
-                Ok(())
-            },
-        )?;
-        let mut incomplete = Vec::new();
-        let resample_warnings = if needs_resample {
-            resample(
-                &mut builder, &entry.market, native, key.timeframe, start_ms,
-                &entry.field_aggregations, &mut incomplete,
-            )?
-        } else {
-            0
-        };
-        let mut panel = builder.finish(
-            source_id,
-            &entry.name,
-            universe_id,
-            &entry.market,
-            entry.adjustment != "raw",
-            |sym, date| {
-                if let Some(map) = &membership_by_symbol {
-                    return map.get(sym).is_some_and(|ranges| {
-                        ranges.iter().any(|(start, end)| *start <= date && end.is_none_or(|end| date <= end))
-                    });
-                }
-                members.as_ref().is_none_or(|members| members.contains(sym))
-            },
-            warning_count + dividend_warnings + resample_warnings,
-        )?;
-        panel.timezone = entry.timezone.clone();
-        panel.bars_per_year_override = entry.bars_per_year.get(&key.timeframe).copied();
-        if panel.n_symbols() == 0 || panel.n_dates() == 0 {
-            bail!("source '{}' returned no bars for universe '{}' in {:?}..{:?}", source_id, universe_id, start, end);
-        }
-        for dataset in datasets {
-            dataset.add_to_panel(&mut panel)?;
-        }
-        let mut event_sources = BTreeMap::new();
-        for (&id, fields) in &event_projections {
-            let (handle, _) = &resolved.sources[id];
-            resolved.check_sources(&self.registry.read().unwrap(), [id])?;
-            (|| -> Result<()> {
-                let window = events::Window::new(&panel, &handle.entry)?;
-                let req = window.request(&panel, fields)?;
-                let batches = handle.call(id, |process| process.read(&req))?;
-                events::align_events(&mut panel, &handle.entry, &window, fields, &batches)
-            })().with_context(|| format!("event source '{id}'"))?;
-            event_sources.insert(id.to_owned(), handle.entry.clone());
-        }
-        tracing::info!(
-            "built panel {}/{}: {} dates x {} symbols in {:.0} ms",
-            source_id,
-            universe_id,
-            panel.n_dates(),
-            panel.n_symbols(),
-            t0.elapsed().as_secs_f64() * 1e3
-        );
-        let symbols = members.map_or_else(|| panel.symbols.clone(), |members| members.into_iter().collect());
-        let universe = UniverseSnapshot {
-            id: universe_id.clone(),
-            kind: universe_kind.as_str().into(),
-            market: entry.market.clone(),
-            name: universe_name,
-            membership_sha256: Some(membership_sha256(&symbols, membership.as_deref())?),
-            symbols,
-            membership_ranges: membership,
-            membership_source,
-        };
-        let dataset_versions = key.datasets.iter().map(|(id, sha256)| {
-            DatasetSnapshot { id: id.clone(), sha256: sha256.clone() }
-        }).collect();
-        let mut cached = Arc::new(CachedPanel {
-            panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions, event_sources, incomplete,
-        });
-        let layers = self.registry.read().unwrap();
-        layers.check_panel_sources(source_id, entry, registered_universe)?;
-        check_grants()?;
-        check_events(&layers)?;
-        let mut cache = self.cache.lock().unwrap();
-        if Arc::ptr_eq(&generation, &self.factors.generation()) {
-            if let Some(existing) = cache.get(&key) {
-                cached = existing;
-            } else {
-                cache.put(key, cached.clone());
-            }
-        }
         Ok(FactorPanel { cached, generation })
     }
 }
@@ -3065,6 +3233,88 @@ mod factor_cache_tests {
         p.universe_id = universe_id.into();
         Arc::new(p)
     }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Outcome { Success, Error, Panic, Clear }
+
+    fn concurrent_factor(outcome: Outcome) {
+        use std::time::{Duration, Instant};
+        let timeout = Duration::from_secs(10);
+        let cache = Arc::new(FactorCache::new(1024));
+        let base = cache.snapshot(panel("u", "2024-01-02", &["US:A"], 1.0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = channel();
+        let (release, gate) = channel();
+        let gate = Arc::new(Mutex::new(gate));
+        let mut workers = Vec::new();
+        for index in 0..8 {
+            let (worker_cache, p, calls, tx) = (cache.clone(), base.clone(), calls.clone(), tx.clone());
+            let gate = gate.clone();
+            workers.push(std::thread::spawn(move || {
+                let result = worker_cache.get_or_compute(&p, &dsl("close"), None, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if index == 0 {
+                        gate.lock().unwrap().recv_timeout(timeout).unwrap();
+                    }
+                    match outcome {
+                        Outcome::Error => bail!("shared error"),
+                        Outcome::Panic => panic!("leader panic"),
+                        _ => matrix(1.0),
+                    }
+                });
+                tx.send(result.map_err(|e| e.to_string())).unwrap();
+            }));
+            // The table owns one Arc and every participant owns one more.
+            let deadline = Instant::now() + timeout;
+            while !cache.state.lock().unwrap().flights.values()
+                .any(|flight| Arc::strong_count(flight) == index + 2)
+            {
+                assert!(Instant::now() < deadline, "participant {index} did not join");
+                std::thread::yield_now();
+            }
+        }
+        if outcome == Outcome::Clear {
+            cache.clear();
+            let fresh = cache.snapshot(base.cached.panel.clone());
+            assert_eq!(cache.get_or_compute(&fresh, &dsl("close"), None, || matrix(2.0)).unwrap()[0], 2.0);
+            cache.clear();
+        }
+        release.send(()).unwrap();
+        let mut first = None;
+        for _ in 0..if outcome == Outcome::Panic { 7 } else { 8 } {
+            let result = rx.recv_timeout(timeout).expect("waiter was not woken");
+            match outcome {
+                Outcome::Error => assert_eq!(result.unwrap_err(), "shared error"),
+                Outcome::Panic => assert_eq!(result.unwrap_err(), "cache computation aborted"),
+                _ => {
+                    let value = result.unwrap();
+                    assert_eq!(value[0], 1.0);
+                    assert!(Arc::ptr_eq(first.get_or_insert(value.clone()), &value));
+                }
+            }
+        }
+        for (index, worker) in workers.into_iter().enumerate() {
+            assert_eq!(worker.join().is_err(), index == 0 && outcome == Outcome::Panic);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cache.state.lock().unwrap().flights.is_empty());
+        if outcome != Outcome::Success {
+            assert!(cache.state.lock().unwrap().entries.is_empty());
+            assert_eq!(cache.get_or_compute(&base, &dsl("close"), None, || matrix(3.0)).unwrap()[0], 3.0);
+        }
+    }
+
+    #[test]
+    fn flight_shares_one_compute() { concurrent_factor(Outcome::Success); }
+
+    #[test]
+    fn flight_shares_error_then_retries() { concurrent_factor(Outcome::Error); }
+
+    #[test]
+    fn flight_isolates_generations() { concurrent_factor(Outcome::Clear); }
+
+    #[test]
+    fn flight_panic_wakes_waiters() { concurrent_factor(Outcome::Panic); }
 
     #[test]
     fn factor_cache_reuses_arc_and_evicts_least_recently_used() {

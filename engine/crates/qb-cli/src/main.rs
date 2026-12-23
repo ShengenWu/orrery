@@ -369,6 +369,7 @@ fn main() -> Result<()> {
             let data = DataManager::open_for_workspace(&default_registry_path(), &workspace, datasets)?;
             let (info, warnings) = qb_data::dataset::register_from_file_with_warnings(&data, &id, name, source, &file)?;
             print_registry_warnings(&warnings);
+            notify_daemon(&workspace);
             println!("{}", serde_json::to_string_pretty(&info)?);
             Ok(())
         }
@@ -984,18 +985,24 @@ fn notify_running_engine_reload(workspace: &Path) -> Option<bool> {
     result
 }
 
-fn notify_daemon() {
-    if let Ok(workspace) = fs::canonicalize(".") && workspace.join("quant-bench.toml").is_file() {
-        let _ = notify_running_engine_reload(&workspace);
+fn registry_daemon_addr(root: &Path) -> Option<SocketAddr> {
+    let metadata = read_daemon_metadata(&root.join(".quant-bench/daemon.json")).ok()??;
+    let port = u16::try_from(metadata.get("port")?.as_u64()?).ok()?;
+    (port != 0).then(|| SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+fn notify_daemon(root: &Path) {
+    const NO_ENGINE: &str = "没有发现运行中的引擎，App 下次刷新时会读到改动";
+    if let Ok(workspace) = fs::canonicalize(root) && workspace.join("quant-bench.toml").is_file() {
+        if notify_running_engine_reload(&workspace).is_none() {
+            eprintln!("{NO_ENGINE}");
+        }
         return;
     }
-    let port = fs::read_to_string(".quant-bench/daemon.json")
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("port").and_then(|p| p.as_u64()))
-        .and_then(|p| u16::try_from(p).ok())
-        .unwrap_or(17321);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Some(addr) = registry_daemon_addr(root) else {
+        eprintln!("{NO_ENGINE}");
+        return;
+    };
     let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)) else {
         return;
     };
@@ -1204,7 +1211,7 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
                 bail!("sample check failed; '{}' was not registered (fix the problems above, or pass --force)", id);
             }
             println!("registered '{}' in {}", id, reg_path.display());
-            notify_daemon();
+            notify_daemon(Path::new("."));
             Ok(())
         }
         SourceCmd::Remove { id } => {
@@ -1224,7 +1231,7 @@ fn source_cmd(cmd: SourceCmd) -> Result<()> {
             })?;
             print_registry_warnings(&warnings);
             println!("removed '{}' (raw data untouched)", id);
-            notify_daemon();
+            notify_daemon(Path::new("."));
             Ok(())
         }
         SourceCmd::Scaffold { dir, name } => scaffold(&dir, name),
@@ -1262,7 +1269,7 @@ fn universe_cmd(cmd: UniverseCmd) -> Result<()> {
             })?;
             print_registry_warnings(&warnings);
             println!("registered universe '{}' in {}", id, reg_path.display());
-            notify_daemon();
+            notify_daemon(Path::new("."));
             Ok(())
         }
         UniverseCmd::Remove { id } => {
@@ -1277,7 +1284,7 @@ fn universe_cmd(cmd: UniverseCmd) -> Result<()> {
             })?;
             print_registry_warnings(&warnings);
             println!("removed universe '{}'", id);
-            notify_daemon();
+            notify_daemon(Path::new("."));
             Ok(())
         }
     }
@@ -1562,6 +1569,13 @@ mod tests {
     #[test]
     fn mcp_workspace_and_explicit_engine_url_conflict() {
         assert!(Cli::try_parse_from(["qb", "mcp", "--workspace", ".", "--engine-url", "http://127.0.0.1"]).is_err());
+    }
+
+    #[test]
+    fn missing_daemon_has_no_default_reload_address() {
+        let ws = TestWorkspace::new();
+        assert_eq!(registry_daemon_addr(&ws.0), None);
+        assert_eq!(notify_running_engine_reload(&ws.0), None);
     }
 
     #[test]
