@@ -68,6 +68,16 @@ fn write_fixture(
     symbols: Option<&[&str]>,
     options: impl FnOnce(WriterPropertiesBuilder) -> WriterPropertiesBuilder,
 ) {
+    write_fixture_with_extras(path, ts, symbols, &[], options);
+}
+
+fn write_fixture_with_extras(
+    path: &Path,
+    ts: ArrayRef,
+    symbols: Option<&[&str]>,
+    extras: &[(&str, ArrayRef)],
+    options: impl FnOnce(WriterPropertiesBuilder) -> WriterPropertiesBuilder,
+) {
     let mut fields = vec![Field::new("ts", ts.data_type().clone(), false)];
     let count = ts.len();
     let mut arrays = vec![ts];
@@ -82,6 +92,10 @@ fn write_fixture(
         arrays.push(Arc::new(Float64Array::from_iter_values(
             (0..count).map(|r| ((c + 1) * 100 + r) as f64),
         )));
+    }
+    for (name, array) in extras {
+        fields.push(Field::new(*name, array.data_type().clone(), true));
+        arrays.push(array.clone());
     }
     let schema = Arc::new(Schema::new(fields));
     let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
@@ -138,7 +152,7 @@ fn check_equal(adapter: &StandardAdapter, req: &ReadRequest, want_rows: usize) {
         let mut bytes = Vec::new();
         let mut count = 0;
         adapter
-            .read_rows(req, &req.fields, prune, &mut |symbol, ts, bar, _| {
+            .read_rows(req, &req.fields, prune, &mut |symbol, ts, bar, _, _| {
                 add_bytes(&mut bytes, symbol, ts, bar);
                 count += 1;
                 Ok(())
@@ -528,12 +542,19 @@ fn undefined_order_does_not_use_modern_symbol_bounds() {
         for batch in reader {
             let batch = batch.unwrap();
             rows += batch.num_rows();
-            emit_batch(&batch, None, &path, &[], &mut |symbol, ts, bar, _| {
-                if req.wants_symbol(symbol) && req.wants_date_str(&ts_date_string(ts)) {
-                    add_bytes(&mut bytes, symbol, ts, bar);
-                }
-                Ok(())
-            })
+            emit_batch(
+                &batch,
+                None,
+                &path,
+                &[],
+                &BTreeMap::new(),
+                &mut |symbol, ts, bar, _, _| {
+                    if req.wants_symbol(symbol) && req.wants_date_str(&ts_date_string(ts)) {
+                        add_bytes(&mut bytes, symbol, ts, bar);
+                    }
+                    Ok(())
+                },
+            )
             .unwrap();
         }
         (rows, bytes)
@@ -700,4 +721,367 @@ fn categorical_dictionary_preserves_nulls_and_empty_strings_for_all_key_types() 
     check(arrow_array::UInt16Array::from_iter([Some(0), Some(1), None, Some(2)]));
     check(arrow_array::UInt32Array::from_iter([Some(0), Some(1), None, Some(2)]));
     check(arrow_array::UInt64Array::from_iter([Some(0), Some(1), None, Some(2)]));
+}
+
+fn assert_extension_values(adapter: &StandardAdapter) {
+    let mut req = request(None, None, None);
+    req.fields = ["market_cap", "pe_ttm", "funding_rate"]
+        .map(str::to_string)
+        .to_vec();
+    let batches =
+        qb_adapter_sdk::read_collect(adapter, &adapter.describe().unwrap(), &req).unwrap();
+    for (name, expected) in [
+        ("market_cap", 1200.0),
+        ("pe_ttm", 7.5),
+        ("funding_rate", -0.125),
+    ] {
+        let values = batches[0]
+            .column_by_name(name)
+            .unwrap()
+            .as_primitive::<Float64Type>();
+        assert_eq!(values.value(0), expected, "{name}");
+        assert!(values.is_null(1), "{name}");
+    }
+    adapter
+        .read_rows(&req, &req.fields, true, &mut |_, ts, _, extra, _| {
+            if ts == Ts::Date(day("2024-01-03")) {
+                for name in &req.fields {
+                    assert_eq!(extra(name), None);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn parquet_registers_extensions_in_table_order_and_projects_requested_columns() {
+    use arrow_array::{Decimal128Array, Float16Array, Float32Array, UInt64Array};
+
+    let dir = TempDir::new();
+    let path = dir.0.join("bars.parquet");
+    write_fixture_with_extras(
+        &path,
+        date_array(&["2024-01-02", "2024-01-03"]),
+        Some(&["US:A", "US:A"]),
+        &[
+            (
+                "pe_ttm",
+                Arc::new(Float32Array::from(vec![Some(7.5), None])),
+            ),
+            (
+                "market_cap",
+                Arc::new(UInt64Array::from(vec![Some(1200), None])),
+            ),
+            ("amount", Arc::new(Float64Array::from(vec![100.0, 100.0]))),
+            (
+                "funding_rate",
+                Arc::new(Float16Array::from_iter([
+                    Some(
+                        <Float16Type as arrow_array::types::ArrowPrimitiveType>::Native::from_f64(
+                            -0.125,
+                        ),
+                    ),
+                    None,
+                ])),
+            ),
+            (
+                "sector",
+                Arc::new(StringArray::from(vec!["tech", "energy"])),
+            ),
+            (
+                "decimal",
+                Arc::new(
+                    Decimal128Array::from(vec![50, 60])
+                        .with_precision_and_scale(8, 2)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "flag",
+                Arc::new(arrow_array::BooleanArray::from(vec![true, false])),
+            ),
+        ],
+        |props| props,
+    );
+    let adapter = adapter(&dir, "long", "1d");
+    let mut warnings = Vec::new();
+    let (fields, categories) = adapter
+        .detect_fields(|warning| warnings.push(warning))
+        .unwrap();
+    assert_eq!(
+        &fields[REQUIRED_FIELDS.len()..],
+        ["amount", "pe_ttm", "market_cap", "funding_rate"]
+    );
+    assert_eq!(categories, ["sector"]);
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].contains("\"decimal\": unsupported type Decimal"));
+    assert!(warnings[1].contains("\"flag\": unsupported type Boolean"));
+    assert_extension_values(&adapter);
+
+    let mut req = request(None, None, None);
+    req.fields = vec!["close".into()];
+    let reader = parquet_reader(builder(&path), None, &req.fields, Some(&req)).unwrap();
+    let batch = reader.into_iter().next().unwrap().unwrap();
+    assert_eq!(
+        batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        ["ts", "symbol", "close"]
+    );
+
+    // A later file has a different type for a registered extension. A close-only
+    // read still succeeds through Adapter::read, and requesting the extension fails.
+    write_fixture_with_extras(
+        &dir.0.join("later.parquet"),
+        date_array(&["2024-01-04"]),
+        Some(&["US:A"]),
+        &[("pe_ttm", Arc::new(StringArray::from(vec!["bad"])))],
+        |props| props,
+    );
+    let read = |req: &ReadRequest| {
+        qb_adapter_sdk::read_collect(&adapter, &adapter.describe().unwrap(), req)
+    };
+    assert_eq!(read(&req).unwrap()[0].num_rows(), 3);
+    req.fields.push("pe_ttm".into());
+    assert!(
+        format!("{:#}", read(&req).unwrap_err()).contains("expected an extension numeric type")
+    );
+}
+
+#[test]
+fn csv_registers_sampled_numeric_columns_and_warns_for_skipped_names() {
+    let dir = TempDir::new();
+    let path = dir.0.join("bars.csv");
+    let mut headers = vec![
+        "symbol",
+        "ts",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "market_cap",
+        "pe_ttm",
+        "funding_rate",
+        "not-numeric",
+        "date",
+        "time",
+        "member",
+        "market_cap",
+        "mixed",
+    ];
+    let names: Vec<_> = (0..62).map(|i| format!("extra_{i}")).collect();
+    headers.extend(names.iter().map(String::as_str));
+    let mut first = vec![
+        "US:A",
+        "2024-01-02",
+        "10",
+        "10",
+        "10",
+        "10",
+        "200",
+        "1200",
+        "7.5",
+        "-0.125",
+        "3",
+        "4",
+        "5",
+        "6",
+        "99",
+        "1",
+    ];
+    let mut second = vec![
+        "US:A",
+        "2024-01-03",
+        "10",
+        "10",
+        "10",
+        "10",
+        "200",
+        "",
+        "  ",
+        "",
+        "3",
+        "4",
+        "5",
+        "6",
+        "99",
+        "text",
+    ];
+    first.extend(std::iter::repeat_n("1", names.len()));
+    second.extend(std::iter::repeat_n("", names.len()));
+    fs::write(
+        path,
+        format!(
+            "{}\n{}\n{}\n",
+            headers.join(","),
+            first.join(","),
+            second.join(",")
+        ),
+    )
+    .unwrap();
+    let adapter = adapter(&dir, "long", "1d");
+    let mut warnings = Vec::new();
+    let (fields, categories) = adapter
+        .detect_fields(|warning| warnings.push(warning))
+        .unwrap();
+    assert!(categories.is_empty());
+    assert_eq!(fields.len(), REQUIRED_FIELDS.len() + 64);
+    assert_eq!(
+        &fields[REQUIRED_FIELDS.len()..][..3],
+        ["market_cap", "pe_ttm", "funding_rate"]
+    );
+    assert_eq!(fields.last().unwrap(), "extra_60");
+    assert!(!fields.iter().any(|f| f == "mixed"));
+    assert_eq!(warnings.len(), 6);
+    for detail in [
+        "\"not-numeric\": invalid column name",
+        "\"date\": reserved column name",
+        "\"time\": reserved column name",
+        "\"member\": reserved column name",
+        "\"market_cap\": duplicate column name",
+        "\"extra_61\": 64 extension columns already registered",
+    ] {
+        assert!(
+            warnings.iter().any(|warning| warning.contains(detail)),
+            "{detail}"
+        );
+    }
+    assert_extension_values(&adapter);
+}
+
+#[test]
+fn csv_inference_stops_at_the_sample_boundary() {
+    let dir = TempDir::new();
+    let path = dir.0.join("bars.csv");
+    let mut data = String::from("symbol,ts,open,high,low,close,volume,sampled\n");
+    data.push_str(&"US:A,2024-01-02,10,10,10,10,200,1\n".repeat(CSV_SAMPLE_ROWS));
+    data.push_str("US:A,2024-01-03,10,10,10,10,200,late text\n");
+    fs::write(path, data).unwrap();
+    assert_eq!(
+        adapter(&dir, "long", "1d")
+            .describe()
+            .unwrap()
+            .fields
+            .last()
+            .unwrap(),
+        "sampled"
+    );
+}
+
+#[test]
+fn csv_precision_check_compares_decimal_integer_magnitudes() {
+    for raw in [
+        "9007199254740993",
+        "-9007199254740993",
+        "+0009007199254740993",
+        "-10000000000000000000000000000000000000000",
+    ] {
+        assert!(csv_integer_exceeds_precision(raw), "{raw}");
+    }
+    for raw in [
+        "",
+        "0",
+        "-000",
+        "9007199254740991",
+        "9007199254740992",
+        "-9007199254740992",
+        "+0009007199254740992",
+        "9007199254740993.0",
+        "-9.007199254740993e15",
+        "9007199254740993abc",
+        "+-9007199254740993",
+    ] {
+        assert!(!csv_integer_exceeds_precision(raw), "{raw}");
+    }
+}
+
+#[test]
+fn csv_precision_warnings_are_projected_and_deduplicated_per_file_and_column() {
+    use std::cell::RefCell;
+
+    let dir = TempDir::new();
+    let paths = [dir.0.join("first.csv"), dir.0.join("second.csv")];
+    for path in &paths {
+        fs::write(
+            path,
+            "symbol,ts,open,high,low,close,volume,positive,negative,ignored,non_integer\n\
+             US:A,2024-01-02,10,10,10,9007199254740993,200,9007199254740992,-9007199254740992,9007199254740993,9007199254740993.0\n\
+             US:A,2024-01-03,10,10,10,9007199254740993,200, +0009007199254740993 ,-9007199254740993,9007199254740993,9.007199254740993e15\n\
+             US:A,2024-01-04,10,10,10,9007199254740993,200,9007199254740993,-9007199254740993,9007199254740993,\n",
+        )
+        .unwrap();
+    }
+    let adapter = adapter(&dir, "long", "1d");
+    let scan = |path: &Path, names: &[&str]| {
+        let fields: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+        let warnings = RefCell::new(Vec::new());
+        adapter
+            .scan_csv(
+                path,
+                None,
+                &fields,
+                &mut |_, ts, bar, extra, _| {
+                    assert_eq!(bar.close, MAX_EXACT_INTEGER as f64);
+                    assert_eq!(extra("ignored"), None);
+                    if names.contains(&"positive") {
+                        assert_eq!(extra("positive"), Some(MAX_EXACT_INTEGER as f64));
+                        assert_eq!(extra("negative"), Some(-(MAX_EXACT_INTEGER as f64)));
+                        let expected_non_integer =
+                            (ts != Ts::Date(day("2024-01-04"))).then_some(MAX_EXACT_INTEGER as f64);
+                        assert_eq!(extra("non_integer"), expected_non_integer);
+                        if ts == Ts::Date(day("2024-01-02")) {
+                            assert!(warnings.borrow().is_empty());
+                        }
+                    } else {
+                        assert_eq!(extra("positive"), None);
+                    }
+                    Ok(())
+                },
+                |warning| warnings.borrow_mut().push(warning),
+            )
+            .unwrap();
+        warnings.into_inner()
+    };
+
+    for path in &paths {
+        assert!(scan(path, &["close"]).is_empty());
+        let warnings = scan(path, &["close", "positive", "negative", "non_integer"]);
+        assert_eq!(
+            warnings,
+            [
+                integer_precision_warning(path, "positive"),
+                integer_precision_warning(path, "negative"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn parquet_precision_warning_checks_integer_values_before_casting() {
+    use arrow_array::{Int64Array, UInt64Array};
+
+    let limit = MAX_EXACT_INTEGER as i64;
+    assert!(
+        !extra_array(&Int64Array::from(vec![-limit, limit]))
+            .unwrap()
+            .1
+    );
+    assert!(
+        !extra_array(&UInt64Array::from(vec![MAX_EXACT_INTEGER]))
+            .unwrap()
+            .1
+    );
+    for value in [limit + 1, -limit - 1, i64::MIN] {
+        assert!(extra_array(&Int64Array::from(vec![value])).unwrap().1);
+    }
+    assert!(
+        extra_array(&UInt64Array::from(vec![MAX_EXACT_INTEGER + 1]))
+            .unwrap()
+            .1
+    );
 }
