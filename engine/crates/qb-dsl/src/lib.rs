@@ -1931,6 +1931,7 @@ fn finite_exp(x: f64) -> f64 {
 }
 
 fn safe_pow(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() { return f64::NAN; }
     if (x < 0.0 && y.fract() != 0.0) || (x == 0.0 && y < 0.0) {
         return f64::NAN;
     }
@@ -1938,6 +1939,7 @@ fn safe_pow(x: f64, y: f64) -> f64 {
     if result.is_finite() { result } else { f64::NAN }
 }
 
+// Direct per-cell accumulation is O(T × N × n) and preserves bitwise results across Rayon partitions.
 fn rolling_decay(x: &NumericValue<'_>, dates: usize, symbols: usize, window: usize) -> Vec<f64> {
     (0..dates * symbols).into_par_iter().map(|i| {
         let t = i / symbols;
@@ -2973,7 +2975,7 @@ mod tests {
     #[test]
     fn new_math_domain_boundaries() {
         let p = reference_panel(1, vec![1.0], vec![true]);
-        for formula in ["sqrt(-1)", "exp(1000)", "pow(-2, 0.5)", "pow(0, -1)", "pow(1e200, 2)", "pow(-1e200, 3)"] {
+        for formula in ["sqrt(-1)", "exp(1000)", "pow(-2, 0.5)", "pow(0, -1)", "pow(1e200, 2)", "pow(-1e200, 3)", "pow(sqrt(-1), 0)", "pow(1, sqrt(-1))", "pow(sqrt(-1), sqrt(-1))"] {
             assert!(eval(&p, formula).unwrap()[0].is_nan(), "{formula}");
         }
         for (formula, expected) in [("sqrt(0)", 0.0), ("pow(-2, 3)", -8.0), ("pow(0, 0)", 1.0), ("exp(0)", 1.0)] {

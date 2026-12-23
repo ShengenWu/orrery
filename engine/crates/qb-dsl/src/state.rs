@@ -635,6 +635,9 @@ mod tests {
             ("tanh(pos.side)", 1.0_f64.tanh()),
             ("pow(pos.side + 1, 3)", 8.0),
             ("pow(-pos.side, 0.5)", f64::NAN),
+            ("pow(sqrt(-pos.side), 0)", f64::NAN),
+            ("pow(1, sqrt(-pos.side))", f64::NAN),
+            ("pow(sqrt(-pos.side), sqrt(-pos.side))", f64::NAN),
             ("exp(portfolio.nav * 100)", f64::NAN),
         ] {
             let expr = compile_stateful(formula, "US", Timeframe::D1).unwrap();
