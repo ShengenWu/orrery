@@ -276,18 +276,14 @@ struct VerdictLabel: View {
     }
 }
 
-struct CardSurface: ViewModifier {
+struct FormulaSurface: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: QB.cardRadius, style: .continuous)
         if colorScheme == .light {
             content
-                .background(Color.black.opacity(0.045), in: shape)
-                .overlay {
-                    shape.strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
+                .background(Color.black.opacity(0.05), in: shape)
         } else {
             content.background(.fill.quinary, in: shape)
         }
@@ -295,8 +291,8 @@ struct CardSurface: ViewModifier {
 }
 
 extension View {
-    func cardSurface() -> some View {
-        modifier(CardSurface())
+    func formulaSurface() -> some View {
+        modifier(FormulaSurface())
     }
 }
 
@@ -327,7 +323,7 @@ struct Panel<Content: View, Accessory: View>: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardSurface()
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 
@@ -401,7 +397,7 @@ struct MetricTile: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardSurface()
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 
