@@ -726,14 +726,14 @@ private struct FactorDefinition: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
-                    .cardSurface()
+                    .formulaSurface()
             } else if let path = factor.source.path {
                 Text(verbatim: path)
                     .font(.body.monospaced())
                     .textSelection(.enabled)
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .cardSurface()
+                    .formulaSurface()
             }
 
             FlowLayout {
@@ -764,6 +764,6 @@ private struct ChartCard<Accessory: View, Content: View>: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardSurface()
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }

@@ -4,30 +4,56 @@ import Testing
 @testable import QuantBenchApp
 
 struct CardSurfaceTests {
-    @Test func cardSourcesUseTheSharedSurface() throws {
+    @Test func formulaSurfaceIsScopedToDefinition() throws {
         let sources = Catalog.appDirectory.appendingPathComponent("Sources")
         let files = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
             .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
         #expect(!files.isEmpty)
+        let fill = ".background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))"
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
-            #expect(!source.contains(".fill.quinary, in: RoundedRectangle(cornerRadius: 12"),
-                    "Use cardSurface() in \(file.lastPathComponent)")
+            #expect(!source.contains(".cardSurface()"), "Legacy surface in \(file.path)")
+            let calls = source.components(separatedBy: ".formulaSurface()").count - 1
+            #expect(calls == (file.lastPathComponent == "FactorsView.swift" ? 2 : 0), "Unexpected formula surface in \(file.path)")
+            if file.lastPathComponent == "FactorsView.swift" {
+                let definition = try #require(source.range(of: "struct FactorDefinition"))
+                let chart = try #require(source.range(of: "private struct ChartCard"))
+                let definitionSource = String(source[definition.lowerBound..<chart.lowerBound])
+                #expect(definitionSource.components(separatedBy: ".formulaSurface()").count - 1 == 2)
+                let expression = try #require(definitionSource.range(of: "if let expr = factor.source.expr"))
+                let path = try #require(definitionSource.range(of: "else if let path = factor.source.path"))
+                let tags = try #require(definitionSource.range(of: "FlowLayout {"))
+                #expect(String(definitionSource[expression.lowerBound..<path.lowerBound]).contains(".formulaSurface()"))
+                #expect(String(definitionSource[path.lowerBound..<tags.lowerBound]).contains(".formulaSurface()"))
+                #expect(String(source[chart.lowerBound...]).contains(fill))
+            } else if file.lastPathComponent == "Theme.swift" {
+                let panel = try #require(source.range(of: "struct Panel<"))
+                let panelEnd = try #require(source.range(of: "extension Panel where"))
+                let metric = try #require(source.range(of: "struct MetricTile:"))
+                let metricEnd = try #require(source.range(of: "struct FactTag:"))
+                #expect(String(source[panel.lowerBound..<panelEnd.lowerBound]).contains(fill))
+                #expect(String(source[metric.lowerBound..<metricEnd.lowerBound]).contains(fill))
+            } else if file.lastPathComponent == "CompareViews.swift" {
+                #expect(source.components(separatedBy: fill).count - 1 == 3)
+            }
         }
     }
 
-    @MainActor @Test func lightSurfaceHasContrastAndAnInnerBorder() throws {
-        let image = try render(card.cardSurface(), scheme: .light, background: .white)
+    @MainActor @Test func lightSurfaceHasContrastWithoutBorder() throws {
+        let image = try render(card.formulaSurface(), scheme: .light, background: .white)
+        let legacy = try render(card.background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous)), scheme: .light, background: .white)
         let center = try brightness(of: image, x: 100, y: 40)
         let edge = try brightness(of: image, x: 0, y: 40)
-        let measurement = "Light card: center \(center), 1 px inner edge \(edge)"
+        let previous = try brightness(of: legacy, x: 100, y: 40)
+        let measurement = "Light formula: center \(center), edge \(edge), quinary \(previous), difference \(previous - center)"
         print(measurement)
-        #expect(center <= 0.965, Comment(rawValue: measurement))
-        #expect(edge < center, Comment(rawValue: measurement))
+        #expect(center <= 0.96, Comment(rawValue: measurement))
+        #expect(previous - center >= 0.015, Comment(rawValue: measurement))
+        #expect(abs(edge - center) <= 1.0 / 255.0, Comment(rawValue: measurement))
     }
 
     @MainActor @Test func darkSurfaceMatchesThePreviousFill() throws {
-        let image = try render(card.cardSurface(), scheme: .dark, background: .black)
+        let image = try render(card.formulaSurface(), scheme: .dark, background: .black)
         let legacy = try render(
             card.background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous)),
             scheme: .dark, background: .black
