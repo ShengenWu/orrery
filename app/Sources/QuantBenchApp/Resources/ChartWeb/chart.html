@@ -510,21 +510,27 @@
     const rows = document.createDocumentFragment();
     for (const instance of instances) {
       const entry = indicatorEntries.get(instance.id) || { series: new Map() };
-      indicatorEntries.set(instance.id, entry);
-      const result = computeIndicator(rawCandles, bundleGen, instance.kind, instance.params);
-      const palette = palettes[theme];
-      const color = palette[instance.colorIndex % palette.length];
-      const specs = seriesSpecs(instance, result, color);
-      updateIndicatorSeries(entry, instance, specs, result);
-      const columns = specs.filter(spec => spec.enabled !== false).map(spec => spec.key);
-      if (instance.kind === 'volume') columns.unshift('volume');
-      const prefixes = { dif: 'DIF ', dea: 'DEA ', k: 'K ', d: 'D ', j: 'J ' };
-      entry.columns = columns.map(key => [key, prefixes[key] || '']);
-      const row = legendRow(entry, instance, color);
-      if (focused?.indicatorId === instance.id) {
-        focusTarget = [...row.children].find(child => child.dataset.action === focused.action);
+      try {
+        const result = computeIndicator(rawCandles, bundleGen, instance.kind, instance.params);
+        const palette = palettes[theme];
+        const color = palette[instance.colorIndex % palette.length];
+        const specs = seriesSpecs(instance, result, color);
+        updateIndicatorSeries(entry, instance, specs, result);
+        const columns = specs.filter(spec => spec.enabled !== false).map(spec => spec.key);
+        if (instance.kind === 'volume') columns.unshift('volume');
+        const prefixes = { dif: 'DIF ', dea: 'DEA ', k: 'K ', d: 'D ', j: 'J ' };
+        entry.columns = columns.map(key => [key, prefixes[key] || '']);
+        const row = legendRow(entry, instance, color);
+        if (focused?.indicatorId === instance.id) {
+          focusTarget = [...row.children].find(child => child.dataset.action === focused.action);
+        }
+        rows.appendChild(row);
+        indicatorEntries.set(instance.id, entry);
+      } catch (e) {
+        for (const channel of entry.series.values()) mainChart.removeSeries(channel.api);
+        indicatorEntries.delete(instance.id);
+        postSwift('onLog', 'indicator ' + instance.kind + ' failed: ' + e + ' ' + (e && e.stack ? e.stack : ''));
       }
-      rows.appendChild(row);
     }
     indicatorLegendEl.replaceChildren(rows);
     focusTarget?.focus({ preventScroll: true });

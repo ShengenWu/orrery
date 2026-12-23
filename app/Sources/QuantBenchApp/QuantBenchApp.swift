@@ -350,6 +350,12 @@ final class AppState: ObservableObject {
         }
     }
 
+    #if DEBUG
+    func setWorkspaceTrustForTesting(_ trust: WorkspaceTrustInfo) {
+        workspaceTrust = trust
+    }
+    #endif
+
     private static func httpURL(_ value: String?) -> URL? {
         guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
               let url = URL(string: text), let scheme = url.scheme?.lowercased(),

@@ -6,6 +6,15 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct SettingsBoundsKey: PreferenceKey {
+    enum Part { case content, workspacePath, revealWorkspace, openWorkspace, revokeTrust }
+
+    static let defaultValue: [Part: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [Part: Anchor<CGRect>], nextValue: () -> [Part: Anchor<CGRect>]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
 /// Appearance, workspace, Agent, and cache settings.
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
@@ -154,43 +163,65 @@ private struct EngineSettings: View {
     }
 
     var body: some View {
+        let path = appState.workspace?.rootDir ?? appState.workspaceURL.path
         Form {
             Section("工作区") {
-                LabeledContent("当前工作区") {
-                    Text(verbatim: appState.workspace?.rootDir ?? appState.workspaceURL.path)
-                        .font(.callout.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
-                HStack {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("当前工作区")
+                        Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(path)
+                            .anchorPreference(key: SettingsBoundsKey.self, value: .bounds) { [.workspacePath: $0] }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("在 Finder 中显示") { appState.revealWorkspaceInFinder() }
+                        .anchorPreference(key: SettingsBoundsKey.self, value: .bounds) { [.revealWorkspace: $0] }
                     Button("打开工作区…") { appState.openWorkspacePanel() }
                         .disabled(appState.isExternalEngine || appState.isSwitchingWorkspace || appState.isChangingTrust)
-                    Button("在 Finder 中显示") { appState.revealWorkspaceInFinder() }
+                        .anchorPreference(key: SettingsBoundsKey.self, value: .bounds) { [.openWorkspace: $0] }
                 }
                 if appState.isExternalEngine {
                     Label("外连引擎模式无法热切换", systemImage: "lock.fill")
                 }
                 if let trust = appState.workspaceTrust {
-                    LabeledContent("工作区信任", value: trust.statusLabel)
+                    LabeledContent("工作区信任") {
+                        HStack(spacing: 8) {
+                            Text(trust.statusLabel).foregroundStyle(.secondary)
+                            if !appState.isExternalEngine {
+                                if trust.trusted {
+                                    Button("撤销信任", role: .destructive) {
+                                        Task { await appState.untrustCurrentWorkspace() }
+                                    }
+                                    .disabled(appState.isChangingTrust || appState.isReloadingRegistry)
+                                    .anchorPreference(key: SettingsBoundsKey.self, value: .bounds) { [.revokeTrust: $0] }
+                                } else {
+                                    Button("信任此工作区") { appState.openWorkspaceTrustSheet(inSettings: true) }
+                                        .disabled(appState.isChangingTrust)
+                                }
+                            }
+                        }
+                    }
                     if let sha256 = trust.registrySha256 {
                         LabeledContent("SHA-256") {
-                            Text(verbatim: sha256).monospaced().monospacedDigit().textSelection(.enabled)
+                            Text(verbatim: sha256)
+                                .font(.callout.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
+                                .help(sha256)
                         }
                     }
                     if appState.isExternalEngine {
                         Text("在运行 qb 的终端执行 qb workspace trust")
-                    } else if trust.trusted {
-                        Button("撤销信任", role: .destructive) {
-                            Task { await appState.untrustCurrentWorkspace() }
-                        }
-                        .disabled(appState.isChangingTrust || appState.isReloadingRegistry)
-                    } else {
-                        Button("信任此工作区") { appState.openWorkspaceTrustSheet(inSettings: true) }
-                            .disabled(appState.isChangingTrust)
                     }
                 }
             }
+            .transformAnchorPreference(key: SettingsBoundsKey.self, value: .bounds) { $0[.content] = $1 }
 
             if !appState.recentWorkspaces.isEmpty {
                 Section("最近工作区") {
@@ -202,19 +233,22 @@ private struct EngineSettings: View {
 
             Section("Agent") {
                 Toggle("允许 Agent 操控界面", isOn: $appState.allowAgentControl)
-                LabeledContent("MCP 启动命令") {
+                let cmd = mcpCommand
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(verbatim: mcpCommand)
-                            .font(.callout.monospaced())
-                            .textSelection(.enabled)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("MCP 启动命令")
+                        Spacer(minLength: 8)
                         Button(copied ? String(localized: "已复制") : String(localized: "复制")) {
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(mcpCommand, forType: .string)
+                            NSPasteboard.general.setString(cmd, forType: .string)
                             copied = true
                         }
                     }
+                    Text(verbatim: cmd)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
 
