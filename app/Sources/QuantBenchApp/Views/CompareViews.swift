@@ -147,6 +147,7 @@ struct RunCompareView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
 
+    @State private var hasBenchmark = false
     @State private var equityChart = NativeChartModel(yAxis: .fixed2)
 
     private var runs: [BacktestRunSummary] {
@@ -175,6 +176,7 @@ struct RunCompareView: View {
         let benchmarks: [String?]
         let firstWindow: [String]
         let curves: [[EquityPoint]?]
+        let barTimeStyle: QB.BarTimeStyle
     }
 
     static func benchmarkLine(ids: [String?], curve: [EquityPoint]?, window: [String],
@@ -202,12 +204,23 @@ struct RunCompareView: View {
             }.sorted { $0.x < $1.x }
             return .init(points: points, color: ComparePalette.color(index), width: 1.6)
         }
-        if let benchmark = Self.benchmarkLine(ids: input.benchmarks, curve: input.curves.first ?? nil,
-                                              window: input.firstWindow, start: input.start) {
-            lines.append(benchmark)
-        }
+        let benchmark = Self.benchmarkLine(ids: input.benchmarks, curve: input.curves.first ?? nil,
+                                           window: input.firstWindow, start: input.start)
+        hasBenchmark = benchmark != nil
+        if let benchmark { lines.append(benchmark) }
         let series = String(localized: "运行") + " " + input.names.joined(separator: ", ")
-        equityChart = NativeChartModel(lines: lines, yAxis: .fixed2, includesZero: false, accessibilityContext: [series])
+        equityChart = NativeChartModel(lines: lines, yAxis: .fixed2,
+                                       timeAxisGranularity: input.barTimeStyle, accessibilityContext: [series])
+    }
+
+    private var barTimeStyle: QB.BarTimeStyle {
+        let zones = Set(runs.compactMap { run -> TimeZone? in
+            let style = QB.BarTimeStyle(timeframe: run.timeframe, timezone: appState.sourceTimezone(run.sourceId))
+            guard case .intraday(let zone) = style else { return nil }
+            return zone
+        })
+        guard let zone = zones.first else { return .date }
+        return .intraday(zones.count == 1 ? zone : TimeZone(secondsFromGMT: 0)!)
     }
 
     var body: some View {
@@ -216,7 +229,10 @@ struct RunCompareView: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text("\(runs.count) 次运行").font(.largeTitle.weight(.semibold).monospacedDigit())
                     Spacer()
-                    if let s = commonStart { FactTag(text: String(localized: "\(s) 起")) }
+                    if let s = commonStart {
+                        let label = QB.formatBarTime(s, style: barTimeStyle)
+                        FactTag(text: String(localized: "\(label) 起"))
+                    }
                 }
                 runChips
                 curves
@@ -229,7 +245,7 @@ struct RunCompareView: View {
         }
         .onChange(of: ChartInput(start: commonStart, names: runs.map(\.strategyName),
                                  benchmarks: runs.map(\.benchmark), firstWindow: runs.first?.window?.outOfSample ?? [],
-                                 curves: runs.map { appState.equityCurves[$0.runId] }),
+                                 curves: runs.map { appState.equityCurves[$0.runId] }, barTimeStyle: barTimeStyle),
                   initial: true) { _, input in
             refreshChart(input)
         }
@@ -239,7 +255,7 @@ struct RunCompareView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("样本外净值").font(.headline)
-                if equityChart.lines.last?.dash == [4, 3] {
+                if hasBenchmark {
                     LegendItem(label: String(localized: "基准"), color: .secondary, dashed: true)
                 }
             }

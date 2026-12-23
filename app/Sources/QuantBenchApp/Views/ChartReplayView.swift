@@ -316,7 +316,14 @@ struct ChartReplayView: View {
 
     private var market: String? { appState.marketOf(appState.selectedSymbol) }
 
-    private var intraday: Bool { appState.replayBundle?.isIntraday ?? false }
+    private var tradeTimeframe: String {
+        appState.chartRunTimeframe ?? appState.replayBundle?.frequency ?? appState.chartTimeframe
+    }
+
+    private var intraday: Bool {
+        if case .intraday = QB.BarTimeStyle(timeframe: tradeTimeframe, timezone: nil) { return true }
+        return false
+    }
 
     private var chartTimezone: String {
         appState.replayBundle?.timezone ?? appState.sourceTimezone(appState.chartRequest?.sourceId)
@@ -326,9 +333,9 @@ struct ChartReplayView: View {
     private var visibleTrades: [TradeRecord]? {
         guard let trades = appState.replayBundle?.trades else { return nil }
         guard let b = appState.brushedRange, b.count == 2 else { return trades }
-        let timezone = chartTimezone
+        let style = QB.BarTimeStyle(timeframe: appState.replayBundle?.frequency, timezone: chartTimezone)
         return trades.filter {
-            let time = intraday ? QB.formatBarTime($0.date, timezone: timezone) : $0.date
+            let time = QB.formatBarTime($0.date, style: style)
             return time >= b[0] && time <= b[1]
         }
     }
@@ -384,7 +391,7 @@ struct ChartReplayView: View {
             if !trades.isEmpty, appState.selectedTab == .chart {
                 Table(trades, selection: tradeSelection) {
                     TableColumn("日期") { tr in
-                        Text(QB.formatBarTime(tr.date, timezone: timezone)).monospacedDigit()
+                        Text(QB.formatBarTime(tr.date, timeframe: tradeTimeframe, timezone: timezone)).monospacedDigit()
                     }
                     .width(min: intraday ? 118 : 86, ideal: intraday ? 128 : 90)
                     TableColumn("方向") { tr in

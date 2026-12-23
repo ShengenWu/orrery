@@ -57,7 +57,8 @@ STATUS="$("${GIT[@]}" status --porcelain --untracked-files=all)"
 [ -z "$STATUS" ] || fail 'working tree must be clean'
 TAG_REF="refs/tags/$TAG"
 FULL_SHA="$("${GIT[@]}" rev-parse --verify "$TAG_REF^{commit}")" || fail "local tag $TAG must point to a commit"
-SHORT_SHA="$("${GIT[@]}" rev-parse --short=8 "$TAG_REF^{commit}")"
+SHORT_SHA="$("${GIT[@]}" rev-parse --short=8 "$FULL_SHA")"
+BUILD_NUMBER="$("${GIT[@]}" rev-list --count "$FULL_SHA")"
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || fail 'packaging requires an Apple Silicon Mac'
 [[ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ]] || fail 'packaging requires macOS 26 or newer'
 
@@ -165,7 +166,7 @@ EXPECTED_QB_VERSION="qb $VERSION ($SHORT_SHA)"
 mkdir "$APP_DIR" "$CLI_DIR"
 
 QB_BUILD_CONFIG=release QB_NO_LAUNCH=1 QB_CARGO_OFFLINE=1 QB_GIT_SHA="$SHORT_SHA" \
-  QB_SIGN_IDENTITY="$SIGN_IDENTITY" QB_BUNDLE_OUT="$BUNDLE" bash app/scripts/run-app.sh
+  QB_SIGN_IDENTITY="$SIGN_IDENTITY" QB_BUILD_NUMBER="$BUILD_NUMBER" QB_BUNDLE_OUT="$BUNDLE" bash app/scripts/run-app.sh
 cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/qb" "$CLI_QB"
 codesign "${SIGN_ARGS[@]}" "$CLI_QB"
 
@@ -177,15 +178,17 @@ check_arch() {
 }
 
 check_plist() {
-  local plist="$1/Contents/Info.plist" bundle_version minimum key
+  local plist="$1/Contents/Info.plist" bundle_version build_number minimum key
   for key in CFBundleName CFBundleDisplayName; do
     [ "$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist")" = Orrery ] || fail "expected $key to be Orrery"
   done
   bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+  build_number="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
+  [ "$build_number" = "$BUILD_NUMBER" ] || fail "bundle build number $build_number does not match $BUILD_NUMBER"
   minimum="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")"
   [ "$bundle_version" = "$VERSION" ] || fail "bundle version $bundle_version does not match tag version $VERSION"
   [ "$minimum" = 26.0 ] || fail "expected LSMinimumSystemVersion 26.0, found $minimum"
-  printf 'App version: %s, minimum macOS: %s\n' "$bundle_version" "$minimum"
+  printf 'App version: %s, build: %s, minimum macOS: %s\n' "$bundle_version" "$build_number" "$minimum"
 }
 
 check_qb_version() {

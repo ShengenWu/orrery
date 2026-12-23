@@ -5,6 +5,7 @@ import SwiftUI
 struct FactorsView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
+    @State private var panelWarmer: PanelWarmer?
     @State private var isSingleRowScope = false
     @State private var quantileChart = NativeChartModel(yAxis: .multiple)
     @State private var icChart = NativeChartModel(yAxis: .fixed2)
@@ -28,7 +29,30 @@ struct FactorsView: View {
     static let detailHorizontalPadding: CGFloat = 32
     static let singleRowScopeMinimumWidth: CGFloat = 620
 
+    private struct PanelWarmRequest: Equatable {
+        let scope: FactorEvaluationScope
+        let baseURL: URL
+    }
+
+    private var registeredSources: [SourceInfo] {
+        appState.sources.isEmpty ? appState.workspace?.sources ?? [] : appState.sources
+    }
+
+    private var panelWarmRequest: PanelWarmRequest? {
+        guard appState.isConnected, appState.client.isReady, !appState.isSwitchingWorkspace,
+              !appState.isWorkspaceHandoff,
+              let sourceId = appState.evalSourceId ?? appState.defaultEvalSourceId else { return nil }
+        let end = registeredSources.compactMap { $0.coverage?.dateRange.last }.max() ?? QB.localToday()
+        let scope = FactorEvaluationScope(
+            workspaceGeneration: appState.workspaceGeneration, dataRevision: appState.dataRevision,
+            universeId: appState.effectiveEvalUniverse?.id, sourceId: sourceId,
+            window: appState.evalWindow.range(endingAt: end)
+        )
+        return PanelWarmRequest(scope: scope, baseURL: appState.client.baseURL)
+    }
+
     var body: some View {
+        let warmRequest = panelWarmRequest
         ResizableSidebar(.factors) {
             List(selection: Binding(
                 get: { listSelection },
@@ -90,6 +114,12 @@ struct FactorsView: View {
             }
             .frame(maxWidth: .infinity)
 
+        }
+        .task(id: warmRequest) {
+            guard let warmRequest, !Task.isCancelled else { return }
+            let warmer = panelWarmer ?? PanelWarmer()
+            panelWarmer = warmer
+            await warmer.warm(warmRequest.scope, at: warmRequest.baseURL)
         }
         .sheet(isPresented: $appState.showNewFactor) {
             NewFactorSheet(isPresented: $appState.showNewFactor)
@@ -401,7 +431,10 @@ struct FactorsView: View {
                          width: quantile == 5 ? 2 : 1.5)
         }
         let series = String(localized: "系列") + " " + ev.quantileCurves.map(\.label).joined(separator: ", ")
-        quantileChart = NativeChartModel(lines: lines, yAxis: .multiple, accessibilityContext: [series])
+        let timeframe = registeredSources.first { $0.id == ev.sourceId }?.frequency
+        let timeStyle = QB.BarTimeStyle(timeframe: timeframe, timezone: appState.sourceTimezone(ev.sourceId))
+        quantileChart = NativeChartModel(lines: lines, yAxis: .multiple, timeAxisGranularity: timeStyle,
+                                         accessibilityContext: [series])
 
         let palette = PriceColorMode(rawValue: priceColorRaw) ?? .greenUp
         icChart = NativeChartModel(bars: monthlyIc(ev, palette: palette),
