@@ -9,7 +9,7 @@
   "strategy": {
     "spec_version": 2,
     "id": "demo_research_oos_momentum",
-    "name": "Demo · held-out momentum",
+    "name": "Demo: held-out momentum",
     "signals": [{ "factor_id": "demo_momentum_20", "weight": 1.0 }],
     "portfolio": {
       "select": { "type": "rank", "long": { "type": "top_n", "n": 3 } },

@@ -43,6 +43,107 @@ enum DemoWorkspace {
         return destination
     }
 
+    static func marker(in workspace: URL) -> URL {
+        workspace.appendingPathComponent(".quant-bench/demo-seeded")
+    }
+
+    @MainActor
+    static func seed(client: EngineClient, workspace: URL) async throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        try await seed(client: client, workspace: workspace, datasetSession: session)
+    }
+
+    @MainActor
+    static func seed(client: EngineClient, workspace: URL, datasetSession: URLSession,
+                     isCurrent: () -> Bool = { true }) async throws {
+        let marker = marker(in: workspace)
+        guard try entryMode(at: marker) == nil else { return }
+        let directory = marker.deletingLastPathComponent()
+        try createRoot(directory.standardizedFileURL, using: .default)
+        let lock = open(directory.appendingPathComponent("demo-seed.lock").path, O_CREAT | O_NOFOLLOW | O_RDWR, 0o600)
+        guard lock >= 0 else { throw posixError() }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw posixError() }
+        guard try entryMode(at: marker) == nil else { return }
+
+        // The dataset upload has a separate transport. Pin it to this connection and
+        // revalidate before using the shared EngineClient or publishing the marker.
+        let base = client.baseURL
+        func checkConnection() throws {
+            guard isCurrent(), client.isReady, client.baseURL == base else { throw CancellationError() }
+            try Task.checkCancellation()
+        }
+        try checkConnection()
+
+        let datasetURL = base.appendingPathComponent("api/v1/datasets")
+        struct Dataset: Decodable { let id: String }
+        let datasets = try JSONDecoder().decode([Dataset].self, from: await response(
+            for: URLRequest(url: datasetURL), session: datasetSession
+        ))
+        try checkConnection()
+        if !datasets.contains(where: { $0.id == "demo_sector" }) {
+            var endpoint = URLComponents(url: datasetURL, resolvingAgainstBaseURL: false)!
+            endpoint.queryItems = [URLQueryItem(name: "id", value: "demo_sector"),
+                                   URLQueryItem(name: "source", value: "demo_us_daily")]
+            var request = URLRequest(url: endpoint.url!)
+            request.httpMethod = "POST"
+            request.setValue("application/vnd.apache.arrow.stream", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try Data(contentsOf: workspace.appendingPathComponent("data/demo_sector.arrow"))
+            _ = try await response(for: request, session: datasetSession)
+            try checkConnection()
+        }
+
+        let specs = workspace.appendingPathComponent("specs", isDirectory: true)
+        struct BundledFactor: Decodable {
+            let id: String
+            let name: String
+            let description: String
+            let source: FactorSource
+
+            var specification: FactorSpec {
+                FactorSpec(id: id, name: name, version: "1.0.0", category: "custom",
+                           source: source, tags: [], description: description, createdBy: "user")
+            }
+        }
+        let factors = try JSONDecoder().decode([BundledFactor].self, from: Data(contentsOf: specs.appendingPathComponent("factors.json")))
+        var registered = Set(try await client.fetchFactors().map(\.id))
+        try checkConnection()
+        for factor in factors where registered.insert(factor.id).inserted {
+            _ = try await client.registerFactor(factor.specification)
+            try checkConnection()
+        }
+
+        let runs = try await client.fetchRuns()
+        try checkConnection()
+        let seedNote = "Orrery demo seed v1"
+        for file in ["01_rank_multifactor.json", "02_rule_turtle_4h.json"] {
+            let data = try Data(contentsOf: specs.appendingPathComponent(file))
+            guard var payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  var strategy = payload["strategy"] as? [String: Any],
+                  let id = strategy["id"] as? String else { throw CopyError.invalidBundle }
+            if runs.contains(where: { $0.strategyId == id && $0.changeNote == seedNote }) { continue }
+            strategy["change_note"] = seedNote
+            payload["strategy"] = strategy
+            _ = try await client.runBacktest(payload: payload)
+            try checkConnection()
+        }
+
+        // Atomic write stages the bytes beside the marker and renames only after all requests finish.
+        try Data(#"{"version":1}"#.utf8).write(to: marker, options: .atomic)
+    }
+
+    private static func response(for request: URLRequest, session: URLSession) async throws -> Data {
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard (200..<300).contains(http.statusCode) else {
+            let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            throw NSError(domain: "QuantBenchEngine", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: body?["error"] as? String ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)])
+        }
+        return data
+    }
+
     private static func createRoot(_ root: URL, using files: FileManager) throws {
         var parent = URL(fileURLWithPath: "/", isDirectory: true)
         for (index, component) in root.pathComponents.dropFirst().enumerated() {
@@ -99,5 +200,51 @@ enum DemoWorkspace {
 
     private static func posixError() -> POSIXError {
         POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+}
+
+
+extension AppState {
+    var isDemoWorkspace: Bool {
+        let root = EngineProcessManager.canonical(EngineProcessManager.workspacesRoot)
+        let demo = root.appendingPathComponent("demo", isDirectory: true)
+        return !isExternalEngine && EngineProcessManager.canonical(workspaceURL) == demo
+    }
+
+    var isSeedingDemoWorkspace: Bool { demoSeedInProgress == workspaceGeneration }
+
+    func seedDemoWorkspace(automatically: Bool = false) {
+        let generation = workspaceGeneration
+        let epoch = demoSeedConnectionEpoch
+        let destination = EngineProcessManager.canonical(workspaceURL)
+        guard isDemoWorkspace, isConnected, initialLoadDone, !isWorkspaceHandoff,
+              !isSeedingDemoWorkspace, !automatically || demoSeedAttempt != generation,
+              !FileManager.default.fileExists(atPath: DemoWorkspace.marker(in: destination).path),
+              let rootDir = workspace?.rootDir,
+              EngineProcessManager.canonical(URL(fileURLWithPath: rootDir, isDirectory: true)) == destination else { return }
+        demoSeedAttempt = generation
+        demoSeedInProgress = generation
+        demoSeedTask = Task {
+            let session = URLSession(configuration: .ephemeral)
+            defer {
+                session.invalidateAndCancel()
+                if demoSeedInProgress == generation {
+                    demoSeedInProgress = nil
+                    demoSeedTask = nil
+                }
+            }
+            let isCurrent = {
+                self.workspaceGeneration == generation && self.demoSeedConnectionEpoch == epoch
+                    && self.isConnected && !self.isWorkspaceHandoff
+            }
+            do {
+                try await DemoWorkspace.seed(client: client, workspace: destination, datasetSession: session, isCurrent: isCurrent)
+                if isCurrent() { await refreshAll() }
+            } catch {
+                if isCurrent() {
+                    statusBanner = String(localized: "示例准备失败：\(error.localizedDescription)")
+                }
+            }
+        }
     }
 }

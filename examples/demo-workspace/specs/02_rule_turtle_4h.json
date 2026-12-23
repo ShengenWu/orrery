@@ -6,7 +6,7 @@
   "strategy": {
     "spec_version": 2,
     "id": "demo_rule_turtle_4h",
-    "name": "Demo · 4-hour Turtle breakout",
+    "name": "Demo: 4-hour Turtle breakout",
     "portfolio": {
       "select": {
         "type": "rule",

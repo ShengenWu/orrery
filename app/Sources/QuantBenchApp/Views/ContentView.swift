@@ -219,14 +219,38 @@ struct ContentView: View {
 }
 
 /// Floating rail, Agent ring and card, and the launch wordmark.
-private struct FloatingRailOverlay: View {
+struct FloatingRailOverlay: View {
     @EnvironmentObject var appState: AppState
     let openSettingsAt: (SettingsTab?) -> Void
     @State private var hovered: RailItem?
+    @AppStorage("launchIntroPlayed") private var launchIntroPlayed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var introCompleted = false
+    @State private var introID = UUID()
     @State private var landingPulseToken: Int?
 
+    private struct ReplayTarget: NSViewRepresentable {
+        let replay: () -> Void
+
+        final class TargetView: NSView {
+            var replay: (() -> Void)?
+        }
+
+        func makeNSView(context: Context) -> TargetView { TargetView() }
+        func updateNSView(_ view: TargetView, context: Context) { view.replay = replay }
+
+        static func find(in view: NSView) -> TargetView? {
+            (view as? TargetView) ?? view.subviews.lazy.compactMap { find(in: $0) }.first
+        }
+    }
+
+    static func replayIntroInFrontWindow() {
+        NSApp.orderedWindows.lazy.compactMap { $0.contentView.flatMap { ReplayTarget.find(in: $0) } }
+            .first?.replay?()
+    }
+
     var body: some View {
+        let introCompleted = self.introCompleted || launchIntroPlayed
         let toast = appState.agentToast
         let showToast = toast?.isVisible(introCompleted: introCompleted, cardOpen: appState.showAgentCard) == true
 
@@ -302,9 +326,11 @@ private struct FloatingRailOverlay: View {
                             targetCenter: agentCenter,
                             isLit: appState.hasConfiguredAgentMCP || appState.agentWorking,
                             isReady: appState.initialLoadDone,
-                            onFinished: { landed in
-                                introCompleted = true
-                                if landed {
+                            onFinished: { [id = introID] completed in
+                                guard id == introID else { return }
+                                if completed { launchIntroPlayed = true }
+                                self.introCompleted = true
+                                if completed && !reduceMotion {
                                     let token = appState.gazePulseToken + 1
                                     landingPulseToken = token
                                     appState.gazePulseToken = token
@@ -312,9 +338,24 @@ private struct FloatingRailOverlay: View {
                                 withAnimation(.easeOut(duration: 0.4)) { appState.introFinished = true }
                             }
                         )
+                        .id(introID)
+                        .transition(.opacity)
                     }
                 }
                 .allowsHitTesting(false)
+            }
+        }
+        .onAppear {
+            if launchIntroPlayed {
+                self.introCompleted = true
+                appState.introFinished = true
+            }
+        }
+        .background {
+            ReplayTarget {
+                launchIntroPlayed = false
+                introID = UUID()
+                self.introCompleted = false
             }
         }
         .task(id: toast) {

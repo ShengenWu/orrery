@@ -1,13 +1,13 @@
 [
   {
     "id": "demo_momentum_20",
-    "name": "Demo · 20-session momentum",
+    "name": "Demo: 20-session momentum",
     "description": "Trailing price return over 20 sessions.",
     "source": { "type": "dsl", "expression": "close / close[20] - 1" }
   },
   {
     "id": "demo_channel_40",
-    "name": "Demo · 40-session channel position",
+    "name": "Demo: 40-session channel position",
     "description": "Location of the close in its trailing high-low channel.",
     "source": {
       "type": "dsl",

@@ -6976,6 +6976,28 @@
         }
       }
     },
+    "还没有因子": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有因子"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "還沒有因子"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No factors yet"
+          }
+        }
+      }
+    },
     "打开示例工作区": {
       "comment": "maxWidthPt: 144; font: 13 regular; Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.",
       "localizations": {
@@ -6995,6 +7017,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Open Demo Workspace"
+          }
+        }
+      }
+    },
+    "示例准备失败：%@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "示例准备失败：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "範例準備失敗：%@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not prepare demo: %@"
           }
         }
       }
@@ -7543,6 +7587,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Selected by rank"
+          }
+        }
+      }
+    },
+    "接入 Agent": {
+      "comment": "maxWidthPt: 100; font: 13 regular; Factor empty-state row at the minimum window and maximum sidebar widths, reserving 48 pt for insets, 72 for button edges and 16 for gaps.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接入 Agent"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接入 Agent"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect Agent"
           }
         }
       }
@@ -9764,68 +9831,24 @@
         }
       }
     },
-    "正在评估 %@（%@）…": {
+    "正在准备示例": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在评估 %@（%@）…"
+            "value": "正在准备示例"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在評估 %@（%@）…"
+            "value": "正在準備範例"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Evaluating %1$@ (%2$@)…"
-          }
-        }
-      }
-    },
-    "正在评估 %@（%@）… 已等待 %lld 秒": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在评估 %@（%@）… 已等待 %lld 秒"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在評估 %@（%@）… 已等待 %lld 秒"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Evaluating %1$@ (%2$@)… %#@seconds@ elapsed"
-          },
-          "substitutions": {
-            "seconds": {
-              "argNum": 3,
-              "formatSpecifier": "lld",
-              "variations": {
-                "plural": {
-                  "one": {
-                    "stringUnit": {
-                      "state": "translated",
-                      "value": "%lld second"
-                    }
-                  },
-                  "other": {
-                    "stringUnit": {
-                      "state": "translated",
-                      "value": "%lld seconds"
-                    }
-                  }
-                }
-              }
-            }
+            "value": "Preparing Demo"
           }
         }
       }
@@ -12641,6 +12664,29 @@
         }
       }
     },
+    "重播开场动画": {
+      "comment": "maxWidthPt: 86; font: 13 regular; Uses the existing Settings button width budget.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重播开场动画"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重播開場動畫"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replay Intro"
+          }
+        }
+      }
+    },
     "通用": {
       "comment": "maxWidthPt: 122; font: 13 regular; Three tabs in 640 pt Settings: 640 - 2 × 24 window/tab margins - 12 group gaps; reserve 16 icon + 8 gap + 2 × 12 native padding per tab.",
       "localizations": {
@@ -12974,28 +13020,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Quota %@ → %@"
-          }
-        }
-      }
-    },
-    "首次计算需要读取全部行情，之后再打开会快很多": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "首次计算需要读取全部行情，之后再打开会快很多"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "首次評估需讀取所有行情，後續評估會更快"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The first evaluation reads all market data. Later evaluations are faster."
           }
         }
       }

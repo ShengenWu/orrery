@@ -421,13 +421,55 @@ struct LaunchWordmarkIntro: View {
     let targetCenter: CGPoint?
     let isLit: Bool
     let isReady: Bool
-    let onFinished: (_ landed: Bool) -> Void
+    let onFinished: (_ completed: Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var startedAt = Date.now
     @State private var readyAt: TimeInterval?
     @State private var landing = 0.0
     @State private var veil = 1.0
+    @State private var skippedAt: Date?
+    @State private var finished = false
+
+    struct MountedKey: PreferenceKey {
+        static var defaultValue: Bool { false }
+        static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+    }
+
+    struct InputMonitor: NSViewRepresentable {
+        let skip: () -> Void
+
+        final class InputView: NSView {
+            var skip: (() -> Void)?
+            private var monitor: Any?
+
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                stop()
+                guard window != nil else { return }
+                monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in
+                    guard let self else { return event }
+                    return self.handle(event)
+                }
+            }
+
+            func handle(_ event: NSEvent) -> NSEvent? {
+                guard let window, event.window === window else { return event }
+                stop()
+                skip?()
+                return nil
+            }
+
+            func stop() {
+                if let monitor { NSEvent.removeMonitor(monitor) }
+                monitor = nil
+            }
+        }
+
+        func makeNSView(context: Context) -> InputView { InputView() }
+        func updateNSView(_ view: InputView, context: Context) { view.skip = skip }
+        static func dismantleNSView(_ view: InputView, coordinator: ()) { view.stop() }
+    }
 
     private static let writeDuration = 0.9
     private static let orbitDuration = 1.6
@@ -452,7 +494,7 @@ struct LaunchWordmarkIntro: View {
             let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
             let destination = targetCenter ?? AgentRingButton.landingCenter(windowHeight: geo.size.height)
             TimelineView(.animation) { timeline in
-                let elapsed = max(0, timeline.date.timeIntervalSince(startedAt))
+                let elapsed = max(0, (skippedAt ?? timeline.date).timeIntervalSince(startedAt))
                 let frame = Self.frame(at: elapsed, readyAt: readyAt, reduceMotion: reduceMotion)
                 ZStack {
                     Color(nsColor: .windowBackgroundColor)
@@ -469,10 +511,12 @@ struct LaunchWordmarkIntro: View {
                     if flying { fly() }
                 }
                 .onChange(of: frame.opacity == 0) { _, faded in
-                    if faded { onFinished(false) }
+                    if faded, skippedAt == nil { finish(completed: true) }
                 }
             }
         }
+        .background { if skippedAt == nil && !finished { InputMonitor(skip: skip) } }
+        .preference(key: MountedKey.self, value: true)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear { startedAt = .now }
@@ -514,12 +558,25 @@ struct LaunchWordmarkIntro: View {
         return t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t)
     }
 
+    private func skip() {
+        guard skippedAt == nil, !finished else { return }
+        skippedAt = .now
+        withAnimation(.easeOut(duration: 0.2)) { finish(completed: false) }
+    }
+
+    private func finish(completed: Bool) {
+        guard !finished else { return }
+        finished = true
+        onFinished(completed)
+    }
+
     private func fly() {
+        guard skippedAt == nil, !finished else { return }
         withAnimation(.easeOut(duration: 0.4)) { veil = 0 }
         withAnimation(.spring(response: 0.62, dampingFraction: 0.84)) {
             landing = 1
         } completion: {
-            onFinished(true)
+            if skippedAt == nil { finish(completed: true) }
         }
     }
 }
