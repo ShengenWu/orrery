@@ -436,6 +436,12 @@ impl RunCapture {
         authorization: Option<super::subprocess::RunAuthorization>,
     ) -> Result<Self> {
         let auxiliary_panels = panels.universes;
+        let split_count = if source.adjustment == "raw" {
+            let window = qb_data::panel::bar_window_bounds(req.window.start(), req.window.end())?;
+            shared.map_or(panel, |shared| &shared.panel).raw_split_count(window)
+        } else {
+            0
+        };
         let (assumptions, full) = execution_assumptions(
             panel,
             summary,
@@ -445,6 +451,7 @@ impl RunCapture {
                 .chain(filters)
                 .chain(expressions.panel_inputs().map(|inline| &inline.factor)),
             authorization.as_ref().and_then(|run| run.membership_warning()),
+            split_count,
         )?;
         let (source_snapshot, redacted_keys) = redact_source_entry(source);
         let panel = shared.map_or(panel, |shared| &shared.panel);
@@ -557,6 +564,7 @@ fn execution_assumptions<'a>(
     source: &SourceEntry,
     factors: impl Iterator<Item = &'a FactorSpec>,
     membership_warning: Option<&str>,
+    split_count: usize,
 ) -> Result<(ExecutionAssumptionsSummary, ExecutionAssumptionsFull)> {
     let execution = &summary.execution;
     let accounting = execution
@@ -599,6 +607,11 @@ fn execution_assumptions<'a>(
         && !limitations.iter().any(|existing| existing == warning)
     {
         limitations.push(warning.into());
+    }
+    if split_count > 0 {
+        limitations.push(format!(
+            "原始价格未复权：区间内有 {split_count} 次拆股，持仓股数与价格未做调整，收益可能失真"
+        ));
     }
     let has_financing = execution.cash_rate_annual != 0.0
         || execution.borrow_rate_annual.is_some()

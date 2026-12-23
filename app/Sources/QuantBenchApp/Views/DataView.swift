@@ -50,7 +50,7 @@ struct DataView: View {
             get: { pendingDeletion != nil },
             set: { if !$0 { pendingDeletion = nil } }
         ), titleVisibility: .visible, presenting: pendingDeletion) { target in
-            Button("删除", role: .destructive) {
+            Button("Delete", role: .destructive) {
                 let generation = appState.workspaceGeneration
                 Task { await delete(target, generation: generation) }
             }

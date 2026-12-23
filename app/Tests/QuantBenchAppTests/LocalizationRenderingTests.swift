@@ -73,6 +73,32 @@ struct LocalizationRenderingTests {
     }
 
     @MainActor
+    @Test func engineErrorsAndDeleteRenderInAllLanguagesWithinTheirBudgets() throws {
+        let temporary = try TemporaryTestDirectory()
+        defer { temporary.remove() }
+        let compiled = try CompiledCatalog(in: temporary.url)
+        let font = WidthBudget.Font(size: 13)
+        for language in Catalog.languages {
+            let bundle = try compiled.bundle(for: language)
+            let locale = Locale(identifier: language)
+            for example in EngineErrorTextTests.examples {
+                let result = EngineErrorText.message(
+                    code: example.code, params: example.params, fallback: "Fallback",
+                    bundle: bundle, locale: locale
+                )
+                #expect(result == example.expected[language], "\(example.code) in \(language)")
+                #expect(!result.contains("·"))
+                // 440 pt compact dialog width minus 40 pt margins and 48 pt icon/gap.
+                #expect(font.width(of: result) <= 352, "\(language): \(result)")
+            }
+            let delete = String(localized: "Delete", bundle: bundle, locale: locale)
+            #expect(delete == ["en": "Delete", "zh-Hans": "删除", "zh-Hant": "刪除"][language])
+            #expect(font.width(of: delete) <= 100)
+            #expect(!delete.contains("·"))
+        }
+    }
+
+    @MainActor
     @Test func narrowLabelsFitAtTheirSourceFontAndBudget() throws {
         let catalog = try Catalog.read()
         let registered = WidthBudget.groups.flatMap(\.keys)

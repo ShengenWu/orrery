@@ -254,7 +254,7 @@ async fn get_run_dsr(
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
-            err_resp(status, error)
+            super::typed_err_resp(status, &error, &error)
         })?
         .map(Json)
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "run not found"))

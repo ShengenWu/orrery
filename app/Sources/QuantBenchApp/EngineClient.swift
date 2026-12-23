@@ -356,9 +356,11 @@ final class EngineClient {
 
     private func validate(resp: URLResponse, data: Data) throws {
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            // The engine answers {"error": "..."}: show that sentence, not the raw JSON.
-            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-                ?? String(data: data, encoding: .utf8) ?? ""
+            let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let fallback = body?["error"] as? String ?? String(data: data, encoding: .utf8) ?? ""
+            let params = body?["params"] as? [String: String]
+            let code = body?["params"] == nil || params != nil ? body?["error_code"] as? String : nil
+            let message = EngineErrorText.message(code: code, params: params, fallback: fallback)
             throw NSError(domain: "QuantBenchEngine", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: message])
         }
     }

@@ -1,5 +1,6 @@
 mod bars;
 mod datasets;
+mod error_codes;
 mod evidence;
 mod import;
 mod panel;
@@ -24,7 +25,7 @@ use futures_util::{SinkExt, StreamExt};
 use qb_backtest::{BacktestCancelled, ResolvedStrategy, resolve_strategy, resolve_timeframe};
 use qb_data::{DataManager, MarketPanel, Registry, SourceEntry, Timeframe, UniverseEntry, UniverseKind, UniverseSel, WorkspaceConfig};
 use qb_data::panel::{bar_window_bounds, bar_window_start_date};
-use qb_data::sources::{ArtifactVersion, DividendWarning, FactorPanel, ResolvedEvents, builder_for_source};
+use qb_data::sources::{ArtifactVersion, DividendWarning, FactorPanel, PanelLoadError, ResolvedEvents, builder_for_source};
 use qb_dsl::{IntradayKey, IntradayRef};
 use qb_schema::{
     Actor, AnnotationSeverity, BacktestPreview, BacktestRequest, BacktestRunSummary, BarsRequest, ChartAnnotation, ChartBundle, ChartValuePoint,
@@ -1184,10 +1185,10 @@ impl EngineState {
         let registry = self.data.registry();
         let source = registry.source(&binding.source_id)?;
         let timeframe = requested_timeframe.or_else(|| source.frequency.parse().ok())
-            .ok_or_else(|| anyhow!(
-                "source '{}' is {} data: explicitly specify timeframe as 4h, 1d, or 1w",
-                binding.source_id, source.frequency,
-            ))?;
+            .ok_or_else(|| PanelLoadError::TimeframeRequired {
+                source_id: binding.source_id.clone(),
+                frequency: source.frequency.clone(),
+            })?;
         let execution = ExecutionConfig::preset(&binding.market).with_overrides(&req.strategy.execution_overrides);
         let strategy = resolve_strategy(&req.strategy, execution, &binding.market, timeframe)?;
         strategy.validate_native_signals()?;
@@ -1736,7 +1737,9 @@ impl EngineState {
         let frequency = target.map_or_else(|| native_frequency.clone(), |tf| tf.to_string());
         let timezone = src_entry.timezone.clone();
         if let (Some(target), Some(native)) = (target, native_timeframe) {
-            ensure!(target >= native, "requested timeframe {target} is finer than source '{source_id}' frequency {native}");
+            ensure!(target >= native, PanelLoadError::FinerTimeframe {
+                source_id: source_id.clone(), timeframe: target, frequency: native.to_string(),
+            });
         }
         let intraday_factor = if let Some(factor_id) = factor_id
             && let Some(factor) = self.store.get_factor(factor_id)?
@@ -1869,13 +1872,13 @@ fn operation_error(error: anyhow::Error) -> ApiError {
     } else if let Some(drift) = error.downcast_ref::<evidence::StrategyDrift>() {
         (StatusCode::CONFLICT, Json(serde_json::json!({"error": drift.to_string(), "strategy_drift": drift.0})))
     } else if error.is::<subprocess::Untrusted>() {
-        err_resp(StatusCode::CONFLICT, error)
+        typed_err_resp(StatusCode::CONFLICT, &error, &error)
     } else if let Some(disabled) = error.downcast_ref::<qb_data::SourceDisabledError>() {
-        err_resp(StatusCode::CONFLICT, &disabled.detail)
+        typed_err_resp(StatusCode::CONFLICT, &error, &disabled.detail)
     } else if error.is::<BacktestCancelled>() {
         preview_superseded()
     } else if error.is::<OosBudgetExceeded>() {
-        err_resp(StatusCode::FORBIDDEN, error)
+        typed_err_resp(StatusCode::FORBIDDEN, &error, &error)
     } else if error.is::<qb_store::InvalidRunEvidence>() || error.is::<evidence::ArtifactDrift>()
         || error.is::<evidence::DatasetDrift>()
     {
@@ -1883,7 +1886,7 @@ fn operation_error(error: anyhow::Error) -> ApiError {
     } else if error.is::<evidence::EvidenceNotFound>() {
         err_resp(StatusCode::NOT_FOUND, error)
     } else {
-        err_resp(StatusCode::BAD_REQUEST, format!("{error:#}"))
+        typed_err_resp(StatusCode::BAD_REQUEST, &error, format_args!("{error:#}"))
     }
 }
 
@@ -1963,6 +1966,15 @@ type ApiError = (StatusCode, Json<serde_json::Value>);
 
 fn err_resp(code: StatusCode, msg: impl ToString) -> ApiError {
     (code, Json(serde_json::json!({ "error": msg.to_string() })))
+}
+
+fn typed_err_resp(status: StatusCode, error: &anyhow::Error, message: impl ToString) -> ApiError {
+    let (status, Json(mut body)) = err_resp(status, message);
+    if let Some((code, params)) = error_codes::classify(error) {
+        body["error_code"] = serde_json::json!(code);
+        body["params"] = serde_json::json!(params);
+    }
+    (status, Json(body))
 }
 
 async fn health() -> impl IntoResponse {
@@ -2346,7 +2358,7 @@ async fn run_backtest_handler(
 }
 
 fn preview_superseded() -> ApiError {
-    err_resp(StatusCode::CONFLICT, "preview_superseded")
+    typed_err_resp(StatusCode::CONFLICT, &BacktestCancelled.into(), "preview_superseded")
 }
 
 fn begin_preview(st: &EngineState, headers: &HeaderMap) -> Result<Option<PreviewTicket>, ApiError> {
@@ -2658,6 +2670,11 @@ mod tests {
     use qb_schema::{TradeRecord, TradeSide};
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    #[cfg(unix)]
+    mod raw_split_evidence {
+        include!("../tests/w4a/raw_split_evidence.rs");
+    }
 
     #[cfg(unix)]
     mod reference_symbols {
@@ -3924,7 +3941,7 @@ done
         let old = begin_preview(&state, &headers).unwrap().unwrap();
         let duplicate = begin_preview(&state, &headers).err().unwrap().into_response();
         assert_eq!(duplicate.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(duplicate).await, json!({"error":"preview_superseded"}));
+        assert_eq!(body_json(duplicate).await, json!({"error":"preview_superseded","error_code":"preview_superseded","params":{}}));
 
         let completed = preview_fixture(&panel());
         headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("1"));
@@ -3933,7 +3950,7 @@ done
         for late in [Ok(completed), Err(err_resp(StatusCode::BAD_REQUEST, "old error"))] {
             let response = finish_preview(Some(&old), late).unwrap_err().into_response();
             assert_eq!(response.status(), StatusCode::CONFLICT);
-            assert_eq!(body_json(response).await, json!({"error":"preview_superseded"}));
+            assert_eq!(body_json(response).await, json!({"error":"preview_superseded","error_code":"preview_superseded","params":{}}));
         }
         headers.insert(PREVIEW_GEN_HEADER, HeaderValue::from_static("0"));
         assert_eq!(begin_preview(&state, &headers).err().unwrap().0, StatusCode::CONFLICT);
@@ -3996,7 +4013,7 @@ done
         release.send(()).unwrap();
         let response = work.await.unwrap().unwrap_err().into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await, json!({"error":"preview_superseded"}));
+        assert_eq!(body_json(response).await, json!({"error":"preview_superseded","error_code":"preview_superseded","params":{}}));
         let completed = cache.get_or_compute(&panel, &close.source, None, || panic!("completed matrix lost")).unwrap();
         assert_eq!(completed.as_slice(), panel.close);
         let mut filled = false;
@@ -4742,7 +4759,7 @@ done
 
             let response = in_flight.await.unwrap().unwrap_err().into_response();
             assert_eq!(response.status(), StatusCode::CONFLICT);
-            assert_eq!(body_json(response).await, json!({"error": "preview_superseded"}));
+            assert_eq!(body_json(response).await, json!({"error":"preview_superseded","error_code":"preview_superseded","params":{}}));
             assert!(state.store.list_runs().unwrap().is_empty());
         }
     }

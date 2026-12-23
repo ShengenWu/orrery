@@ -463,23 +463,19 @@ impl Registry {
     }
 
     pub fn source(&self, id: &str) -> Result<&SourceEntry> {
-        self.sources.get(id).ok_or_else(|| {
-            anyhow!(
-                "data source '{}' is not registered (registered: {})",
-                id,
-                if self.sources.is_empty() { "none".to_string() } else { self.sources.keys().cloned().collect::<Vec<_>>().join(", ") }
-            )
-        })
+        self.sources.get(id).ok_or_else(|| RegistrationLookupError {
+            kind: RegistrationKind::Source,
+            id: id.into(),
+            registered: registered_ids(&self.sources),
+        }.into())
     }
 
     pub fn universe(&self, id: &str) -> Result<&UniverseEntry> {
-        self.universes.get(id).ok_or_else(|| {
-            anyhow!(
-                "universe '{}' is not registered (registered: {})",
-                id,
-                if self.universes.is_empty() { "none".to_string() } else { self.universes.keys().cloned().collect::<Vec<_>>().join(", ") }
-            )
-        })
+        self.universes.get(id).ok_or_else(|| RegistrationLookupError {
+            kind: RegistrationKind::Universe,
+            id: id.into(),
+            registered: registered_ids(&self.universes),
+        }.into())
     }
 
     /// The source to use for a market when a request does not name one.
@@ -851,4 +847,33 @@ symbols = ["US:AAA", "US:BBB"]
         }
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RegistrationKind {
+    Source,
+    Universe,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegistrationLookupError {
+    pub kind: RegistrationKind,
+    pub id: String,
+    registered: String,
+}
+
+impl std::fmt::Display for RegistrationLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.kind {
+            RegistrationKind::Source => "data source",
+            RegistrationKind::Universe => "universe",
+        };
+        write!(f, "{kind} '{}' is not registered (registered: {})", self.id, self.registered)
+    }
+}
+
+impl std::error::Error for RegistrationLookupError {}
+
+fn registered_ids<T>(entries: &BTreeMap<String, T>) -> String {
+    if entries.is_empty() { "none".into() } else { entries.keys().cloned().collect::<Vec<_>>().join(", ") }
 }
