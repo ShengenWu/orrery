@@ -16,7 +16,7 @@ struct RailAnchorKey: PreferenceKey {
 
 /// Layout bounds read by the windowless overflow tests.
 struct PageBoundsKey: PreferenceKey {
-    enum Part { case content, chart, viewport, detailContent, detailViewport, detailBody, strategyRecipe }
+    enum Part { case content, chart, chartControls, viewport, detailContent, detailViewport, detailBody, strategyRecipe }
 
     static let defaultValue: [Part: Anchor<CGRect>] = [:]
     static func reduce(value: inout [Part: Anchor<CGRect>], nextValue: () -> [Part: Anchor<CGRect>]) {
@@ -223,7 +223,7 @@ struct ContentView: View {
         .background(alignment: .topLeading) {
             if chartVisited || appState.selectedTab == .chart {
                 chartReplay.shown(appState.selectedTab == .chart)
-                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.chart: $0] }
+                    .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.chart] = $1 }
             }
         }
         .clipShape(HorizontalClip())
