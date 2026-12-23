@@ -48,7 +48,10 @@ struct FactorsView: View {
             .scrollContentBackground(.hidden)
         } detail: {
             ScrollView {
-                if comparing {
+                if appState.factors.isEmpty {
+                    emptyState
+                        .padding(.top, 120)
+                } else if comparing {
                     VStack(alignment: .leading, spacing: 24) {
                         scopeControls
                         FactorCompareView()
@@ -75,13 +78,7 @@ struct FactorsView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .overlay {
-                if !comparing, let factor = selectedFactor, let startedAt = appState.factorEvaluationStartedAt {
-                    evaluationProgress(factor, startedAt: startedAt)
-                        .id(startedAt)
-                        .allowsHitTesting(false)
-                }
-            }
+
         }
         .sheet(isPresented: $appState.showNewFactor) {
             NewFactorSheet(isPresented: $appState.showNewFactor)
@@ -101,6 +98,36 @@ struct FactorsView: View {
         }
         .onChange(of: appState.selectedFactorId) { _, _ in
             Task { await appState.syncUiContext() }
+        }
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("还没有因子", systemImage: "function")
+        } actions: {
+            HStack {
+                if appState.canOpenDemoWorkspace {
+                    Button {
+                        if appState.isDemoWorkspace {
+                            appState.seedDemoWorkspace()
+                        } else {
+                            appState.openDemoWorkspace()
+                        }
+                    } label: {
+                        if appState.isSeedingDemoWorkspace {
+                            Text("正在准备示例")
+                        } else {
+                            Text("打开示例工作区")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(appState.isSeedingDemoWorkspace)
+                }
+                Button("新建因子") { appState.showNewFactor = true }
+                    .buttonStyle(.bordered)
+                Button("接入 Agent") { appState.showAgentCard = true }
+                    .buttonStyle(.bordered)
+            }
         }
     }
 
@@ -150,54 +177,30 @@ struct FactorsView: View {
                     .textSelection(.enabled)
                 Button("重新评估") { evaluate(factor.id) }
             }
-            if let display = appState.displayedFactorEvaluation {
-                let isPrevious = display.key != appState.selectedFactorEvaluationKey
-                VStack(alignment: .leading, spacing: 16) {
-                    if isPrevious && !isLoading {
-                        HStack(spacing: 6) {
-                            Text("正在显示：\(display.factorName)")
-                            Text(verbatim: display.universeName)
-                                .foregroundStyle(.secondary)
-                            Text(verbatim: display.window.label)
-                                .foregroundStyle(.secondary)
-                        }
-                        .font(.callout)
-                    }
-                    keyNumbers(display.result)
-                    charts
-                }
-                .opacity(isLoading ? 0.15 : (isPrevious ? 0.5 : 1))
-                .blur(radius: isLoading ? 2 : 0)
-                .allowsHitTesting(!isLoading)
-                .accessibilityHidden(isLoading)
-            }
-        }
-    }
-
-    private func evaluationProgress(_ factor: FactorSpec, startedAt: ContinuousClock.Instant) -> some View {
-        VStack(spacing: 10) {
-            ProgressView()
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let elapsed = startedAt.duration(to: .now)
-                let name = appState.universeName(appState.effectiveEvalUniverse?.id)
-                VStack(spacing: 5) {
-                    if elapsed >= .seconds(1) {
-                        Text("正在评估 \(factor.name)（\(name)）… 已等待 \(elapsed.components.seconds) 秒")
-                    } else {
-                        Text("正在评估 \(factor.name)（\(name)）…")
-                    }
-                    if elapsed > .seconds(3) {
-                        Text("首次计算需要读取全部行情，之后再打开会快很多")
-                    }
+            let display = appState.displayedFactorEvaluation
+            let isPrevious = display.map { $0.key != appState.selectedFactorEvaluationKey } ?? false
+            if let display, isPrevious && !isLoading {
+                HStack(spacing: 6) {
+                    Text("正在显示：\(display.factorName)")
+                    Text(verbatim: display.universeName)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: display.window.label)
+                        .foregroundStyle(.secondary)
                 }
                 .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            }
+            if isLoading || display != nil {
+                EvaluationMetrics(result: display?.result, isLoading: isLoading)
+                    .opacity(isPrevious && !isLoading ? 0.5 : 1)
+            }
+            if display != nil {
+                charts
+                    .opacity(isLoading ? 0.15 : (isPrevious ? 0.5 : 1))
+                    .blur(radius: isLoading ? 2 : 0)
+                    .allowsHitTesting(!isLoading)
+                    .accessibilityHidden(isLoading)
             }
         }
-        .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .padding(.horizontal, Self.detailHorizontalPadding)
     }
 
     /// 标的池，数据源，时间窗. Changing any of them re-evaluates.
@@ -278,14 +281,31 @@ struct FactorsView: View {
         }
     }
 
-    private func keyNumbers(_ ev: FactorEvaluation) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
-            MetricTile(label: "Rank IC", value: String(format: "%+.3f", ev.meanRankIc), color: QB.signColor(ev.meanRankIc))
-            MetricTile(label: "Rank ICIR", value: String(format: "%.2f", ev.rankIcir))
-            MetricTile(label: "IC > 0", value: QB.pct(ev.icPositiveRatio, digits: 0))
-            MetricTile(label: String(localized: "多空年化"), value: QB.signedPct(ev.longShortCagr, digits: 1), color: QB.signColor(ev.longShortCagr))
-            MetricTile(label: String(localized: "日均换手"), value: QB.pct(ev.avgDailyTurnover, digits: 1))
-            MetricTile(label: String(localized: "预测期"), value: String(localized: "\(ev.forwardDays) 日"))
+    struct EvaluationMetrics: View {
+        let result: FactorEvaluation?
+        let isLoading: Bool
+
+        var body: some View {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
+                if isLoading {
+                    ForEach(0..<6) { _ in
+                        Color.clear.frame(height: 76)
+                    }
+                } else if let ev = result {
+                    Group {
+                        MetricTile(label: "Rank IC", value: String(format: "%+.3f", ev.meanRankIc), color: QB.signColor(ev.meanRankIc))
+                        MetricTile(label: "Rank ICIR", value: String(format: "%.2f", ev.rankIcir))
+                        MetricTile(label: "IC > 0", value: QB.pct(ev.icPositiveRatio, digits: 0))
+                        MetricTile(label: String(localized: "多空年化"), value: QB.signedPct(ev.longShortCagr, digits: 1), color: QB.signColor(ev.longShortCagr))
+                        MetricTile(label: String(localized: "日均换手"), value: QB.pct(ev.avgDailyTurnover, digits: 1))
+                        MetricTile(label: String(localized: "预测期"), value: String(localized: "\(ev.forwardDays) 日"))
+                    }
+                    .frame(height: 76)
+                }
+            }
+            .overlay {
+                if isLoading { ProgressView().controlSize(.small) }
+            }
         }
     }
 

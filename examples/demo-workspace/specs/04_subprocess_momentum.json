@@ -5,7 +5,7 @@
   "strategy": {
     "spec_version": 2,
     "id": "demo_momentum",
-    "name": "Demo · 20-session momentum",
+    "name": "Demo: 20-session momentum",
     "subprocess": { "strategy_id": "demo_momentum" },
     "portfolio": {},
     "execution_overrides": { "accounting": "shares" }

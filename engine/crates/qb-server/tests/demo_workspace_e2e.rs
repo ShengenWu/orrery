@@ -424,6 +424,7 @@ async fn exercise(root: &Path) {
         )
         .await;
         assert_eq!(registered["id"], factor["id"]);
+        assert!(registered["name"].as_str().unwrap().starts_with("Demo: "));
     }
 
     let (rank, _) = run(
@@ -433,6 +434,7 @@ async fn exercise(root: &Path) {
         Actor::Human,
     )
     .await;
+    assert_eq!(rank.strategy_name, "Demo: sector-diversified multifactor rank");
     assert_eq!(rank.source_id, "demo_us_daily");
     assert_eq!(rank.universe_id, "demo_us_8");
     assert_eq!(rank.benchmark, "US:BENCH");
@@ -441,6 +443,7 @@ async fn exercise(root: &Path) {
     replay(&router, &rank.run_id).await;
 
     let (turtle, trades) = run(&router, &workspace, "02_rule_turtle_4h.json", Actor::Human).await;
+    assert_eq!(turtle.strategy_name, "Demo: 4-hour Turtle breakout");
     assert_eq!(turtle.source_id, "demo_crypto_hourly");
     assert_eq!(turtle.universe_id, "demo_crypto_4");
     assert_eq!(turtle.benchmark, "CRYPTO:COIN_A");

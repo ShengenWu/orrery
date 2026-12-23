@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import Testing
 @testable import QuantBenchApp
 
@@ -21,4 +23,91 @@ import Testing
     #expect(gone.opacity == 0)
     #expect(!gone.isFlying)
     #expect(!LaunchWordmarkIntro.frame(at: 6, readyAt: nil, reduceMotion: true).isFlying)
+}
+
+@MainActor
+@Test(arguments: [true, false])
+func launchIntroPersistsOnlyFullPlayback(complete: Bool) async throws {
+    let directory = try TemporaryTestDirectory()
+    defer { directory.remove() }
+    let defaults = InMemoryTestPreferences()
+    let state = launchState(directory: directory, defaults: defaults)
+    state.initialLoadDone = true
+    var mounted = false
+    let overlay = FloatingRailOverlay { _ in }
+        .environmentObject(state)
+        .defaultAppStorage(defaults)
+        .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { mounted = $0 }
+    let controller = NSHostingController(rootView: overlay)
+    let window = launchWindow()
+    window.contentViewController = controller
+    defer { window.contentViewController = nil }
+    controller.view.layoutSubtreeIfNeeded()
+    try await pollIntro("intro mounted") { mounted }
+    if !complete {
+        let input = try #require(introInput(in: controller.view))
+        let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                               timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                               characters: "a", charactersIgnoringModifiers: "a", isARepeat: false,
+                                               keyCode: 0))
+        #expect(input.handle(key) == nil)
+    }
+    try await pollIntro("intro finished") { state.introFinished }
+    #expect(defaults.bool(forKey: "launchIntroPlayed") == complete)
+    if !complete { #expect(state.gazePulseToken == 0) }
+    #expect(!window.isVisible)
+}
+
+@MainActor
+@Test func playedIntroDoesNotMountOrPulse() async throws {
+    let directory = try TemporaryTestDirectory()
+    defer { directory.remove() }
+    let defaults = InMemoryTestPreferences()
+    defaults.set(true, forKey: "launchIntroPlayed")
+    let state = launchState(directory: directory, defaults: defaults)
+    state.initialLoadDone = true
+    var everMounted = false
+    let controller = NSHostingController(rootView: FloatingRailOverlay { _ in }
+        .environmentObject(state)
+        .defaultAppStorage(defaults)
+        .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { everMounted = everMounted || $0 })
+    let window = launchWindow()
+    window.contentViewController = controller
+    defer { window.contentViewController = nil }
+    controller.view.layoutSubtreeIfNeeded()
+    try await pollIntro("intro finished") { state.introFinished }
+    #expect(!everMounted)
+    #expect(introInput(in: controller.view) == nil)
+    #expect(state.gazePulseToken == 0)
+    #expect(!window.isVisible)
+}
+
+@MainActor
+private func launchState(directory: TemporaryTestDirectory, defaults: InMemoryTestPreferences) -> AppState {
+    AppState(preferences: defaults,
+             recentStore: RecentWorkspacesStore(fileURL: directory.url.appendingPathComponent("recent.json")),
+             engineManager: EngineProcessManager(binaryURL: directory.url.appendingPathComponent("qb"),
+                                                 logURL: directory.url.appendingPathComponent("engine.log"),
+                                                 symlinkURL: directory.url.appendingPathComponent("bin/qb")),
+             defaultWorkspaceURL: directory.url, environment: [:], detectMCPStatuses: { [] })
+}
+
+@MainActor
+private func launchWindow() -> NSWindow {
+    NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 640, height: 480),
+             styleMask: [.titled], backing: .buffered, defer: false)
+}
+
+@MainActor
+private func introInput(in view: NSView) -> LaunchWordmarkIntro.InputMonitor.InputView? {
+    (view as? LaunchWordmarkIntro.InputMonitor.InputView) ?? view.subviews.lazy.compactMap { introInput(in: $0) }.first
+}
+
+@MainActor
+private func pollIntro(_ milestone: String, _ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(45)
+    while !condition(), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try #require(condition(), Comment(rawValue: milestone))
 }

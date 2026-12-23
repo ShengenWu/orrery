@@ -5,7 +5,7 @@
   "strategy": {
     "spec_version": 2,
     "id": "demo_rank_multifactor",
-    "name": "Demo · sector-diversified multifactor rank",
+    "name": "Demo: sector-diversified multifactor rank",
     "signals": [
       { "factor_id": "demo_momentum_20", "weight": 0.6 },
       { "factor_id": "demo_channel_40", "weight": 0.4 }

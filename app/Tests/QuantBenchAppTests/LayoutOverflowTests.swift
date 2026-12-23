@@ -239,3 +239,47 @@ struct LayoutOverflowTests {
         )
     }
 }
+
+@MainActor
+@Test(arguments: [CGFloat(620), CGFloat(900)])
+func evaluationLoadingKeepsScopeAndMetricsInPlace(width: CGFloat) async throws {
+    let result = FactorEvaluation(factorId: "demo", universeId: "demo", sourceId: "demo",
+                                  window: [], forwardDays: 5, meanIc: 0, stdIc: 0, icir: 0,
+                                  meanRankIc: 0, rankIcir: 0, icPositiveRatio: 0, avgDailyTurnover: 0,
+                                  quantileCagr: [], longShortCagr: 0, icSeries: [], quantileCurves: [])
+
+    func positions(isLoading: Bool) async throws -> (CGRect, CGRect) {
+        var scope: CGRect?
+        var metrics: CGRect?
+        let coordinateSpace = "evaluation-test-viewport"
+        let view = VStack(alignment: .leading, spacing: 16) {
+            Text("Scope").onGeometryChange(for: CGRect.self) {
+                $0.frame(in: .named(coordinateSpace))
+            } action: { scope = $0 }
+            FactorsView.EvaluationMetrics(result: isLoading ? nil : result, isLoading: isLoading)
+                .onGeometryChange(for: CGRect.self) {
+                    $0.frame(in: .named(coordinateSpace))
+                } action: { metrics = $0 }
+        }
+        let controller = NSHostingController(rootView: view.fixedSize(horizontal: false, vertical: true)
+            .frame(width: width, height: 360)
+            .coordinateSpace(name: coordinateSpace))
+        let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: width, height: 360),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentViewController = controller
+        defer { window.contentViewController = nil }
+        controller.view.superview?.layoutSubtreeIfNeeded()
+        controller.view.layoutSubtreeIfNeeded()
+        await Task.yield()
+        controller.view.layoutSubtreeIfNeeded()
+        #expect(!window.isVisible)
+        return try (#require(scope), #require(metrics))
+    }
+
+    let loading = try await positions(isLoading: true)
+    let loaded = try await positions(isLoading: false)
+    #expect(loading.0.minY == loaded.0.minY, "The controls above metrics moved during loading")
+    #expect(loading.1.minY == loaded.1.minY)
+    #expect(loading.1.height == loaded.1.height)
+    #expect(loaded.1.height == (width < 830 ? 162 : 76))
+}

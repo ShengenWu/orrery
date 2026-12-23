@@ -89,6 +89,7 @@ private struct GeneralSettings: View {
                     }
                 }
             }
+            Button("重播开场动画", action: FloatingRailOverlay.replayIntroInFrontWindow).buttonStyle(.link)
         }
         .formStyle(.grouped)
     }

@@ -83,6 +83,52 @@ struct WorkspaceRecoveryTests {
     }
 
     @MainActor
+    @Test func demoSeedRetriesOnlyUnfinishedWorkAndKeepsBenchmarkFallback() async throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../examples/demo-workspace").standardizedFileURL
+        let workspace = try DemoWorkspace.prepare(destinationRoot: directory.url, bundledDemoURL: source)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DemoRegistryProtocol.self]
+        let datasets = URLSession(configuration: configuration)
+        defer { datasets.invalidateAndCancel() }
+        let state = makeState(workspace)
+        state.client.connect(to: try #require(URL(string: "http://seed.test")))
+        let marker = DemoWorkspace.marker(in: workspace)
+
+        var connectionChecks = 0
+        await #expect(throws: CancellationError.self) {
+            try await DemoWorkspace.seed(client: state.client, workspace: workspace, datasetSession: datasets) {
+                connectionChecks += 1
+                return connectionChecks == 1
+            }
+        }
+        #expect(DemoRegistryProtocol.seed.posts.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+
+        await #expect(throws: NSError.self) {
+            try await DemoWorkspace.seed(client: state.client, workspace: workspace, datasetSession: datasets)
+        }
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        #expect(DemoRegistryProtocol.seed.posts == ["datasets", "factors", "factors", "runs", "runs"])
+
+        try await DemoWorkspace.seed(client: state.client, workspace: workspace, datasetSession: datasets)
+        let successfulPosts = DemoRegistryProtocol.seed.posts
+        #expect(successfulPosts == ["datasets", "factors", "factors", "runs", "runs", "runs"])
+        #expect(try String(contentsOf: marker, encoding: .utf8) == #"{"version":1}"#)
+
+        try await DemoWorkspace.seed(client: state.client, workspace: workspace, datasetSession: datasets)
+        #expect(DemoRegistryProtocol.seed.posts == successfulPosts)
+
+        await state.refreshAll()
+        #expect(state.isConnected)
+        #expect(state.factors.map(\.id) == ["demo_momentum_20", "demo_channel_40"])
+        #expect(state.runs.map(\.strategyId) == ["demo_rank_multifactor", "demo_rule_turtle_4h"])
+        #expect(state.selectedSymbol == "US:BENCH")
+    }
+
+    @MainActor
     @Test func searchShowsIntradayAndOpensDailyFirstWhenBothExist() throws {
         let sources = try [
             source("z-daily", frequency: "1d"),
@@ -160,6 +206,8 @@ private func source(_ id: String, frequency: String, market: String = "US", stat
 }
 
 private final class DemoRegistryProtocol: URLProtocol {
+    static let seed = DemoSeedFixture()
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -167,8 +215,12 @@ private final class DemoRegistryProtocol: URLProtocol {
     override func startLoading() {
         do {
             let url = try #require(request.url)
-            let data = try payload(for: url)
-            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+            let (status, data) = if url.host == "seed.test", ["datasets", "factors", "runs"].contains(url.lastPathComponent) {
+                try Self.seed.respond(to: request, url: url)
+            } else {
+                (200, try payload(for: url))
+            }
+            let response = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
                                                         headerFields: ["Content-Type": "application/json"]))
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
@@ -220,5 +272,79 @@ private final class DemoRegistryProtocol: URLProtocol {
     private var execution: ExecutionConfig {
         ExecutionConfig(signalLagBars: 1, fillPrice: "next_open", commissionBps: 0, slippageBps: 0,
                         spreadBps: 0, cashRateAnnual: nil, account: nil, constraints: nil)
+    }
+}
+
+private final class DemoSeedFixture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var posted: [String] = []
+    private var hasDataset = false
+    private var factors: [FactorSpec] = []
+    private var runs: [[String: Any]] = []
+    private var shouldFailTurtle = true
+
+    var posts: [String] { lock.withLock { posted } }
+
+    func respond(to request: URLRequest, url: URL) throws -> (Int, Data) {
+        try lock.withLock {
+            let endpoint = url.lastPathComponent
+            if request.httpMethod == "GET" {
+                switch endpoint {
+                case "datasets":
+                    return (200, Data((hasDataset ? #"[{"id":"demo_sector"}]"# : "[]").utf8))
+                case "factors": return (200, try JSONEncoder().encode(factors))
+                default: return (200, try JSONSerialization.data(withJSONObject: runs))
+                }
+            }
+
+            posted.append(endpoint)
+            switch endpoint {
+            case "datasets":
+                #expect(url.query == "id=demo_sector&source=demo_us_daily")
+                #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/vnd.apache.arrow.stream")
+                hasDataset = true
+                return (201, Data("{}".utf8))
+            case "factors":
+                let factor = try JSONDecoder().decode(FactorSpec.self, from: body(request))
+                factors.append(factor)
+                return (201, try JSONEncoder().encode(factor))
+            default:
+                let payload = try #require(try JSONSerialization.jsonObject(with: body(request)) as? [String: Any])
+                let strategy = try #require(payload["strategy"] as? [String: Any])
+                let id = try #require(strategy["id"] as? String)
+                if id == "demo_rule_turtle_4h", shouldFailTurtle {
+                    shouldFailTurtle = false
+                    return (500, Data(#"{"error":"injected Turtle failure"}"#.utf8))
+                }
+                let zero: [String: Any] = ["total_return": 0, "cagr": 0, "annual_vol": 0, "sharpe": 0,
+                                           "sortino": 0, "max_dd": 0, "calmar": 0, "turnover_annual": 0,
+                                           "win_rate": 0, "trade_count": 0]
+                let run: [String: Any] = [
+                    "run_id": id, "strategy_id": id, "strategy_name": strategy["name"] ?? "",
+                    "change_note": strategy["change_note"] ?? "", "created_at": "", "created_by": "user",
+                    "verdict": "", "verdict_reason": "", "cost_sensitivity": [], "yearly_returns": [],
+                    "snooping_guard": ["oos_window": [], "oos_access_count": 0, "is_truly_unseen": true, "compliance_warnings": []],
+                    "metrics": ["full": zero, "in_sample": zero, "out_of_sample": zero,
+                                "benchmark_full": zero, "benchmark_oos": zero]
+                ]
+                runs.append(run)
+                return (201, try JSONSerialization.data(withJSONObject: run))
+            }
+        }
+    }
+
+    private func body(_ request: URLRequest) throws -> Data {
+        if let data = request.httpBody { return data }
+        let stream = try #require(request.httpBodyStream)
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return data
     }
 }

@@ -16,7 +16,7 @@ struct LocalizationRenderingTests {
         ]
         let compound: Set<String> = [
             "%@ %lld 项", "%lld 只标的，%lld 笔交易", "%lld 行（%lld ms）",
-            "已注册数据源 %@（%lld 个标的）", "正在评估 %@（%@）… 已等待 %lld 秒"
+            "已注册数据源 %@（%lld 个标的）"
         ]
 
         for language in Catalog.languages {
@@ -48,12 +48,10 @@ struct LocalizationRenderingTests {
 
         let bundle = try compiled.bundle(for: "en")
         let locale = Locale(identifier: "en")
-        #expect(String(localized: "正在评估 \("Momentum")（\("US Equities")）…", bundle: bundle, locale: locale)
-                == "Evaluating Momentum (US Equities)…")
-        for (number, noun, trade, run, task, bar, second, row, client) in [
-            (0, "symbols", "trades", "runs", "tasks", "bars", "seconds", "rows", "clients"),
-            (1, "symbol", "trade", "run", "task", "bar", "second", "row", "client"),
-            (2, "symbols", "trades", "runs", "tasks", "bars", "seconds", "rows", "clients")
+        for (number, noun, trade, run, task, bar, row, client) in [
+            (0, "symbols", "trades", "runs", "tasks", "bars", "rows", "clients"),
+            (1, "symbol", "trade", "run", "task", "bar", "row", "client"),
+            (2, "symbols", "trades", "runs", "tasks", "bars", "rows", "clients")
         ] {
             #expect(String(localized: "\(number) 只", bundle: bundle, locale: locale) == "\(number) \(noun)")
             #expect(String(localized: "\(number) 笔", bundle: bundle, locale: locale) == "\(number) \(trade)")
@@ -66,8 +64,6 @@ struct LocalizationRenderingTests {
                     == "Agent ready: \(number) \(client) added")
             #expect(String(localized: "已注册数据源 \("US Daily")（\(number) 个标的）", bundle: bundle, locale: locale)
                     == "Registered source US Daily (\(number) \(noun))")
-            #expect(String(localized: "正在评估 \("Momentum")（\("US Equities")）… 已等待 \(number) 秒", bundle: bundle, locale: locale)
-                    == "Evaluating Momentum (US Equities)… \(number) \(second) elapsed")
             #expect(String(localized: "\(number) 只标的，\(1) 笔交易", bundle: bundle, locale: locale) == "\(number) \(noun), 1 trade")
             #expect(String(localized: "\(1) 只标的，\(number) 笔交易", bundle: bundle, locale: locale) == "1 symbol, \(number) \(trade)")
             #expect(String(localized: "\(number) 行（\(12) ms）", bundle: bundle, locale: locale) == "\(number) \(row) (12 ms)")
@@ -122,6 +118,14 @@ struct LocalizationRenderingTests {
                     }
                 }
             }
+
+            let actionWidths = ["打开示例工作区", "新建因子", "接入 Agent"].map { key in
+                WidthBudget.Font(size: 13).width(of: bundle.localizedString(forKey: key, value: nil, table: nil))
+            }
+            let actionRow = actionWidths.reduce(0, +) + 3 * 24 + 2 * 8
+            let factorCardWidth = ContentView.minimumWindowWidth - ContentView.contentLeading
+                - ResizableSidebarPage.widthRange.upperBound - ResizableSidebarPage.dividerWidth
+            #expect(actionRow <= factorCardWidth - 48, "\(language) factor empty state needs \(actionRow) pt")
 
             // SourceRow displays market, frequency and optional coverage as three text fields.
             let sidebarFont = WidthBudget.Font(size: 10)
@@ -266,6 +270,8 @@ private struct WidthBudget {
         // Two sheet tabs share 560 pt, with a 40 pt edge reserve, an 8 pt gap, 24 pt padding, and icon + label gap.
         uses["数据源"] = [WidthBudget(208, Font(size: 13))]
         uses["标的池"] = [WidthBudget(208, Font(size: 13))]
+        uses["打开示例工作区"] = [WidthBudget(144, Font(size: 13))]
+        uses["新建因子"] = [WidthBudget(100, Font(size: 13))]
         for key in ["保存中…", "保存为新运行", "重置"] {
             uses[key, default: []].append(WidthBudget(120, Font(size: 13)))
         }
@@ -646,9 +652,11 @@ private struct WidthBudget {
         .init(140, Font(size: 13), [
             "在 Finder 中显示", "打开工作区…",
         ]),
+        // Factor empty-state row at the minimum window and maximum sidebar widths, reserving 48 pt for insets, 72 for button edges and 16 for gaps.
+        .init(100, Font(size: 13), ["接入 Agent"]),
         // Acknowledgments view button: 640 - 48 grouped outer margins - 36 row insets - 440 license-title and gap reserve - 30 native button edges.
         .init(86, Font(size: 13), [
-            "查看",
+            "查看", "重播开场动画",
         ]),
         // Two-action prompts and empty-state controls: 440 pt compact dialog reserve - 40 content margins - 2 × 24 native button edges - 16 gap leaves 336 for copy and paired use.
         .init(144, Font(size: 13), [

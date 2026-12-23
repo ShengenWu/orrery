@@ -230,6 +230,10 @@ final class AppState: ObservableObject {
     @Published var showTranslocationNotice = false
     @Published private(set) var workspaceURL: URL
     @Published private(set) var workspaceGeneration: UInt64 = 0
+    @Published var demoSeedInProgress: UInt64?
+    var demoSeedAttempt: UInt64?
+    var demoSeedTask: Task<Void, Never>?
+    var demoSeedConnectionEpoch: UInt64 { recoveryEpoch }
     @Published private(set) var isSwitchingWorkspace = false
     @Published private(set) var isWorkspaceHandoff = false
     @Published private(set) var recentWorkspaces: [RecentWorkspace] = []
@@ -507,6 +511,7 @@ final class AppState: ObservableObject {
         let result = await engineManager.switchWorkspace(to: target, initIfMissing: false) {
             isWorkspaceHandoff = true
             workspaceGeneration &+= 1
+            demoSeedTask?.cancel()
             isConnected = false
             isAgentLive = false
             agentWorking = false
@@ -929,6 +934,7 @@ final class AppState: ObservableObject {
     func shutdownEngine() {
         isShuttingDown = true
         workspaceGeneration &+= 1
+        demoSeedTask?.cancel()
         recoveryTask?.cancel()
         uiContextSyncTask?.cancel()
         agentIdle?.cancel()
@@ -1001,7 +1007,10 @@ final class AppState: ObservableObject {
             self.isConnected = false
             self.statusBanner = String(localized: "无法连接引擎 (\(client.baseURL.absoluteString))：\(error.localizedDescription)")
         }
-        if isCurrentConnection(generation: generation, epoch: epoch) { initialLoadDone = true }
+        if isCurrentConnection(generation: generation, epoch: epoch) {
+            initialLoadDone = true
+            if isConnected { seedDemoWorkspace(automatically: true) }
+        }
     }
 
     private func benchmarkFallback(for symbol: String, in workspace: WorkspaceInfo) async -> String? {
