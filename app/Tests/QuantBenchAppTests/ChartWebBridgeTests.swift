@@ -105,7 +105,7 @@ struct ChartWebBridgeTests {
         chart.coordinator.flushPending()
         let small = try await chart.wait(until: chart.deadline) {
             let rows = try await chart.legend().readouts
-            return rows.last?.contains("9999.9") == true
+            return rows.last == "VOL MA 5/20  10000 / 9998 / 9990"
         }
         let rows = try await chart.legend().readouts
         print("Small volume: \(rows)")
@@ -116,10 +116,30 @@ struct ChartWebBridgeTests {
                 true;
                 """)
             let found = try await chart.wait(until: chart.deadline) {
-                try await chart.legend().readouts.last == "VOL MA 5/20  9999.9 / 9997.9 / 9990.4"
+                try await chart.legend().readouts.last == "VOL MA 5/20  10000 / 9998 / 9990"
             }
             #expect(found, "Small values must remain unscaled in \(language)")
         }
+
+        chart.coordinator.pendingBundle = try fixture(symbol: "THIRDS", repeatingMean: true)
+        chart.coordinator.flushPending()
+        let defaultMean = try await chart.wait(until: chart.deadline) {
+            try await chart.legend().readouts.last == "VOL MA 5/20  1001 / 1000 / 1000"
+        }
+        print("Fractional 5/20 volume means: \(try await chart.legend().readouts)")
+        #expect(defaultMean, "5/20 fractional means must round to integer shares")
+        _ = try await chart.webView.evaluateJavaScript("""
+            const thirdsSettings = \(config);
+            thirdsSettings.volume.movingAverages.params.fast = 3;
+            qbChart.setIndicators(thirdsSettings, { title: 'Test', language: 'en' });
+            true;
+            """)
+        let thirds = try await chart.wait(until: chart.deadline) {
+            try await chart.legend().readouts.last == "VOL MA 3/20  1001 / 1000 / 1000"
+        }
+        let thirdsRows = try await chart.legend().readouts
+        print("Repeating 3001/3 volume mean: \(thirdsRows)")
+        #expect(thirds, "Repeating 3001/3 mean must round to integer shares: \(thirdsRows)")
     }
 
     private func assertNormalLegend(_ legend: ChartHarness.Legend, phase: String) throws {
@@ -134,13 +154,13 @@ struct ChartWebBridgeTests {
         #expect(legend.errors.isEmpty)
     }
 
-    private func fixture(symbol: String, volumeBase: Double = 1_000) throws -> ChartBundle {
+    private func fixture(symbol: String, volumeBase: Double = 1_000, repeatingMean: Bool = false) throws -> ChartBundle {
         let firstDay = Date(timeIntervalSince1970: 1_704_067_200)
         let candles = (0..<300).map { index in
             let day = firstDay.addingTimeInterval(Double(index) * 86_400)
             let price = 50 + Double(index) / 10
             return OhlcvBar(time: String(day.ISO8601Format().prefix(10)), open: price, high: price + 2,
-                            low: price - 1, close: price + 1, volume: volumeBase + Double(index), dividend: 0)
+                            low: price - 1, close: price + 1, volume: repeatingMean ? (index == 299 ? 1001 : 1000) : volumeBase + Double(index), dividend: 0)
         }
         let runID = "fixture-strategy-run"
         let trades = [40, 240].map { index in
@@ -185,7 +205,7 @@ private final class ChartHarness: NSObject, WKScriptMessageHandler {
     private(set) var readyCount = 0
     private(set) var logs: [String] = []
     private let clock = ContinuousClock()
-    var deadline: ContinuousClock.Instant { clock.now + .seconds(20) }
+    var deadline: ContinuousClock.Instant { clock.now + .seconds(5) }
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -212,7 +232,7 @@ private final class ChartHarness: NSObject, WKScriptMessageHandler {
         coordinator.pendingIndicators.overlays = [IndicatorInstance(kind: .sma)]
         setActive(true)
         try #require(webView.window == nil)
-        let limit = deadline
+        let limit = clock.now + .seconds(20)
         try #require(webView.loadFileURL(html, allowingReadAccessTo: html.deletingLastPathComponent()) != nil)
         let ready = try await wait(until: limit) { readyCount == 1 }
         try #require(ready, "Initial document must emit main-frame onChartReady")

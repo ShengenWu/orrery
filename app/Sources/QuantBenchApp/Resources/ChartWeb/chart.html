@@ -485,7 +485,7 @@
       }
       volumeFormatterLanguage = lang;
     }
-    return Math.abs(value) < 10000 ? String(value) : volumeFormatter.format(value);
+    return Math.abs(value) < 10000 ? String(Math.round(value)) : volumeFormatter.format(value);
   }
 
   function updateIndicatorValues() {
