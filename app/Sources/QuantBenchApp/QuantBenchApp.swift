@@ -157,6 +157,48 @@ enum DataCreateTab: Hashable, Identifiable {
     var id: Self { self }
 }
 
+struct EngineRecoveryState {
+    private(set) var recoveryEpoch: UInt64 = 0
+    private(set) var isInterrupted = false
+    private var attempts: [URL: [ContinuousClock.Instant]] = [:]
+    private var needsStableConnection = false
+    private var connectedSince: ContinuousClock.Instant?
+
+    mutating func resetConnection() {
+        isInterrupted = false
+        needsStableConnection = false
+        connectedSince = nil
+    }
+
+    mutating func beginConnection() {
+        isInterrupted = false
+    }
+
+    mutating func didConnect(at now: ContinuousClock.Instant) {
+        if connectedSince == nil { connectedSince = now }
+    }
+
+    mutating func disconnect(workspace: URL, at now: ContinuousClock.Instant, canRecover: Bool) -> Bool {
+        guard !isInterrupted else { return false }
+        isInterrupted = true
+        let wasStable = connectedSince.map { now - $0 >= .seconds(30) } ?? false
+        connectedSince = nil
+        guard canRecover, !needsStableConnection || wasStable else { return false }
+
+        // Retain recent attempts across handoffs so revisiting a workspace keeps its budget.
+        let cutoff = now - .seconds(600)
+        attempts = attempts.compactMapValues { times in
+            let recent = times.filter { $0 > cutoff }
+            return recent.isEmpty ? nil : recent
+        }
+        guard attempts[workspace, default: []].count < 3 else { return false }
+        attempts[workspace, default: []].append(now)
+        needsStableConnection = true
+        recoveryEpoch &+= 1
+        return true
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     private static let factorEvaluationCacheCapacity = 32
@@ -180,8 +222,8 @@ final class AppState: ObservableObject {
     private let explicitExternalEngineURL: URL?
     private var didBootstrap = false
     private var isShuttingDown = false
-    private var didRetryDisconnect = false
-    private var isRecoveringEngine = false
+    private var recovery = EngineRecoveryState()
+    private var recoveryEpoch: UInt64 { recovery.recoveryEpoch }
 
     @Published private(set) var engineMode: EngineMode = .managed
     @Published private(set) var engineStartError: String?
@@ -474,8 +516,7 @@ final class AppState: ObservableObject {
             uiContextSyncTask = nil
             agentIdle?.cancel()
             agentIdle = nil
-            isRecoveringEngine = false
-            didRetryDisconnect = false
+            recovery.resetConnection()
             await client.cancelInFlightRequests()
             await drainBacktests()
         }
@@ -491,8 +532,9 @@ final class AppState: ObservableObject {
             preferences.set(workspaceURL.path, forKey: "workspacePath")
             recentWorkspaces = recentStore.recordOpened(target, replacing: recentPath)
             let generation = workspaceGeneration
+            let epoch = recoveryEpoch
             await refreshAll()
-            guard isCurrentGeneration(generation) else { return }
+            guard isCurrentConnection(generation: generation, epoch: epoch), isConnected else { return }
             attachEvents()
             refreshAgentMCPStatuses()
             recentWorkspaces = recentStore.recordOpened(target, name: workspace?.name)
@@ -604,14 +646,14 @@ final class AppState: ObservableObject {
 
     private var latestSources: [SourceInfo] { sources.isEmpty ? (workspace?.sources ?? []) : sources }
 
-    /// Sources usable with a market (same market, daily).
+    /// Active sources usable with a market.
     func sources(forMarket market: String?) -> [SourceInfo] {
-        latestSources.filter { $0.isActive && $0.market == market && $0.frequency == "1d" }
+        latestSources.filter { $0.isActive && $0.market == market }
     }
 
     /// Every source of a market, intraday included (the K-line page can show any of them).
     func chartSources(forMarket market: String?) -> [SourceInfo] {
-        latestSources.filter { $0.isActive && $0.market == market }
+        sources(forMarket: market)
     }
 
     func primarySource(forMarket market: String?) -> String? {
@@ -627,7 +669,10 @@ final class AppState: ObservableObject {
     }
 
     private var chartRun: BacktestRunSummary? {
-        runs.first(where: { $0.runId == selectedRunId })
+        guard let run = runs.first(where: { $0.runId == selectedRunId }) else { return nil }
+        let runMarket = workspace?.universe(run.universeId)?.market
+            ?? latestSources.first(where: { $0.id == run.sourceId })?.market
+        return runMarket == nil || runMarket == marketOf(selectedSymbol) ? run : nil
     }
 
     private var historicalChartSourceId: String? {
@@ -681,7 +726,7 @@ final class AppState: ObservableObject {
         return ChartRequest(
             symbol: selectedSymbol, sourceId: sourceId,
             universeId: chartRun?.universeId.flatMap { $0.isEmpty ? nil : $0 } ?? effectiveEvalUniverse?.id,
-            runId: selectedRunId, factorId: chartFactorId, timeframe: chartTimeframe
+            runId: chartRun?.runId, factorId: chartFactorId, timeframe: chartTimeframe
         )
     }
 
@@ -771,8 +816,9 @@ final class AppState: ObservableObject {
             return
         }
 
+        let epoch = recoveryEpoch
         await refreshAll()
-        guard isCurrentGeneration(generation), !didRetryDisconnect else { return }
+        guard isCurrentConnection(generation: generation, epoch: epoch), isConnected else { return }
         if RecentWorkspacesStore.isValidWorkspace(at: target), let workspace {
             recentWorkspaces = recentStore.recordOpened(target, name: workspace.name, replacing: savedPath)
             recentWorkspaceValidity = recentStore.validateAll()
@@ -787,8 +833,12 @@ final class AppState: ObservableObject {
         engineMode = connection.mode
         engineStartError = nil
         statusBanner = nil
+        recovery.beginConnection()
         let generation = workspaceGeneration
-        engineManager.onManagedExit = { [weak self] _ in self?.scheduleRecovery(generation: generation) }
+        let epoch = recoveryEpoch
+        engineManager.onManagedExit = { [weak self] _ in
+            self?.handleManagedDisconnect(generation: generation, epoch: epoch)
+        }
     }
 
     private func reportStartFailure(_ error: EngineStartError) {
@@ -811,58 +861,66 @@ final class AppState: ObservableObject {
                             : String(localized: "无法确认或停止该工作区的引擎，请检查进程后重新打开工作区。")
     }
 
+    private func isCurrentConnection(generation: UInt64, epoch: UInt64) -> Bool {
+        isCurrentGeneration(generation) && recoveryEpoch == epoch && !recovery.isInterrupted
+    }
+
     private func attachEvents() {
         let generation = workspaceGeneration
-        let isRetryConnection = didRetryDisconnect
+        let epoch = recoveryEpoch
         client.connectEvents(
             onEvent: { [weak self] data in
-                guard let self, self.isCurrentGeneration(generation),
-                      self.didRetryDisconnect == isRetryConnection else { return }
+                guard let self, self.isCurrentConnection(generation: generation, epoch: epoch) else { return }
                 self.handleEvent(data)
             },
             onStatus: { [weak self] ok in
-                guard let self, self.isCurrentGeneration(generation),
-                      self.didRetryDisconnect == isRetryConnection else { return }
+                guard let self, self.isCurrentConnection(generation: generation, epoch: epoch) else { return }
                 self.isAgentLive = ok
-                guard !ok else { return }
-                self.agentWorking = false
-                self.agentTool = nil
-                self.agentCalls = 0
-                self.agentIdle?.cancel()
-                if self.isConnected { self.scheduleRecovery(generation: generation) }
-                if !self.isExternalEngine { self.isConnected = false }
+                if ok, self.isConnected {
+                    self.recovery.didConnect(at: ContinuousClock().now)
+                } else if !ok, self.isExternalEngine {
+                    self.clearAgentActivity()
+                } else if !ok {
+                    self.handleManagedDisconnect(generation: generation, epoch: epoch)
+                }
             }
         )
     }
 
-    private func scheduleRecovery(generation: UInt64) {
-        guard isCurrentGeneration(generation), !isExternalEngine, !didRetryDisconnect,
-              recoveryTask == nil else { return }
+    private func handleManagedDisconnect(generation: UInt64, epoch: UInt64) {
+        guard isCurrentConnection(generation: generation, epoch: epoch), !isExternalEngine else { return }
+        isConnected = false
+        isAgentLive = false
+        clearAgentActivity()
+        initialLoadDone = true
+        client.disconnectEvents()
+        guard recovery.disconnect(workspace: EngineProcessManager.canonical(workspaceURL),
+                                  at: ContinuousClock().now, canRecover: recoveryTask == nil) else { return }
+
         recoveryTask = Task { [weak self] in
-            guard let self, self.isCurrentGeneration(generation), !Task.isCancelled else { return }
-            await self.recoverEngineOnce(generation: generation)
-            if self.workspaceGeneration == generation { self.recoveryTask = nil }
+            guard let self, self.isCurrentGeneration(generation) else { return }
+            defer { if self.workspaceGeneration == generation { self.recoveryTask = nil } }
+            await self.recoverEngine(generation: generation)
         }
     }
 
-    private func recoverEngineOnce(generation: UInt64) async {
-        guard isCurrentGeneration(generation), !isRecoveringEngine, !didRetryDisconnect else { return }
-        isRecoveringEngine = true
-        didRetryDisconnect = true
-        defer { if workspaceGeneration == generation { isRecoveringEngine = false } }
-        isConnected = false
-        isAgentLive = false
+    private func clearAgentActivity() {
         agentWorking = false
-        client.disconnectEvents()
+        agentTool = nil
+        agentCalls = 0
+        agentIdle?.cancel()
+    }
 
+    private func recoverEngine(generation: UInt64) async {
+        let epoch = recoveryEpoch
         let result = await engineManager.startIfNeeded(workspace: workspaceURL, explicitURL: nil,
                                                        initIfMissing: canInitializeWorkspace)
-        guard isCurrentGeneration(generation), !Task.isCancelled else { return }
+        guard isCurrentGeneration(generation), recoveryEpoch == epoch else { return }
         switch result {
         case .success(let connection):
             applyConnection(connection)
             await refreshAll()
-            if isCurrentGeneration(generation), isConnected { attachEvents() }
+            if isCurrentConnection(generation: generation, epoch: epoch), isConnected { attachEvents() }
         case .failure(let error):
             reportStartFailure(error)
         }
@@ -881,15 +939,19 @@ final class AppState: ObservableObject {
     }
 
     func refreshAll() async {
-        guard canUseWorkspace else { return }
+        guard canUseWorkspace, !recovery.isInterrupted else { return }
         let generation = workspaceGeneration
-        let startedAfterRetry = didRetryDisconnect
+        let epoch = recoveryEpoch
         do {
             async let wsReq = client.fetchWorkspace()
             async let facReq = client.fetchFactors()
             async let runsReq = client.fetchRuns()
             let (ws, fetchedFactors, fetchedRuns) = try await (wsReq, facReq, runsReq)
-            guard isCurrentGeneration(generation), didRetryDisconnect == startedAfterRetry else { return }
+            guard isCurrentConnection(generation: generation, epoch: epoch) else { return }
+
+            let symbol = selectedSymbol
+            let fallback = await benchmarkFallback(for: symbol, in: ws)
+            guard isCurrentConnection(generation: generation, epoch: epoch) else { return }
 
             let priorEval = evalSourceId ?? defaultEvalSourceId
             let priorChart = chartSourceId ?? defaultChartSourceId
@@ -903,12 +965,14 @@ final class AppState: ObservableObject {
             sourceLoadGeneration &+= 1
             sources = []
             isLoadingSources = false
-            reconcileSourceSelections(priorEval: priorEval, priorChart: priorChart)
-            self.isConnected = true
-            if !ws.sources.contains(where: { $0.market == marketOf(selectedSymbol) }),
-               let m = ws.markets.first {
-                selectedSymbol = m.defaultBenchmark
+            let didFallback = selectedSymbol == symbol && fallback != nil
+            if selectedSymbol == symbol, let fallback {
+                selectedSymbol = fallback
+                chartSourceId = nil
+                chartRequiresSource = false
             }
+            reconcileSourceSelections(priorEval: priorEval, priorChart: didFallback ? nil : priorChart)
+            self.isConnected = true
             self.factors = fetchedFactors
             if selectedFactorId == nil {
                 selectedFactorId = fetchedFactors.first?.id
@@ -925,7 +989,7 @@ final class AppState: ObservableObject {
             case .strategies:
                 if let rid = selectedRunId {
                     await loadEquity(runId: rid)
-                    if isCurrentGeneration(generation) { await loadRunSymbols(runId: rid) }
+                    if isCurrentConnection(generation: generation, epoch: epoch) { await loadRunSymbols(runId: rid) }
                 }
             case .chart:
                 await loadChart()
@@ -933,11 +997,43 @@ final class AppState: ObservableObject {
                 await loadSources()
             }
         } catch {
-            guard isCurrentGeneration(generation), didRetryDisconnect == startedAfterRetry else { return }
+            guard isCurrentConnection(generation: generation, epoch: epoch) else { return }
             self.isConnected = false
             self.statusBanner = String(localized: "无法连接引擎 (\(client.baseURL.absoluteString))：\(error.localizedDescription)")
         }
-        if isCurrentGeneration(generation) { initialLoadDone = true }
+        if isCurrentConnection(generation: generation, epoch: epoch) { initialLoadDone = true }
+    }
+
+    private func benchmarkFallback(for symbol: String, in workspace: WorkspaceInfo) async -> String? {
+        let market = marketOf(symbol)
+        let activeSources = workspace.sources.filter(\.isActive)
+        let marketSources = activeSources.filter { $0.market == market }
+        guard !marketSources.isEmpty else {
+            let defaultMarket = workspace.universe(workspace.defaultUniverse)?.market
+            let availableMarkets = workspace.markets.filter { market in
+                activeSources.contains { $0.market == market.market }
+            }
+            return (availableMarkets.first { $0.market == defaultMarket } ?? availableMarkets.first)?.defaultBenchmark
+        }
+
+        guard let benchmark = workspace.market(market)?.defaultBenchmark, benchmark != symbol,
+              !workspace.universes.contains(where: { $0.market == market && $0.symbols.contains(symbol) }),
+              let code = symbol.split(separator: ":").last else { return nil }
+        // A source failure leaves membership unknown. Only an exact miss from every source
+        // establishes that an instrument outside the loaded universes is unavailable.
+        return await withTaskGroup(of: Bool?.self) { group in
+            for source in marketSources {
+                group.addTask {
+                    let hits = try? await self.client.searchInstruments(sourceId: source.id, query: String(code), limit: 1)
+                    return hits.map { $0.contains { $0.id == symbol } }
+                }
+            }
+            for await exists in group where exists != false {
+                group.cancelAll()
+                return nil
+            }
+            return benchmark
+        }
     }
 
     func loadEquity(runId: String) async {
@@ -1408,17 +1504,41 @@ final class AppState: ObservableObject {
     func focusTrade(_ trade: TradeRecord) {
         guard canUseWorkspace else { return }
         selectedTradeId = trade.id
-        if let date = QB.parseBarTime(trade.date) {
-            let cal = Calendar.current
-            if let from = cal.date(byAdding: .day, value: -45, to: date),
-               let to = cal.date(byAdding: .day, value: 45, to: date) {
-                chartFocusRange = [
-                    QB.dateParser.string(from: from),
-                    QB.dateParser.string(from: to)
-                ]
-            }
-        }
+        chartFocusRange = Self.tradeFocusRange(date: trade.date, timeframe: chartTimeframe,
+                                              market: marketOf(selectedSymbol))
         workspaceTask { _ in await self.syncUiContext() }
+    }
+
+    static func tradeFocusRange(date raw: String, timeframe: String, market: String?) -> [String]? {
+        guard let date = QB.parseBarTime(raw) ?? Double(raw).flatMap({ seconds in
+            seconds.isFinite ? Date(timeIntervalSince1970: seconds) : nil
+        }) else { return nil }
+
+        // Match the engine's daily and session-anchored 4h annualization. For native
+        // intraday bars, estimate from the regular session length and bar duration.
+        let tradingDays: Double
+        let sessionMinutes: Double
+        switch market {
+        case "CRYPTO": (tradingDays, sessionMinutes) = (365, 1440)
+        case "CN": (tradingDays, sessionMinutes) = (242, 240)
+        case "HK": (tradingDays, sessionMinutes) = (246, 330)
+        default: (tradingDays, sessionMinutes) = (252, 390)
+        }
+        let barsPerYear: Double
+        switch timeframe {
+        case "1w": barsPerYear = 52
+        case "4h": barsPerYear = tradingDays * (market == "CRYPTO" ? 6 : 2)
+        case "1h": barsPerYear = tradingDays * ceil(sessionMinutes / 60)
+        case "5m": barsPerYear = tradingDays * sessionMinutes / 5
+        case "1m": barsPerYear = tradingDays * sessionMinutes
+        default: barsPerYear = tradingDays
+        }
+        let span = 60 * 365 * 86400 / barsPerYear
+        let bounds = [date.addingTimeInterval(-span), date.addingTimeInterval(span)]
+        if timeframe == "1d" || timeframe == "1w" {
+            return bounds.map { QB.dateParser.string(from: $0) }
+        }
+        return bounds.map { $0.ISO8601Format() }
     }
 
     func syncUiContext() async {

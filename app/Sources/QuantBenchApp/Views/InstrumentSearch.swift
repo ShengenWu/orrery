@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// ⌘K: search instruments across every registered daily source, grouped by global id.
+/// ⌘K: search instruments across every active source, grouped by global id.
 struct InstrumentSearchSheet: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
@@ -14,9 +14,15 @@ struct InstrumentSearchSheet: View {
     struct Hit: Identifiable, Hashable {
         let id: String
         let name: String?
-        let kind: String?
-        /// Sources that have this instrument, primary source first.
-        let sources: [String]
+        struct Source: Hashable {
+            let id: String
+            let name: String
+            let frequency: String
+
+            var label: String { "\(name) (\(frequency))" }
+        }
+
+        let sources: [Source]
         let range: String
     }
 
@@ -37,7 +43,7 @@ struct InstrumentSearchSheet: View {
                     Text(verbatim: hit.id).font(.body.monospaced().weight(.medium))
                     Text(verbatim: hit.name ?? "").foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
-                    Text(verbatim: hit.sources.map { appState.sourceName($0) }.joined(separator: String(localized: "，")))
+                    Text(verbatim: hit.sources.map(\.label).joined(separator: String(localized: "，")))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -78,6 +84,8 @@ struct InstrumentSearchSheet: View {
         let trimmed = q.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else {
             results = []
+            selection = nil
+            isSearching = false
             return
         }
         isSearching = true
@@ -94,44 +102,57 @@ struct InstrumentSearchSheet: View {
 
     private func search(_ q: String) async -> [Hit] {
         let allSources = appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
-        let sources = allSources.filter { $0.isActive && $0.frequency == "1d" }
-        var merged: [String: (InstrumentInfo, [String])] = [:]
-        var order: [String] = []
-        await withTaskGroup(of: [InstrumentInfo].self) { group in
-            for s in sources {
-                group.addTask { (try? await appState.client.searchInstruments(sourceId: s.id, query: q, limit: 15)) ?? [] }
+        let sources = allSources.filter(\.isActive)
+        let generation = appState.workspaceGeneration
+        let client = appState.client
+        let instruments = await withTaskGroup(of: [InstrumentInfo].self) { group in
+            for source in sources {
+                group.addTask { (try? await client.searchInstruments(sourceId: source.id, query: q, limit: 15)) ?? [] }
             }
-            for await list in group {
-                for inst in list {
-                    if var entry = merged[inst.id] {
-                        entry.1.append(inst.sourceId)
-                        merged[inst.id] = entry
-                    } else {
-                        merged[inst.id] = (inst, [inst.sourceId])
-                        order.append(inst.id)
-                    }
-                }
-            }
+            var instruments: [InstrumentInfo] = []
+            for await list in group { instruments.append(contentsOf: list) }
+            return instruments
         }
-        let upper = q.uppercased()
-        let ranked = order.sorted { a, b in
+        guard generation == appState.workspaceGeneration else { return [] }
+        return Self.rankedHits(instruments, sources: sources, query: q,
+                               primarySource: { appState.primarySource(forMarket: $0) })
+    }
+
+    static func rankedHits(_ instruments: [InstrumentInfo], sources: [SourceInfo], query: String,
+                           primarySource: (String) -> String?) -> [Hit] {
+        let bySource = Dictionary(sources.filter(\.isActive).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byInstrument = Dictionary(grouping: instruments.filter { bySource[$0.sourceId] != nil }, by: \.id)
+        let upper = query.uppercased()
+        let ranked = byInstrument.keys.sorted { a, b in
             let ca = a.split(separator: ":").last.map(String.init) ?? a
             let cb = b.split(separator: ":").last.map(String.init) ?? b
-            let ka = (ca == upper ? 0 : 1, ca.hasPrefix(upper) ? 0 : 1, ca.count)
-            let kb = (cb == upper ? 0 : 1, cb.hasPrefix(upper) ? 0 : 1, cb.count)
-            return ka != kb ? ka < kb : ca < cb
+            let ka = (ca == upper ? 0 : 1, ca.hasPrefix(upper) ? 0 : 1, ca.count, ca, a)
+            let kb = (cb == upper ? 0 : 1, cb.hasPrefix(upper) ? 0 : 1, cb.count, cb, b)
+            return ka < kb
         }
         return ranked.prefix(30).compactMap { id in
-            guard let (inst, srcs) = merged[id] else { return nil }
-            let primary = appState.primarySource(forMarket: appState.marketOf(id))
-            let sortedSrcs = srcs.sorted { ($0 != primary ? 1 : 0, $0) < ($1 != primary ? 1 : 0, $1) }
-            return Hit(id: id, name: inst.name, kind: inst.kind, sources: sortedSrcs, range: String(localized: "\(inst.start) 至 \(inst.end)"))
+            let market = id.split(separator: ":").first.map(String.init) ?? ""
+            let primary = primarySource(market)
+            let matches = byInstrument[id, default: []].compactMap { instrument in
+                bySource[instrument.sourceId].map { (instrument, $0) }
+            }.sorted { lhs, rhs in
+                let a = lhs.1
+                let b = rhs.1
+                return (a.frequency != "1d" ? 1 : 0, a.id != primary ? 1 : 0, a.id)
+                     < (b.frequency != "1d" ? 1 : 0, b.id != primary ? 1 : 0, b.id)
+            }
+            guard let (instrument, _) = matches.first else { return nil }
+            let choices = matches.map { _, source in
+                Hit.Source(id: source.id, name: source.name, frequency: source.frequency)
+            }
+            return Hit(id: id, name: instrument.name, sources: choices,
+                       range: String(localized: "\(instrument.start) 至 \(instrument.end)"))
         }
     }
 
     private func open(_ id: String?) {
         guard let id, let hit = results.first(where: { $0.id == id }) else { return }
         dismiss()
-        appState.openInstrument(hit.id, sourceId: hit.sources.first)
+        appState.openInstrument(hit.id, sourceId: hit.sources.first?.id)
     }
 }
