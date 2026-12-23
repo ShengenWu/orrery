@@ -33,6 +33,9 @@ struct WindowHitTestingTests {
             }
             let plain = try #require(baseline.contentView)
             let covered = try #require(overlaid.contentView)
+            #expect(plain.bounds.size == covered.bounds.size)
+            try #require(String(describing: type(of: plain)).contains("NSHostingView"))
+            try #require(String(describing: type(of: covered)).contains("NSHostingView"))
 
             // The sidebar lists have their own AppKit hosts. Check their native hit paths
             // and require the full detail grid to stay free of any representable host.
@@ -41,8 +44,8 @@ struct WindowHitTestingTests {
                     let point = NSPoint(x: x, y: y)
                     let expected = try #require(plain.hitTest(point))
                     let actual = covered.hitTest(point)
-                    let expectedPath = hitPath(from: expected, to: plain)
-                    let actualPath = actual.map { hitPath(from: $0, to: covered) }
+                    let expectedPath = try #require(hitPath(from: expected, through: plain))
+                    let actualPath = actual.flatMap { hitPath(from: $0, through: covered) }
                     let sample = "\(page.rawValue) (\(x), \(y)): \(actualPath ?? []) vs \(expectedPath)"
                     #expect(actualPath == expectedPath, Comment(rawValue: sample))
                     #expect(actualPath?.contains { $0.contains("TargetView") } == false, Comment(rawValue: sample))
@@ -81,7 +84,8 @@ struct WindowHitTestingTests {
         // Supply coordinates that decode to the intended point for direct NSWindow dispatch.
         wheel.location = CGPoint(x: location.x, y: CGDisplayBounds(CGMainDisplayID()).height - location.y)
         let event = try #require(NSEvent(cgEvent: wheel))
-        #expect(event.type == .scrollWheel)
+        try #require(event.type == .scrollWheel)
+        try #require(event.windowNumber == 0)
         try #require(event.locationInWindow == location)
         for _ in 0..<4 where detail.contentView.bounds.origin.y == before {
             window.sendEvent(event)
@@ -186,14 +190,15 @@ struct WindowHitTestingTests {
         window.close()
     }
 
-    private func hitPath(from hit: NSView, to content: NSView) -> [String] {
+    private func hitPath(from hit: NSView, through root: NSView) -> [String]? {
         var path: [String] = []
         var current: NSView? = hit
-        while let view = current, view !== content {
+        while let view = current {
             path.append(String(describing: type(of: view)))
+            if view === root { return path }
             current = view.superview
         }
-        return path
+        return nil
     }
 
     private func descendants(of view: NSView) -> [NSView] {
@@ -234,13 +239,10 @@ struct WindowHitTestingTests {
 
 private final class OffscreenWindow: NSWindow {
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .scrollWheel, event.window == nil {
+        if event.type == .scrollWheel, event.windowNumber == 0 {
             // AppKit drops windowless CG-backed scroll events in NSWindow.sendEvent.
             // Route this test event through the actual hit view and its responder chain.
-            if let hit = contentView?.hitTest(event.locationInWindow) {
-                let scroll = (hit as? NSScrollView) ?? hit.enclosingScrollView
-                (scroll ?? hit).scrollWheel(with: event)
-            }
+            contentView?.hitTest(event.locationInWindow)?.scrollWheel(with: event)
         } else {
             super.sendEvent(event)
         }
