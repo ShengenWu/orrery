@@ -40,24 +40,7 @@ pub(super) async fn run(command: HypothesisCmd) -> Result<()> {
     match command {
         HypothesisCmd::List { workspace, json } => {
             let hypotheses = Research::open(&workspace).await?.list().await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&hypotheses)?);
-            } else {
-                println!("ID\tSTATUS\tOOS USED/BUDGET\tTITLE");
-                for hypothesis in hypotheses {
-                    let status = serde_json::to_value(hypothesis.status)?;
-                    println!(
-                        "{}\t{}\t{}/{}\t{}",
-                        hypothesis.id,
-                        status
-                            .as_str()
-                            .expect("serialized HypothesisStatus is a string"),
-                        hypothesis.oos_used,
-                        hypothesis.oos_budget,
-                        hypothesis.title,
-                    );
-                }
-            }
+            write_listing(io::stdout().lock(), &hypotheses, json)?;
         }
         HypothesisCmd::GrantOos {
             id,
@@ -118,6 +101,35 @@ pub(super) async fn run(command: HypothesisCmd) -> Result<()> {
     Ok(())
 }
 
+fn write_listing(mut output: impl Write, hypotheses: &[Hypothesis], json: bool) -> Result<()> {
+    if json {
+        writeln!(output, "{}", serde_json::to_string_pretty(hypotheses)?)?;
+        return Ok(());
+    }
+
+    writeln!(output, "ID\tSTATUS\tOOS USED/BUDGET\tTITLE")?;
+    for hypothesis in hypotheses {
+        let status = serde_json::to_value(hypothesis.status)?;
+        let title = hypothesis
+            .title
+            .replace('\t', r"\t")
+            .replace('\n', r"\n")
+            .replace('\r', r"\r");
+        writeln!(
+            output,
+            "{}\t{}\t{}/{}\t{}",
+            hypothesis.id,
+            status
+                .as_str()
+                .expect("serialized HypothesisStatus is a string"),
+            hypothesis.oos_used,
+            hypothesis.oos_budget,
+            title,
+        )?;
+    }
+    Ok(())
+}
+
 enum Research {
     Engine(LocalDaemon),
     Offline(Store),
@@ -162,5 +174,39 @@ impl Research {
             }
             Self::Offline(store) => store.grant_oos_budget(id, request),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qb_schema::HypothesisStatus;
+
+    #[test]
+    fn listing_escapes_title_controls_only_in_the_table() {
+        let hypotheses = [Hypothesis {
+            id: "h1".into(),
+            status: HypothesisStatus::Draft,
+            title: "Momentum\tvs reversal\nwith\rcontrols".into(),
+            statement: "Study".into(),
+            family: "momentum".into(),
+            created_at: "2024-01-01T00:00:00Z".into(),
+            created_by: "user".into(),
+            oos_used: 0,
+            oos_budget: 1,
+        }];
+        let mut table = Vec::new();
+        write_listing(&mut table, &hypotheses, false).unwrap();
+        assert_eq!(
+            String::from_utf8(table).unwrap(),
+            "ID\tSTATUS\tOOS USED/BUDGET\tTITLE\nh1\tdraft\t0/1\tMomentum\\tvs reversal\\nwith\\rcontrols\n"
+        );
+
+        let mut output = Vec::new();
+        write_listing(&mut output, &hypotheses, true).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+            serde_json::to_value(hypotheses).unwrap()
+        );
     }
 }
