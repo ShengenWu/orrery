@@ -152,6 +152,11 @@ struct DisplayedFactorEvaluation {
     let window: EvalWindow
 }
 
+enum DataCreateTab: Hashable, Identifiable {
+    case source, universe
+    var id: Self { self }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     private static let factorEvaluationCacheCapacity = 32
@@ -227,8 +232,7 @@ final class AppState: ObservableObject {
     }
     @Published var showNewFactor = false
     @Published var showComposer = false
-    @Published var showRegisterSource = false
-    @Published var showRegisterUniverse = false
+    @Published var dataCreateTab: DataCreateTab? = nil
 
     /// Coding Agents on this Mac and whether each has `quant-bench` MCP configured.
     @Published var agentMCPStatuses: [AgentMCPStatus] = []
@@ -575,8 +579,7 @@ final class AppState: ObservableObject {
         showSymbolSearch = false
         showNewFactor = false
         showComposer = false
-        showRegisterSource = false
-        showRegisterUniverse = false
+        dataCreateTab = nil
     }
 
     func revealWorkspaceInFinder() {

@@ -1071,29 +1071,6 @@
         }
       }
     },
-    "Agent 动态": {
-      "comment": "maxWidthPt: 192; font: 11 semibold; Inspector section heading: 260 - 32 grouped margins - 20 internal inset - 16 disclosure and gap. Example uses CRYPTO:BTC-USDT.",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent 动态"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent 動態"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent Activity"
-          }
-        }
-      }
-    },
     "Agent 已就绪": {
       "comment": "maxWidthPt: 230; font: 13 semibold; Agent card heading: 312 - 32 padding - 11 circle - 18 gaps - 21 spacer reserve.",
       "localizations": {
@@ -1148,52 +1125,6 @@
                 }
               }
             }
-          }
-        }
-      }
-    },
-    "Agent 批注": {
-      "comment": "maxWidthPt: 144; font: 13 regular; Chart toolbar inspector label: 192 slot - 16 sidebar icon - 8 gap - 24 chrome; can share the row with the engine warning.",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent 批注"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent 註解"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent Notes"
-          }
-        }
-      }
-    },
-    "Agent 批注：%@": {
-      "comment": "maxWidthPt: 192; font: 11 semibold; Inspector section heading: 260 - 32 grouped margins - 20 internal inset - 16 disclosure and gap. Example uses CRYPTO:BTC-USDT.",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent 批注：%@"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent 註解：%@"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent Notes: %@"
           }
         }
       }
@@ -8065,6 +7996,29 @@
         }
       }
     },
+    "新建": {
+      "comment": "maxWidthPt: 117; font: 13 regular; Primary toolbar button accessibility label.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新增"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New"
+          }
+        }
+      }
+    },
     "新建回测": {
       "comment": "maxWidthPt: 117; font: 13 regular; Top primary actions: 1180 - 180 search - 390 title and traffic-light zone - 100 outer spacers - 120 engine slot; 390 / 2 - 2 × 12 button padding - 16 glyph - 8 gap - 30 grouping reserve.",
       "localizations": {
@@ -8107,29 +8061,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "New Factor"
-          }
-        }
-      }
-    },
-    "新建标的池": {
-      "comment": "maxWidthPt: 117; font: 13 regular; Top primary actions: 1180 - 180 search - 390 title and traffic-light zone - 100 outer spacers - 120 engine slot; 390 / 2 - 2 × 12 button padding - 16 glyph - 8 gap - 30 grouping reserve.",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新建标的池"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新增標的池"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "New Universe"
           }
         }
       }
@@ -8687,28 +8618,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Show"
-          }
-        }
-      }
-    },
-    "显示 Agent 批注与动态": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "显示 Agent 批注与动态"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "顯示 Agent 註解與動態"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show Agent Notes and Activity"
           }
         }
       }
@@ -10274,7 +10183,7 @@
       }
     },
     "注册数据源": {
-      "comment": "maxWidthPt: 117; font: 13 regular; Top primary actions: 1180 - 180 search - 390 title and traffic-light zone - 100 outer spacers - 120 engine slot; 390 / 2 - 2 × 12 button padding - 16 glyph - 8 gap - 30 grouping reserve.",
+      "comment": "maxWidthPt: 117; font: 13 regular; Data page empty-state action title.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -10292,6 +10201,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Register Source"
+          }
+        }
+      }
+    },
+    "注册数据源或新建标的池": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "注册数据源或新建标的池"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "註冊資料來源或建立標的池"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Register a data source or create a universe"
           }
         }
       }
@@ -12931,28 +12862,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Hide"
-          }
-        }
-      }
-    },
-    "隐藏 Agent 批注": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "隐藏 Agent 批注"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "隱藏 Agent 註解"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hide Agent Notes"
           }
         }
       }

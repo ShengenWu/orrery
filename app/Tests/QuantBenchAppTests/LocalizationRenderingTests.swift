@@ -168,7 +168,7 @@ struct LocalizationRenderingTests {
     }
 }
 
-private struct CompiledCatalog {
+struct CompiledCatalog {
     let root: URL
 
     init(in root: URL) throws {
@@ -263,6 +263,9 @@ private struct WidthBudget {
         uses["%lld 只"] = [WidthBudget(145, Font(size: 10))]
         uses["全部"] = [WidthBudget(71, Font(size: 13))]
         uses["周期"] = [WidthBudget(92, Font(size: 12))]
+        // Two sheet tabs share 560 pt, with a 40 pt edge reserve, an 8 pt gap, 24 pt padding, and icon + label gap.
+        uses["数据源"] = [WidthBudget(208, Font(size: 13))]
+        uses["标的池"] = [WidthBudget(208, Font(size: 13))]
         for key in ["保存中…", "保存为新运行", "重置"] {
             uses[key, default: []].append(WidthBudget(120, Font(size: 13)))
         }
@@ -286,7 +289,6 @@ private struct WidthBudget {
         "%lld 次运行": [999],
         "%lld 笔": [123_456],
         "Agent 已就绪：已添加 %lld 个客户端": [9],
-        "Agent 批注：%@": ["CRYPTO:BTC-USDT"],
         "Agent 正在工作：%@": ["evaluate_factor"],
         "Top %lld": [50],
         "Top %lld（留 %lld）": [50, 100],
@@ -430,15 +432,11 @@ private struct WidthBudget {
         ]),
         // Top primary actions: 1180 - 180 search - 390 title and traffic-light zone - 100 outer spacers - 120 engine slot; 390 / 2 - 2 × 12 button padding - 16 glyph - 8 gap - 30 grouping reserve.
         .init(117, Font(size: 13), [
-            "新建回测", "新建因子", "新建标的池", "注册数据源",
+            "新建回测", "新建因子", "新建", "注册数据源",
         ]),
         // Toolbar warning: 144 status slot - 16 warning icon - 8 gap - 24 button chrome.
         .init(96, Font(size: 13), [
             "引擎启动失败", "引擎未连接",
-        ]),
-        // Chart toolbar inspector label: 192 slot - 16 sidebar icon - 8 gap - 24 chrome; can share the row with the engine warning.
-        .init(144, Font(size: 13), [
-            "Agent 批注",
         ]),
         // Status banner actions: 720 - 28 explicit margins - 20 HStack gaps - 18 close - 500 message reserve - 24 native control padding.
         .init(130, Font(size: 13), [
@@ -679,10 +677,6 @@ private struct WidthBudget {
         // Chart picker label allowance: the 240 pt lower-pane picker reserves 104 for its value, 24 for native arrows and 14 for gap/chrome.
         .init(98, Font(size: 13), [
             "周期", "叠加策略", "副图因子",
-        ]),
-        // Inspector section heading: 260 - 32 grouped margins - 20 internal inset - 16 disclosure and gap. Example uses CRYPTO:BTC-USDT.
-        .init(192, Font(size: 11, weight: .semibold), [
-            "Agent 批注：%@", "Agent 动态",
         ]),
         // Signal reason cell: the 128 pt flexible signal header budget, using the row callout digits for the same column.
         .init(128, Font(size: 12, monospacedDigits: true), [
