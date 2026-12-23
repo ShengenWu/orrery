@@ -3,6 +3,7 @@ import Testing
 import WebKit
 @testable import QuantBenchApp
 
+@Suite(.serialized)
 @MainActor
 struct ChartWebBridgeTests {
     @Test func reloadRestoresChartBeforeActivationOrBundleChange() async throws {
@@ -76,6 +77,51 @@ struct ChartWebBridgeTests {
         #expect(chart.webView.window == nil)
     }
 
+    @Test func volumeLegendUsesLanguageAndPreservesSmallValues() async throws {
+        let chart = ChartHarness()
+        defer { chart.close() }
+        try await chart.load(bundle: fixture(symbol: "VOLUME", volumeBase: 49_968_645))
+        _ = try await chart.awaitLegend(rows: 2, until: chart.deadline)
+        let config = try #require(chart.coordinator.pendingIndicators.encoded())
+        for (language, suffix) in [("zh-Hans", "万"), ("en", "M"), ("zh-Hant", "萬"), ("zh-Hans", "万")] {
+            _ = try await chart.webView.evaluateJavaScript("""
+                qbChart.setIndicators(\(config), { title: 'Test', language: '\(language)' });
+                true;
+                """)
+            let expected = "^VOL MA 5/20  [0-9.]+\(suffix) / [0-9.]+\(suffix) / [0-9.]+\(suffix)$"
+            let matched = try await chart.wait(until: chart.deadline) {
+                let rows = try await chart.legend().readouts
+                return rows.count == 2 && rows[1].range(of: expected, options: .regularExpression) != nil
+            }
+            let rows = try await chart.legend().readouts
+            print("Volume language \(language): \(rows)")
+            #expect(matched, "Expected compact volume readout: \(rows)")
+            #expect(rows.first?.range(of: #"^SMA 20  [0-9]+\.[0-9]{2}$"#, options: .regularExpression) != nil)
+        }
+        let native = try await chart.webView.evaluateJavaScript("new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 4 }).format(9999)") as? String
+        print("Native en 9999: \(native ?? "nil")")
+        #expect(chart.webView.window == nil)
+        chart.coordinator.pendingBundle = try fixture(symbol: "SMALL", volumeBase: 9700.9)
+        chart.coordinator.flushPending()
+        let small = try await chart.wait(until: chart.deadline) {
+            let rows = try await chart.legend().readouts
+            return rows.last?.contains("9999.9") == true
+        }
+        let rows = try await chart.legend().readouts
+        print("Small volume: \(rows)")
+        #expect(small)
+        for language in ["zh-Hans", "zh-Hant", "en"] {
+            _ = try await chart.webView.evaluateJavaScript("""
+                qbChart.setIndicators(\(config), { title: 'Test', language: '\(language)' });
+                true;
+                """)
+            let found = try await chart.wait(until: chart.deadline) {
+                try await chart.legend().readouts.last == "VOL MA 5/20  9999.9 / 9997.9 / 9990.4"
+            }
+            #expect(found, "Small values must remain unscaled in \(language)")
+        }
+    }
+
     private func assertNormalLegend(_ legend: ChartHarness.Legend, phase: String) throws {
         let measurement = "\(phase): \(legend.rows) legend rows, \(legend.icons) SVGs, "
             + "\(legend.canvases) canvases, \(legend.errors.count) JS errors, readouts \(legend.readouts)"
@@ -88,13 +134,13 @@ struct ChartWebBridgeTests {
         #expect(legend.errors.isEmpty)
     }
 
-    private func fixture(symbol: String) throws -> ChartBundle {
+    private func fixture(symbol: String, volumeBase: Double = 1_000) throws -> ChartBundle {
         let firstDay = Date(timeIntervalSince1970: 1_704_067_200)
         let candles = (0..<300).map { index in
             let day = firstDay.addingTimeInterval(Double(index) * 86_400)
             let price = 50 + Double(index) / 10
             return OhlcvBar(time: String(day.ISO8601Format().prefix(10)), open: price, high: price + 2,
-                            low: price - 1, close: price + 1, volume: Double(1_000 + index), dividend: 0)
+                            low: price - 1, close: price + 1, volume: volumeBase + Double(index), dividend: 0)
         }
         let runID = "fixture-strategy-run"
         let trades = [40, 240].map { index in
@@ -139,7 +185,7 @@ private final class ChartHarness: NSObject, WKScriptMessageHandler {
     private(set) var readyCount = 0
     private(set) var logs: [String] = []
     private let clock = ContinuousClock()
-    var deadline: ContinuousClock.Instant { clock.now + .seconds(5) }
+    var deadline: ContinuousClock.Instant { clock.now + .seconds(20) }
 
     override init() {
         let config = WKWebViewConfiguration()

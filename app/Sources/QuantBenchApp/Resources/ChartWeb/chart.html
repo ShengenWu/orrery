@@ -473,12 +473,27 @@
     return row;
   }
 
+  let volumeFormatterLanguage;
+  let volumeFormatter;
+  function formatVolume(value) {
+    const lang = indicatorLabels.language || 'en';
+    if (lang !== volumeFormatterLanguage) {
+      try {
+        volumeFormatter = new Intl.NumberFormat(lang, { notation: 'compact', maximumSignificantDigits: 4 });
+      } catch (_) {
+        volumeFormatter = new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 4 });
+      }
+      volumeFormatterLanguage = lang;
+    }
+    return Math.abs(value) < 10000 ? String(value) : volumeFormatter.format(value);
+  }
+
   function updateIndicatorValues() {
     const index = legendTime === null ? rawCandles.length - 1 : candleIndices.get(legendTime);
-    for (const { readout, name, visible, result, columns } of indicatorEntries.values()) {
+    for (const { readout, name, visible, result, columns, kind } of indicatorEntries.values()) {
       const values = visible ? columns.map(([key, prefix]) => {
         const value = result[key][index];
-        return Number.isFinite(value) ? `${prefix}${value.toFixed(2)}` : null;
+        return Number.isFinite(value) ? `${prefix}${kind === 'volume' && ['volume', 'fast', 'slow'].includes(key) ? formatVolume(value) : value.toFixed(2)}` : null;
       }).filter(value => value !== null) : [];
       readout.textContent = values.length ? `${name}  ${values.join(' / ')}` : name;
     }
@@ -519,6 +534,7 @@
         const columns = specs.filter(spec => spec.enabled !== false).map(spec => spec.key);
         if (instance.kind === 'volume') columns.unshift('volume');
         const prefixes = { dif: 'DIF ', dea: 'DEA ', k: 'K ', d: 'D ', j: 'J ' };
+        entry.kind = instance.kind;
         entry.columns = columns.map(key => [key, prefixes[key] || '']);
         const row = legendRow(entry, instance, color);
         if (focused?.indicatorId === instance.id) {
