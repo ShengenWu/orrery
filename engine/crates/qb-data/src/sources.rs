@@ -358,7 +358,39 @@ impl ResolvedEvents {
 // Register while still holding the cache lock. Wait and compute only after
 // releasing it (and any registry guard). Generation Arcs stay alive in callers.
 #[derive(Clone)]
-enum SharedError { Disabled(SourceDisabledError), Message(String) }
+enum SharedError {
+    Disabled(SourceDisabledError),
+    Panel(PanelLoadError),
+    Registration(crate::registry::RegistrationLookupError),
+    Window(crate::panel::InvalidWindow),
+    Message(String),
+}
+
+impl SharedError {
+    fn from_error(error: &anyhow::Error) -> Self {
+        if let Some(error) = error.downcast_ref::<SourceDisabledError>() {
+            Self::Disabled(error.clone())
+        } else if let Some(error) = error.downcast_ref::<PanelLoadError>() {
+            Self::Panel(error.clone())
+        } else if let Some(error) = error.downcast_ref::<crate::registry::RegistrationLookupError>() {
+            Self::Registration(error.clone())
+        } else if let Some(error) = error.downcast_ref::<crate::panel::InvalidWindow>() {
+            Self::Window(error.clone())
+        } else {
+            Self::Message(format!("{error:#}"))
+        }
+    }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Disabled(error) => error.into(),
+            Self::Panel(error) => error.into(),
+            Self::Registration(error) => error.into(),
+            Self::Window(error) => error.into(),
+            Self::Message(message) => anyhow::Error::msg(message),
+        }
+    }
+}
 
 struct Flight<T> {
     result: Mutex<Option<Result<Arc<T>, SharedError>>>,
@@ -385,7 +417,7 @@ impl<T, F: FnOnce()> Leader<T, F> {
 
     fn run(mut self, compute: impl FnOnce() -> Result<Arc<T>>) -> Result<Arc<T>> {
         let result = compute();
-        self.publish(result.as_ref().map(Arc::clone).map_err(|e| e.downcast_ref::<SourceDisabledError>().cloned().map(SharedError::Disabled).unwrap_or_else(|| SharedError::Message(format!("{e:#}")))));
+        self.publish(result.as_ref().map(Arc::clone).map_err(SharedError::from_error));
         result
     }
 }
@@ -417,7 +449,7 @@ impl<T> Flight<T> {
 
     fn wait(&self) -> Result<Arc<T>> {
         let result = self.ready.wait_while(self.result.lock().unwrap(), |r| r.is_none()).unwrap();
-        result.as_ref().unwrap().clone().map_err(|e| match e { SharedError::Disabled(e) => e.into(), SharedError::Message(e) => anyhow::Error::msg(e) })
+        result.as_ref().unwrap().clone().map_err(SharedError::into_error)
     }
 }
 
@@ -479,11 +511,14 @@ struct CachedPanel {
     datasets: Vec<DatasetSnapshot>,
     event_sources: BTreeMap<String, SourceEntry>,
     incomplete: Vec<IncompleteBar>,
+    split_events: Vec<i64>,
 }
 
 impl CachedPanel {
     fn approx_bytes(&self) -> usize {
-        self.panel.approx_bytes() + self.incomplete.capacity() * std::mem::size_of::<IncompleteBar>()
+        self.panel.approx_bytes()
+            + self.incomplete.capacity() * std::mem::size_of::<IncompleteBar>()
+            + self.split_events.capacity() * std::mem::size_of::<i64>()
     }
 }
 
@@ -505,6 +540,13 @@ impl Deref for FactorPanel {
 impl FactorPanel {
     pub fn snapshot_hash(&self) -> &PanelSnapshotHash {
         self.cached.hash.get_or_init(|| panel_snapshot_hash(self))
+    }
+
+    /// Count native split observations in a UTC window, excluding warmup bars.
+    pub fn raw_split_count(&self, window: std::ops::Range<i64>) -> usize {
+        let events = &self.cached.split_events;
+        events.partition_point(|&bar| bar < window.end)
+            .saturating_sub(events.partition_point(|&bar| bar < window.start))
     }
 
     pub fn universe_snapshot(&self) -> Option<&UniverseSnapshot> {
@@ -714,7 +756,7 @@ impl FactorCache {
     /// Bind an in-memory panel to this cache, for callers that build their own panels.
     pub fn snapshot(&self, panel: Arc<MarketPanel>) -> FactorPanel {
         FactorPanel {
-            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new() }),
+            cached: Arc::new(CachedPanel { panel, hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new(), split_events: Vec::new() }),
             generation: self.generation(),
         }
     }
@@ -1022,6 +1064,34 @@ fn pending_event_health(registry: &Registry) -> BTreeMap<String, SourceHealth> {
     registry.sources.iter().filter(|(_, entry)| entry.kind == SourceKind::Events)
         .map(|(id, _)| (id.clone(), SourceHealth::pending())).collect()
 }
+
+#[derive(Debug, Clone)]
+pub enum PanelLoadError {
+    TimeframeRequired { source_id: String, frequency: String },
+    FinerTimeframe { source_id: String, timeframe: Timeframe, frequency: String },
+    EmptyUniverse { universe_id: String },
+    NoBars { source_id: String, universe_id: String, start: Option<String>, end: Option<String> },
+    MissingField { source_id: String, field: String, numeric: String, categorical: String },
+}
+
+impl std::fmt::Display for PanelLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimeframeRequired { source_id, frequency } =>
+                write!(f, "source '{source_id}' is {frequency} data: explicitly specify timeframe as 4h, 1d, or 1w"),
+            Self::FinerTimeframe { source_id, timeframe, frequency } =>
+                write!(f, "requested timeframe {timeframe} is finer than source '{source_id}' frequency {frequency}"),
+            Self::EmptyUniverse { universe_id } =>
+                write!(f, "universe '{universe_id}' has no members in the requested window"),
+            Self::NoBars { source_id, universe_id, start, end } =>
+                write!(f, "source '{source_id}' returned no bars for universe '{universe_id}' in {start:?}..{end:?}"),
+            Self::MissingField { source_id, field, numeric, categorical } =>
+                write!(f, "source '{source_id}' has no field {field} (numeric fields: {numeric}; categorical fields: {categorical})"),
+        }
+    }
+}
+
+impl std::error::Error for PanelLoadError {}
 
 #[derive(Debug, Clone)]
 pub struct SourceDisabledError {
@@ -2661,12 +2731,11 @@ impl DataManager {
             ensure!(entry.kind.is_bars(), "event source '{source_id}' cannot be used as the primary bars source");
             let native = NativeFrequency::parse(&entry.frequency)?;
             let native_timeframe = native.timeframe();
-            let timeframe = timeframe.or(native_timeframe).with_context(|| format!(
-                "source '{}' is {} data: explicitly specify timeframe as 4h, 1d, or 1w",
-                source_id, entry.frequency
-            ))?;
+            let timeframe = timeframe.or(native_timeframe).ok_or_else(|| PanelLoadError::TimeframeRequired {
+                source_id: source_id.into(), frequency: entry.frequency.clone(),
+            })?;
             if native_timeframe.is_some_and(|native| native > timeframe) {
-                bail!("requested timeframe {timeframe} is finer than source '{}' frequency {}", source_id, entry.frequency);
+                bail!(PanelLoadError::FinerTimeframe { source_id: source_id.into(), timeframe, frequency: entry.frequency.clone() });
             }
             let needs_resample = Some(timeframe) != native_timeframe;
             if needs_resample {
@@ -2818,7 +2887,7 @@ impl DataManager {
                                         .map(|row| MembershipRange { symbol: row.symbol.clone(), start: row.start.clone(), end: row.end.clone() })
                                         .collect::<Vec<_>>()
                                 };
-                                ensure!(!ranges.is_empty(), "universe '{}' has no members in the requested window", universe_id);
+                                ensure!(!ranges.is_empty(), PanelLoadError::EmptyUniverse { universe_id: universe_id.clone() });
                                 ranges.sort_unstable();
                                 ranges.dedup();
                                 let symbols = ranges.iter().map(|row| row.symbol.clone()).collect();
@@ -2861,6 +2930,12 @@ impl DataManager {
                 let missing: Vec<&String> = source_fields.iter()
                     .filter(|f| !desc.fields.contains(f) && !desc.categorical_fields.contains(f))
                     .collect();
+                if let [field] = missing.as_slice() {
+                    bail!(PanelLoadError::MissingField {
+                        source_id: source_id.into(), field: (*field).clone(),
+                        numeric: desc.fields.join(", "), categorical: desc.categorical_fields.join(", "),
+                    });
+                }
                 if !missing.is_empty() {
                     bail!(
                         "source '{}' has no field {} (numeric fields: {}; categorical fields: {})",
@@ -2871,6 +2946,11 @@ impl DataManager {
                     );
                 }
                 fields.extend(source_fields.iter().cloned());
+                let track_splits = entry.adjustment == "raw" && desc.fields.iter().any(|field| field == "split_ratio");
+                let split_only_for_warning = track_splits && !fields.iter().any(|field| field == "split_ratio");
+                if split_only_for_warning {
+                    fields.push("split_ratio".into());
+                }
                 let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
                 check_grants()?;
                 let (batches, warning_count) = self.read_cached(source_id, &handle, &req, &generation)?;
@@ -2884,6 +2964,7 @@ impl DataManager {
                         Ok(())
                     },
                 )?;
+                let split_events = if track_splits { builder.split_events() } else { Vec::new() };
                 let mut incomplete = Vec::new();
                 let resample_warnings = if needs_resample {
                     resample(
@@ -2909,10 +2990,16 @@ impl DataManager {
                     },
                     warning_count + dividend_warnings + resample_warnings,
                 )?;
+                if split_only_for_warning {
+                    panel.extra.remove("split_ratio");
+                }
                 panel.timezone = entry.timezone.clone();
                 panel.bars_per_year_override = entry.bars_per_year.get(&key.timeframe).copied();
                 if panel.n_symbols() == 0 || panel.n_dates() == 0 {
-                    bail!("source '{}' returned no bars for universe '{}' in {:?}..{:?}", source_id, universe_id, start, end);
+                    bail!(PanelLoadError::NoBars {
+                        source_id: source_id.into(), universe_id: universe_id.clone(),
+                        start: start.map(str::to_owned), end: end.map(str::to_owned),
+                    });
                 }
                 for dataset in datasets {
                     dataset.add_to_panel(&mut panel)?;
@@ -2952,7 +3039,7 @@ impl DataManager {
                     DatasetSnapshot { id: id.clone(), sha256: sha256.clone() }
                 }).collect();
                 let mut cached = Arc::new(CachedPanel {
-                    panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions, event_sources, incomplete,
+                    panel: Arc::new(panel), hash: OnceLock::new(), universe: Some(universe), datasets: dataset_versions, event_sources, incomplete, split_events,
                 });
                 let layers = self.registry.read().unwrap();
                 layers.check_panel_sources(source_id, entry, registered_universe)?;
@@ -3645,7 +3732,7 @@ mod factor_cache_tests {
                 datasets: vec![],
                 event_sources: vec![],
             },
-            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new() }),
+            Arc::new(CachedPanel { panel: result.clone(), hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new(), split_events: Vec::new() }),
         );
         result
     }
@@ -4458,6 +4545,7 @@ done
             datasets: Vec::new(),
             event_sources: BTreeMap::new(),
             incomplete,
+            split_events: Vec::new(),
         });
         let short = resident(vec![IncompleteBar { index: 0, observed_end: 50, nominal_end: 60 }]);
         let size = short.approx_bytes();
@@ -4493,7 +4581,7 @@ done
             let mut cache = dm.cache.lock().unwrap();
             let mut key = cache.entries.keys().next().unwrap().clone();
             key.timeframe = Timeframe::H4;
-            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new() }));
+            cache.put(key, Arc::new(CachedPanel { panel: Arc::new(intraday), hash: OnceLock::new(), universe: None, datasets: Vec::new(), event_sources: BTreeMap::new(), incomplete: Vec::new(), split_events: Vec::new() }));
             assert_eq!(cache.entries.len(), 2);
         }
         assert!(Arc::ptr_eq(&daily, &hit_fixture_panel(&dm)));

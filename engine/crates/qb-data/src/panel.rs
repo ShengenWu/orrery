@@ -560,12 +560,26 @@ fn parse_bar_window_time(label: &str) -> Result<(DateTime<Utc>, bool)> {
     Ok((time.to_utc(), false))
 }
 
+#[derive(Debug, Clone)]
+pub struct InvalidWindow {
+    pub start: String,
+    pub end: String,
+}
+
+impl std::fmt::Display for InvalidWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "window start must be on or before end in UTC ({}..{})", self.start, self.end)
+    }
+}
+
+impl std::error::Error for InvalidWindow {}
+
 /// A bounded window in UTC milliseconds. Starts are inclusive and ends are exclusive.
 pub fn bar_window_bounds(start: &str, end: &str) -> Result<std::ops::Range<i64>> {
     let first = bar_window_bound(start, false)?;
     let after_last = bar_window_bound(end, true)?;
     if first >= after_last {
-        bail!("window start must be on or before end in UTC ({start}..{end})");
+        bail!(InvalidWindow { start: start.into(), end: end.into() });
     }
     Ok(first..after_last)
 }
@@ -794,6 +808,31 @@ impl PanelBuilder {
             }
         }
         Ok(())
+    }
+
+    /// Native split observations, collected before resampling can combine ratios.
+    pub(crate) fn split_events(&self) -> Vec<i64> {
+        let Some(slot) = self.extra_names.iter().position(|field| field == "split_ratio") else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for (symbol, rows) in &self.rows {
+            let Some(values) = self.extra_rows.get(symbol) else { continue };
+            let mut symbol_events = BTreeSet::new();
+            for ((bar, row), values) in rows.iter().zip(values) {
+                let Some(&ratio) = values.get(slot) else { continue };
+                if row.close.is_finite() {
+                    if ratio.is_finite() && ratio != 1.0 {
+                        symbol_events.insert(*bar);
+                    } else {
+                        symbol_events.remove(bar);
+                    }
+                }
+            }
+            events.extend(symbol_events);
+        }
+        events.sort_unstable();
+        events
     }
 
     /// Clear dividends already reflected in the source prices and count one warning if any were nonzero.

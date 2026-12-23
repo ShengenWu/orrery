@@ -1049,6 +1049,29 @@
         }
       }
     },
+    "A newer request replaced this preview.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A newer request replaced this preview."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此预览已被更新的请求替代。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此預覽已被更新的請求取代。"
+          }
+        }
+      }
+    },
     "Agent": {
       "localizations": {
         "zh-Hans": {
@@ -1241,6 +1264,29 @@
         }
       }
     },
+    "Choose a timeframe (4h, 1d, or 1w) for “%@”.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a timeframe (4h, 1d, or 1w) for “%@”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请为数据源「%@」指定周期（4h、1d 或 1w）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請為資料來源「%@」指定週期（4h、1d 或 1w）。"
+          }
+        }
+      }
+    },
     "DSL 公式": {
       "comment": "maxWidthPt: 115; font: 13 regular; New Factor source segments: (560 - 40 sheet margins - 240 headline and gap reserve - 18 control edges) / 2 - 16 cell padding.",
       "localizations": {
@@ -1260,6 +1306,144 @@
           "stringUnit": {
             "state": "translated",
             "value": "DSL formula"
+          }
+        }
+      }
+    },
+    "Data source “%@” has no bars for universe “%@”.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data source “%@” has no bars for universe “%@”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据源「%@」中没有标的池「%@」的行情。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料來源「%@」中沒有標的池「%@」的行情。"
+          }
+        }
+      }
+    },
+    "Data source “%@” has no field “%@”.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data source “%@” has no field “%@”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据源「%@」缺少字段「%@」。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料來源「%@」缺少欄位「%@」。"
+          }
+        }
+      }
+    },
+    "Data source “%@” is disabled (%@).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data source “%@” is disabled (%@)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据源「%@」已停用（%@）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料來源「%@」已停用（%@）。"
+          }
+        }
+      }
+    },
+    "Data source “%@” is unregistered.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data source “%@” is unregistered."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据源「%@」尚未注册。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料來源「%@」尚未註冊。"
+          }
+        }
+      }
+    },
+    "Delete": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除"
+          }
+        }
+      }
+    },
+    "Formula syntax error: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Formula syntax error: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公式语法错误：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公式語法錯誤：%@"
           }
         }
       }
@@ -1326,6 +1510,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Interactive Combo"
+          }
+        }
+      }
+    },
+    "Invalid window: %@ to %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid window: %@ to %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "区间无效：%@ 至 %@。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "區間無效：%@ 至 %@。"
           }
         }
       }
@@ -1397,6 +1604,29 @@
         }
       }
     },
+    "Lookahead is forbidden: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lookahead is forbidden: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公式禁止引用未来数据：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公式禁止引用未來資料：%@"
+          }
+        }
+      }
+    },
     "MCP 启动命令": {
       "localizations": {
         "zh-Hans": {
@@ -1459,6 +1689,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Orrery is running from a temporary read-only location"
+          }
+        }
+      }
+    },
+    "Out-of-sample budget exhausted.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Out-of-sample budget exhausted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "样本外额度已用尽。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "樣本外額度已用盡。"
           }
         }
       }
@@ -1573,6 +1826,29 @@
         }
       }
     },
+    "Timeframe %@ is finer than source frequency %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Timeframe %@ is finer than source frequency %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "周期 %@ 小于数据源频率 %@ 对应的周期。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "週期 %@ 小於資料來源頻率 %@ 對應的週期。"
+          }
+        }
+      }
+    },
     "Top %lld": {
       "comment": "maxWidthPt: 104; font: 10 regular; RunRow subtitle labels: 220 - 32 list insets - 18 compare button - 16 HStack gaps - 6 spacer - 44 return. Subtitle can also contain user data and truncate.",
       "localizations": {
@@ -1637,6 +1913,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "TradingView Lightweight Charts™"
+          }
+        }
+      }
+    },
+    "Trust this workspace to run the strategy.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trust this workspace to run the strategy."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行此策略需要信任当前工作区。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "執行此策略需要信任目前的工作區。"
+          }
+        }
+      }
+    },
+    "Universe “%@” is empty in this window.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Universe “%@” is empty in this window."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标的池「%@」在所选区间内没有成分。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標的池「%@」在所選區間內沒有成分。"
+          }
+        }
+      }
+    },
+    "Universe “%@” is unregistered.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Universe “%@” is unregistered."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标的池「%@」尚未注册。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標的池「%@」尚未註冊。"
+          }
+        }
+      }
+    },
+    "Unknown formula identifier or function “%@”.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unknown formula identifier or function “%@”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公式中存在未知标识符或函数「%@」。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公式中有未知的識別碼或函式「%@」。"
           }
         }
       }
@@ -2077,6 +2445,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "—"
+          }
+        }
+      }
+    },
+    "“%@” expects %@ arguments, got %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” expects %@ arguments, got %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」需要 %@ 个参数，实际传入 %@ 个。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」需要 %@ 個引數，實際傳入 %@ 個。"
+          }
+        }
+      }
+    },
+    "“%@” needs an integer or duration for its window.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” needs an integer or duration for its window."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」的窗口参数必须是正整数或时长。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」的視窗引數必須是正整數或時長。"
           }
         }
       }

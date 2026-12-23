@@ -22,8 +22,14 @@ pub enum DslError {
     LookaheadForbidden(String),
     #[error("unknown identifier or function: {0}")]
     UnknownSymbol(String),
+    #[error("unknown identifier or function: {0} (bar fields: open, high, low, close, volume, vwap, dividend, ret, adv20; or a field the source declares)")]
+    UnknownFieldName(String),
     #[error("invalid arguments for '{func}': {msg}")]
     InvalidArgs { func: String, msg: String },
+    #[error("invalid arguments for '{func}': expected {expected} argument(s), got {got}")]
+    Arity { func: String, expected: usize, got: usize },
+    #[error("invalid arguments for '{func}': window/lag must be a positive integer or a duration literal")]
+    WindowArgumentType { func: String },
     #[error("状态变量不能用于时序/截面/多周期算子中")]
     StateInPanelOperator,
     #[error("含状态变量的表达式需要组合或持仓状态")]
@@ -899,6 +905,7 @@ fn extract_positive_window(func: &str, arg: &Expr) -> Result<Window, DslError> {
             "{} forbids negative window/lag (lookahead)",
             func
         ))),
+        Expr::Bool(_) => Err(DslError::WindowArgumentType { func: func.into() }),
         _ => Err(DslError::InvalidArgs {
             func: func.into(),
             msg: "window/lag must be a positive integer or a duration literal".into(),
@@ -1013,7 +1020,9 @@ fn validate_no_lookahead(
                 }
             }
             let series = if let Some(arity) = function.window_arity() {
-                check_arity(name, args, arity)?;
+                if args.len() != arity {
+                    return Err(DslError::Arity { func: name.clone(), expected: arity, got: args.len() });
+                }
                 let window = extract_positive_window(name, &args[arity - 1])?;
                 if inside_intraday && matches!(window, Window::Duration { .. }) {
                     return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW));
@@ -1223,10 +1232,7 @@ impl AnalysisWalk {
                         .chars()
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
                 if qb_data::field_requirements(name).is_none() && !ident {
-                    return Err(DslError::UnknownSymbol(format!(
-                        "{} (bar fields: open, high, low, close, volume, vwap, dividend, ret, adv20; or a field the source declares)",
-                        name
-                    )));
+                    return Err(DslError::UnknownFieldName(name.clone()));
                 }
                 self.panels
                     .entry(timeframe)
