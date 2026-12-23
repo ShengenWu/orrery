@@ -1,3 +1,4 @@
+import OSLog
 import SwiftUI
 import WebKit
 
@@ -59,6 +60,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
         webView.setValue(false, forKey: "drawsBackground")
         webView.isInspectable = true
         context.coordinator.webView = webView
+        webView.navigationDelegate = context.coordinator
 
         if let htmlURL = Bundle.module.url(forResource: "chart", withExtension: "html", subdirectory: "Resources/ChartWeb") {
             webView.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())
@@ -90,6 +92,7 @@ struct TradingViewChartWebView: NSViewRepresentable {
         let webView = nsView.webView
         coordinator.pendingIsActive = false
         coordinator.webView = nil
+        webView.navigationDelegate = nil
         for name in messageNames {
             webView.configuration.userContentController.removeScriptMessageHandler(forName: name)
         }
@@ -130,7 +133,9 @@ struct TradingViewChartWebView: NSViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+        private static let logger = Logger(subsystem: "dev.quantbench.app", category: "chart")
+
         weak var webView: WKWebView?
         private var isReady = false
         var pendingIsActive = false
@@ -158,11 +163,38 @@ struct TradingViewChartWebView: NSViewRepresentable {
         var onBrush: ([String]?) -> Void = { _ in }
         var onIndicatorAction: (UUID, IndicatorAction) -> Void = { _, _ in }
 
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            isReady = false
+            webView.reload()
+        }
+
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard webView != nil, message.frameInfo.isMainFrame else { return }
             if message.name == "onChartReady" {
+                // A new document has none of the state sent to its predecessor.
                 isReady = true
+                shownActive = false
+                lastPaletteKey = ""
+                renderedIndicators = nil
+                renderedBundle = nil
+                shownBrush = nil
+                shownBrushMode = false
+                lastFocusRange = nil
+                lastSelectedTradeId = nil
                 flushPending()
+                return
+            }
+            if message.name == "onLog", let line = message.body as? String {
+                // WebKit stack frames include the absolute URL of local chart resources.
+                let diagnostic = line.replacingOccurrences(
+                    of: #"file://\S+?(?=:\d+(?::\d+)?(?:\s|$))|file://\S+"#,
+                    with: "<chart resource>", options: .regularExpression
+                )
+                if diagnostic.hasPrefix("JS error: ") || diagnostic.hasPrefix("indicator ") {
+                    Self.logger.error("\(diagnostic, privacy: .public)")
+                } else if diagnostic.hasPrefix("rendered ") {
+                    Self.logger.log("\(diagnostic, privacy: .public)")
+                }
                 return
             }
             guard pendingIsActive else { return }
@@ -187,8 +219,6 @@ struct TradingViewChartWebView: NSViewRepresentable {
                    let rawAction = payload["action"], let action = IndicatorAction(rawValue: rawAction) {
                     onIndicatorAction(id, action)
                 }
-            case "onLog":
-                print("[chart] \(message.body)")
             default:
                 break
             }
