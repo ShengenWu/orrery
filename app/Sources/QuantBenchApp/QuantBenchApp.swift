@@ -220,6 +220,7 @@ final class AppState: ObservableObject {
     private var backtests = Set<UUID>()
     private var backtestDrain: CheckedContinuation<Void, Never>?
     private let explicitExternalEngineURL: URL?
+    private let activeWorkspacePointer: ActiveWorkspacePointer
     private var didBootstrap = false
     private var isShuttingDown = false
     private var recovery = EngineRecoveryState()
@@ -386,6 +387,7 @@ final class AppState: ObservableObject {
         self.client = client ?? EngineClient()
         self.defaultWorkspaceURL = defaultWorkspaceURL
         self.detectMCPStatuses = detectMCPStatuses
+        activeWorkspacePointer = ActiveWorkspacePointer(environment: environment)
         isSandboxed = RecentWorkspacesStore.isSandboxed(environment: environment)
         explicitExternalEngineURL = Self.httpURL(environment["QB_ENGINE_URL"])
             ?? Self.httpURL(preferences.string(forKey: "engineURL"))
@@ -871,6 +873,9 @@ final class AppState: ObservableObject {
     }
 
     private func attachEvents() {
+        if isConnected {
+            activeWorkspacePointer.publish(workspace: workspaceURL, externalEngine: explicitExternalEngineURL)
+        }
         let generation = workspaceGeneration
         let epoch = recoveryEpoch
         client.connectEvents(

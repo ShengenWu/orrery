@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 const GUIDE_DATA_FORMAT: &str = include_str!("../../../../docs/guides/data-format.md");
@@ -36,6 +38,60 @@ where
     run_mcp(tokio::io::stdin(), tokio::io::stdout(), &resolve).await
 }
 
+/// Follow the App pointer for the lifetime of the stdio session.
+pub async fn run_stdio_mcp_following_app<F, Fut>(resolve_workspace: F) -> Result<()>
+where
+    F: Fn(PathBuf) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let path = std::env::var_os("QB_ACTIVE_WORKSPACE_FILE").filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| {
+            home.join("Library/Application Support/quant-bench/active-workspace.json")
+        }))
+        .context("无法定位 Orrery 活跃工作区指针文件，请设置 QB_ACTIVE_WORKSPACE_FILE")?;
+    let resolve_workspace = &resolve_workspace;
+    run_mcp_with_target(tokio::io::stdin(), tokio::io::stdout(), Some(&path), &|workspace: Option<PathBuf>| async move {
+        resolve_workspace(workspace.context("缺少 Orrery 活跃工作区路径")?).await
+    }).await
+}
+
+#[derive(PartialEq)]
+enum AppTarget {
+    Workspace(PathBuf),
+    EngineUrl(String),
+}
+
+impl AppTarget {
+    fn read(path: &Path) -> Result<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                bail!("Orrery 尚未打开工作区；请先在 App 中打开，或改用 --workspace");
+            }
+            Err(error) => return Err(error).with_context(|| format!("无法读取 Orrery 活跃工作区指针 {}", path.display())),
+        };
+        let pointer: Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("Orrery 活跃工作区指针 JSON 损坏：{}", path.display()))?;
+        let fields = pointer.as_object().filter(|fields| fields.len() == 2 && fields.get("version").and_then(Value::as_u64) == Some(1));
+        if let Some(fields) = fields {
+            if let Some(workspace) = fields.get("workspace").and_then(Value::as_str)
+                && Path::new(workspace).is_absolute() && !workspace.contains('\0')
+            {
+                return Ok(Self::Workspace(workspace.into()));
+            }
+            if let Some(engine_url) = fields.get("engine_url").and_then(Value::as_str)
+                && reqwest::Url::parse(engine_url).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https") && url.has_host()
+                })
+            {
+                return Ok(Self::EngineUrl(engine_url.into()));
+            }
+        }
+        bail!("Orrery 活跃工作区指针格式非法：{}（需要 version: 1 和一个绝对 workspace 路径或有效的 HTTP(S) engine_url）", path.display())
+    }
+}
+
 fn engine_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
@@ -46,15 +102,29 @@ fn engine_client() -> Result<reqwest::Client> {
 
 async fn run_mcp<F, Fut>(
     input: impl AsyncRead + Unpin,
-    mut output: impl AsyncWrite + Unpin,
+    output: impl AsyncWrite + Unpin,
     resolve: &F,
 ) -> Result<()>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<String>>,
 {
+    run_mcp_with_target(input, output, None, &|_| resolve()).await
+}
+
+async fn run_mcp_with_target<F, Fut>(
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    app_pointer: Option<&Path>,
+    resolve_workspace: &F,
+) -> Result<()>
+where
+    F: Fn(Option<PathBuf>) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
     let client = engine_client()?;
     let mut cached_url = None;
+    let mut target = None;
     let mut lines = BufReader::new(input).lines();
 
     while let Some(line) = lines.next_line().await? {
@@ -84,7 +154,24 @@ where
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let result = match dispatch_with_resolver(&client, &mut cached_url, resolve, name, args).await {
+                let call = async {
+                    if let Some(path) = app_pointer {
+                        let current = AppTarget::read(path);
+                        if current.as_ref().ok() != target.as_ref() {
+                            cached_url = None;
+                        }
+                        target = Some(current?);
+                    }
+                    let resolve = || async {
+                        match &target {
+                            Some(AppTarget::EngineUrl(url)) => Ok(url.clone()),
+                            Some(AppTarget::Workspace(path)) => resolve_workspace(Some(path.clone())).await,
+                            None => resolve_workspace(None).await,
+                        }
+                    };
+                    dispatch_with_resolver(&client, &mut cached_url, &resolve, name, args).await
+                }.await;
+                let result = match call {
                     Ok(Value::String(text)) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
                     Ok(v) => {
                         let mut content = vec![json!({

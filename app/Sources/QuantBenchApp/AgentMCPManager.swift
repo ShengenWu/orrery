@@ -130,8 +130,8 @@ enum AgentMCPManager {
             }
     }
 
-    static func isConfigured(_ kind: CodingAgentKind) -> Bool {
-        let urls = [kind.primaryConfigURL] + kind.alternateConfigURLs
+    static func isConfigured(_ kind: CodingAgentKind, configURLs: [URL]? = nil) -> Bool {
+        let urls = configURLs ?? ([kind.primaryConfigURL] + kind.alternateConfigURLs)
         for url in urls {
             guard let raw = try? String(contentsOf: url, encoding: .utf8) else { continue }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -147,13 +147,14 @@ enum AgentMCPManager {
     }
 
     /// Write `quant-bench` MCP configuration into the chosen Coding Agent's config file, preserving all other entries.
-    static func install(_ kind: CodingAgentKind, workspacePath: String?, engineURL: String) throws {
+    static func install(_ kind: CodingAgentKind, workspacePath: String?, engineURL: String,
+                        configURL: URL? = nil) throws {
         guard !EngineProcessManager.isTranslocated(Bundle.main.bundleURL) else {
             throw NSError(domain: "QuantBenchMCP", code: 2, userInfo: [NSLocalizedDescriptionKey: moveToApplications])
         }
         let command = commandPath(workspacePath: workspacePath)
         let args = arguments(workspacePath: workspacePath, engineURL: engineURL)
-        let url = kind.primaryConfigURL
+        let url = configURL ?? kind.primaryConfigURL
         let fm = FileManager.default
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 
@@ -203,7 +204,7 @@ enum AgentMCPManager {
 
     static func launchCommand(workspacePath: String?, engineURL: String) -> String {
         let command = shellQuoted(commandPath(workspacePath: workspacePath))
-        if let workspacePath { return "\(command) mcp --workspace \(shellQuoted(workspacePath))" }
+        if workspacePath != nil { return "\(command) mcp --follow-app" }
         return "\(command) mcp --engine-url \(shellQuoted(engineURL))"
     }
 
@@ -213,7 +214,7 @@ enum AgentMCPManager {
     }
 
     private static func arguments(workspacePath: String?, engineURL: String) -> [String] {
-        if let workspacePath { return ["mcp", "--workspace", workspacePath] }
+        if workspacePath != nil { return ["mcp", "--follow-app"] }
         return ["mcp", "--engine-url", engineURL]
     }
 

@@ -58,6 +58,8 @@
 - App 使用 `~/Library/Application Support/quant-bench/workspaces/default` 作为默认工作区。「打开工作区…」可记住另一个目录，重启后切换。显式配置外部引擎地址时，App 直接连接该地址。本地模式下，App 先复用匹配当前工作区的现有引擎，再在需要时运行内置的 `qb serve --workspace <dir> --init-if-missing --exit-on-stdin-eof`。引擎负责创建目录和最小 `quant-bench.toml`，并保留已有配置。
 - `qb serve` 监听回环地址 `127.0.0.1`。省略 `--port` 时首选 `17321`，占用时回退到 `0` 由系统分配。显式端口按原值绑定。监听器绑定后先发布工作区状态目录中的 `daemon.json`（默认为 `<workspace>/.quant-bench/daemon.json`），再向标准输出刷新单行握手 `{"event":"listening","port":N}`。App 据此连接 REST 与 WebSocket。
 - App 退出时只关闭自己托管的引擎，关闭其标准输入并发送 `SIGTERM`。`SIGTERM`、`SIGINT` 和启用 `--exit-on-stdin-eof` 时的标准输入 EOF 都会关闭 WebSocket、停止接收新请求，并给在途 HTTP 请求最多 5 秒完成，随后清理 `daemon.json`。App 托管引擎的标准错误追加写入 `~/Library/Logs/QuantBench/engine.log`。
+- Orrery 连接引擎成功后，原子写入 `~/Library/Application Support/quant-bench/active-workspace.json`。该指针记录规范化后的工作区绝对路径或外接引擎 URL，可通过 `QB_ACTIVE_WORKSPACE_FILE` 覆盖位置。退出 App 时保留指针，多实例以最后一次写入为准。
+- 托管和已发现的引擎默认生成 `qb mcp --follow-app` 配置。MCP 在每次工具调用前读取指针，目标变化时清除旧地址并重新定位引擎。工作区切换沿用同一个 stdio 会话。外接引擎配置继续使用 `--engine-url`，旧版 `--workspace` 配置仍识别为已安装。
 - CLI 可独立用 `qb serve` 启动引擎。Agent 用 `qb mcp --workspace <dir>` 按工作区发现并校验本地引擎，在连接失败后可重新发现变更的端口。`qb mcp --engine-url <url>` 连接显式地址。
 
 ### 3.2 数据注册表与 Workspace
