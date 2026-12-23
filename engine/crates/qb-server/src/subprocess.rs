@@ -35,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-const MISSING_MEMBERSHIP_WARNING: &str = "Strategy SDK is too old to provide the in_universe mask in historical windows. Selecting symbols without the mask risks universe membership look-ahead bias.";
+const MISSING_MEMBERSHIP_WARNING: &str = "策略 SDK 版本过旧，历史窗口不含 in_universe 成分掩码，按历史时点选股可能存在成分前视偏差";
 
 const CONFIG_FILE: &str = "strategy.toml";
 const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
