@@ -3,6 +3,8 @@ import Testing
 
 struct ExecutionConfigTests {
     @Test(arguments: [
+        ("vwap_next", 1, "次根均价"),
+        ("vwap_next", 3, "滞后 3 根均价"),
         ("next_open", 1, "次根开盘"),
         ("next_close", 1, "次根收盘"),
         ("next_open", 3, "滞后 3 根开盘"),

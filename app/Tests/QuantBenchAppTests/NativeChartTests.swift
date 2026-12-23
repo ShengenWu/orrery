@@ -1,3 +1,4 @@
+import SwiftUI
 import Foundation
 import Testing
 @testable import QuantBenchApp
@@ -80,5 +81,109 @@ struct NativeChartTests {
         #expect(Math.nearestIndex(xs: xs, to: 8) == 3)
         #expect(Math.nearestIndex(xs: xs, to: 19) == 4)
         #expect(Math.nearestIndex(xs: [5], to: 2) == 0)
+    }
+}
+
+@MainActor
+struct ChartInteractionTests {
+    private final class Counter {
+        var evaluations = 0
+    }
+
+    private struct Parent: View {
+        let pointer: NativeChart.Pointer
+        let counter: Counter
+        let observe: Bool
+
+        var body: some View {
+            let _ = counter.evaluations += 1
+            let title = observe ? String(describing: pointer.location) : "Test"
+            NativeChart(model: NativeChartModel(bars: [
+                .init(point: .init(x: 0, y: 1), color: .red),
+                .init(point: .init(x: 1, y: 2), color: .blue)
+            ], xAxis: .categories(["A", "B"]), yAxis: .fixed2), title: title, pointer: pointer)
+            .equatable()
+            .frame(width: 320, height: 160)
+        }
+    }
+
+    @Test func hoverInvalidatesOnlyReadout() async throws {
+        for observe in [false, true] {
+            let counter = Counter()
+            let pointer = NativeChart.Pointer()
+            let host = NSHostingView(rootView: Parent(pointer: pointer, counter: counter, observe: observe))
+            let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 320, height: 160),
+                                  styleMask: .borderless, backing: .buffered, defer: true)
+            window.contentView = host
+            defer { window.contentView = nil }
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+            let before = counter.evaluations
+            #expect(before > 0)
+            for phase in [HoverPhase.active(CGPoint(x: 74, y: 35)), .active(CGPoint(x: 203, y: 60)), .ended] {
+                pointer.update(phase)
+                try await Task.sleep(for: .milliseconds(40))
+                host.layoutSubtreeIfNeeded()
+            }
+            #expect(pointer.location == nil)
+            #expect(!window.isVisible)
+            let delta = counter.evaluations - before
+            print("Hover parent observing = \(observe), body delta = \(delta)")
+            #expect(observe ? delta > 0 : delta == 0)
+        }
+    }
+
+    @Test func benchmarkRequiresMatchingExplicitIDsAndRebasesOnlyOOS() throws {
+        let curve = [50.0, 80, 100, 105, 180].enumerated().map { index, value in
+            EquityPoint(date: "2024-01-0\(index + 1)", equity: 10, drawdown: 0, benchmarkEquity: value,
+                        benchmarkDrawdown: 0, dailyReturn: 0, grossExposure: 0, cash: nil, marginUsed: nil, netExposure: nil)
+        }
+        func line(_ ids: [String?]) -> NativeChartModel.Line? {
+            RunCompareView.benchmarkLine(ids: ids, curve: curve, window: ["2024-01-02", "2024-01-04"], start: "2024-01-03")
+        }
+        let benchmark = try #require(line(["SPY", "SPY"]))
+        #expect(benchmark.points.map(\.y) == [1, 1.05])
+        #expect(benchmark.dash == [4, 3] && benchmark.width == 1 && benchmark.color == .secondary)
+        #expect(line(["SPY", "QQQ"]) == nil)
+        #expect(line(["SPY", nil]) == nil)
+        #expect(line([nil, nil]) == nil)
+    }
+
+    @Test func quantilePaletteDistance() {
+        func lab(_ hex: Int) -> [Double] {
+            let rgb = [16, 8, 0].map { shift -> Double in
+                let c = Double((hex >> shift) & 255) / 255
+                return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            let r = rgb[0], g = rgb[1], b = rgb[2]
+            let l = cbrt(0.4122214708*r + 0.5363325363*g + 0.0514459929*b)
+            let m = cbrt(0.2119034982*r + 0.6806995451*g + 0.1073969566*b)
+            let s = cbrt(0.0883024619*r + 0.2817188376*g + 0.6299787005*b)
+            return [0.2104542553*l + 0.7936177850*m - 0.0040720468*s,
+                    1.9779984951*l - 2.4285922050*m + 0.4505937099*s,
+                    0.0259040371*l + 0.7827717662*m - 0.8086757660*s]
+        }
+        for scheme in [ColorScheme.dark, .light] {
+            let colors = FactorsView.quantileRGB(scheme)
+            let expected = scheme == .dark
+                ? [0xD98A80, 0xB39A7E, 0x8A96A8, 0x3FB6C6, 0x4C8DFF]
+                : [0xB5584D, 0x8A6F52, 0x5F6B7D, 0x178A99, 0x1F5FD6]
+            #expect(colors == expected)
+            let reference = scheme == .dark
+                ? [7.151, 12.734, 20.421, 25.973, 8.511, 14.657, 23.468, 10.145, 15.261, 15.706]
+                : [8.930, 15.314, 21.874, 29.039, 9.312, 14.311, 25.068, 9.733, 16.243, 16.791]
+            var index = 0
+            let labs = colors.map(lab)
+            for i in labs.indices {
+                for j in (i + 1)..<labs.count {
+                    let differences = zip(labs[i], labs[j]).map { $0 - $1 }
+                    let delta = 100 * sqrt(differences.reduce(0) { $0 + $1 * $1 })
+                    print("OKLab \(scheme) Q\(i + 1)/Q\(j + 1) = \(delta)")
+                    #expect(delta > (j == i + 1 && i < 3 ? 7 : 12))
+                    #expect(abs(delta - reference[index]) < 0.01)
+                    index += 1
+                }
+            }
+        }
     }
 }

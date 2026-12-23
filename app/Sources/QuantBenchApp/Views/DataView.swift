@@ -11,6 +11,8 @@ struct DataView: View {
     static let barFields: Set<String> = ["open", "high", "low", "close", "volume", "vwap", "dividend", "amount", "split_ratio"]
 
     @EnvironmentObject var appState: AppState
+    @State private var pendingDeletion: Selection?
+    @State private var deletionError: String?
     @State private var selection: Selection?
     @State private var report: ValidationReport?
     @State private var validatingId: String?
@@ -44,15 +46,35 @@ struct DataView: View {
                 .background(.background)
             }
         }
+        .confirmationDialog("确认删除？", isPresented: Binding(
+            get: { pendingDeletion != nil },
+            set: { if !$0 { pendingDeletion = nil } }
+        ), titleVisibility: .visible, presenting: pendingDeletion) { target in
+            Button("删除", role: .destructive) {
+                let generation = appState.workspaceGeneration
+                Task { await delete(target, generation: generation) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { target in
+            switch target {
+            case .source(let id): Text("删除数据源「\(id)」的注册信息？")
+            case .universe(let id): Text("删除标的池「\(id)」？")
+            }
+        }
+        .alert("删除失败", isPresented: Binding(
+            get: { deletionError != nil },
+            set: { if !$0 { deletionError = nil } }
+        )) {} message: { Text(verbatim: deletionError ?? "") }
+        .onChange(of: appState.workspaceGeneration) { _, _ in
+            pendingDeletion = nil
+            deletionError = nil
+        }
         .sheet(isPresented: Binding(
             get: { appState.dataCreateTab != nil },
             set: { if !$0 { appState.dataCreateTab = nil } }
         )) {
             DataCreateSheet(
-                tab: Binding(
-                    get: { appState.dataCreateTab ?? .source },
-                    set: { appState.dataCreateTab = $0 }
-                ),
+                tab: $appState.dataCreateTab,
                 onClose: { appState.dataCreateTab = nil },
                 onRegistered: { selection = $0 }
             )
@@ -64,6 +86,30 @@ struct DataView: View {
         }
         .onChange(of: sources.map(\.id)) { _, _ in ensureSelection() }
         .onChange(of: universes.count) { _, _ in ensureSelection() }
+    }
+
+    static func canDelete(_ universe: UniverseInfo) -> Bool {
+        !(universe.kind == "all" && universe.source == nil && universe.id == universe.market.lowercased() + "_all")
+    }
+
+    private func delete(_ target: Selection, generation: UInt64) async {
+        guard appState.workspaceGeneration == generation else { return }
+        do {
+            switch target {
+            case .source(let id): try await appState.client.deleteSource(id: id)
+            case .universe(let id):
+                guard let universe = universes.first(where: { $0.id == id }), Self.canDelete(universe) else { return }
+                try await appState.client.deleteUniverse(id: id)
+            }
+            guard appState.workspaceGeneration == generation else { return }
+            await appState.refreshAll()
+            await appState.loadSources()
+            ensureSelection()
+        } catch is CancellationError {
+            return
+        } catch {
+            if appState.workspaceGeneration == generation { deletionError = error.localizedDescription }
+        }
     }
 
     private func ensureSelection() {
@@ -95,6 +141,9 @@ struct DataView: View {
                         source: s,
                         isPrimary: appState.workspace?.market(s.market)?.primarySource == s.id
                     )
+                    .contextMenu {
+                        Button("删除…", role: .destructive) { pendingDeletion = .source(s.id) }
+                    }
                     .tag(Selection.source(s.id))
                 }
             } header: {
@@ -119,6 +168,11 @@ struct DataView: View {
                         universe: u,
                         isDefault: appState.workspace?.defaultUniverse == u.id
                     )
+                    .contextMenu {
+                        if Self.canDelete(u) {
+                            Button("删除…", role: .destructive) { pendingDeletion = .universe(u.id) }
+                        }
+                    }
                     .tag(Selection.universe(u.id))
                 }
             }
@@ -552,11 +606,21 @@ struct DataCreateBoundsKey: PreferenceKey {
 }
 
 struct DataCreateSheet: View {
-    @Binding var tab: DataCreateTab
-    var localizationBundle: Bundle = .main
-    let onClose: () -> Void
-    var onRegistered: (DataView.Selection) -> Void = { _ in }
+    @Binding private var tab: DataCreateTab?
+    @State private var shownTab: DataCreateTab
+    private let localizationBundle: Bundle
+    private let onClose: () -> Void
+    private let onRegistered: (DataView.Selection) -> Void
     @State private var isSaving = false
+
+    init(tab: Binding<DataCreateTab?>, localizationBundle: Bundle = .main,
+         onClose: @escaping () -> Void, onRegistered: @escaping (DataView.Selection) -> Void = { _ in }) {
+        _tab = tab
+        _shownTab = State(initialValue: tab.wrappedValue ?? .source)
+        self.localizationBundle = localizationBundle
+        self.onClose = onClose
+        self.onRegistered = onRegistered
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -571,13 +635,13 @@ struct DataCreateSheet: View {
 
             ZStack {
                 formPage(.source) {
-                    RegisterSourceSheet(isSaving: $isSaving, isActive: tab == .source,
+                    RegisterSourceSheet(isSaving: $isSaving, isActive: shownTab == .source,
                                         localizationBundle: localizationBundle, onClose: onClose) {
                         onRegistered(.source($0))
                     }
                 }
                 formPage(.universe) {
-                    RegisterUniverseSheet(isSaving: $isSaving, isActive: tab == .universe,
+                    RegisterUniverseSheet(isSaving: $isSaving, isActive: shownTab == .universe,
                                           localizationBundle: localizationBundle, onClose: onClose) {
                         onRegistered(.universe($0))
                     }
@@ -585,6 +649,9 @@ struct DataCreateSheet: View {
             }
         }
         .frame(width: 560, height: 500)
+        .onChange(of: tab) { _, value in
+            if let value { shownTab = value }
+        }
     }
 
     private func tabButton(_ option: DataCreateTab, title: Text, icon: String) -> some View {
@@ -594,17 +661,17 @@ struct DataCreateSheet: View {
                 .fixedSize()
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(tab == option ? Color.accentColor.opacity(0.15) : Color.clear,
+                .background(shownTab == option ? Color.accentColor.opacity(0.15) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 8))
                 .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(tab == option ? .isSelected : [])
+        .accessibilityAddTraits(shownTab == option ? .isSelected : [])
         .anchorPreference(key: DataCreateBoundsKey.self, value: .bounds) { [.tab(option): $0] }
     }
 
     private func formPage(_ option: DataCreateTab, @ViewBuilder content: () -> some View) -> some View {
-        let isActive = tab == option
+        let isActive = shownTab == option
         return content()
             .opacity(isActive ? 1 : 0)
             .allowsHitTesting(isActive)
@@ -640,7 +707,7 @@ private struct DataCreateForm<Fields: View>: View {
                     .disabled(!canSave)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .anchorPreference(key: DataCreateBoundsKey.self, value: .bounds) { [.actions(tab): $0] }
+            .anchorPreference(key: DataCreateBoundsKey.self, value: .bounds) { isActive ? [.actions(tab): $0] : [:] }
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding([.horizontal, .bottom], 20)
         }

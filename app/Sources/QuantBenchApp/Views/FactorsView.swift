@@ -10,10 +10,21 @@ struct FactorsView: View {
     @State private var icChart = NativeChartModel(yAxis: .fixed2)
     @State private var annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
 
-    /// Sequential palette: Q1 (lowest factor value) faint → Q5 (highest) strong.
-    static let quantileColors: [Color] = (0..<5).map { i in
-        Color.accentColor.opacity(0.25 + Double(i) * 0.1875)
+    @Environment(\.colorScheme) private var scheme
+
+    static func quantileRGB(_ scheme: ColorScheme) -> [Int] {
+        scheme == .dark
+            ? [0xD98A80, 0xB39A7E, 0x8A96A8, 0x3FB6C6, 0x4C8DFF]
+            : [0xB5584D, 0x8A6F52, 0x5F6B7D, 0x178A99, 0x1F5FD6]
     }
+
+    private var quantileColors: [Color] {
+        Self.quantileRGB(scheme).map {
+            Color(.sRGB, red: Double($0 >> 16) / 255, green: Double(($0 >> 8) & 255) / 255,
+                  blue: Double($0 & 255) / 255)
+        }
+    }
+
     static let detailHorizontalPadding: CGFloat = 32
     static let singleRowScopeMinimumWidth: CGFloat = 620
 
@@ -48,7 +59,7 @@ struct FactorsView: View {
             .scrollContentBackground(.hidden)
         } detail: {
             ScrollView {
-                if appState.factors.isEmpty {
+                if appState.initialLoadDone && appState.factors.isEmpty {
                     emptyState
                         .padding(.top, 120)
                 } else if comparing {
@@ -92,6 +103,7 @@ struct FactorsView: View {
             }
         }
         .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
+        .onChange(of: scheme) { _, _ in refreshCachedEval() }
         .onChange(of: priceColorRaw) { _, _ in refreshCachedEval() }
         .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
             Task { await appState.syncUiContext() }
@@ -304,7 +316,24 @@ struct FactorsView: View {
                 }
             }
             .overlay {
-                if isLoading { ProgressView().controlSize(.small) }
+                if isLoading { EvaluationProgress() }
+            }
+        }
+    }
+
+    private struct EvaluationProgress: View {
+        @State private var delayed = false
+
+        var body: some View {
+            VStack {
+                ProgressView().controlSize(.small)
+                if delayed {
+                    Text("首次计算可能需要几秒").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .task {
+                try? await Task.sleep(for: .seconds(5))
+                if !Task.isCancelled { delayed = true }
             }
         }
     }
@@ -314,7 +343,7 @@ struct FactorsView: View {
             ChartCard(title: String(localized: "分组净值")) {
                 HStack(spacing: 12) {
                     ForEach(0..<5, id: \.self) { i in
-                        LegendItem(label: "Q\(i + 1)", color: Self.quantileColors[i])
+                        LegendItem(label: "Q\(i + 1)", color: quantileColors[i])
                     }
                 }
             } content: {
@@ -368,8 +397,8 @@ struct FactorsView: View {
             let points = curve.points.compactMap { point in
                 QB.date(point.date).map { NativeChartModel.Point(date: $0, value: point.value) }
             }.sorted { $0.x < $1.x }
-            return .init(points: points, color: Self.quantileColors[quantile - 1],
-                         width: quantile == 1 || quantile == 5 ? 2 : 1.2)
+            return .init(points: points, color: quantileColors[quantile - 1],
+                         width: quantile == 5 ? 2 : 1.5)
         }
         let series = String(localized: "系列") + " " + ev.quantileCurves.map(\.label).joined(separator: ", ")
         quantileChart = NativeChartModel(lines: lines, yAxis: .multiple, accessibilityContext: [series])
@@ -382,7 +411,7 @@ struct FactorsView: View {
 
         let values = ev.quantileCagr.prefix(5)
         let bars: [NativeChartModel.Bar] = values.enumerated().map { index, value in
-            .init(point: .init(x: Double(index), y: value), color: Self.quantileColors[index],
+            .init(point: .init(x: Double(index), y: value), color: quantileColors[index],
                   radius: 3, annotation: value.isFinite ? QB.pct(value, digits: 1) : nil)
         }
         annualizedChart = NativeChartModel(bars: bars, xAxis: .categories(values.indices.map { "Q\($0 + 1)" }),
@@ -402,6 +431,7 @@ struct FactorRow: View, Equatable {
     // The comparison action is bound to the factor ID for the lifetime of this page.
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.factor.id == rhs.factor.id
+            && lhs.factor.createdBy == rhs.factor.createdBy
             && lhs.factor.name == rhs.factor.name
             && lhs.factor.categoryTag == rhs.factor.categoryTag
             && lhs.isComparing == rhs.isComparing
@@ -416,6 +446,7 @@ struct FactorRow: View, Equatable {
                     Text(verbatim: factor.name)
                         .font(.body.weight(.medium))
                         .lineLimit(1)
+                    AgentBadge(creator: factor.createdBy)
                     Spacer()
                     Text(verbatim: FactorCategory.name(factor.categoryTag))
                         .font(.caption)
@@ -726,6 +757,7 @@ private struct FactorDefinition: View {
                 Text(verbatim: factor.name)
                     .font(.largeTitle.weight(.semibold))
                     .textSelection(.enabled)
+                AgentBadge(creator: factor.createdBy)
                 Text(verbatim: FactorCategory.name(factor.categoryTag))
                     .font(.callout.weight(.medium))
                     .foregroundStyle(Color.accentColor)

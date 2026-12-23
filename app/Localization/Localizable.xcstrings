@@ -3046,6 +3046,75 @@
         }
       }
     },
+    "全局 DSR": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全局 DSR"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全域 DSR"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Global DSR"
+          }
+        }
+      }
+    },
+    "全局夏普阈值": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全局夏普阈值"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全域夏普門檻"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Global Sharpe threshold"
+          }
+        }
+      }
+    },
+    "全局试错次数": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全局试错次数"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全域試錯次數"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Global trials"
+          }
+        }
+      }
+    },
     "全市场动态覆盖": {
       "localizations": {
         "zh-Hans": {
@@ -3110,6 +3179,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Total return (reinvested dividends)"
+          }
+        }
+      }
+    },
+    "全样本": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全样本"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全樣本"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full sample"
           }
         }
       }
@@ -3607,6 +3698,94 @@
         }
       }
     },
+    "删除…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete…"
+          }
+        }
+      }
+    },
+    "删除失败": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除失败"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除失敗"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletion failed"
+          }
+        }
+      }
+    },
+    "删除数据源「%@」的注册信息？": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除数据源「%@」的注册信息？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除資料來源「%@」的註冊資訊？"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove the registration for data source “%@”?"
+          }
+        }
+      }
+    },
+    "删除标的池「%@」？": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除标的池「%@」？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除標的池「%@」？"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete universe “%@”?"
+          }
+        }
+      }
+    },
     "刷新": {
       "comment": "maxWidthPt: 116; font: 13 regular; Form and panel accessory buttons: 600 minimum detail - 32 card padding - 320 body - 24 button chrome - 16 gap - 92 sibling reserve.",
       "localizations": {
@@ -3926,7 +4105,7 @@
       }
     },
     "卡玛": {
-      "comment": "maxWidthPt: 46; font: 12 regular; RunCompareView Calmar column from the shared 446 pt metric allocation.",
+      "comment": "maxWidthPt: 46; font: 12 regular; RunCompareView Calmar column from the shared 494 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -3944,6 +4123,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Calmar"
+          }
+        }
+      }
+    },
+    "原因": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原因"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原因"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reason"
           }
         }
       }
@@ -4191,6 +4393,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "Optional. Defaults to Custom."
+          }
+        }
+      }
+    },
+    "同族 DSR": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同族 DSR"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同族 DSR"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Family DSR"
+          }
+        }
+      }
+    },
+    "同族夏普阈值": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同族夏普阈值"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同族夏普門檻"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Family Sharpe threshold"
+          }
+        }
+      }
+    },
+    "同族试错次数": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同族试错次数"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同族試錯次數"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Family trials"
           }
         }
       }
@@ -4744,7 +5015,7 @@
       }
     },
     "夏普": {
-      "comment": "maxWidthPt: 53; font: 12 regular; RunCompareView Sharpe column within 446 pt shared by eight metrics after 178 pt for the name, marker and dates.",
+      "comment": "maxWidthPt: 53; font: 12 regular; RunCompareView Sharpe column within 494 pt shared by eight metrics after 178 pt for the name, marker and dates.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -5988,7 +6259,7 @@
       }
     },
     "年化换手": {
-      "comment": "maxWidthPt: 59; font: 12 regular; RunCompareView annual turnover column from the shared 446 pt metric allocation.",
+      "comment": "maxWidthPt: 59; font: 12 regular; RunCompareView annual turnover column from the shared 494 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6011,7 +6282,7 @@
       }
     },
     "年化波动": {
-      "comment": "maxWidthPt: 54; font: 12 regular; RunCompareView annual volatility and drawdown columns from the shared 446 pt metric allocation.",
+      "comment": "maxWidthPt: 54; font: 12 regular; RunCompareView annual volatility and drawdown columns from the shared 494 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -6972,6 +7243,166 @@
           "stringUnit": {
             "state": "translated",
             "value": "Open Log"
+          }
+        }
+      }
+    },
+    "有效 DSR": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有效 DSR"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有效 DSR"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Effective DSR"
+          }
+        }
+      }
+    },
+    "样本区间": {
+      "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "样本区间"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "樣本區間"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sample segment"
+          }
+        }
+      }
+    },
+    "样本外最大回撤": {
+      "comment": "maxWidthPt: 90; font: 12 regular; Comparison drawdown header with 12 pt column gaps.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "样本外最大回撤"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "樣本外最大回撤"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OOS max DD"
+          }
+        }
+      }
+    },
+    "次根均价": {
+      "comment": "maxWidthPt: 116; font: 12 regular mono; Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次根均价"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次根均價"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next-bar VWAP"
+          }
+        }
+      }
+    },
+    "滞后 %lld 根均价": {
+      "comment": "maxWidthPt: 116; font: 12 regular mono; Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滞后 %lld 根均价"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滯後 %lld 根均價"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VWAP, %lld-bar lag"
+          }
+        }
+      }
+    },
+    "确认删除？": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认删除？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認刪除？"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm deletion?"
+          }
+        }
+      }
+    },
+    "试错 %lld 次": {
+      "comment": "maxWidthPt: 112; font: 12 regular mono; Trials chip with 18 pt horizontal padding in the scrolling facts row.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "试错 %lld 次"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "試錯 %lld 次"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trials %lld"
           }
         }
       }
@@ -8757,29 +9188,6 @@
         }
       }
     },
-    "最大回撤": {
-      "comment": "maxWidthPt: 54; font: 12 regular; RunCompareView annual volatility and drawdown columns from the shared 446 pt metric allocation.",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最大回撤"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最大回撤"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Max DD"
-          }
-        }
-      }
-    },
     "最新日期": {
       "localizations": {
         "zh-Hans": {
@@ -9295,7 +9703,7 @@
       }
     },
     "样本内年化": {
-      "comment": "maxWidthPt: 60; font: 12 regular; RunCompareView in-sample CAGR column from the shared 446 pt metric allocation.",
+      "comment": "maxWidthPt: 60; font: 12 regular; RunCompareView in-sample CAGR column from the shared 494 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -9473,7 +9881,7 @@
       }
     },
     "样本外年化": {
-      "comment": "maxWidthPt: 64; font: 12 regular; RunCompareView out-of-sample CAGR column from the shared 446 pt metric allocation.",
+      "comment": "maxWidthPt: 64; font: 12 regular; RunCompareView out-of-sample CAGR column from the shared 494 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -12173,7 +12581,7 @@
       }
     },
     "超额": {
-      "comment": "maxWidthPt: 49; font: 12 regular; RunCompareView excess-return column from the shared 446 pt metric allocation.",
+      "comment": "maxWidthPt: 49; font: 12 regular; RunCompareView excess-return column from the shared 494 pt metric allocation.",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -13020,6 +13428,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Quota %@ → %@"
+          }
+        }
+      }
+    },
+    "首次计算可能需要几秒": {
+      "comment": "maxWidthPt: 300; font: 10 regular; Progress overlay within the 600 pt minimum factor canvas.",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首次计算可能需要几秒"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首次計算可能需要幾秒"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The first calculation may take a few seconds"
           }
         }
       }

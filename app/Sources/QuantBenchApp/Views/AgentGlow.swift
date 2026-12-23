@@ -207,6 +207,42 @@ struct AgentRingHitShape: Shape {
     }
 }
 
+struct AgentBadge: View {
+    let creator: String
+
+    static func matches(_ creator: String) -> Bool {
+        creator.hasPrefix("agent") || creator == "import:agent"
+    }
+
+    var body: some View {
+        if Self.matches(creator) {
+            Text(verbatim: "Agent")
+                .font(.caption2)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                .fixedSize()
+        }
+    }
+}
+
+struct AgentCardBacking: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(scheme == .dark ? Color.black.opacity(0.35) : Color.white.opacity(0.55))
+    }
+}
+
+struct AgentCardSurface: View {
+    var body: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(.regularMaterial)
+            .background { AgentCardBacking() }
+    }
+}
+
 /// Beakless floating glass card anchored next to the bottom-left Agent Ring.
 /// Contains zero small explanatory helper labels.
 struct AgentFloatingCard: View {
@@ -259,10 +295,7 @@ struct AgentFloatingCard: View {
         }
         .padding(16)
         .frame(width: 312)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.regularMaterial)
-        )
+        .background { AgentCardSurface() }
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
@@ -457,7 +490,7 @@ struct LaunchWordmarkIntro: View {
                 guard let window, event.window === window else { return event }
                 stop()
                 skip?()
-                return nil
+                return event.type == .keyDown && event.modifierFlags.contains(.command) ? event : nil
             }
 
             func stop() {

@@ -172,11 +172,27 @@ struct RunCompareView: View {
     private struct ChartInput: Equatable {
         let start: String?
         let names: [String]
+        let benchmarks: [String?]
+        let firstWindow: [String]
         let curves: [[EquityPoint]?]
     }
 
+    static func benchmarkLine(ids: [String?], curve: [EquityPoint]?, window: [String],
+                              start: String?) -> NativeChartModel.Line? {
+        guard let id = ids.first ?? nil, !id.isEmpty, ids.allSatisfy({ $0 == id }),
+              let curve, let start, window.count == 2, !window[0].isEmpty else { return nil }
+        let rows = curve.filter { $0.date >= max(start, window[0]) && $0.date <= window[1] }
+        guard let base = rows.first?.benchmarkEquity, base.isFinite, base > 0 else { return nil }
+        let points = rows.compactMap { row -> NativeChartModel.Point? in
+            guard let date = QB.date(row.date), row.benchmarkEquity.isFinite else { return nil }
+            return .init(date: date, value: row.benchmarkEquity / base)
+        }
+        guard !points.isEmpty else { return nil }
+        return .init(points: points, color: .secondary, width: 1, dash: [4, 3])
+    }
+
     private func refreshChart(_ input: ChartInput) {
-        let lines: [NativeChartModel.Line] = input.curves.enumerated().compactMap { index, curve in
+        var lines: [NativeChartModel.Line] = input.curves.enumerated().compactMap { index, curve in
             guard let curve, let start = input.start,
                   let base = curve.first(where: { $0.date >= start })?.equity,
                   base.isFinite, base > 0 else { return nil }
@@ -185,6 +201,10 @@ struct RunCompareView: View {
                 return .init(date: date, value: point.equity / base)
             }.sorted { $0.x < $1.x }
             return .init(points: points, color: ComparePalette.color(index), width: 1.6)
+        }
+        if let benchmark = Self.benchmarkLine(ids: input.benchmarks, curve: input.curves.first ?? nil,
+                                              window: input.firstWindow, start: input.start) {
+            lines.append(benchmark)
         }
         let series = String(localized: "运行") + " " + input.names.joined(separator: ", ")
         equityChart = NativeChartModel(lines: lines, yAxis: .fixed2, includesZero: false, accessibilityContext: [series])
@@ -208,6 +228,7 @@ struct RunCompareView: View {
             .frame(maxWidth: .infinity)
         }
         .onChange(of: ChartInput(start: commonStart, names: runs.map(\.strategyName),
+                                 benchmarks: runs.map(\.benchmark), firstWindow: runs.first?.window?.outOfSample ?? [],
                                  curves: runs.map { appState.equityCurves[$0.runId] }),
                   initial: true) { _, input in
             refreshChart(input)
@@ -216,7 +237,12 @@ struct RunCompareView: View {
 
     private var curves: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("样本外净值").font(.headline)
+            HStack {
+                Text("样本外净值").font(.headline)
+                if equityChart.lines.last?.dash == [4, 3] {
+                    LegendItem(label: String(localized: "基准"), color: .secondary, dashed: true)
+                }
+            }
             NativeChart(model: equityChart, title: String(localized: "样本外净值"))
                 .equatable()
                 .frame(height: 300)
@@ -240,7 +266,7 @@ struct RunCompareView: View {
             Column(title: String(localized: "夏普"), value: { $0.metrics.outOfSample.sharpe }, format: { QB.num($0) }),
             Column(title: String(localized: "卡玛"), value: { $0.metrics.outOfSample.calmar }, format: { QB.num($0) }),
             Column(title: String(localized: "年化波动"), value: { $0.metrics.outOfSample.annualVol }, format: { QB.pct($0, digits: 1) }),
-            Column(title: String(localized: "最大回撤"), value: { $0.metrics.outOfSample.maxDd }, format: { QB.pct($0) }, color: QB.loss),
+            Column(title: String(localized: "样本外最大回撤"), value: { $0.metrics.outOfSample.maxDd }, format: { QB.pct($0) }, color: QB.loss),
             Column(title: String(localized: "年化换手"), value: { $0.origin?.kind == "equity" ? nil : $0.metrics.full.turnoverAnnual }, format: { String(format: "%.1f×", $0) }),
             Column(title: String(localized: "样本内年化"), value: { $0.metrics.inSample.cagr }, format: { QB.signedPct($0) }, signed: true),
         ]
@@ -275,7 +301,7 @@ struct RunCompareView: View {
 
     private var table: some View {
         let columns = columns
-        return Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
+        return Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
             GridRow {
                 Text(verbatim: "")
                 ForEach(columns.indices, id: \.self) { index in

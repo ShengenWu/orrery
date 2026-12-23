@@ -62,6 +62,15 @@ struct DataCreateSheetTests {
                 #expect([sourceFrame, universeFrame, actions].allSatisfy { $0.width > 0 && $0.minX >= 0 })
                 #expect(overflow <= 0.5)
             }
+            state.dataCreateTab = nil
+            // The parent falls back to source while the sheet animates out.
+            for _ in 0..<10 {
+                controller.view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(layout?.tab == .source)
+            #expect(layout?.frames[.actions(.universe)] != nil)
+            #expect(layout?.frames[.actions(.source)] == nil)
             let heightDelta = abs(heights[0] - heights[1])
             #expect(heightDelta <= 0.5, "\(language) source height \(heights[0]) pt, universe height \(heights[1]) pt")
         }
@@ -118,7 +127,7 @@ struct DataCreateSheetTests {
 
         var body: some View {
             let tab = state.dataCreateTab ?? .source
-            DataCreateSheet(tab: Binding(get: { tab }, set: { state.dataCreateTab = $0 }),
+            DataCreateSheet(tab: $state.dataCreateTab,
                             localizationBundle: bundle, onClose: { state.dataCreateTab = nil })
                 .environmentObject(state)
                 .environment(\.locale, Locale(identifier: bundle.bundleURL.deletingPathExtension().lastPathComponent))

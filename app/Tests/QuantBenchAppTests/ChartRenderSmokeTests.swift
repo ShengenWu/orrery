@@ -53,7 +53,12 @@ struct ChartRenderSmokeTests {
         detail.scrollToVisible(CGRect(x: 0, y: bottom, width: 1, height: 1))
         controller.view.layoutSubtreeIfNeeded()
         let pixels = try rasterize(controller.view)
-        try #require(pixels.columnsPainted(with: accent) > 200, "Quantile lines must span the plot")
+        let colors = FactorsView.quantileRGB(.light)
+        for rgb in colors.suffix(scenario == .mixed ? 5 : 1) {
+            let color = Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                              blue: Double(rgb & 255) / 255)
+            try #require(pixels.columnsPainted(with: color) > 200, "Quantile lines must span the plot")
+        }
         #expect(pixels.hasVerticalFill(QB.gain) == scenario.hasGain, "Gain bars for \(scenario.rawValue)")
         #expect(pixels.hasVerticalFill(QB.loss) == scenario.hasLoss, "Loss bars for \(scenario.rawValue)")
     }

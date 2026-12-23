@@ -1,3 +1,4 @@
+import SwiftUI
 import Foundation
 import Testing
 @testable import QuantBenchApp
@@ -133,4 +134,99 @@ import Testing
 
 func decodeWire<T: Decodable>(_ type: T.Type, from json: String) throws -> T {
     try JSONDecoder().decode(type, from: Data(json.utf8))
+}
+
+private final class DsrAndDeleteProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        var status = 200
+        let body: String
+        switch (request.httpMethod, url.absoluteString) {
+        case ("GET", "https://fixture.invalid/api/v1/runs/good/dsr?segment=full"):
+            body = """
+            {"run_id":"good","segment":"full","effective_dsr":0.95,
+             "family_dsr":{"dsr":0.98,"n_trials":3,"sr_zero":0.04},
+             "global_dsr":{"dsr":0.95,"n_trials":12,"sr_zero":0.08}}
+            """
+        case ("GET", "https://fixture.invalid/api/v1/runs/study%2Fone/dsr?segment=out_of_sample"):
+            body = """
+            {"run_id":"study/one","segment":"out_of_sample","reason":"too_short",
+             "family_dsr":{"n_trials":1,"sr_zero":0},"global_dsr":{"n_trials":1,"sr_zero":0}}
+            """
+        case ("DELETE", "https://fixture.invalid/api/v1/sources/example"),
+             ("DELETE", "https://fixture.invalid/api/v1/universes/example"):
+            status = 204
+            body = ""
+        default:
+            status = 404
+            body = #"{"error":"missing"}"#
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+struct RunFactTests {
+    private func client() -> EngineClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DsrAndDeleteProtocol.self]
+        let client = EngineClient(configuration: configuration)
+        client.connect(to: URL(string: "https://fixture.invalid")!)
+        return client
+    }
+
+    @Test func runFactsAndDeletionRoutes() async throws {
+        let client = client()
+        let good = try await client.fetchRunDsr(runId: "good")
+        #expect(good.family.nTrials == 3 && good.global.nTrials == 12)
+        #expect(DsrTags.tint(good) == .secondary)
+        let missing = try await client.fetchRunDsr(runId: "study/one", segment: "out_of_sample")
+        #expect(missing.effectiveDsr == nil)
+        #expect(DsrTags.tint(missing) == QB.caution.opacity(0.85))
+        let flagged = RunDsr(runId: "good", segment: "full", family: good.family, global: good.global,
+                             effectiveDsr: 0.99, reason: "flag")
+        #expect(DsrTags.tint(flagged) == QB.caution.opacity(0.85))
+        try await client.deleteSource(id: "example")
+        try await client.deleteUniverse(id: "example")
+        await #expect(throws: Error.self) { try await client.deleteSource(id: "unknown") }
+    }
+
+    @Test func failedRunDoesNotRetainPreviousTags() async throws {
+        let client = client()
+        let controller = NSHostingController(rootView: DsrTags(client: client, runId: "good"))
+        let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 300, height: 50),
+                              styleMask: .borderless, backing: .buffered, defer: true)
+        window.contentViewController = controller
+        defer { window.contentViewController = nil }
+        func width() -> CGFloat {
+            controller.view.layoutSubtreeIfNeeded()
+            return controller.sizeThatFits(in: CGSize(width: 300, height: 50)).width
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while width() == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(width() > 0)
+        controller.rootView = DsrTags(client: client, runId: "missing")
+        #expect(width() == 0)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(width() == 0)
+        #expect(!window.isVisible)
+    }
+
+    @Test func provenanceAndBuiltInUniverse() {
+        for creator in ["agent", "agent:mcp", "import:agent"] { #expect(AgentBadge.matches(creator)) }
+        for creator in ["user", "import:other", "myagent"] { #expect(!AgentBadge.matches(creator)) }
+        func universe(_ id: String, source: String?) -> UniverseInfo {
+            UniverseInfo(id: id, name: id, market: "US", kind: "all", source: source, membership: nil, symbols: [])
+        }
+        #expect(!DataView.canDelete(universe("us_all", source: nil)))
+        #expect(DataView.canDelete(universe("us_all", source: "custom")))
+        #expect(DataView.canDelete(universe("custom", source: nil)))
+    }
 }

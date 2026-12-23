@@ -151,6 +151,7 @@ struct RunRow: View, Equatable {
     // The comparison action is bound to the run ID for the lifetime of this page.
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.run.runId == rhs.run.runId
+            && lhs.run.createdBy == rhs.run.createdBy
             && lhs.run.strategyName == rhs.run.strategyName
             && lhs.run.verdict == rhs.run.verdict
             && lhs.run.metrics.outOfSample.cagr == rhs.run.metrics.outOfSample.cagr
@@ -172,6 +173,7 @@ struct RunRow: View, Equatable {
                     Text(verbatim: run.strategyName)
                         .font(.body.weight(.medium))
                         .lineLimit(1)
+                    AgentBadge(creator: run.createdBy)
                 }
                 if !subtitle.isEmpty {
                     Text(subtitle)

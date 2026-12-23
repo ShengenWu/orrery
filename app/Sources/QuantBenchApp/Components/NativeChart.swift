@@ -258,14 +258,14 @@ enum NativeChartMath {
         return paths
     }
 
-    static func nearestIndex(xs: [Double], to target: Double) -> Int? {
+    static func nearestIndex<C: RandomAccessCollection>(xs: C, to target: Double) -> Int? where C.Element == Double, C.Index == Int {
         guard !xs.isEmpty, target.isFinite else { return nil }
-        var low = 0, high = xs.count - 1
+        var low = xs.startIndex, high = xs.endIndex - 1
         while low < high {
             let mid = low + (high - low) / 2
             if xs[mid] < target { low = mid + 1 } else { high = mid }
         }
-        if low > 0, target - xs[low - 1] < xs[low] - target { return low - 1 }
+        if low > xs.startIndex, target - xs[low - 1] < xs[low] - target { return low - 1 }
         return low
     }
 
@@ -318,9 +318,118 @@ struct NativeChart: View, Equatable {
             drawAxes(context, plot: plot, size: size)
             if model.xDomain != nil { drawMarks(context, plot: plot) }
         }
+        .overlay { Readout(chart: self, pointer: pointer) }
+        .contentShape(Rectangle())
+        .onContinuousHover(perform: pointer.update)
+        .onChange(of: model) { _, _ in pointer.update(.ended) }
         .accessibilityElement()
         .accessibilityLabel(Text(verbatim: title))
         .accessibilityValue(Text(verbatim: model.accessibilityValue))
+    }
+
+    @Observable final class Pointer {
+        private(set) var location: CGPoint?
+
+        func update(_ phase: HoverPhase) {
+            switch phase {
+            case .active(let point): location = point
+            case .ended: location = nil
+            }
+        }
+    }
+
+    @State private var pointer: Pointer
+
+    init(model: NativeChartModel, title: String, pointer: Pointer = Pointer()) {
+        self.model = model
+        self.title = title
+        _pointer = State(initialValue: pointer)
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.title == rhs.title && lhs.model == rhs.model
+    }
+
+    // Read the pointer only in this overlay, leaving the marks and layout untouched.
+    private struct Readout: View {
+        let chart: NativeChart
+        let pointer: Pointer
+
+        var body: some View {
+            let location = pointer.location
+            Canvas { context, size in
+                guard let location else { return }
+                let plot = NativeChartPlot(size: size, model: chart.model)
+                guard plot.rect.contains(location), let value = plot.value(atX: location.x) else { return }
+                chart.drawReadout(context, plot: plot, value: value)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func drawReadout(_ context: GraphicsContext, plot: NativeChartPlot, value: Double) {
+        typealias Point = NativeChartModel.Point
+        var marks: [(point: Point, color: Color)] = []
+        if let index = NativeChartMath.nearestIndex(xs: model.bars.lazy.map { $0.point.x }, to: value) {
+            let bar = model.bars[index]
+            guard bar.point.isFinite else { return }
+            let width = barWidth(plot: plot)
+            let y = plot.y(bar.point.y), baseline = plot.y(0)
+            let rect = CGRect(x: plot.x(bar.point.x) - width / 2, y: min(y, baseline),
+                              width: width, height: abs(y - baseline))
+            context.stroke(Path(roundedRect: rect, cornerRadius: bar.radius), with: .color(.primary), lineWidth: 1)
+            marks.append((bar.point, bar.color))
+        }
+        for line in model.lines {
+            guard let index = NativeChartMath.nearestIndex(xs: line.points.lazy.map { $0.x }, to: value),
+                  line.points[index].isFinite else { continue }
+            marks.append((line.points[index], line.color))
+        }
+        guard let nearest = marks.min(by: { abs($0.point.x - value) < abs($1.point.x - value) }) else { return }
+        let x = plot.x(nearest.point.x)
+        segment(context, from: CGPoint(x: x, y: plot.rect.minY), to: CGPoint(x: x, y: plot.rect.maxY), opacity: 0.25)
+        let snapped = marks.filter { $0.point.x == nearest.point.x }
+        for mark in snapped {
+            let dot = CGRect(x: x - 3, y: plot.y(mark.point.y) - 3, width: 6, height: 6)
+            context.fill(Path(ellipseIn: dot), with: .color(mark.color))
+        }
+
+        let heading: String
+        switch model.xAxis {
+        case .categories(let labels):
+            guard let index = Int(exactly: nearest.point.x), labels.indices.contains(index) else { return }
+            heading = labels[index]
+        case .time, .hidden:
+            var style = Date.FormatStyle.dateTime.year().month().day().hour().minute()
+            style.timeZone = NativeChartMath.utc
+            heading = Date(timeIntervalSinceReferenceDate: nearest.point.x).formatted(style)
+        }
+        var rows = [Text(verbatim: heading)]
+        for offset in stride(from: 0, to: min(snapped.count, 6), by: 2) {
+            var row = AttributedString()
+            for (point, color) in snapped.dropFirst(offset).prefix(2) {
+                let value: String
+                switch model.yAxis {
+                case .percent: value = QB.pct(point.y, digits: 2)
+                case .multiple: value = QB.num(point.y) + "×"
+                case .fixed2: value = QB.num(point.y)
+                }
+                var dot = AttributedString("  ●")
+                dot.foregroundColor = color
+                row.append(dot)
+                row.append(AttributedString(" " + value))
+            }
+            rows.append(Text(row))
+        }
+        let labels = rows.map { context.resolve($0.font(.caption.monospacedDigit())) }
+        let width = labels.map { $0.measure(in: plot.rect.size).width }.max() ?? 0
+        let box = CGRect(x: plot.rect.maxX - width - 16, y: plot.rect.minY + 2,
+                         width: width + 12, height: CGFloat(labels.count * 16 + 8))
+        context.fill(Path(roundedRect: box, cornerRadius: 6), with: .color(Color(nsColor: .windowBackgroundColor).opacity(0.95)))
+        for (index, label) in labels.enumerated() {
+            context.draw(label, at: CGPoint(x: box.maxX - 6, y: box.minY + 12 + CGFloat(index * 16)), anchor: .trailing)
+        }
     }
 
     private func drawAxes(_ context: GraphicsContext, plot: NativeChartPlot, size: CGSize) {

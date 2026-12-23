@@ -306,6 +306,9 @@ struct ExecutionConfig: Codable, Hashable {
     var totalCostBps: Double { commissionBps + slippageBps + spreadBps }
 
     var fillTimingLabel: String {
+        if fillPrice == "vwap_next" {
+            return signalLagBars == 1 ? String(localized: "次根均价") : String(localized: "滞后 \(signalLagBars) 根均价")
+        }
         switch (signalLagBars, fillPrice == "next_close") {
         case (1, true): return String(localized: "次根收盘")
         case (1, false): return String(localized: "次根开盘")
@@ -795,6 +798,31 @@ struct YearlyReturnRow: Codable, Identifiable, Hashable {
         case benchmarkReturn = "benchmark_return"
         case excessReturn = "excess_return"
         case maxDd = "max_dd"
+    }
+}
+
+struct RunDsr: Decodable {
+    struct Estimate: Decodable {
+        let nTrials: Int
+        let srZero: Double
+        let dsr: Double?
+        let reason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case nTrials = "n_trials", srZero = "sr_zero", dsr, reason
+        }
+    }
+
+    let runId: String
+    let segment: String
+    let family: Estimate
+    let global: Estimate
+    let effectiveDsr: Double?
+    let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case runId = "run_id", segment, reason
+        case family = "family_dsr", global = "global_dsr", effectiveDsr = "effective_dsr"
     }
 }
 

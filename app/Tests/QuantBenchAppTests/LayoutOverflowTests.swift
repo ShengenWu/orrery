@@ -273,6 +273,13 @@ func evaluationLoadingKeepsScopeAndMetricsInPlace(width: CGFloat) async throws {
         await Task.yield()
         controller.view.layoutSubtreeIfNeeded()
         #expect(!window.isVisible)
+        if isLoading {
+            let before = (scope, metrics)
+            try await Task.sleep(for: .milliseconds(5300))
+            controller.view.layoutSubtreeIfNeeded()
+            #expect(before.0 == scope)
+            #expect(before.1 == metrics)
+        }
         return try (#require(scope), #require(metrics))
     }
 
