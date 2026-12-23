@@ -6,13 +6,18 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 const GUIDE_DATA_FORMAT: &str = include_str!("../../../../docs/guides/data-format.md");
 const GUIDE_WRITE_ADAPTER: &str = include_str!("../../../../docs/guides/write-adapter.md");
 const GUIDE_REGISTER_SOURCE: &str = include_str!("../../../../docs/guides/register-source.md");
+const GUIDE_WRITE_STRATEGY: &str = include_str!("../../../../docs/guides/write-strategy.md");
+const GUIDE_WRITE_STRATEGY_EN: &str = include_str!("../../../../docs/guides/write-strategy.en.md");
 const FACTOR_DSL_URI: &str = "qb://guides/factor-dsl";
+const GUIDE_PREFIX: &str = "qb://guides/";
 
-const GUIDES: [(&str, &str, fn() -> String); 4] = [
+const GUIDES: [(&str, &str, fn() -> String); 6] = [
     ("qb://guides/data-format", "标准数据格式", || GUIDE_DATA_FORMAT.into()),
-    ("qb://guides/write-adapter", "编写 Rust 数据适配器", || GUIDE_WRITE_ADAPTER.into()),
+    ("qb://guides/write-adapter", "编写 Rust 与 Python 数据适配器", || GUIDE_WRITE_ADAPTER.into()),
     ("qb://guides/register-source", "注册数据源和标的池", || GUIDE_REGISTER_SOURCE.into()),
     (FACTOR_DSL_URI, "因子 DSL", qb_dsl::factor_dsl_guide),
+    ("qb://guides/write-strategy", "编写 Python 策略子进程", || GUIDE_WRITE_STRATEGY.into()),
+    ("qb://guides/write-strategy.en", "Write a Python strategy subprocess", || GUIDE_WRITE_STRATEGY_EN.into()),
 ];
 
 const INSTRUCTIONS: &str = "Orrery supports agent-native quantitative research. Create a hypothesis before evaluating a factor or running a backtest, and pass its ID as hypothesis_id. Each new hypothesis includes one out-of-sample access by default. Further access requires human approval. Register sources and universes once, and use adapters to read data in place. Choose universe_id, source_id and window when evaluating or backtesting. Read qb://guides/register-source before registering data. For raw data outside the standard format, read qb://guides/write-adapter and use an adapter to read the original data.";
@@ -156,7 +161,7 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    if name == "scaffold_adapter" {
+    if matches!(name, "get_guide" | "scaffold_adapter") {
         return dispatch_tool(client, "", name, args).await;
     }
     if cached_url.is_none() {
@@ -247,7 +252,7 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
                 - 只有汇总表和图片 → 不导入，告诉用户这个目录没有可导入的时间序列。不要从汇总数字反推或编造净值。\n\
              3. window 用研究自己的划分（训练 + 验证算样本内，留出段算样本外）。研究没有划分时问用户，不要自己定。\n\
              4. name 写清楚策略、变体和种子；report 填研究目录；change_note 写来源和口径。\n\
-             5. 导入后对比引擎指标和研究报告里的数字，列出差异并解释原因（成本口径、现金利息、股息税、标的范围等）。引擎目前不计现金利息。",
+             5. 导入后对比引擎指标和研究报告里的数字，列出差异并解释原因（成本口径、现金利息、股息税、标的范围等）。",
             path = arg("path"),
             notes = arg("notes"),
         ),
@@ -258,6 +263,24 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
 
 fn tool_definitions() -> Value {
     let exported = qb_schema::export_all_schemas();
+    let mut correlation_input_schema = mcp_input_schema(&exported, "FactorCorrelationRequest", &[]);
+    correlation_input_schema["properties"]["factor_ids"]["minItems"] = json!(2);
+    correlation_input_schema["properties"]["include_series"] = series_option(
+        "Return full dated series if present. By default, dated series use point counts. The factor correlation matrices and mean Rank IC are always returned.",
+    );
+    let mut eval_input_schema = mcp_input_schema(&exported, "FactorEvalRequest", &[]);
+    eval_input_schema["required"] = json!(["factor_id", "hypothesis_id"]);
+    eval_input_schema["properties"]["factor_id"] = json!({ "type": "string" });
+    eval_input_schema["properties"]["hypothesis_id"]["description"] =
+        json!("ID of an open hypothesis. Use create_hypothesis before the first trial.");
+    eval_input_schema["properties"]["include_series"] = series_option(
+        "Return full dated series. By default, ic_series is {points: count} and each quantile curve retains its quantile and label with points set to the count.",
+    );
+    let timeframes = &eval_input_schema["properties"]["timeframe"]["enum"];
+    // Native source frequencies and resampling targets only overlap at daily and four-hour bars.
+    let source_frequencies = json!([
+        qb_schema::Timeframe::D1, qb_schema::Timeframe::H4, "1h", "5m", "1m", "events"
+    ]);
     let factor_input_schema = mcp_input_schema(&exported, "FactorSpec", &["requires", "scope", "coverage"]);
     let mut backtest_input_schema = mcp_input_schema(&exported, "BacktestRequest", &[]);
     backtest_input_schema["properties"]["hypothesis_id"]["description"] = json!("ID of an open hypothesis. Use create_hypothesis before the first trial.");
@@ -278,6 +301,37 @@ fn tool_definitions() -> Value {
     let mut create_finding_schema = mcp_input_schema(&exported, "CreateFindingRequest", &[]);
     create_finding_schema["properties"]["hypothesis_id"] = hypothesis_id_schema.clone();
     create_finding_schema["required"].as_array_mut().unwrap().push(json!("hypothesis_id"));
+
+    let source_tool = json!({
+        "name": "register_source",
+        "description": "Register (or replace) a data source in the machine-wide registry. Raw data is read in place; nothing is copied. Runs a sample check and rolls back if it fails (force=true keeps it). Read qb://guides/register-source first.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["id", "name", "market", "timezone", "currency", "adjustment", "path", "adapter"],
+            "properties": {
+                "id": { "type": "string", "description": "letters, digits, _ and -" },
+                "name": { "type": "string" },
+                "market": { "type": "string", "enum": ["US", "CN", "HK", "CRYPTO"] },
+                "frequency": { "type": "string", "enum": source_frequencies, "description": "Required for bars. For events, omit it or use events." },
+                "kind": { "type": "string", "enum": ["bars", "events"], "default": "bars" },
+                "delay": { "type": "string", "description": "Event availability delay, e.g. 30m or 1d. Applies to kind=events." },
+                "ffill_max_age": { "type": "string", "description": "Maximum forward-fill age for events, e.g. 5d." },
+                "field_aggregations": { "type": "object", "description": "Aggregation by field.", "additionalProperties": {
+                    "type": "string", "enum": ["last", "first", "sum", "mean", "max", "min"]
+                } },
+                "bars_per_year": { "type": "object", "description": "Positive annualization overrides keyed by timeframe (4h, 1d, 1w).",
+                    "propertyNames": { "enum": timeframes }, "additionalProperties": { "type": "number", "exclusiveMinimum": 0 }
+                },
+                "timezone": { "type": "string", "description": "e.g. America/New_York, Asia/Shanghai, UTC" },
+                "currency": { "type": "string" },
+                "adjustment": { "type": "string", "enum": ["raw", "split", "total_return"] },
+                "path": { "type": "string", "description": "Absolute raw data directory" },
+                "adapter": { "type": "string", "description": "`standard`, an adapter executable, or an adapter cargo project directory" },
+                "adapter_args": { "type": "object", "description": "Extra --key value args, e.g. {\"layout\": \"long\"} for standard", "additionalProperties": { "type": "string" } },
+                "force": { "type": "boolean", "default": false }
+            }
+        }
+    });
 
     let mut tools = json!([
         {
@@ -320,27 +374,7 @@ fn tool_definitions() -> Value {
                 }
             }
         },
-        {
-            "name": "register_source",
-            "description": "Register (or replace) a data source in the machine-wide registry. Raw data is read in place; nothing is copied. Runs a sample check and rolls back if it fails (force=true keeps it). Read qb://guides/register-source first.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id", "name", "market", "frequency", "timezone", "currency", "adjustment", "path", "adapter"],
-                "properties": {
-                    "id": { "type": "string", "description": "letters, digits, _ and -" },
-                    "name": { "type": "string" },
-                    "market": { "type": "string", "enum": ["US", "CN", "HK", "CRYPTO"] },
-                    "frequency": { "type": "string", "enum": ["1d", "1h", "5m", "1m"] },
-                    "timezone": { "type": "string", "description": "e.g. America/New_York, Asia/Shanghai, UTC" },
-                    "currency": { "type": "string" },
-                    "adjustment": { "type": "string", "enum": ["raw", "split", "total_return"] },
-                    "path": { "type": "string", "description": "Absolute raw data directory" },
-                    "adapter": { "type": "string", "description": "`standard`, an adapter executable, or an adapter cargo project directory" },
-                    "adapter_args": { "type": "object", "description": "Extra --key value args, e.g. {\"layout\": \"long\"} for standard", "additionalProperties": { "type": "string" } },
-                    "force": { "type": "boolean", "default": false }
-                }
-            }
-        },
+        source_tool,
         {
             "name": "register_universe",
             "description": "Register (or replace) a universe. static: fixed global ids; membership: point-in-time table served by a source's adapter; all: every instrument of a source.",
@@ -394,34 +428,12 @@ fn tool_definitions() -> Value {
         {
             "name": "factor_correlation",
             "description": "Correlation between several factors on one universe / source / window: mean daily cross-sectional rank correlation of their values, and correlation of their daily Rank IC series. Dates are sampled every forward_days.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "factor_ids": { "type": "array", "items": { "type": "string" }, "minItems": 2 },
-                    "universe_id": { "type": "string" },
-                    "source_id": { "type": "string" },
-                    "window": { "type": "array", "items": { "type": "string" }, "description": "[start, end] YYYY-MM-DD" },
-                    "forward_days": { "type": "integer" }
-                },
-                "required": ["factor_ids"]
-            }
+            "inputSchema": correlation_input_schema
         },
         {
             "name": "evaluate_factor",
             "description": "Single-factor IC, RankIC, ICIR, turnover and quantile CAGR on universe x source x window (defaults: workspace universe, market primary source, all dates).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["factor_id", "hypothesis_id"],
-                "properties": {
-                    "factor_id": { "type": "string" },
-                    "hypothesis_id": { "type": "string", "description": "ID of an open hypothesis. Use create_hypothesis before the first trial." },
-                    "universe_id": { "type": "string" },
-                    "source_id": { "type": "string" },
-                    "window": { "type": "array", "items": { "type": "string" }, "description": "[start, end] YYYY-MM-DD" },
-                    "forward_days": { "type": "integer", "default": 5 },
-                    "quantiles": { "type": "integer", "default": 5 }
-                }
-            }
+            "inputSchema": eval_input_schema
         },
         {
             "name": "import_run",
@@ -545,7 +557,8 @@ fn tool_definitions() -> Value {
                     "factor_id": { "type": "string", "description": "Attach this factor's series in sub_series" },
                     "start_date": { "type": "string", "description": "Optional YYYY-MM-DD lower bound" },
                     "end_date": { "type": "string", "description": "Optional YYYY-MM-DD upper bound" },
-                    "max_bars": { "type": "integer", "default": 250, "description": "Maximum bars to return within range (0 = all bars)" }
+                    "max_bars": { "type": "integer", "default": 250, "description": "Maximum bars to return within range (0 = all bars)" },
+                    "include_series": series_option("Return full sliced candles, trades and series points. By default, candles and trades are {points: count}, and each overlay and sub-series retains its id and name with points set to the count. Annotations and total_trades are always retained.")
                 }
             }
         },
@@ -604,6 +617,29 @@ fn tool_definitions() -> Value {
         }
     ]);
     tools.as_array_mut().unwrap().extend([
+        json!({
+            "name": "get_guide",
+            "description": "Read a built-in Markdown guide by topic or qb://guides/ URI. Works without an engine connection.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "required": ["topic"],
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": format!("Topic or resource URI. Topics: {}", GUIDES.iter()
+                            .map(|(uri, _, _)| uri.strip_prefix(GUIDE_PREFIX).unwrap())
+                            .collect::<Vec<_>>().join(", "))
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "list_datasets",
+            "description": "List workspace datasets and the fields available for factor grouping and neutralization.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
         json!({
             "name": "create_sweep",
             "description": "Start an asynchronous in-sample grid, walk_forward, or stability sweep. Pass base.hypothesis_id and poll get_sweep for rows, statistics, and a grid heatmap or stability report when available. Agents can request up to 256 combinations or folds.",
@@ -687,6 +723,7 @@ fn tool_definitions() -> Value {
 fn list_object(name: &str) -> Option<&'static str> {
     Some(match name {
         "list_sources" => "数据源",
+        "list_datasets" => "数据集",
         "list_universes" => "标的池",
         "list_instruments" => "标的",
         "list_factors" => "因子",
@@ -697,6 +734,10 @@ fn list_object(name: &str) -> Option<&'static str> {
         "list_factor_evals" => "因子评估记录",
         _ => return None,
     })
+}
+
+fn series_option(description: &str) -> Value {
+    json!({ "type": "boolean", "default": false, "description": description })
 }
 
 /// Convert a `schemars` draft-07 schema from `qb_schema::export_all_schemas()` into a self-contained,
@@ -899,7 +940,16 @@ fn kv_args(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: Value) -> Result<Value> {
+async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut args: Value) -> Result<Value> {
+    let include_series = if matches!(name, "evaluate_factor" | "factor_correlation" | "get_chart_bundle") {
+        match args.as_object_mut().and_then(|args| args.remove("include_series")) {
+            Some(Value::Bool(include)) => include,
+            None => false,
+            _ => bail!("include_series must be a boolean"),
+        }
+    } else {
+        false
+    };
     // Tag every engine request with its actor and the tool name used for AgentActivity.
     let url = |path: &str| format!("{}{}", base.trim_end_matches('/'), path);
     let request = |method, url| client.request(method, url)
@@ -935,6 +985,16 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
         Ok(format!("/api/v1/runs/{id}/{resource}"))
     };
     let resp = match name {
+        "get_guide" => {
+            let topic = s("topic");
+            let topic = topic.strip_prefix(GUIDE_PREFIX).unwrap_or(&topic);
+            let (_, _, guide) = GUIDES
+                .iter()
+                .find(|(uri, _, _)| uri.strip_prefix(GUIDE_PREFIX) == Some(topic))
+                .ok_or_else(|| anyhow!("unknown guide topic '{topic}'"))?;
+            return Ok(Value::String(guide()));
+        }
+        "list_datasets" => get("/api/v1/datasets").send().await?,
         "get_workspace" => get("/api/v1/workspace").send().await?,
         "list_sources" => get("/api/v1/sources").send().await?,
         "list_universes" => get("/api/v1/universes").send().await?,
@@ -1228,6 +1288,12 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             let end = args.get("end_date").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
             let max_bars = args.get("max_bars").and_then(|v| v.as_u64()).unwrap_or(250) as usize;
             slice_chart_bundle(&mut bundle, start, end, max_bars);
+            if !include_series {
+                summarize_array(&mut bundle, "candles");
+                summarize_array(&mut bundle, "trades");
+                summarize_curve_points(&mut bundle, "overlays");
+                summarize_curve_points(&mut bundle, "sub_series");
+            }
             return Ok(bundle);
         }
         "set_verdict" => patch(&format!("/api/v1/runs/{}/verdict", s("run_id"))).json(&args).send().await?,
@@ -1239,11 +1305,16 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
     let status = resp.status();
     let total = resp.headers().get("x-total-count").and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    let body: Value = resp.json().await?;
+    let mut body: Value = resp.json().await?;
     if !status.is_success() {
         bail!("HTTP {}: {}", status, body.get("error").cloned().unwrap_or(body));
     }
     match name {
+        "evaluate_factor" | "factor_correlation" if !include_series => {
+            summarize_array(&mut body, "ic_series");
+            summarize_curve_points(&mut body, "quantile_curves");
+            Ok(body)
+        }
         "get_run_symbols" | "query_trades" => {
             let total = total.context("missing or invalid X-Total-Count from the engine")?;
             if name == "get_run_symbols" {
@@ -1253,6 +1324,26 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, args: V
             }
         }
         _ => Ok(body),
+    }
+}
+
+fn summarize_array(body: &mut Value, field: &str) {
+    if let Some(value) = body.get_mut(field)
+        && let Some(points) = value.as_array().map(Vec::len)
+    {
+        *value = json!({ "points": points });
+    }
+}
+
+fn summarize_curve_points(body: &mut Value, field: &str) {
+    if let Some(curves) = body.get_mut(field).and_then(Value::as_array_mut) {
+        for curve in curves {
+            if let Some(value) = curve.get_mut("points")
+                && let Some(points) = value.as_array().map(Vec::len)
+            {
+                *value = json!(points);
+            }
+        }
     }
 }
 
@@ -1348,6 +1439,9 @@ fn slice_chart_bundle(bundle: &mut Value, start: Option<&str>, end: Option<&str>
         }
     }
 }
+
+#[cfg(test)]
+mod contracts;
 
 #[cfg(test)]
 mod tests {
