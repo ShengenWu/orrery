@@ -111,3 +111,20 @@ private func pollIntro(_ milestone: String, _ condition: () -> Bool) async throw
     }
     try #require(condition(), Comment(rawValue: milestone))
 }
+
+@MainActor
+@Test func commandQSkipsIntroAndReachesApplication() throws {
+    let input = LaunchWordmarkIntro.InputMonitor.InputView()
+    let window = launchWindow()
+    window.contentView = input
+    defer { window.contentView = nil }
+    var skips = 0
+    input.skip = { skips += 1 }
+    let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                              timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                              characters: "q", charactersIgnoringModifiers: "q", isARepeat: false,
+                                              keyCode: 12))
+    #expect(input.handle(event) === event)
+    #expect(skips == 1)
+    #expect(!window.isVisible)
+}

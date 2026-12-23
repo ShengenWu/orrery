@@ -142,6 +142,28 @@ final class EngineClient {
         return try await postRaw("/api/v1/universes", data: data)
     }
 
+    func fetchRunDsr(runId: String, segment: String = "full") async throws -> RunDsr {
+        let url = baseURL.appending(path: "api/v1/runs").appending(component: runId)
+            .appending(component: "dsr").appending(queryItems: [.init(name: "segment", value: segment)])
+        return try await request(URLRequest(url: url))
+    }
+
+    func deleteSource(id: String) async throws {
+        var req = URLRequest(url: baseURL.appending(path: "api/v1/sources").appending(component: id))
+        req.httpMethod = "DELETE"
+        try await request(req) { data, response in
+            try validate(resp: response, data: data)
+        }
+    }
+
+    func deleteUniverse(id: String) async throws {
+        var req = URLRequest(url: baseURL.appending(path: "api/v1/universes").appending(component: id))
+        req.httpMethod = "DELETE"
+        try await request(req) { data, response in
+            try validate(resp: response, data: data)
+        }
+    }
+
     func fetchRuns() async throws -> [BacktestRunSummary] {
         try await get("/api/v1/runs")
     }

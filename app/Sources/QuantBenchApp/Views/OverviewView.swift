@@ -13,8 +13,7 @@ private struct StrategyCharts {
     let equity: NativeChartModel
     let drawdown: NativeChartModel
     let yearlyExcess: NativeChartModel
-    let hoverPoints: [DatedEquity]
-    let hoverXs: [Double]
+    let lastPoint: DatedEquity?
 }
 
 struct OverviewView: View {
@@ -151,6 +150,7 @@ struct OverviewView: View {
                     .lineLimit(1)
                     .textSelection(.enabled)
 
+                AgentBadge(creator: run.createdBy)
                 verdictMenu(run)
 
                 Spacer()
@@ -202,6 +202,9 @@ struct OverviewView: View {
                         if !childRuns.isEmpty {
                             lineageChildrenMenu(run: run, children: childRuns)
                         }
+                        DsrTags(client: appState.client, runId: run.runId)
+                            .id(run.runId)
+                            .id(appState.workspaceGeneration)
                     }
                 }
                 Text(run.runId)
@@ -339,7 +342,7 @@ struct OverviewView: View {
             MetricTile(label: String(localized: "样本外索提诺"), value: QB.num(oos.sortino))
             MetricTile(label: String(localized: "样本外卡玛"), value: QB.num(oos.calmar))
             MetricTile(label: String(localized: "样本外年化波动"), value: QB.pct(oos.annualVol, digits: 1))
-            MetricTile(label: String(localized: "最大回撤"), value: QB.pct(run.metrics.full.maxDd), color: QB.loss)
+            MetricTile(label: String(localized: "样本外最大回撤"), value: QB.pct(oos.maxDd), color: QB.loss)
             MetricTile(label: String(localized: "年化换手"), value: equityOnly ? "—" : String(format: "%.1f×", run.metrics.full.turnoverAnnual))
             MetricTile(label: String(localized: "胜率"), value: equityOnly ? "—" : QB.pct(run.metrics.full.winRate, digits: 1))
             MetricTile(label: String(localized: "交易次数"), value: equityOnly ? "—" : "\(run.metrics.full.tradeCount)")
@@ -768,11 +771,8 @@ struct OverviewView: View {
                                             yAxis: .percent(digits: 0), includesZero: true,
                                             accessibilityContext: [String(localized: "年份")])
 
-        // Keep the existing hover sample density while every observation remains available to Canvas.
-        let raw = input.preview ?? input.base
-        let hover = dated(raw, indices: plottedEquityIndices(raw)).filter { $0.equity.isFinite }
         return StrategyCharts(runId: input.runId, equity: equity, drawdown: drawdown, yearlyExcess: yearlyExcess,
-                              hoverPoints: hover, hoverXs: hover.map { $0.date.timeIntervalSinceReferenceDate })
+                              lastPoint: active.last { $0.equity.isFinite })
     }
 
     // MARK: Detail grid
@@ -962,17 +962,10 @@ private struct EquityChartSection: View {
     let timezone: String
     let charts: StrategyCharts
     let isPreview: Bool
-    @State private var hoveredIndex: Int?
-
-    private var hovered: DatedEquity? {
-        guard let hoveredIndex, charts.hoverPoints.indices.contains(hoveredIndex) else { return nil }
-        return charts.hoverPoints[hoveredIndex]
-    }
-
     var body: some View {
         Panel(
             title: String(localized: "净值曲线"),
-            detail: (hovered ?? charts.hoverPoints.last).map { point in
+            detail: charts.lastPoint.map { point in
                 let label = run.timeframe == "4h" ? QB.formatBarTime(point.label, timezone: timezone) : point.label
                 return String(localized: "\(label)  策略 \(QB.num(point.equity))  基准 \(QB.num(point.benchmark))")
             }
@@ -993,64 +986,9 @@ private struct EquityChartSection: View {
                 }
             }
         } content: {
-            // Only the overlay and header read hoveredIndex. The mark Canvas compares its cached model.
             NativeChart(model: charts.equity, title: String(localized: "净值曲线"))
                 .equatable()
-                .overlay {
-                    EquityHoverLayer(model: charts.equity, xs: charts.hoverXs, hovered: hovered, index: $hoveredIndex)
-                }
                 .frame(height: 280)
-        }
-        .onChange(of: charts.equity) { _, _ in hoveredIndex = nil }
-        .onChange(of: run.runId) { _, _ in hoveredIndex = nil }
-    }
-}
-
-private struct EquityHoverLayer: View {
-    // Geometry is read only by pointer events. Resizing does not invalidate any view state.
-    private final class SizeCache {
-        var size = CGSize.zero
-    }
-
-    let model: NativeChartModel
-    let xs: [Double]
-    let hovered: DatedEquity?
-    @Binding var index: Int?
-    @State private var geometry = SizeCache()
-
-    var body: some View {
-        Canvas { context, size in
-            guard let hovered else { return }
-            let plot = NativeChartPlot(size: size, model: model)
-            let x = plot.x(hovered.date.timeIntervalSinceReferenceDate)
-            let y = plot.y(hovered.equity)
-            let crosshair = Path { path in
-                path.move(to: CGPoint(x: x, y: plot.rect.minY))
-                path.addLine(to: CGPoint(x: x, y: plot.rect.maxY))
-                path.move(to: CGPoint(x: plot.rect.minX, y: y))
-                path.addLine(to: CGPoint(x: plot.rect.maxX, y: y))
-            }
-            context.stroke(crosshair, with: .color(.primary.opacity(0.24)))
-            context.fill(Path(ellipseIn: CGRect(x: x - 3.5, y: y - 3.5, width: 7, height: 7)),
-                         with: .color(QB.strategy))
-        }
-        .accessibilityHidden(true)
-        .contentShape(Rectangle())
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { geometry.size = $0 }
-        .onContinuousHover { phase in
-            let nearest: Int?
-            switch phase {
-            case .active(let location):
-                let plot = NativeChartPlot(size: geometry.size, model: model)
-                if plot.rect.contains(location), let value = plot.value(atX: location.x) {
-                    nearest = NativeChartMath.nearestIndex(xs: xs, to: value)
-                } else {
-                    nearest = nil
-                }
-            case .ended:
-                nearest = nil
-            }
-            if index != nearest { index = nearest }
         }
     }
 }
@@ -1195,6 +1133,87 @@ private struct RecentTradeDetails: View {
                 guard !Task.isCancelled, appState.isCurrentGeneration(generation) else { return }
                 self.error = error.localizedDescription
             }
+        }
+    }
+}
+
+struct DsrTags: View {
+    let client: EngineClient
+    let runId: String
+    @State private var report: RunDsr?
+    @State private var showingDetails = false
+
+    static func tint(_ report: RunDsr) -> Color {
+        if let value = report.effectiveDsr, value >= 0.95, report.reason?.isEmpty ?? true {
+            return .secondary
+        }
+        return QB.caution.opacity(0.85)
+    }
+
+    var body: some View {
+        ZStack {
+            if let report, report.runId == runId {
+                HStack(spacing: 8) {
+                    chip("DSR \(Self.number(report.effectiveDsr))")
+                    chip(String(localized: "试错 \(report.global.nTrials) 次"))
+                }
+                .foregroundStyle(Self.tint(report))
+                .popover(isPresented: $showingDetails) { details(report) }
+            }
+        }
+        .task(id: runId) {
+            report = nil
+            showingDetails = false
+            let result = try? await client.fetchRunDsr(runId: runId)
+            if !Task.isCancelled { report = result }
+        }
+    }
+
+    private static func number(_ value: Double?) -> String {
+        value.map { QB.num($0) } ?? "—"
+    }
+
+    private func chip(_ text: String) -> some View {
+        Button { showingDetails = true } label: {
+            Text(verbatim: text)
+                .font(.callout.monospacedDigit())
+                .fixedSize()
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .overlay(Capsule().strokeBorder())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func details(_ report: RunDsr) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 7) {
+            row(String(localized: "有效 DSR"), Self.number(report.effectiveDsr))
+            row(String(localized: "同族 DSR"), Self.number(report.family.dsr))
+            row(String(localized: "全局 DSR"), Self.number(report.global.dsr))
+            row(String(localized: "同族试错次数"), String(report.family.nTrials))
+            row(String(localized: "全局试错次数"), String(report.global.nTrials))
+            row(String(localized: "同族夏普阈值"), QB.num(report.family.srZero, digits: 4))
+            row(String(localized: "全局夏普阈值"), QB.num(report.global.srZero, digits: 4))
+            row(String(localized: "原因"), report.reason ?? report.family.reason ?? report.global.reason ?? "—")
+            row(String(localized: "样本区间"), segmentLabel(report.segment))
+        }
+        .padding()
+    }
+
+    private func segmentLabel(_ segment: String) -> String {
+        switch segment {
+        case "full": String(localized: "全样本")
+        case "in_sample": String(localized: "样本内")
+        case "out_of_sample": String(localized: "样本外")
+        default: segment
+        }
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(verbatim: value).monospacedDigit().frame(maxWidth: 200, alignment: .trailing)
         }
     }
 }

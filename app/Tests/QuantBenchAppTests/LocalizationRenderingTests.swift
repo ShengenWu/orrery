@@ -139,11 +139,11 @@ struct LocalizationRenderingTests {
 
             // The comparison labels share a Grid. The 178 pt name/date reservation
             // includes its 9 pt marker and 8 pt gap. Measure the numeric cells too.
-            let metricKeys = ["样本外年化", "超额", "夏普", "卡玛", "年化波动", "最大回撤", "年化换手", "样本内年化"]
+            let metricKeys = ["样本外年化", "超额", "夏普", "卡玛", "年化波动", "样本外最大回撤", "年化换手", "样本内年化"]
             let numericSamples = ["−124.56%", "+124.56%", "12.34", "12.34", "124.5%", "100.00%", "123.4×", "−124.56%"]
             let content = ContentView.minimumWindowWidth - ContentView.contentLeading
                 - ResizableSidebarPage.widthRange.lowerBound - ResizableSidebarPage.dividerWidth
-            let available = content - 2 * 32 - 2 * 16 - 8 * 18 - 178
+            let available = content - 2 * 32 - 2 * 16 - 8 * 12 - 178
             let required = zip(metricKeys, numericSamples).reduce(CGFloat.zero) { width, metric in
                 let header = CompiledCatalog.render(metric.0, language: language, bundle: bundle, arguments: [])
                 let headerWidth = WidthBudget.Font.callout.width(of: header)
@@ -307,6 +307,8 @@ private struct WidthBudget {
         "样本外 %@": ["2024-01-01 – 2025-12-31"],
         "展开全部 %lld 只标的": [12_345],
         "每 %lld 根调仓": [4_294_967_295 as Int64],
+        "试错 %lld 次": [999_999],
+        "滞后 %lld 根均价": [390],
         "滞后 %lld 根开盘": [390],
         "滞后 %lld 根收盘": [390],
         "空头 Top %lld": [50],
@@ -334,6 +336,17 @@ private struct WidthBudget {
     }
 
     static let groups: [WidthBudget] = [
+        .init(170, Font(size: 13), [
+            "有效 DSR", "同族 DSR", "全局 DSR", "同族试错次数",
+            "全局试错次数", "同族夏普阈值", "全局夏普阈值", "原因",
+            "样本区间",
+        ]),
+        .init(112, Font(size: 12, monospacedDigits: true), [
+            "试错 %lld 次",
+        ]),
+        .init(300, Font(size: 10), [
+            "首次计算可能需要几秒",
+        ]),
         .init(420, Font(size: 13), [
             "开源许可（Apache 2.0）", "版权与署名声明", "第三方开源许可",
         ]),
@@ -448,31 +461,34 @@ private struct WidthBudget {
         .init(130, Font(size: 13), [
             "关闭", "停止该引擎", "打开日志",
         ]),
-        // RunCompareView Sharpe column within 446 pt shared by eight metrics after 178 pt for the name, marker and dates.
+        // RunCompareView Sharpe column within 494 pt shared by eight metrics after 178 pt for the name, marker and dates.
         .init(53, Font(size: 12), [
             "夏普",
         ]),
-        // RunCompareView Calmar column from the shared 446 pt metric allocation.
+        // RunCompareView Calmar column from the shared 494 pt metric allocation.
         .init(46, Font(size: 12), [
             "卡玛",
         ]),
-        // RunCompareView annual turnover column from the shared 446 pt metric allocation.
+        // RunCompareView annual turnover column from the shared 494 pt metric allocation.
         .init(59, Font(size: 12), [
             "年化换手",
         ]),
-        // RunCompareView annual volatility and drawdown columns from the shared 446 pt metric allocation.
+        // RunCompareView annual volatility and drawdown columns from the shared 494 pt metric allocation.
         .init(54, Font(size: 12), [
-            "年化波动", "最大回撤",
+            "年化波动",
         ]),
-        // RunCompareView in-sample CAGR column from the shared 446 pt metric allocation.
+        .init(90, Font(size: 12), [
+            "样本外最大回撤",
+        ]),
+        // RunCompareView in-sample CAGR column from the shared 494 pt metric allocation.
         .init(60, Font(size: 12), [
             "样本内年化",
         ]),
-        // RunCompareView out-of-sample CAGR column from the shared 446 pt metric allocation.
+        // RunCompareView out-of-sample CAGR column from the shared 494 pt metric allocation.
         .init(64, Font(size: 12), [
             "样本外年化",
         ]),
-        // RunCompareView excess-return column from the shared 446 pt metric allocation.
+        // RunCompareView excess-return column from the shared 494 pt metric allocation.
         .init(49, Font(size: 12), [
             "超额",
         ]),
@@ -634,7 +650,7 @@ private struct WidthBudget {
         ]),
         // Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.
         .init(116, Font(size: 12, monospacedDigits: true), [
-            "滞后 %lld 根开盘", "滞后 %lld 根收盘", "次根开盘", "次根收盘",
+            "滞后 %lld 根开盘", "滞后 %lld 根收盘", "次根开盘", "次根收盘", "次根均价", "滞后 %lld 根均价",
         ]),
         // Trade breakdown expansion button: 600 minimum canvas - 32 panel padding - 24 native chrome - 374 peer-space allocation; measures through 12,345 symbols.
         .init(170, Font(size: 13), [

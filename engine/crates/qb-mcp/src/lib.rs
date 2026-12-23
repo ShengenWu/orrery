@@ -941,6 +941,15 @@ fn kv_args(v: Option<&Value>) -> Vec<String> {
 }
 
 async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut args: Value) -> Result<Value> {
+    // The engine copies run provenance from the nested strategy.
+    let creator = match name {
+        "register_factor" | "create_factor" => args.as_object_mut(),
+        "run_backtest" => args.get_mut("strategy").and_then(Value::as_object_mut),
+        _ => None,
+    };
+    if let Some(spec) = creator {
+        spec.insert("created_by".into(), json!("agent:mcp"));
+    }
     let include_series = if matches!(name, "evaluate_factor" | "factor_correlation" | "get_chart_bundle") {
         match args.as_object_mut().and_then(|args| args.remove("include_series")) {
             Some(Value::Bool(include)) => include,
@@ -1853,8 +1862,9 @@ mod tests {
             ("replay_run", "POST /api/v1/runs/saved/replay", json!({"run_id":"saved","allow_artifact_drift":true}), Some(json!({"allow_artifact_drift":true}))),
             ("replay_run", "POST /api/v1/runs/saved/replay", json!({"run_id":"saved","allow_strategy_drift":true}), Some(json!({"allow_artifact_drift":false,"allow_strategy_drift":true}))),
             ("list_local_strategies", "GET /api/v1/strategies/local", json!({}), None),
-            ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
-            ("create_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent"}))),
+            ("run_backtest", "POST /api/v1/runs", json!({"strategy":{"created_by":"user"}}), Some(json!({"strategy":{"created_by":"agent:mcp"}}))),
+            ("register_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent","created_by":"agent:mcp"}))),
+            ("create_factor", "POST /api/v1/factors", json!({"id":"child","parent_factor_id":"parent"}), Some(json!({"id":"child","parent_factor_id":"parent","created_by":"agent:mcp"}))),
             ("set_verdict", "PATCH /api/v1/runs/saved/verdict", json!({"run_id":"saved","verdict":"unreviewed"}), Some(json!({"run_id":"saved","verdict":"unreviewed"}))),
         ];
         let client_fixtures = fixtures.clone();

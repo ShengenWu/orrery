@@ -66,6 +66,33 @@ struct CardSurfaceTests {
         #expect(difference <= 1.0 / 255.0, Comment(rawValue: measurement))
     }
 
+    @MainActor @Test func floatingCardAttenuatesBackdrop() throws {
+        for scheme in [ColorScheme.dark, .light] {
+            func contrast(backed: Bool, material: Bool = false) throws -> CGFloat {
+                let stripes = HStack(spacing: 0) { Color.black; Color.white }
+                let surface = card.background {
+                    if material {
+                        if backed { AgentCardSurface() }
+                        else { RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.regularMaterial) }
+                    } else if backed {
+                        AgentCardBacking()
+                    }
+                }.background(stripes)
+                let image = try render(surface, scheme: scheme, background: .white)
+                return try brightness(of: image, x: 150, y: 40) - brightness(of: image, x: 50, y: 40)
+            }
+            let bare = try contrast(backed: false)
+            let backed = try contrast(backed: true)
+            print("Card contrast at material input [\(scheme)] bare \(bare), backed \(backed)")
+            let original = try contrast(backed: false, material: true)
+            let current = try contrast(backed: true, material: true)
+            print("Rendered material [\(scheme)] original \(original), backed \(current)")
+            #expect(current < original * 0.8)
+            #expect(bare > 0.99)
+            #expect(abs(backed - (scheme == .dark ? 0.65 : 0.45)) < 0.01)
+        }
+    }
+
     private var card: some View {
         Color.clear.frame(width: 200, height: 80)
     }
