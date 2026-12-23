@@ -2121,6 +2121,8 @@ struct WarmQueue {
     pending: Option<WarmJob>,
 }
 
+// Process-wide queue assumes one engine per process. Warm keys cover basic bar
+// panels only; extra dataset fields or extra_symbols use different cache keys.
 static WARM_QUEUE: Mutex<WarmQueue> = Mutex::new(WarmQueue { running: false, pending: None });
 
 fn schedule_warm(job: Option<WarmJob>) {

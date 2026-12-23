@@ -136,14 +136,17 @@ impl ReadCache {
         let suffix = format!("tmp{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
         let tmp = data.with_extension(format!("arrow.{suffix}"));
         let tmp_meta = meta.with_extension(format!("json.{suffix}"));
-        {
+        let write_result = (|| -> Result<()> {
             let file = fs::File::create(&tmp)?;
             let mut w = FileWriter::try_new(file, &first.schema())?;
             for b in batches {
                 w.write(b)?;
             }
             w.finish()?;
-        }
+            Ok(())
+        })();
+        if write_result.is_err() { let _ = fs::remove_file(&tmp); }
+        write_result?;
         // Serialize only publication so two writers cannot leave the winning
         // Arrow file paired with the other writer's warning count.
         static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());

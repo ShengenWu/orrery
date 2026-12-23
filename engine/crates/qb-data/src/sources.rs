@@ -357,8 +357,11 @@ impl ResolvedEvents {
 
 // Register while still holding the cache lock. Wait and compute only after
 // releasing it (and any registry guard). Generation Arcs stay alive in callers.
+#[derive(Clone)]
+enum SharedError { Disabled(SourceDisabledError), Message(String) }
+
 struct Flight<T> {
-    result: Mutex<Option<Result<Arc<T>, String>>>,
+    result: Mutex<Option<Result<Arc<T>, SharedError>>>,
     ready: Condvar,
 }
 
@@ -368,7 +371,7 @@ struct Leader<T, F: FnOnce()> {
 }
 
 impl<T, F: FnOnce()> Leader<T, F> {
-    fn publish(&mut self, result: Result<Arc<T>, String>) {
+    fn publish(&mut self, result: Result<Arc<T>, SharedError>) {
         if let Some(retire) = self.retire.take() {
             let mut slot = self.flight.result.lock().unwrap();
             *slot = Some(result);
@@ -382,7 +385,7 @@ impl<T, F: FnOnce()> Leader<T, F> {
 
     fn run(mut self, compute: impl FnOnce() -> Result<Arc<T>>) -> Result<Arc<T>> {
         let result = compute();
-        self.publish(result.as_ref().map(Arc::clone).map_err(|e| format!("{e:#}")));
+        self.publish(result.as_ref().map(Arc::clone).map_err(|e| e.downcast_ref::<SourceDisabledError>().cloned().map(SharedError::Disabled).unwrap_or_else(|| SharedError::Message(format!("{e:#}")))));
         result
     }
 }
@@ -390,7 +393,7 @@ impl<T, F: FnOnce()> Leader<T, F> {
 impl<T, F: FnOnce()> Drop for Leader<T, F> {
     fn drop(&mut self) {
         if self.retire.is_some() {
-            self.publish(Err("cache computation aborted".into()));
+            self.publish(Err(SharedError::Message("cache computation aborted".into())));
         }
     }
 }
@@ -414,7 +417,7 @@ impl<T> Flight<T> {
 
     fn wait(&self) -> Result<Arc<T>> {
         let result = self.ready.wait_while(self.result.lock().unwrap(), |r| r.is_none()).unwrap();
-        result.as_ref().unwrap().clone().map_err(anyhow::Error::msg)
+        result.as_ref().unwrap().clone().map_err(|e| match e { SharedError::Disabled(e) => e.into(), SharedError::Message(e) => anyhow::Error::msg(e) })
     }
 }
 
@@ -1020,7 +1023,7 @@ fn pending_event_health(registry: &Registry) -> BTreeMap<String, SourceHealth> {
         .map(|(id, _)| (id.clone(), SourceHealth::pending())).collect()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SourceDisabledError {
     pub source_id: String,
     pub status: SourceStatus,
@@ -3302,6 +3305,33 @@ mod factor_cache_tests {
             assert!(cache.state.lock().unwrap().entries.is_empty());
             assert_eq!(cache.get_or_compute(&base, &dsl("close"), None, || matrix(3.0)).unwrap()[0], 3.0);
         }
+    }
+
+    #[test]
+    fn flight_preserves_disabled_error_for_waiters() {
+        use std::time::Duration;
+        let mut flights = HashMap::new();
+        let leader = Flight::<usize>::join(&mut flights, 1, || {}).ok().unwrap();
+        let flight = flights.get(&1).unwrap().clone();
+        let (tx, rx) = channel();
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let flight = flight.clone();
+            let tx = tx.clone();
+            workers.push(std::thread::spawn(move || {
+                tx.send(flight.wait().unwrap_err()).unwrap();
+            }));
+        }
+        let error = leader.run(|| Err(SourceDisabledError {
+            source_id: "example".into(), status: SourceStatus::Conflict, detail: "disabled".into(),
+        }.into())).unwrap_err();
+        for error in std::iter::once(error).chain((0..8).map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())) {
+            let disabled = error.downcast_ref::<SourceDisabledError>().expect("typed disabled error");
+            assert_eq!(disabled.source_id, "example");
+            assert_eq!(disabled.status, SourceStatus::Conflict);
+            assert_eq!(disabled.detail, "disabled");
+        }
+        for worker in workers { worker.join().unwrap(); }
     }
 
     #[test]
