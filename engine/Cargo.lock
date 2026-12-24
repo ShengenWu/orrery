@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "qb-adapter-sdk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "qb-adapter-standard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "qb-backtest"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "qb-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "qb-data"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "qb-dsl"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "qb-data",
  "rayon",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "qb-factor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "csv",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "qb-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "qb-schema"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "schemars",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "qb-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "qb-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "qb-strategy-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arrow-array",

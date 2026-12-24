@@ -7,7 +7,7 @@ REPO_DIR="$(cd "$APP_DIR/.." && pwd)"
 CONFIG="${QB_BUILD_CONFIG:-release}"
 BUNDLE="${QB_BUNDLE_OUT:-$APP_DIR/.build/Orrery.app}"
 SIGN_IDENTITY="${QB_SIGN_IDENTITY:--}"
-BUILD_NUMBER="${QB_BUILD_NUMBER:-1}"
+BUILD_NUMBER="${QB_BUILD_NUMBER:-2}"
 if ! [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
   echo "Expected a positive integer QB_BUILD_NUMBER" >&2
   exit 1

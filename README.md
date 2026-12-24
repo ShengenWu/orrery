@@ -65,7 +65,7 @@ Try asking **“Which other fills changed the position during this interval, and
 
 Use an Apple Silicon Mac running macOS 26 or later. Until the binaries are public, [build from source](#build-from-source) and use the source instructions in step 2.
 
-For a packaged release, download `Orrery-0.1.1-macos-arm64.dmg` from [GitHub Releases](https://github.com/ShengenWu/orrery/releases) and verify it against `SHA256SUMS.txt`. Open the disk image, drag `Orrery.app` onto **Applications** and eject the image. The fallback `Orrery-0.1.1-macos-arm64.zip` contains only the app. Unzip it and move `Orrery.app` into **Applications**.
+For a packaged release, download `Orrery-0.1.2-macos-arm64.dmg` from [GitHub Releases](https://github.com/ShengenWu/orrery/releases) and verify it against `SHA256SUMS.txt`. Open the disk image, drag `Orrery.app` onto **Applications** and eject the image. The fallback `Orrery-0.1.2-macos-arm64.zip` contains only the app. Unzip it and move `Orrery.app` into **Applications**.
 
 <details>
 <summary>First launch, Gatekeeper and App Translocation</summary>
@@ -112,7 +112,7 @@ Install Xcode with the macOS 26 SDK and Swift 6.2 or later, plus Rust `1.100.1` 
 QB_NO_LAUNCH=1 ./app/scripts/run-app.sh
 ```
 
-Continue with [Quick Start](#quick-start). To build only the standalone CLI at `engine/target/release/qb`, run the command below. The corresponding release archive is `qb-0.1.1-macos-arm64.tar.gz`.
+Continue with [Quick Start](#quick-start). To build only the standalone CLI at `engine/target/release/qb`, run the command below. The corresponding release archive is `qb-0.1.2-macos-arm64.tar.gz`.
 
 ```sh
 cargo build --locked --release --manifest-path engine/Cargo.toml --bin qb
@@ -140,14 +140,14 @@ In the Python 3.11+ environment that runs the strategy or adapter, install the S
 python -m pip install -e sdk/python
 ```
 
-For a virtual environment, point `QB_PYTHON` at its interpreter before starting the engine. When the matching wheel is available, install it with `python -m pip install ./quant_bench-0.1.1-py3-none-any.whl`.
+For a virtual environment, point `QB_PYTHON` at its interpreter before starting the engine. When the matching wheel is available, install it with `python -m pip install ./quant_bench-0.1.2-py3-none-any.whl`.
 
 ### Package a release locally
 
 Start with a clean checkout, a local tag matching the Rust and Python versions, the pinned Rust toolchain with `rust-docs` and a populated Cargo cache. Use Python 3.11+ with `pip` and setuptools 77+ (select it with `QB_PYTHON` if needed). Choose a new output directory outside the checkout under an existing parent.
 
 ```sh
-./app/scripts/package-release.sh --tag v0.1.1 --out /tmp/orrery-v0.1.1
+./app/scripts/package-release.sh --tag v0.1.2 --out /tmp/orrery-v0.1.2
 ```
 
 The script builds from the tag and signs the app and CLI ad hoc by default. It mounts the DMG read-only, verifies the app, runs the demo on a writable copy and detaches the image. The six outputs are the DMG, ZIP, CLI archive, Python wheel, `BUILDINFO.txt` and `SHA256SUMS.txt`. Set `QB_SIGN_IDENTITY` for Developer ID signing, including the DMG. For notarization, also set `QB_NOTARY_KEYCHAIN_PROFILE` to a configured keychain profile.
