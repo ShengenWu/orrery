@@ -197,3 +197,25 @@ qb strategy scaffold --lang python --template mvo --name my-optimizer
 `mvo` 以行业和 Beta 中性为约束，并在目标函数中惩罚换手，运行时需要
 `pip install cvxpy numpy`。由策略宿主启动脚本，配置命令需指向安装了 SDK 及所需
 可选包的解释器，工作目录需能解析脚本路径。`strategy.toml` 预留给 M7.1b 工作区注册。
+
+## Save ML predictions and run a backtest
+
+`save_predictions` accepts a PyArrow table, pandas DataFrame, or polars DataFrame
+with date, symbol and score columns. It validates and sorts the data, registers a
+workspace artifact, and returns its content hash, factor ID, counts and warnings.
+A local workspace connection is required. Missing scores become NaN; the default
+maximum missing ratio is 0.5. Pass column names or an explicit `factor_id` as
+keyword arguments when needed.
+
+```python
+result = qb.save_predictions(predictions, backtest={"factor_id": "$factor_id"})
+print(result["factor_id"], result["warnings"], result["run"])
+# Or submit an engine request directly:
+run = qb.run_backtest({"factor_id": result["factor_id"]})
+```
+
+The backtest request must follow the engine's run API. Exact `"$factor_id"`
+string values are replaced recursively in a copy of the request. If the backtest
+fails, the exception carries `factor_id` and the registered factor remains.
+Date-only artifacts support daily and weekly panels. Four-hour panels require
+explicit bar timestamps; use `save_factor` with matching timestamps for those.
