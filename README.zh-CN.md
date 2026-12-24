@@ -65,7 +65,7 @@
 
 需要运行 macOS 26 或更高版本的 Apple 芯片 Mac。发行包公开前，请先[从源码构建](#从源码构建)，然后按第 2 步中的源码版说明操作。
 
-发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/orrery/releases) 下载 `Orrery-0.1.1-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖到「应用程序」，再推出磁盘映像。备用的 `Orrery-0.1.1-macos-arm64.zip` 仅包含 App。解压后将 `Orrery.app` 移入「应用程序」。
+发行包上线后，从 [GitHub Releases](https://github.com/ShengenWu/orrery/releases) 下载 `Orrery-0.1.2-macos-arm64.dmg`，用 `SHA256SUMS.txt` 核对文件。打开磁盘映像，把 `Orrery.app` 拖到「应用程序」，再推出磁盘映像。备用的 `Orrery-0.1.2-macos-arm64.zip` 仅包含 App。解压后将 `Orrery.app` 移入「应用程序」。
 
 <details>
 <summary>首次打开、Gatekeeper 和 App 隔离路径</summary>
@@ -112,7 +112,7 @@ qb backtest --workspace . --spec specs/02_rule_turtle_4h.json
 QB_NO_LAUNCH=1 ./app/scripts/run-app.sh
 ```
 
-构建后可继续[快速上手](#快速上手)。如果只需独立命令行工具，下面的命令会生成 `engine/target/release/qb`。对应的发行包为 `qb-0.1.1-macos-arm64.tar.gz`。
+构建后可继续[快速上手](#快速上手)。如果只需独立命令行工具，下面的命令会生成 `engine/target/release/qb`。对应的发行包为 `qb-0.1.2-macos-arm64.tar.gz`。
 
 ```sh
 cargo build --locked --release --manifest-path engine/Cargo.toml --bin qb
@@ -140,14 +140,14 @@ qb mcp --follow-app
 python -m pip install -e sdk/python
 ```
 
-使用虚拟环境时，在启动引擎前将 `QB_PYTHON` 指向该环境的解释器。匹配版本的 wheel 发布后，也可执行 `python -m pip install ./quant_bench-0.1.1-py3-none-any.whl`。
+使用虚拟环境时，在启动引擎前将 `QB_PYTHON` 指向该环境的解释器。匹配版本的 wheel 发布后，也可执行 `python -m pip install ./quant_bench-0.1.2-py3-none-any.whl`。
 
 ### 本地打包发行版
 
 准备干净的工作树、与 Rust 和 Python 版本一致的本地标签、带有 `rust-docs` 的固定 Rust 工具链，以及已缓存的 Cargo 依赖。使用已安装 `pip` 和 setuptools 77 或更高版本的 Python 3.11+，可用 `QB_PYTHON` 指定解释器。在工作树之外选择一个新目录，确保其父目录已存在。
 
 ```sh
-./app/scripts/package-release.sh --tag v0.1.1 --out /tmp/orrery-v0.1.1
+./app/scripts/package-release.sh --tag v0.1.2 --out /tmp/orrery-v0.1.2
 ```
 
 脚本从标签构建，默认给 App 和命令行工具做临时签名。它会以只读方式挂载 DMG、验证应用、在可写副本上运行演示回测，再卸载映像。六份产物包括 DMG、备用 ZIP、命令行压缩包、Python wheel、`BUILDINFO.txt` 和 `SHA256SUMS.txt`。设置 `QB_SIGN_IDENTITY` 可使用 Developer ID 签名，包括 DMG。如需公证，再将 `QB_NOTARY_KEYCHAIN_PROFILE` 设为已配置的钥匙串配置名。

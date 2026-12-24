@@ -55,7 +55,7 @@ qb strategy scaffold --lang python --template pairs --name my_pairs
 
 ## 运行示例
 
-在运行策略的 Python 环境中执行 `pip install quant_bench-0.1.0-py3-none-any.whl` 安装发布版 SDK。源码开发时，在仓库根目录执行 `pip install -e sdk/python`。以下示例从仓库根目录执行。
+在运行策略的 Python 环境中执行 `pip install quant_bench-0.1.2-py3-none-any.whl` 安装发布版 SDK。源码开发时，在仓库根目录执行 `pip install -e sdk/python`。以下示例从仓库根目录执行。
 
 ```sh
 cd examples/demo-workspace

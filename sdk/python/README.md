@@ -3,7 +3,7 @@
 Use Python 3.11 or newer. Download the SDK wheel from the matching Orrery release and install it in your Python environment.
 
 ```sh
-pip install quant_bench-0.1.0-py3-none-any.whl
+pip install quant_bench-0.1.2-py3-none-any.whl
 ```
 
 For source development, run `pip install -e sdk/python` from the repository root.
