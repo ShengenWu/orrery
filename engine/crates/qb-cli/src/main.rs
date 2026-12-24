@@ -134,6 +134,9 @@ enum LabelsCmd {
         id: String,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Clear all tags on the target.
+        #[arg(long, conflicts_with = "tags")]
+        clear_tags: bool,
         #[arg(long, conflicts_with = "unarchive")]
         archive: bool,
         #[arg(long)]
@@ -1045,7 +1048,7 @@ async fn labels_cmd(command: LabelsCmd) -> Result<()> {
             LocalDaemon::check_status(daemon.client.get(url).query(&query)
                 .query(&[("include_archived", include_archived)]).send().await?).await?
         }
-        LabelsCmd::Set { kind, id, tags, archive, unarchive, workspace } => {
+        LabelsCmd::Set { kind, id, tags, clear_tags, archive, unarchive, workspace } => {
             anyhow::ensure!(
                 [&kind, &id].into_iter().all(|part| !matches!(part.as_str(), "" | "." | "..")),
                 "labels set requires a valid kind and id"
@@ -1054,7 +1057,9 @@ async fn labels_cmd(command: LabelsCmd) -> Result<()> {
             let mut url = daemon.url(LABELS)?;
             url.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?.extend([kind, id]);
             let mut body = json!({});
-            if !tags.is_empty() {
+            if clear_tags {
+                body["tags"] = json!([]);
+            } else if !tags.is_empty() {
                 body["tags"] = json!(tags);
             }
             if archive || unarchive {
@@ -1070,7 +1075,12 @@ async fn validate_factor(expression: String, source: Option<String>, workspace: 
     let daemon = LocalDaemon::require_for_workspace(workspace).await?;
     let body = serde_json::json!({ "expression": expression, "source_id": source });
     let response = daemon.post_json(daemon.url("/api/v1/factors/validate")?, &body).await?;
-    print_json_response(response).await
+    let result: serde_json::Value = response.json().await?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    if result["ok"] == serde_json::Value::Bool(false) {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 async fn print_json_response(response: reqwest::Response) -> Result<()> {
