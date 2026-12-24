@@ -6,7 +6,9 @@ struct FactorsView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
     @State private var panelWarmer: PanelWarmer?
-    @State private var isSingleRowScope = false
+    @State private var scopeMenusWidth: CGFloat = 0
+    @State private var scopeWindowWidth: CGFloat = 0
+    @State private var pickedHorizon: (key: FactorEvaluationKey, days: Int)?
     @State private var sidebarQuery = ""
     @State private var sidebarTag: String?
     @State private var quantileChart = NativeChartModel(yAxis: .multiple)
@@ -14,6 +16,11 @@ struct FactorsView: View {
     @State private var annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
 
     @Environment(\.colorScheme) private var scheme
+    private let quantilePointer: NativeChart.Pointer
+
+    init(quantilePointer: NativeChart.Pointer? = nil) {
+        self.quantilePointer = quantilePointer ?? NativeChart.Pointer()
+    }
 
     static func quantileRGB(_ scheme: ColorScheme) -> [Int] {
         scheme == .dark
@@ -29,7 +36,12 @@ struct FactorsView: View {
     }
 
     static let detailHorizontalPadding: CGFloat = 32
-    static let singleRowScopeMinimumWidth: CGFloat = 620
+
+    private var selectedHorizon: FactorHorizon? {
+        guard let display = appState.displayedFactorEvaluation else { return nil }
+        let days = pickedHorizon?.key == display.key ? pickedHorizon?.days : nil
+        return display.result.horizon(days ?? display.result.primaryHorizon)
+    }
 
     private struct PanelWarmRequest: Equatable {
         let scope: FactorEvaluationScope
@@ -145,6 +157,10 @@ struct FactorsView: View {
             }
         }
         .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
+        .onChange(of: selectedHorizon) { _, _ in refreshCachedEval() }
+        .onChange(of: appState.displayedFactorEvaluation?.key) { _, key in
+            if pickedHorizon?.key != key { pickedHorizon = nil }
+        }
         .onChange(of: scheme) { _, _ in refreshCachedEval() }
         .onChange(of: priceColorRaw) { _, _ in refreshCachedEval() }
         .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
@@ -248,11 +264,11 @@ struct FactorsView: View {
                 .font(.callout)
             }
             if isLoading || display != nil {
-                EvaluationMetrics(result: display?.result, isLoading: isLoading)
+                EvaluationMetrics(horizon: selectedHorizon, isLoading: isLoading)
                     .opacity(isPrevious && !isLoading ? 0.5 : 1)
             }
-            if display != nil {
-                charts
+            if let display {
+                charts(display)
                     .opacity(isLoading ? 0.15 : (isPrevious ? 0.5 : 1))
                     .blur(radius: isLoading ? 2 : 0)
                     .allowsHitTesting(!isLoading)
@@ -289,36 +305,84 @@ struct FactorsView: View {
         }
         .pickerStyle(.segmented)
         .fixedSize()
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { scopeWindowWidth = $0 }
+#if DEBUG
+        .layoutProbe("factor-scope-window")
+#endif
         let isLoading = comparing && appState.isCorrelating
+        let menuRow = HStack(spacing: ScopeLayout.spacing) {
+            universePicker
+            sourcePicker
+        }
+        .fixedSize(horizontal: true, vertical: false)
         // User-defined names can outgrow either row. Keep both menus reachable within its width.
         let menus = ScrollView(.horizontal) {
-            HStack(spacing: 16) {
-                universePicker
-                sourcePicker
+            menuRow
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { scopeMenusWidth = $0 }
+#if DEBUG
+                .layoutProbe("factor-scope-menu-content")
+#endif
+        }
+#if DEBUG
+        .transformAnchorPreference(key: LayoutProbeKey.self, value: .bounds) {
+            $0["factor-scope-menu-viewport"] = LayoutProbe(anchor: $1)
+        }
+#endif
+
+        return ScopeLayout(idealMenuWidth: scopeMenusWidth, idealWindowWidth: scopeWindowWidth) {
+            menus
+            windowPicker
+            if isLoading {
+                ProgressView().controlSize(.small).fixedSize()
+            } else {
+                Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+            }
+        }
+    }
+
+    private struct ScopeLayout: Layout {
+        static let spacing: CGFloat = 16
+        let idealMenuWidth: CGFloat
+        let idealWindowWidth: CGFloat
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            arrangement(for: proposal.width, subviews: subviews).size
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            let layout = arrangement(for: bounds.width, subviews: subviews)
+            for (view, frame) in zip(subviews, layout.frames) {
+                view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                           anchor: .topLeading, proposal: ProposedViewSize(frame.size))
             }
         }
 
-        return Group {
-            if isSingleRowScope {
-                HStack(spacing: 16) {
-                    menus
-                    windowPicker
-                    if isLoading { ProgressView().controlSize(.small) }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    menus
-                    HStack(spacing: 16) {
-                        windowPicker
-                        Spacer()
-                        if isLoading { ProgressView().controlSize(.small) }
-                    }
-                }
-            }
+        private func arrangement(for availableWidth: CGFloat?, subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
+            let window = subviews[1].sizeThatFits(.unspecified)
+            let progress = subviews[2].sizeThatFits(.unspecified)
+            let windowWidth = max(idealWindowWidth, window.width)
+            let trailing = windowWidth + (progress.width > 0 ? Self.spacing + progress.width : 0)
+            let idealWidth = idealMenuWidth + Self.spacing + trailing
+            let width = availableWidth.flatMap { $0.isFinite ? max(0, $0) : nil } ?? idealWidth
+            // Measure the fixed-size controls in their actual styles before committing to one row.
+            let singleRow = idealMenuWidth > 0 && idealWindowWidth > 0
+                && idealWidth.rounded(.up) <= width.rounded(.down)
+            let menusWidth = singleRow ? width - Self.spacing - trailing : width
+            let menuSize = subviews[0].sizeThatFits(ProposedViewSize(width: menusWidth, height: nil))
+            let controlsHeight = max(window.height, progress.height)
+            let controlsCenterY = singleRow ? max(menuSize.height, controlsHeight) / 2 : menuSize.height + 8 + controlsHeight / 2
+            let menuY = singleRow ? controlsCenterY - menuSize.height / 2 : 0
+            let windowX = singleRow ? menusWidth + Self.spacing : 0
+            let totalHeight = controlsCenterY + (singleRow ? controlsCenterY : controlsHeight / 2)
+            return (
+                CGSize(width: width, height: totalHeight),
+                [
+                    CGRect(x: 0, y: menuY, width: menusWidth, height: menuSize.height),
+                    CGRect(origin: CGPoint(x: windowX, y: controlsCenterY - window.height / 2), size: window),
+                    CGRect(origin: CGPoint(x: width - progress.width, y: controlsCenterY - progress.height / 2), size: progress),
+                ]
+            )
         }
-        .onGeometryChange(for: Bool.self) {
-            $0.size.width >= Self.singleRowScopeMinimumWidth
-        } action: { isSingleRowScope = $0 }
     }
 
     private func reevaluate() {
@@ -340,8 +404,55 @@ struct FactorsView: View {
     }
 
     struct EvaluationMetrics: View {
-        let result: FactorEvaluation?
         let isLoading: Bool
+        let values: Values?
+        let rankIcBadge: String?
+
+        struct Values {
+            let rankIc: String
+            let rankIcir: String
+            let icPositiveRatio: String
+            let longShortAnnual: String
+            let turnover: String
+            let days: String
+            let rankIcColor: Color
+            let longShortAnnualColor: Color
+
+            init(rankIc: Double?, rankIcir: Double?, icPositiveRatio: Double?, longShortAnnual: Double?,
+                 turnover: Double?, days: Int) {
+                self.rankIc = rankIc.map { String(format: "%+.3f", $0) } ?? "—"
+                self.rankIcir = rankIcir.map { String(format: "%.2f", $0) } ?? "—"
+                self.icPositiveRatio = icPositiveRatio.map { QB.pct($0, digits: 0) } ?? "—"
+                self.longShortAnnual = longShortAnnual.map { QB.signedPct($0, digits: 1) } ?? "—"
+                self.turnover = turnover.map { QB.pct($0, digits: 1) } ?? "—"
+                self.days = String(localized: "\(days) 日")
+                rankIcColor = rankIc.map(QB.signColor) ?? .primary
+                longShortAnnualColor = longShortAnnual.map(QB.signColor) ?? .primary
+            }
+        }
+
+        init(horizon: FactorHorizon?, isLoading: Bool) {
+            self.isLoading = isLoading
+            let available = horizon?.error == nil ? horizon : nil
+            values = horizon.map {
+                Values(rankIc: available?.rankIc, rankIcir: available?.rankIcir,
+                       icPositiveRatio: available?.icPositiveRatio, longShortAnnual: available?.longShortAnnual,
+                       turnover: available?.turnover, days: $0.days)
+            }
+            rankIcBadge = available?.rankIcTStatNW.map { String(format: "t=%.2f", $0) }
+        }
+
+#if DEBUG
+        // The existing layout test supplies a presentation fixture using the single-evaluation model.
+        init(result: FactorEvaluation?, isLoading: Bool) {
+            self.isLoading = isLoading
+            values = result.map {
+                Values(rankIc: $0.meanRankIc, rankIcir: $0.rankIcir, icPositiveRatio: $0.icPositiveRatio,
+                       longShortAnnual: $0.longShortCagr, turnover: $0.avgDailyTurnover, days: $0.forwardDays)
+            }
+            rankIcBadge = nil
+        }
+#endif
 
         var body: some View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
@@ -349,14 +460,30 @@ struct FactorsView: View {
                     ForEach(0..<6) { _ in
                         Color.clear.frame(height: 76)
                     }
-                } else if let ev = result {
+                } else if let values {
                     Group {
-                        MetricTile(label: "Rank IC", value: String(format: "%+.3f", ev.meanRankIc), color: QB.signColor(ev.meanRankIc))
-                        MetricTile(label: "Rank ICIR", value: String(format: "%.2f", ev.rankIcir))
-                        MetricTile(label: "IC > 0", value: QB.pct(ev.icPositiveRatio, digits: 0))
-                        MetricTile(label: String(localized: "多空年化"), value: QB.signedPct(ev.longShortCagr, digits: 1), color: QB.signColor(ev.longShortCagr))
-                        MetricTile(label: String(localized: "日均换手"), value: QB.pct(ev.avgDailyTurnover, digits: 1))
-                        MetricTile(label: String(localized: "预测期"), value: String(localized: "\(ev.forwardDays) 日"))
+                        MetricTile(label: "Rank IC", value: values.rankIc, color: values.rankIcColor)
+                            .overlay(alignment: .topTrailing) {
+                                if let rankIcBadge {
+                                    Text(rankIcBadge)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.7)
+                                        .frame(maxWidth: 58, alignment: .trailing)
+                                        .padding(.top, 8)
+                                        .padding(.trailing, 10)
+                                        .accessibilityIdentifier("factor-rank-ic-t-stat")
+#if DEBUG
+                                        .layoutProbe("factor-rank-ic-t-stat", titles: [rankIcBadge])
+#endif
+                                }
+                            }
+                        MetricTile(label: "Rank ICIR", value: values.rankIcir)
+                        MetricTile(label: "IC > 0", value: values.icPositiveRatio)
+                        MetricTile(label: String(localized: "多空年化"), value: values.longShortAnnual, color: values.longShortAnnualColor)
+                        MetricTile(label: String(localized: "日均换手"), value: values.turnover)
+                        MetricTile(label: String(localized: "预测期"), value: values.days)
                     }
                     .frame(height: 76)
                 }
@@ -365,6 +492,7 @@ struct FactorsView: View {
                 if isLoading { EvaluationProgress() }
             }
         }
+
     }
 
     private struct EvaluationProgress: View {
@@ -384,7 +512,7 @@ struct FactorsView: View {
         }
     }
 
-    private var charts: some View {
+    private func charts(_ display: DisplayedFactorEvaluation) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             ChartCard(title: String(localized: "分组净值")) {
                 HStack(spacing: 12) {
@@ -393,9 +521,22 @@ struct FactorsView: View {
                     }
                 }
             } content: {
-                NativeChart(model: quantileChart, title: String(localized: "分组净值"))
+                NativeChart(model: quantileChart, title: String(localized: "分组净值"), pointer: quantilePointer)
                     .equatable()
                     .frame(height: 260)
+                    .accessibilityIdentifier("factor-quantile-chart")
+#if DEBUG
+                    .layoutProbe("factor-quantile-chart", titles: [quantileChart.accessibilityValue])
+#endif
+                Divider()
+                HorizonStrip(batch: display.result, selectedDays: selectedHorizon?.days ?? display.result.primaryHorizon) { days in
+                    pickedHorizon = (display.key, days)
+                }
+#if DEBUG
+                .transformAnchorPreference(key: LayoutProbeKey.self, value: .bounds) {
+                    $0["factor-horizon-strip"] = LayoutProbe(anchor: $1)
+                }
+#endif
             }
 
             HStack(alignment: .top, spacing: 14) {
@@ -405,8 +546,9 @@ struct FactorsView: View {
                     NativeChart(model: icChart, title: String(localized: "月度 Rank IC"))
                         .equatable()
                         .frame(height: 180)
+                        .accessibilityIdentifier("factor-monthly-ic-chart")
 #if DEBUG
-                        .layoutProbe("factor-monthly-ic-chart")
+                        .layoutProbe("factor-monthly-ic-chart", titles: [icChart.accessibilityValue])
 #endif
                 }
                 ChartCard(title: String(localized: "分组年化")) {
@@ -415,14 +557,18 @@ struct FactorsView: View {
                     NativeChart(model: annualizedChart, title: String(localized: "分组年化"))
                         .equatable()
                         .frame(height: 180)
+                        .accessibilityIdentifier("factor-annualized-chart")
+#if DEBUG
+                        .layoutProbe("factor-annualized-chart", titles: [annualizedChart.accessibilityValue])
+#endif
                 }
             }
         }
     }
 
-    private func monthlyIc(_ ev: FactorEvaluation, palette: PriceColorMode) -> [NativeChartModel.Bar] {
+    static func monthlyRankIc(_ ev: FactorHorizon, palette: PriceColorMode) -> [NativeChartModel.Bar] {
         var groups: [String: (sum: Double, count: Int)] = [:]
-        for point in ev.icSeries where point.value.isFinite {
+        for point in ev.rankIcSeries where point.value.isFinite {
             let key = String(point.date.prefix(7))
             let group = groups[key, default: (0, 0)]
             groups[key] = (group.sum + point.value, group.count + 1)
@@ -435,7 +581,7 @@ struct FactorsView: View {
     }
 
     static func quantileTimeStyle(curves: [QuantileCurve], timezone: String?) -> QB.BarTimeStyle {
-        // The evaluation request and response have no timeframe. A timestamp label can include midnight.
+        // Intraday points can include midnight, so also check the date label's time component.
         let hasTime = curves.contains { curve in
             curve.points.contains { $0.date.utf8.count > 10 && QB.date($0.date) != nil }
         }
@@ -444,7 +590,7 @@ struct FactorsView: View {
     }
 
     private func refreshCachedEval() {
-        guard let ev = appState.factorEval else {
+        guard let batch = appState.factorEval, let ev = selectedHorizon, ev.error == nil else {
             quantileChart = NativeChartModel(yAxis: .multiple)
             icChart = NativeChartModel(yAxis: .fixed2)
             annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
@@ -459,17 +605,17 @@ struct FactorsView: View {
                          width: quantile == 5 ? 2 : 1.5, name: curve.label)
         }
         let series = String(localized: "系列") + " " + ev.quantileCurves.map(\.label).joined(separator: ", ")
-        let timeStyle = Self.quantileTimeStyle(curves: ev.quantileCurves, timezone: appState.sourceTimezone(ev.sourceId))
+        let timeStyle = Self.quantileTimeStyle(curves: ev.quantileCurves, timezone: appState.sourceTimezone(batch.sourceId))
         quantileChart = NativeChartModel(lines: lines, yAxis: .multiple, timeAxisGranularity: timeStyle,
                                          accessibilityContext: [series])
 
         let palette = PriceColorMode(rawValue: priceColorRaw) ?? .greenUp
-        icChart = NativeChartModel(bars: monthlyIc(ev, palette: palette),
-                                   rule: .init(y: ev.meanRankIc, dash: [4, 3]),
+        icChart = NativeChartModel(bars: Self.monthlyRankIc(ev, palette: palette),
+                                   rule: ev.rankIc.map { .init(y: $0, dash: [4, 3]) },
                                    yAxis: .fixed2, includesZero: true, barInterval: 28 * 86_400,
                                    accessibilityContext: [String(localized: "月份"), String(localized: "IC")])
 
-        let values = ev.quantileCagr.prefix(5)
+        let values = ev.quantileAnnual.prefix(5)
         let bars: [NativeChartModel.Bar] = values.enumerated().map { index, value in
             .init(point: .init(x: Double(index), y: value), color: quantileColors[index],
                   radius: 3, annotation: value.isFinite ? QB.pct(value, digits: 1) : nil)

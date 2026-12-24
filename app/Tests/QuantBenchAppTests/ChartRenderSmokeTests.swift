@@ -29,16 +29,16 @@ struct ChartRenderSmokeTests {
         let factorID = try #require(state.selectedFactorId)
         // factorEval is read-only. Populate it through the real engine response path.
         await state.evaluateSelectedFactor(factorId: factorID)
-        let evaluation = try #require(state.factorEval)
+        let evaluation = try #require(state.factorEval?.horizon(5))
         try #require(state.displayedFactorEvaluation?.key == state.selectedFactorEvaluationKey)
         try #require(!state.isEvaluating && state.factorEvalError == nil)
-        let values = evaluation.icSeries.map(\.value)
+        let values = evaluation.rankIcSeries.map(\.value)
         try #require(values.count == scenario.months)
-        try #require(Set(evaluation.icSeries.map { $0.date.prefix(7) }).count == scenario.months)
-        try #require(evaluation.icSeries.allSatisfy { QB.date($0.date) != nil && $0.value.isFinite })
+        try #require(Set(evaluation.rankIcSeries.map { $0.date.prefix(7) }).count == scenario.months)
+        try #require(evaluation.rankIcSeries.allSatisfy { QB.date($0.date) != nil && $0.value.isFinite })
         try #require(values.contains { $0 > 0 } == scenario.hasGain)
         try #require(values.contains { $0 < 0 } == scenario.hasLoss)
-        if scenario == .empty { try #require(evaluation.icSeries.isEmpty) }
+        if scenario == .empty { try #require(evaluation.rankIcSeries.isEmpty) }
         try #require(evaluation.quantileCurves.map(\.quantile) == Array(1...5))
         try #require(evaluation.quantileCurves.allSatisfy { curve in
             curve.points.count == 320 && curve.points.allSatisfy { QB.date($0.date) != nil && $0.value.isFinite }
@@ -460,7 +460,7 @@ private enum ICScenario: String, CaseIterable {
 }
 
 private enum ChartFixtures {
-    static func evaluation(_ scenario: ICScenario) -> FactorEvaluation {
+    static func evaluation(_ scenario: ICScenario) -> FactorHorizonBatch {
         let points = (0..<scenario.months).map { index in
             let date = String(format: "%04d-%02d-15", 2020 + index / 12, index % 12 + 1)
             let negative = scenario == .negative || (scenario == .mixed && !index.isMultiple(of: 2))
@@ -471,11 +471,18 @@ private enum ChartFixtures {
                 DateValuePoint(date: day(index), value: 1 + Double(quantile * index) / 1000)
             })
         }
-        return FactorEvaluation(factorId: "smoke-factor", universeId: "fixture", sourceId: "daily",
-                                window: [], forwardDays: 5, meanIc: 0, stdIc: 0.2, icir: 0,
-                                meanRankIc: 0, rankIcir: 0, icPositiveRatio: 0.5, avgDailyTurnover: 0.1,
-                                quantileCagr: [0.01, 0.02, 0.03, 0.04, 0.05], longShortCagr: 0.04,
-                                icSeries: points, quantileCurves: curves)
+        let horizons = FactorHorizonBatch.days.map { days in
+            FactorHorizon(days: days, isPrimary: days == 5, ic: 0, rankIc: 0, icir: 0, rankIcir: 0,
+                          icTStatNW: nil, rankIcTStatNW: nil, nwLag: 0, icPoints: points.count,
+                          icPositiveRatio: 0.5, icSeries: points, rankIcSeries: points,
+                          curveMethod: days == 1 ? "daily" : "staggered", quantileCurves: curves,
+                          quantileAnnual: [0.01, 0.02, 0.03, 0.04, 0.05], longShortAnnual: 0.04,
+                          turnover: 0.1, warmupBars: days - 1, warnings: [], error: nil)
+        }
+        return FactorHorizonBatch(factorId: "smoke-factor", universeId: "fixture", sourceId: "daily",
+                                  timeframe: "1d", window: [], quantiles: 5, primaryHorizon: 5,
+                                  trial: .init(counted: true, primaryEvalId: "smoke-eval"),
+                                  horizons: horizons, warnings: [])
     }
 
     static func run(index: Int, count: Int, preview: Bool = false) throws -> (BacktestRunSummary, [EquityPoint]) {
@@ -529,7 +536,7 @@ private final class ChartFixtureProtocol: URLProtocol {
         do {
             let data: Data
             switch url.lastPathComponent {
-            case "evaluate":
+            case "evaluate_horizons":
                 let scenario = try #require(ICScenario(rawValue: url.host?.components(separatedBy: ".").first ?? ""))
                 data = try JSONEncoder().encode(ChartFixtures.evaluation(scenario))
             case "preview":

@@ -56,7 +56,7 @@ struct FactorEvaluationCacheTests {
             #expect(state.selectedFactorEvaluationKey != previous.key)
             await state.evaluateSelectedFactor(factorId: "value")
             #expect(FactorFixtureProtocol.count(for: "value") == 2)
-            #expect(state.factorEval?.meanIc == 2)
+            #expect(state.factorEval?.horizon(5)?.ic == 2)
         }
     }
 
@@ -83,7 +83,7 @@ struct FactorEvaluationCacheTests {
             #expect(state.factorEval == displayed)
             await state.evaluateSelectedFactor(factorId: "value")
             #expect(FactorFixtureProtocol.count(for: "value") == 2)
-            #expect(state.factorEval?.meanIc == 2)
+            #expect(state.factorEval?.horizon(5)?.ic == 2)
         }
     }
 
@@ -105,7 +105,7 @@ struct FactorEvaluationCacheTests {
             state.evalUniverseId = nil
             await state.evaluateSelectedFactor(factorId: "value")
             #expect(FactorFixtureProtocol.count(for: "value") == 4)
-            #expect(state.factorEval?.meanIc == 1)
+            #expect(state.factorEval?.horizon(5)?.ic == 1)
         }
     }
 
@@ -123,17 +123,17 @@ struct FactorEvaluationCacheTests {
             if refreshSources {
                 state.selectedTab = .data
                 await state.loadSources()
-                #expect(state.factorEval?.meanIc == 1)
+                #expect(state.factorEval?.horizon(5)?.ic == 1)
                 sendResponse()
                 await earlier.value
-                #expect(state.factorEval?.meanIc == 1)
+                #expect(state.factorEval?.horizon(5)?.ic == 1)
                 #expect(state.displayedFactorEvaluation?.key != state.selectedFactorEvaluationKey)
             } else {
                 state.evalWindow = .all
                 await state.evaluateSelectedFactor(factorId: "value")
                 sendResponse()
                 await earlier.value
-                #expect(state.factorEval?.meanIc == 1)
+                #expect(state.factorEval?.horizon(5)?.ic == 1)
             }
             #expect(state.cachedFactorEvaluations.count == 1)
         }
@@ -298,7 +298,7 @@ private final class FactorFixtureProtocol: URLProtocol {
             """)
         case "sources":
             send(Self.fixture.withLock { $0.sources })
-        case "evaluate", "correlation", "context":
+        case "evaluate_horizons", "correlation", "context":
             respondToPost(url)
         default:
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
@@ -333,11 +333,21 @@ private final class FactorFixtureProtocol: URLProtocol {
                 return
             }
             let window = (fields["window"] as? [String] ?? []).map { "\"\($0)\"" }.joined(separator: ",")
+            let primary = fields["primary_horizon"] as? Int ?? 5
+            let horizons = (fields["horizons"] as? [Int] ?? []).map { days in
+                """
+                {"horizon":\(days),"is_primary":\(days == primary),"ic":\(count),"rank_ic":0,
+                 "icir":0,"rank_icir":0,"ic_t_stat_nw":null,"rank_ic_t_stat_nw":null,
+                 "nw_lag":0,"ic_points":0,"ic_positive_ratio":0,"ic_series":[],"rank_ic_series":[],
+                 "curve_method":"staggered","quantile_curves":[],"quantile_annual":[],
+                 "long_short_annual":0,"turnover":0,"warmup_bars":\(days - 1),"warnings":[],"error":null}
+                """
+            }.joined(separator: ",")
             let response = """
             {"factor_id":"\(id)","universe_id":"\(universe)","source_id":"\(source)","window":[\(window)],
-             "forward_days":5,"mean_ic":\(count),"std_ic":0,"icir":0,"mean_rank_ic":0,"rank_icir":0,
-             "ic_positive_ratio":0,"avg_daily_turnover":0,"quantile_cagr":[],"long_short_cagr":0,
-             "ic_series":[],"quantile_curves":[]}
+             "timeframe":"1d","quantiles":5,"primary_horizon":\(primary),
+             "trial":{"counted":true,"primary_eval_id":"\(id)-\(count)"},
+             "horizons":[\(horizons)],"warnings":[]}
             """
             if let held {
                 held.yield { self.send(response) }
