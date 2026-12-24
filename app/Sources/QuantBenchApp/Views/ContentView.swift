@@ -225,11 +225,12 @@ struct FloatingRailOverlay: View {
     @State private var hovered: RailItem?
     @AppStorage("launchIntroPlayed") private var launchIntroPlayed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var introMode: LaunchWordmarkIntro.Mode?
     @State private var introCompleted = false
     @State private var landingPulseToken: Int?
 
     var body: some View {
-        let introCompleted = self.introCompleted || launchIntroPlayed
+        let introCompleted = self.introCompleted
         let toast = appState.agentToast
         let showToast = toast?.isVisible(introCompleted: introCompleted, cardOpen: appState.showAgentCard) == true
 
@@ -300,8 +301,9 @@ struct FloatingRailOverlay: View {
                             .transition(.opacity)
                     }
 
-                    if !introCompleted {
+                    if !introCompleted, let introMode {
                         LaunchWordmarkIntro(
+                            mode: introMode,
                             targetCenter: agentCenter,
                             isLit: appState.hasConfiguredAgentMCP || appState.agentWorking,
                             isReady: appState.initialLoadDone,
@@ -323,9 +325,8 @@ struct FloatingRailOverlay: View {
             }
         }
         .onAppear {
-            if launchIntroPlayed {
-                self.introCompleted = true
-                appState.introFinished = true
+            if introMode == nil {
+                introMode = launchIntroPlayed ? .quick : .guided
             }
         }
         .task(id: toast) {

@@ -1288,6 +1288,28 @@
         }
       }
     },
+    "DSR 衡量多次调参试错后，策略表现仍然不是碰巧的概率。越高越稳健，通常看 0.95 以上。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DSR 衡量多次调参试错后，策略表现仍然不是碰巧的概率。越高越稳健，通常看 0.95 以上。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DSR 衡量多次調參試錯後，策略表現仍然不是碰巧的機率。越高越穩健，通常看 0.95 以上。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DSR estimates the probability that this strategy's performance is not luck, after accounting for all the trials it took to find it. Higher is more robust; 0.95 or above is the usual bar."
+          }
+        }
+      }
+    },
     "Data source “%@” has no bars for universe “%@”.": {
       "extractionState": "manual",
       "localizations": {

@@ -432,6 +432,9 @@ struct AgentFloatingCard: View {
 
 /// Writes the Orrery wordmark while the workspace opens, then lands its O on the Agent ring.
 struct LaunchWordmarkIntro: View {
+    enum Mode { case guided, quick }
+
+    let mode: Mode
     let targetCenter: CGPoint?
     let isLit: Bool
     let isReady: Bool
@@ -451,27 +454,43 @@ struct LaunchWordmarkIntro: View {
     }
 
     struct InputMonitor: NSViewRepresentable {
+        let mode: Mode
         let skip: () -> Void
 
         final class InputView: NSView {
+            var mode: Mode = .guided
             var skip: (() -> Void)?
             private var monitor: Any?
+
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
             override func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
                 stop()
                 guard window != nil else { return }
-                monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in
+                monitor = NSEvent.addLocalMonitorForEvents(matching: [
+                    .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel,
+                ]) { [weak self] event in
                     guard let self else { return event }
                     return self.handle(event)
                 }
             }
 
             func handle(_ event: NSEvent) -> NSEvent? {
-                guard let window, event.window === window else { return event }
-                stop()
-                skip?()
-                return event.type == .keyDown && event.modifierFlags.contains(.command) ? event : nil
+                guard event.windowNumber != 0, let window, event.window === window else { return event }
+                let command = event.type == .keyDown && event.modifierFlags.contains(.command)
+                switch event.type {
+                case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                    if event.locationInWindow.y >= window.contentLayoutRect.maxY { return event }
+                case .scrollWheel:
+                    return mode == .guided ? nil : event
+                case .keyDown:
+                    break
+                default:
+                    return event
+                }
+                if mode == .quick { skip?() }
+                return command ? event : nil
             }
 
             func stop() {
@@ -481,7 +500,10 @@ struct LaunchWordmarkIntro: View {
         }
 
         func makeNSView(context: Context) -> InputView { InputView() }
-        func updateNSView(_ view: InputView, context: Context) { view.skip = skip }
+        func updateNSView(_ view: InputView, context: Context) {
+            view.mode = mode
+            view.skip = skip
+        }
         static func dismantleNSView(_ view: InputView, coordinator: ()) { view.stop() }
     }
 
@@ -492,6 +514,9 @@ struct LaunchWordmarkIntro: View {
     private static let retractDuration = 0.3
     private static let reducedHold = 0.4
     private static let reducedEnd = 0.6
+    private static let quickMinHold = 0.35
+    private static let quickMaxHold = 2.5
+    private static let quickFade = 0.2
     private static let startAngle = 40.0
 
     struct Frame: Equatable {
@@ -508,8 +533,12 @@ struct LaunchWordmarkIntro: View {
             let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
             let destination = targetCenter ?? AgentRingButton.landingCenter(windowHeight: geo.size.height)
             TimelineView(.animation) { timeline in
-                let elapsed = max(0, (skippedAt ?? timeline.date).timeIntervalSince(startedAt))
-                let frame = Self.frame(at: elapsed, readyAt: readyAt, reduceMotion: reduceMotion)
+                let elapsed = max(0, timeline.date.timeIntervalSince(startedAt))
+                let spin = (reduceMotion ? Self.writeDuration + Self.orbitDuration : elapsed) * 120
+                let frame = mode == .guided
+                    ? Self.frame(at: elapsed, readyAt: readyAt, reduceMotion: reduceMotion)
+                    : Frame(cometAngle: Self.startAngle + spin,
+                            opacity: quickFrameOpacity(at: timeline.date, elapsed: elapsed))
                 ZStack {
                     Color(nsColor: .windowBackgroundColor)
                         .ignoresSafeArea()
@@ -517,19 +546,19 @@ struct LaunchWordmarkIntro: View {
                     WordmarkMark(
                         frame: frame, landing: landing,
                         center: center, destination: destination, lit: isLit,
-                        spin: (reduceMotion ? Self.writeDuration + Self.orbitDuration : elapsed) * 120
+                        spin: spin
                     )
                 }
                 .opacity(frame.opacity)
                 .onChange(of: frame.isFlying) { _, flying in
                     if flying { fly() }
                 }
-                .onChange(of: frame.opacity == 0) { _, faded in
-                    if faded, skippedAt == nil { finish(completed: true) }
+                .onChange(of: frame.opacity == 0, initial: true) { _, faded in
+                    if faded { finish(completed: mode == .guided) }
                 }
             }
         }
-        .background { if skippedAt == nil && !finished { InputMonitor(skip: skip) } }
+        .background { if !finished { InputMonitor(mode: mode, skip: skip) } }
         .preference(key: MountedKey.self, value: true)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -537,6 +566,19 @@ struct LaunchWordmarkIntro: View {
         .onChange(of: isReady, initial: true) { _, ready in
             readyAt = ready ? max(0, Date.now.timeIntervalSince(startedAt)) : nil
         }
+    }
+
+    static func quickOpacity(at elapsed: TimeInterval, readyAt: TimeInterval?) -> Double {
+        let departure = min(quickMaxHold, max(quickMinHold, readyAt ?? quickMaxHold))
+        if elapsed >= departure + quickFade { return 0 }
+        return 1 - easeInOut((elapsed - departure) / quickFade)
+    }
+
+    private func quickFrameOpacity(at date: Date, elapsed: TimeInterval) -> Double {
+        let opacity = Self.quickOpacity(at: elapsed, readyAt: readyAt)
+        guard let skippedAt else { return opacity }
+        let skipOpacity = 1 - Self.easeInOut(date.timeIntervalSince(skippedAt) / Self.quickFade)
+        return min(opacity, skipOpacity)
     }
 
     static func frame(at elapsed: TimeInterval, readyAt: TimeInterval?, reduceMotion: Bool) -> Frame {
@@ -575,7 +617,6 @@ struct LaunchWordmarkIntro: View {
     private func skip() {
         guard skippedAt == nil, !finished else { return }
         skippedAt = .now
-        withAnimation(.easeOut(duration: 0.2)) { finish(completed: false) }
     }
 
     private func finish(completed: Bool) {

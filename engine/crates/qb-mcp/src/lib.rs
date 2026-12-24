@@ -1034,7 +1034,7 @@ fn normalize_creator(value: Option<&Value>) -> String {
     let name = limited.trim_end();
     let key = name.to_ascii_lowercase();
     if matches!(key.as_str(), "" | "user" | "engine" | "python" | "import" | "import:cli" | "qb bench" | "test" | "fixture")
-        || key.starts_with("human:") || key.starts_with("system:")
+        || key.starts_with("human:") || key.starts_with("system:") || key.starts_with("import:")
     {
         "Agent".to_owned()
     } else {
@@ -1819,7 +1819,8 @@ mod tests {
         assert_eq!(normalize_creator(None), "Agent");
         assert_eq!(normalize_creator(Some(&json!(7))), "Agent");
         for raw in [" ", "user", "Human:UI", "system:seed", "ENGINE", "Python", "import", "import:cli",
-                    "qb bench", "Test", "fixture", "\n \t", "us\ner", &format!("user{}x", " ".repeat(60))] {
+                    "import:xyz", "Import:Agent", "qb bench", "Test", "fixture", "\n \t", "us\ner",
+                    &format!("user{}x", " ".repeat(60))] {
             assert_eq!(normalize_creator(Some(&json!(raw))), "Agent", "{raw:?}");
         }
         assert_eq!(normalize_creator(Some(&json!("  Co\ndex "))), "Codex");
