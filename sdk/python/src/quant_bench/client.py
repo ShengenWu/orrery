@@ -293,6 +293,48 @@ class QuantBench:
                 backup_path.unlink(missing_ok=True)
         return registered
 
+    def save_predictions(
+        self, table, *, date_col="date", symbol_col="symbol", score_col="score",
+        factor_id=None, id_prefix="ml", name=None, description="", category="ml",
+        tags=None, created_by="python", max_missing_ratio=0.5, backtest=None,
+    ) -> dict:
+        """Canonicalize predictions, register a factor and optionally run a backtest."""
+        from copy import deepcopy
+        from .ml import prepare_predictions
+
+        if not isinstance(id_prefix, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", id_prefix):
+            raise ValueError("invalid id_prefix")
+        if backtest is not None and not isinstance(backtest, dict):
+            raise ValueError("backtest must be a dict")
+        canonical, digest, dates, symbols, warnings = prepare_predictions(
+            table, date_col, symbol_col, score_col, max_missing_ratio
+        )
+        factor_id = factor_id if factor_id is not None else f"{id_prefix}_{digest[:12]}"
+        factor = self.save_factor(factor_id, canonical, name=name, description=description,
+                                  category=category, tags=tags, created_by=created_by)
+        run = None
+        if backtest is not None:
+            def replace(value):
+                if isinstance(value, str):
+                    return factor_id if value == "$factor_id" else value
+                if isinstance(value, dict):
+                    return {key: replace(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [replace(item) for item in value]
+                return value
+            try:
+                run = self.run_backtest(replace(deepcopy(backtest)))
+            except Exception as exc:
+                exc.factor_id = factor_id
+                raise
+        return {"factor": factor, "factor_id": factor_id, "content_sha256": digest,
+                "rows": canonical.num_rows, "dates": dates, "symbols": symbols,
+                "warnings": warnings, "run": run}
+
+    def run_backtest(self, request: dict, *, timeout=600) -> dict:
+        """Submit an engine backtest request unchanged."""
+        return self._json("POST", "/api/v1/runs", request, timeout=timeout)
+
     def save_run(self, name: str, payload: dict | None = None, **kwargs) -> dict:
         """Import a run using the engine's weights or equity request format."""
         body = {**(payload or {}), **kwargs, "name": name}
