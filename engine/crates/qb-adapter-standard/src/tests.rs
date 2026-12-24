@@ -16,6 +16,139 @@ use parquet::schema::parser::parse_message_type;
 use qb_adapter_sdk::days_since_epoch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn probe_parquet_samples_only_the_first_row_group() {
+    let dir = TempDir::new();
+    let parquet = dir.0.join("a.parquet");
+    let dates = vec!["2024-01-02"; 1002];
+    let symbols = vec!["A"; dates.len()];
+    let mut dates = dates;
+    dates[1000] = "2024-02-01";
+    dates[1001] = "2025-01-01";
+    write_fixture(&parquet, date_array(&dates), Some(&symbols), |props| {
+        props.set_max_row_group_row_count(Some(1001))
+    });
+    fs::write(dir.0.join("b.CSV"), "ts,open\n2024-01-02,1\n").unwrap();
+    let result = probe(
+        &fs::canonicalize(&dir.0).unwrap(),
+        50,
+        probe_test_deadline(),
+    )
+    .unwrap();
+    assert!(result.standard_ready);
+    assert_eq!(result.format, "mixed");
+    assert_eq!(result.inspected_files, ["a.parquet", "b.CSV"]);
+    assert_eq!(result.sample.len(), 50);
+    assert_eq!(result.sample[0][0], "2024-01-02");
+    assert_eq!(result.columns[0].kind, "date");
+    assert_eq!(result.columns[0].arrow_type.as_deref(), Some("Date32"));
+    assert_eq!(result.time.unwrap().max.as_deref(), Some("2024-01-02"));
+    assert_eq!(result.warnings.len(), 1);
+
+    let groups = dir.0.join("groups.parquet");
+    write_fixture(
+        &groups,
+        date_array(&["2024-01-02", "2025-01-02"]),
+        Some(&["A", "B"]),
+        |props| props.set_max_row_group_row_count(Some(1)),
+    );
+    let result = probe(
+        &fs::canonicalize(groups).unwrap(),
+        50,
+        probe_test_deadline(),
+    )
+    .unwrap();
+    assert_eq!(result.sample.len(), 1);
+    assert_eq!(result.symbols.unwrap().examples, ["A"]);
+}
+
+#[test]
+fn probe_truncates_unicode_and_limits_comparison_and_symbol_examples() {
+    let dir = TempDir::new();
+    let header = "ts,symbol,open,high,low,close,volume,comment";
+    let mut data = format!("{header}\n");
+    let long = "样".repeat(201);
+    for index in 0..12 {
+        use std::fmt::Write;
+        writeln!(data, "2024-01-02,A{index:02},1,2,1,2,5,{long}").unwrap();
+    }
+    data.push_str("2024-01-02,,1,2,1,2,5,\n");
+    fs::write(dir.0.join("00.csv"), data).unwrap();
+    for index in 1..=20 {
+        let text = if index == 20 { "bad" } else { header };
+        fs::write(dir.0.join(format!("{index:02}.csv")), text).unwrap();
+    }
+    let result = probe(
+        &fs::canonicalize(&dir.0).unwrap(),
+        50,
+        probe_test_deadline(),
+    )
+    .unwrap();
+    assert_eq!(result.file_count, 21);
+    assert_eq!(result.inspected_files.len(), 20);
+    assert!(result.warnings.is_empty());
+    assert_eq!(result.sample[0][7], "样".repeat(200));
+    assert_eq!(result.columns[7].null_ratio, 1.0 / 13.0);
+    let symbols = result.symbols.unwrap();
+    assert_eq!(symbols.distinct_in_sample, 12);
+    assert_eq!(symbols.examples.len(), 10);
+}
+
+#[test]
+fn probe_rejects_excessive_directory_entries() {
+    let dir = TempDir::new();
+    let path = fs::canonicalize(&dir.0).unwrap();
+    for index in 0..=PROBE_FILE_LIMIT {
+        fs::File::create(path.join(format!("{index:05}.csv"))).unwrap();
+    }
+    assert_eq!(probe_failure(&path), "too_many_files");
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_rejects_unreadable_files_and_special_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let path = fs::canonicalize(&dir.0).unwrap();
+    let denied = path.join("denied.csv");
+    fs::write(&denied, "ts\n2024-01-02\n").unwrap();
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+    // A privileged test process can read mode-000 files. Validate permission
+    // error mapping in that environment using the same I/O error kind.
+    match fs::File::open(&denied) {
+        Ok(_) => assert_eq!(
+            ProbeError::io(
+                &io::Error::from(ErrorKind::PermissionDenied),
+                "unreadable_file",
+                &denied
+            )
+            .code,
+            "permission_denied",
+        ),
+        Err(_) => assert_eq!(probe_failure(&denied), "permission_denied"),
+    }
+    let fifo = path.join("blocked.csv");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(probe_failure(&fifo), "unsupported_file");
+}
+
+fn probe_test_deadline() -> Instant {
+    Instant::now() + std::time::Duration::from_secs(10)
+}
+
+fn probe_failure(path: &Path) -> &'static str {
+    match probe(path, 20, probe_test_deadline()) {
+        Ok(_) => panic!("expected probe failure for {}", path.display()),
+        Err(error) => error.code,
+    }
+}
+
 struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
