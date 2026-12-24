@@ -7,7 +7,12 @@ import pytest
 
 from quant_bench import QuantBench, QuantBenchError
 from quant_bench.ml import prepare_predictions
-from test_client import QuantBenchTests
+from test_client import StubHandler
+from http.server import ThreadingHTTPServer
+from threading import Thread
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
 
 
 def table(dates=None, symbols=None, scores=None):
@@ -82,7 +87,22 @@ def test_polars():
     assert prepare(base)[1] == prepare(pl.from_arrow(base))[1]
 
 
-class TestMLHTTP(QuantBenchTests):
+class TestMLHTTP(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        self.server.responses = {}
+        self.server.requests = []
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def respond(self, method, path, payload, status=200, **headers):
+        self.server.responses[(method, path)] = (status, headers, payload)
+
     def test_save_predictions_and_backtest(self):
         self.respond('POST', '/api/v1/factors', {'id': 'registered'})
         self.respond('POST', '/api/v1/runs', {'id': 'run'})
@@ -125,3 +145,21 @@ class TestMLHTTP(QuantBenchTests):
 def test_duplicate_keys_rejected():
     with pytest.raises(ValueError, match='duplicate'):
         prepare(table(symbols=['US:A', 'US:A', 'US:C', 'US:D']))
+
+
+def test_ignored_pandas_mixed_column():
+    pytest.importorskip("pandas")
+    frame = table().to_pandas()
+    frame["unused"] = ["text", 1, None, "other"]
+    assert prepare(frame)[1] == prepare(table())[1]
+
+
+def test_integer_precision_boundaries():
+    for typ in (pa.int64(), pa.uint64()):
+        assert prepare(table(scores=pa.array([2**53, 1, 2, 3], type=typ)))
+        with pytest.raises(ValueError, match="score.*9007199254740993") as exc:
+            prepare(table(scores=pa.array([2**53 + 1, 1, 2, None], type=typ)))
+        assert type(exc.value) is ValueError
+    with pytest.raises(ValueError, match="-9007199254740993"):
+        prepare(table(scores=[-(2**53 + 1), 1, 2, 3]))
+    assert prepare(table(scores=[float(2**53 + 1), 1., 2., 3.]))

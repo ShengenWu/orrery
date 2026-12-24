@@ -208,13 +208,29 @@ maximum missing ratio is 0.5. Pass column names or an explicit `factor_id` as
 keyword arguments when needed.
 
 ```python
-result = qb.save_predictions(predictions, backtest={"factor_id": "$factor_id"})
+panel = qb.panel(source_id="demo_us_daily", universe_id="demo_us_8",
+                 start="2023-03-01", end="2024-12-31", fields=["close"])
+predictions = panel.filter(panel["member"]).select(["ts", "symbol", "close"])
+result = qb.save_predictions(
+    predictions, date_col="ts", score_col="close",
+    backtest={
+        "source_id": "demo_us_daily", "universe_id": "demo_us_8",
+        "window": {"in_sample": ["2023-03-01", "2024-12-31"]},
+        "strategy": {
+            "spec_version": 2, "id": "ml_example", "name": "ML example",
+            "signals": [{"factor_id": "$factor_id", "weight": 1.0}],
+            "portfolio": {
+                "select": {"type": "rank", "long": {"type": "top_n", "n": 3}},
+                "sizing": {"type": "equal"},
+                "rebalance_config": {"schedule": {"type": "calendar", "period": "month", "nth_bar": 1}},
+            },
+        },
+    },
+)
 print(result["factor_id"], result["warnings"], result["run"])
-# Or submit an engine request directly:
-run = qb.run_backtest({"factor_id": result["factor_id"]})
 ```
 
-The backtest request must follow the engine's run API. Exact `"$factor_id"`
+This example uses the demo workspace and its synthetic daily data. The backtest request must follow the engine's run API. Exact `"$factor_id"`
 string values are replaced recursively in a copy of the request. If the backtest
 fails, the exception carries `factor_id` and the registered factor remains.
 Date-only artifacts support daily and weekly panels. Four-hour panels require

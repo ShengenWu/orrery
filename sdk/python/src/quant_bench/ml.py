@@ -9,8 +9,8 @@ import re
 
 def prepare_predictions(table, date_col, symbol_col, score_col, max_missing_ratio):
     import pyarrow as pa
-    import pyarrow.compute as pc
 
+    columns = [date_col, symbol_col, score_col]
     if not isinstance(table, pa.Table):
         try:
             import pandas as pd
@@ -21,9 +21,15 @@ def prepare_predictions(table, date_col, symbol_col, score_col, max_missing_rati
         except ImportError:
             pl = None
         if pd is not None and isinstance(table, pd.DataFrame):
-            table = pa.Table.from_pandas(table, preserve_index=False)
+            for col in columns:
+                if list(table.columns).count(col) != 1:
+                    raise ValueError(f"column {col!r} must exist exactly once")
+            table = pa.Table.from_pandas(table.loc[:, columns], preserve_index=False)
         elif pl is not None and isinstance(table, pl.DataFrame):
-            table = table.to_arrow()
+            for col in columns:
+                if table.columns.count(col) != 1:
+                    raise ValueError(f"column {col!r} must exist exactly once")
+            table = table.select(columns).to_arrow()
         else:
             raise TypeError("table must be a pyarrow.Table, pandas.DataFrame, or polars.DataFrame")
     if not isinstance(max_missing_ratio, (int, float)) or not 0 <= max_missing_ratio <= 1:
@@ -73,6 +79,10 @@ def prepare_predictions(table, date_col, symbol_col, score_col, max_missing_rati
         raise ValueError(f"invalid symbols: {bad}")
     if not (pa.types.is_integer(scores.type) or pa.types.is_floating(scores.type)):
         raise ValueError("score must have integer or floating type")
+    if pa.types.is_integer(scores.type):
+        bad = [v for v in scores.to_pylist() if v is not None and abs(v) > 2**53][:5]
+        if bad:
+            raise ValueError(f"score column {score_col!r} has integers outside the exact float64 range: {bad}")
     vals = scores.cast(pa.float64()).to_pylist()
     bad = [v for v in vals if v is not None and math.isinf(v)][:5]
     if bad:
