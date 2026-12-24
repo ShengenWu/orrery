@@ -452,7 +452,7 @@ struct FactTag: View {
             .fixedSize(horizontal: !truncates, vertical: false)
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
-            .overlay(Capsule().strokeBorder(.separator))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.separator))
     }
 }
 
@@ -593,6 +593,6 @@ struct CompareItemChip: View {
         .padding(.leading, 10)
         .padding(.trailing, 6)
         .padding(.vertical, 4)
-        .background(.fill.quaternary, in: Capsule())
+        .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 5))
     }
 }

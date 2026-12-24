@@ -5,10 +5,12 @@ struct StrategiesView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
     @State private var showSweepRuns = false
+    @State private var sidebarQuery = ""
+    @State private var sidebarTag: String?
 
     private var comparing: Bool { appState.compareRunIds.count >= 2 }
 
-    private var visibleRuns: [BacktestRunSummary] {
+    private var sidebarRuns: [BacktestRunSummary] {
         appState.runs.filter { run in
             showSweepRuns || run.sweepId == nil || run.runId == appState.selectedRunId
                 || appState.compareRunIds.contains(run.runId)
@@ -43,8 +45,12 @@ struct StrategiesView: View {
 
     var body: some View {
         let priceColorMode = PriceColorMode(rawValue: priceColorRaw) ?? .greenUp
+        let runs = sidebarRuns
+        let filtered = SidebarFilter.apply(runs, appState.labels, query: sidebarQuery, tag: sidebarTag)
         return ResizableSidebar(.strategies) {
             VStack(alignment: .leading, spacing: 0) {
+                LabelSidebarFilter(query: $sidebarQuery, selection: $sidebarTag,
+                                   tags: SidebarFilter.tags(in: runs, labels: appState.labels))
                 if appState.runs.contains(where: { $0.sweepId != nil }) {
                     Toggle("显示扫描子运行", isOn: $showSweepRuns)
                         .controlSize(.small)
@@ -52,7 +58,7 @@ struct StrategiesView: View {
                         .padding(.vertical, 8)
                 }
                 List(selection: selection) {
-                    ForEach(visibleRuns) { run in
+                    ForEach(filtered.visible) { run in
                         RunRow(
                             run: run,
                             subtitle: runSubtitle(run),
@@ -78,8 +84,17 @@ struct StrategiesView: View {
                 } primaryAction: { ids in
                     if let id = ids.first { openChart(id) }
                 }
+                .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.list: $0] }
+
+                LabelSidebarArchive(items: filtered.archived, select: { selection.wrappedValue = [$0.runId] }) { run in
+                    RunRow(run: run, subtitle: runSubtitle(run), priceColorMode: priceColorMode, canToggleCompare: false)
+                }
             }
-            .onChange(of: appState.workspaceGeneration) { _, _ in showSweepRuns = false }
+            .onChange(of: appState.workspaceGeneration) { _, _ in
+                showSweepRuns = false
+                sidebarQuery = ""
+                sidebarTag = nil
+            }
         } detail: {
             if comparing {
                 RunCompareView()

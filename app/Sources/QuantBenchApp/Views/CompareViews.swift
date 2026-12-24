@@ -83,7 +83,7 @@ struct FactorCompareView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .background(.fill.quaternary, in: Capsule())
+                .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 5))
             }
         }
     }
