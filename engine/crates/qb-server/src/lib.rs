@@ -6,6 +6,7 @@ mod bars;
 mod datasets;
 mod error_codes;
 mod evidence;
+mod horizons;
 mod import;
 mod panel;
 mod research;
@@ -394,6 +395,42 @@ fn reduce_intraday_chunk(
     Ok(())
 }
 
+struct FactorEvalInputs {
+    panel: FactorPanel,
+    matrix: Arc<Vec<f64>>,
+    scope: Value,
+    scope_key: String,
+    window: [String; 2],
+    expr_hash: String,
+    param_count: Option<u32>,
+}
+
+impl FactorEvalInputs {
+    fn window(&self) -> [&str; 2] {
+        [&self.window[0], &self.window[1]]
+    }
+
+    fn research_record(
+        &self, evaluation: &FactorEvaluation, req: &FactorEvalRequest, actor: Actor,
+    ) -> Result<FactorEvalRecord> {
+        Ok(FactorEvalRecord {
+            eval_id: format!("eval_{}", uuid::Uuid::new_v4().simple()),
+            factor_id: evaluation.factor_id.clone(),
+            hypothesis_id: req.hypothesis_id.clone(),
+            expr_hash: self.expr_hash.clone(),
+            param_count: self.param_count,
+            source_id: evaluation.source_id.clone(),
+            universe_id: evaluation.universe_id.clone(),
+            timeframe: self.panel.timeframe.to_string(),
+            window: (!evaluation.window[0].is_empty()).then(|| evaluation.window.clone()),
+            metrics: serde_json::to_value(evaluation)?,
+            origin: actor,
+            purpose: RunPurpose::Research,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+    }
+}
+
 impl EngineState {
     pub fn load(workspace_root: &Path) -> Result<Arc<Self>> {
         Self::load_with_registry(workspace_root, &qb_data::default_registry_path())
@@ -590,6 +627,33 @@ impl EngineState {
         restore: impl Fn(String) -> Option<T>,
         finish: impl FnOnce(FactorEvaluation) -> Result<T>,
     ) -> Result<T> {
+        self.with_factor_eval_inputs(
+            factor_id, req, actor,
+            |scope_key| Ok(self.store.cached_factor_eval(scope_key, req.hypothesis_id.as_deref())?.and_then(&restore)),
+            |inputs, remember| {
+                let evaluation = qb_factor::evaluate_factor(
+                    &inputs.panel, &inputs.matrix, factor_id, req.forward_days, req.quantiles, inputs.window(),
+                )?;
+                let winner = self.store.save_scoped_factor_eval(
+                    &inputs.research_record(&evaluation, req, actor)?, &inputs.scope_key,
+                )?;
+                remember(&inputs.scope_key);
+                if let Some(result) = winner.and_then(&restore) {
+                    return Ok(result);
+                }
+                finish(evaluation)
+            },
+        )
+    }
+
+    fn with_factor_eval_inputs<T>(
+        &self,
+        factor_id: &str,
+        req: &FactorEvalRequest,
+        actor: Actor,
+        reuse: impl Fn(&str) -> Result<Option<T>>,
+        finish: impl FnOnce(FactorEvalInputs, &dyn Fn(&str)) -> Result<T>,
+    ) -> Result<T> {
         research::check_trial(&self.store, actor, req.hypothesis_id.as_deref(), false)?;
         let generation = self.data.factor_cache().generation();
         let current = || Arc::ptr_eq(&generation, &self.data.factor_cache().generation());
@@ -627,7 +691,7 @@ impl EngineState {
                 }
             };
             if let Some(scope) = scope
-                && let Some(result) = self.store.cached_factor_eval(&scope, req.hypothesis_id.as_deref())?.and_then(&restore)
+                && let Some(result) = reuse(&scope)?
                 && current()
             {
                 self.data.require_active_panel_sources(&b.source_id, Some(&b.universe_id))?;
@@ -733,8 +797,7 @@ impl EngineState {
         });
         scope.sort_all_objects();
         let mut scope_key = qb_schema::sha256_hex(&serde_json::to_vec(&scope)?);
-        let lookup = self.store.cached_factor_eval(&scope_key, req.hypothesis_id.as_deref())?;
-        if let Some(result) = lookup.and_then(&restore) {
+        if let Some(result) = reuse(&scope_key)? {
             remember(&scope_key);
             return Ok(result);
         }
@@ -756,27 +819,15 @@ impl EngineState {
                 self.data.factor_cache(), &panel, &coarse_refs, &factor, &self.workspace_root,
             )?
         };
-        let evaluation = qb_factor::evaluate_factor(&panel, &mat, factor_id, req.forward_days, req.quantiles, [&window[0], &window[1]])?;
-        let winner = self.store.save_scoped_factor_eval(&FactorEvalRecord {
-            eval_id: format!("eval_{}", uuid::Uuid::new_v4().simple()),
-            factor_id: factor_id.to_owned(),
-            hypothesis_id: req.hypothesis_id.clone(),
+        finish(FactorEvalInputs {
+            panel,
+            matrix: mat,
+            scope,
+            scope_key,
+            window,
             expr_hash,
             param_count: analysis.as_ref().map(|a| a.literal_count),
-            source_id: evaluation.source_id.clone(),
-            universe_id: evaluation.universe_id.clone(),
-            timeframe: panel.timeframe.to_string(),
-            window: (!window[0].is_empty()).then_some(window),
-            metrics: serde_json::to_value(&evaluation)?,
-            origin: actor,
-            purpose: RunPurpose::Research,
-            created_at: chrono::Utc::now().to_rfc3339(),
-        }, &scope_key)?;
-        remember(&scope_key);
-        if let Some(result) = winner.and_then(restore) {
-            return Ok(result);
-        }
-        finish(evaluation)
+        }, &remember)
     }
 
     pub fn factor_correlation(&self, req: &FactorCorrelationRequest) -> Result<FactorCorrelation> {
@@ -1917,6 +1968,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/cache", get(get_read_cache).delete(clear_read_cache))
         .route("/api/v1/factors", get(list_factors).post(register_factor))
         .route("/api/v1/factors/{id}/evaluate", post(evaluate_factor_handler))
+        .merge(horizons::router())
         .route("/api/v1/factors/correlation", post(factor_correlation_handler))
         .route("/api/v1/panel", post(panel::export_panel_handler))
         .route("/api/v1/bars", post(export_bars_handler))
