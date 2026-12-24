@@ -61,15 +61,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y sqlite3 pkg-config
-      - uses: actions/cache@v4
+      - uses: actions/setup-python@v5
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            engine/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', 'engine/Cargo.lock') }}
+          python-version: '3.11'
+      - run: |
+          python -m pip install pyarrow
+          echo "QB_PYTHON=$(which python)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
       - run: cargo check --workspace --all-targets
-      - run: cargo test --workspace
+      - run: |
+          cargo build -p qb-cli --bin qb
+          echo "QB_BIN=$GITHUB_WORKSPACE/engine/target/debug/qb" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --no-fail-fast
   python:
     needs: changes
     if: needs.changes.outputs.python == 'true'
@@ -88,7 +93,7 @@ jobs:
   app:
     needs: changes
     if: needs.changes.outputs.app == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     defaults:
       run:
