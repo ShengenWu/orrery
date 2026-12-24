@@ -222,6 +222,28 @@
         }
       }
     },
+    "%@（不支持注册）": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（不支持注册）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（不支援註冊）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (unsupported for registration)"
+          }
+        }
+      }
+    },
     "%@（部分成交）": {
       "localizations": {
         "zh-Hans": {
@@ -435,6 +457,28 @@
         }
       }
     },
+    "%lld 个文件": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 個檔案"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files (%lld)"
+          }
+        }
+      }
+    },
     "%lld 个标的": {
       "comment": "maxWidthPt: 124; font: 12 regular; Data validation panel detail: 600 minimum canvas - 2 × 16 card insets - 16 gaps - 428 heading and adjacent controls.",
       "localizations": {
@@ -466,6 +510,28 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "%lld 个样本标的": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个样本标的"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 個樣本標的"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sampled symbols (%lld)"
           }
         }
       }
@@ -1260,6 +1326,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Agent: %@"
+          }
+        }
+      }
+    },
+    "CSV 与 Parquet": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV 与 Parquet"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV 與 Parquet"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV and Parquet"
           }
         }
       }
@@ -4359,6 +4447,28 @@
         }
       }
     },
+    "前 5 行数据预览": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前 5 行数据预览"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前 5 列資料預覽"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview of the First 5 Rows"
+          }
+        }
+      }
+    },
     "副图": {
       "comment": "maxWidthPt: 198; font: 12 regular; Each template column holds (440 panel width minus 28 content insets minus 16 gap) / 2.",
       "localizations": {
@@ -4877,6 +4987,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Available fields"
+          }
+        }
+      }
+    },
+    "可直接用于因子公式：%@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可直接用于因子公式：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可直接用於因子公式：%@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available in factor formulas — %@"
           }
         }
       }
@@ -6477,6 +6609,28 @@
         }
       }
     },
+    "已探测数据": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已探测数据"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已探測資料"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data inspected"
+          }
+        }
+      }
+    },
     "已是标准格式": {
       "comment": "maxWidthPt: 156; font: 13 regular; Register Source format segments: (560 - 40 sheet margins - 140 label rail - 36 control edges) / 2 - 16 native cell padding.",
       "localizations": {
@@ -6584,6 +6738,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Added"
+          }
+        }
+      }
+    },
+    "已识别标准数据": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已识别标准数据"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已辨識標準資料"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standard data detected"
           }
         }
       }
@@ -6920,6 +7096,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "The bundled demo workspace is invalid"
+          }
+        }
+      }
+    },
+    "建议改名：%@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "建议改名：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "建議重新命名：%@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggested renames — %@"
           }
         }
       }
@@ -7912,6 +8110,116 @@
         }
       }
     },
+    "找不到所选文件或文件夹。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "找不到所选文件或文件夹。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "找不到所選的檔案或資料夾。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected file or folder could not be found."
+          }
+        }
+      }
+    },
+    "拖入 CSV 或 Parquet 文件或文件夹": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖入 CSV 或 Parquet 文件或文件夹"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖入 CSV 或 Parquet 檔案或資料夾"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drop a CSV or Parquet file or folder"
+          }
+        }
+      }
+    },
+    "按文件名识别": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按文件名识别"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "依檔名辨識"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From file names"
+          }
+        }
+      }
+    },
+    "探测请求无效。请重新选择数据。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探测请求无效。请重新选择数据。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探測要求無效。請重新選擇資料。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The inspection request is invalid. Choose the data again."
+          }
+        }
+      }
+    },
+    "探测超时。请选择文件较少的文件夹，或重试。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探测超时。请选择文件较少的文件夹，或重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探測逾時。請選擇檔案較少的資料夾，或再試一次。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inspection timed out. Choose a folder with fewer files or try again."
+          }
+        }
+      }
+    },
     "数据范围": {
       "comment": "maxWidthPt: 152; font: 13 regular; Strategy overview and archive.",
       "localizations": {
@@ -7935,6 +8243,94 @@
         }
       }
     },
+    "无法探测所选数据。请重试。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法探测所选数据。请重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法探測所選資料。請再試一次。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected data could not be inspected. Try again."
+          }
+        }
+      }
+    },
+    "无法读取拖入的位置。请重新选择。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取拖入的位置。请重新选择。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法讀取拖入的位置。請重新選擇。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The dropped location could not be read. Choose it again."
+          }
+        }
+      }
+    },
+    "无法读取数据文件。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取数据文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法讀取資料檔案。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The data file could not be read."
+          }
+        }
+      }
+    },
+    "时间列": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "时间列"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時間欄位"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Time Column"
+          }
+        }
+      }
+    },
     "有效 DSR": {
       "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
       "localizations": {
@@ -7954,6 +8350,94 @@
           "stringUnit": {
             "state": "translated",
             "value": "Effective DSR"
+          }
+        }
+      }
+    },
+    "未识别": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未识别"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未辨識"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not detected"
+          }
+        }
+      }
+    },
+    "未识别时间范围": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未识别时间范围"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未辨識時間範圍"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Date range unavailable"
+          }
+        }
+      }
+    },
+    "标的列": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标的列"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標的欄位"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Symbol Column"
+          }
+        }
+      }
+    },
+    "标识（自动生成）": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标识（自动生成）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "識別碼（自動產生）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ID (generated)"
           }
         }
       }
@@ -8073,6 +8557,94 @@
         }
       }
     },
+    "正在探测数据…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在探测数据…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在探測資料…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inspecting data…"
+          }
+        }
+      }
+    },
+    "此文件夹中没有 CSV 或 Parquet 文件。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件夹中没有 CSV 或 Parquet 文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此資料夾中沒有 CSV 或 Parquet 檔案。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This folder contains no CSV or Parquet files."
+          }
+        }
+      }
+    },
+    "此文件夹中的文件太多，无法探测。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件夹中的文件太多，无法探测。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此資料夾中的檔案過多，無法探測。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This folder contains too many entries to inspect."
+          }
+        }
+      }
+    },
+    "没有权限读取所选数据。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有权限读取所选数据。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有權限讀取所選資料。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permission to read the selected data was denied."
+          }
+        }
+      }
+    },
     "滞后 %lld 根均价": {
       "comment": "maxWidthPt: 116; font: 12 regular mono; Execution fact: 600 minimum canvas - 18 capsule insets - 16 gaps - 370 peer facts - 80 slot for cost suffix; lag sample uses 390 bars.",
       "localizations": {
@@ -8114,6 +8686,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Confirm deletion?"
+          }
+        }
+      }
+    },
+    "确认注册数据源": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认注册数据源"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認註冊資料來源"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm Data Source Registration"
           }
         }
       }
@@ -8187,6 +8781,50 @@
         }
       }
     },
+    "缺少标准列：%@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少标准列：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少標準欄位：%@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Missing standard columns — %@"
+          }
+        }
+      }
+    },
+    "识别到的列": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "识别到的列"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "辨識到的欄位"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detected Columns"
+          }
+        }
+      }
+    },
     "试错 %lld 次": {
       "comment": "maxWidthPt: 112; font: 12 regular mono; Trial count in the DSR card and archive.",
       "localizations": {
@@ -8229,6 +8867,138 @@
           "stringUnit": {
             "state": "translated",
             "value": "Trials —"
+          }
+        }
+      }
+    },
+    "请一次拖入一个文件或文件夹。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请一次拖入一个文件或文件夹。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請一次拖入一個檔案或資料夾。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drop one file or folder at a time."
+          }
+        }
+      }
+    },
+    "请在应用中选择数据进行探测。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在应用中选择数据进行探测。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請在應用程式中選擇要探測的資料。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select data in the app to inspect it."
+          }
+        }
+      }
+    },
+    "请将文件放入专用文件夹，再选择该文件夹注册": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请将文件放入专用文件夹，再选择该文件夹注册"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請將檔案放入專用資料夾，再選擇該資料夾註冊"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Put the file in a dedicated folder, then select that folder to register it"
+          }
+        }
+      }
+    },
+    "请选择 CSV 或 Parquet 文件或文件夹。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择 CSV 或 Parquet 文件或文件夹。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請選擇 CSV 或 Parquet 檔案或資料夾。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a CSV or Parquet file or folder."
+          }
+        }
+      }
+    },
+    "请选择具有绝对路径的文件或文件夹。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择具有绝对路径的文件或文件夹。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請選擇具有絕對路徑的檔案或資料夾。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a file or folder with an absolute path."
+          }
+        }
+      }
+    },
+    "请选择频率": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择频率"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請選擇頻率"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select a Frequency"
           }
         }
       }
@@ -14031,6 +14801,28 @@
         }
       }
     },
+    "选择文件或文件夹": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择文件或文件夹"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇檔案或資料夾"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose File or Folder"
+          }
+        }
+      }
+    },
     "逐年超额": {
       "localizations": {
         "zh-Hans": {
@@ -14162,6 +14954,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Re-evaluate"
+          }
+        }
+      }
+    },
+    "重新选择…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新选择…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新選擇…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Again…"
           }
         }
       }
@@ -14391,6 +15205,28 @@
         }
       }
     },
+    "预览行数超出允许范围。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览行数超出允许范围。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "預覽列數超出允許範圍。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The preview row count is out of range."
+          }
+        }
+      }
+    },
     "频率": {
       "localizations": {
         "zh-Hans": {
@@ -14521,6 +15357,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Advanced"
+          }
+        }
+      }
+    },
+    "高级：自定义脚本适配器": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高级：自定义脚本适配器"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進階：自訂指令碼配接器"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Advanced: Custom Script Adapter"
           }
         }
       }

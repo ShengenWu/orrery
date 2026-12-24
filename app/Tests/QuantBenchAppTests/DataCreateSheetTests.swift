@@ -146,7 +146,8 @@ struct DataCreateSheetTests {
         var body: some View {
             let tab = state.dataCreateTab ?? .source
             DataCreateSheet(tab: $state.dataCreateTab,
-                            localizationBundle: bundle, onClose: { state.dataCreateTab = nil })
+                            localizationBundle: bundle, sourceAdvancedExpanded: true,
+                            onClose: { state.dataCreateTab = nil })
                 .environmentObject(state)
                 .environment(\.locale, Locale(identifier: bundle.bundleURL.deletingPathExtension().lastPathComponent))
                 .overlayPreferenceValue(DataCreateBoundsKey.self) { anchors in
