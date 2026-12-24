@@ -26,8 +26,8 @@ import Testing
 }
 
 @MainActor
-@Test(arguments: [true, false])
-func launchIntroPersistsOnlyFullPlayback(complete: Bool) async throws {
+@Test
+func guidedKeyIsSwallowedAndFullPlaybackPersists() async throws {
     let directory = try TemporaryTestDirectory()
     defer { directory.remove() }
     let defaults = InMemoryTestPreferences()
@@ -44,40 +44,40 @@ func launchIntroPersistsOnlyFullPlayback(complete: Bool) async throws {
     defer { window.contentViewController = nil }
     controller.view.layoutSubtreeIfNeeded()
     try await pollIntro("intro mounted") { mounted }
-    if !complete {
-        let input = try #require(introInput(in: controller.view))
-        let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-                                               timestamp: 0, windowNumber: window.windowNumber, context: nil,
-                                               characters: "a", charactersIgnoringModifiers: "a", isARepeat: false,
-                                               keyCode: 0))
-        #expect(input.handle(key) == nil)
-    }
+    let input = try #require(introInput(in: controller.view))
+    let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                           timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                           characters: "a", charactersIgnoringModifiers: "a", isARepeat: false,
+                                           keyCode: 0))
+    try #require(key.window === window)
+    #expect(input.handle(key) == nil)
     try await pollIntro("intro finished") { state.introFinished }
-    #expect(defaults.bool(forKey: "launchIntroPlayed") == complete)
-    if !complete { #expect(state.gazePulseToken == 0) }
+    #expect(defaults.bool(forKey: "launchIntroPlayed"))
+    #expect(state.gazePulseToken == 1)
     #expect(!window.isVisible)
 }
 
 @MainActor
-@Test func playedIntroDoesNotMountOrPulse() async throws {
+@Test func playedIntroMountsQuickVeil() async throws {
     let directory = try TemporaryTestDirectory()
     defer { directory.remove() }
     let defaults = InMemoryTestPreferences()
     defaults.set(true, forKey: "launchIntroPlayed")
     let state = launchState(directory: directory, defaults: defaults)
     state.initialLoadDone = true
-    var everMounted = false
+    var mounts = 0
     let controller = NSHostingController(rootView: FloatingRailOverlay { _ in }
         .environmentObject(state)
         .defaultAppStorage(defaults)
-        .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { everMounted = everMounted || $0 })
+        .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { if $0 { mounts += 1 } })
     let window = launchWindow()
     window.contentViewController = controller
     defer { window.contentViewController = nil }
     controller.view.layoutSubtreeIfNeeded()
     try await pollIntro("intro finished") { state.introFinished }
-    #expect(!everMounted)
-    #expect(introInput(in: controller.view) == nil)
+    try await pollIntro("quick input monitor retired") { introInput(in: controller.view) == nil }
+    #expect(mounts == 1)
+    #expect(defaults.bool(forKey: "launchIntroPlayed"))
     #expect(state.gazePulseToken == 0)
     #expect(!window.isVisible)
 }
@@ -113,18 +113,79 @@ private func pollIntro(_ milestone: String, _ condition: () -> Bool) async throw
 }
 
 @MainActor
-@Test func commandQSkipsIntroAndReachesApplication() throws {
+@Test func guidedCommandQReachesApplication() throws {
+    try checkCommandQ(mode: .guided, expectedSkips: 0)
+}
+
+@MainActor
+@Test func quickCommandQSkipsAndReachesApplication() throws {
+    try checkCommandQ(mode: .quick, expectedSkips: 1)
+}
+
+@MainActor
+private func checkCommandQ(mode: LaunchWordmarkIntro.Mode, expectedSkips: Int) throws {
     let input = LaunchWordmarkIntro.InputMonitor.InputView()
     let window = launchWindow()
     window.contentView = input
     defer { window.contentView = nil }
     var skips = 0
+    input.mode = mode
     input.skip = { skips += 1 }
     let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
                                               timestamp: 0, windowNumber: window.windowNumber, context: nil,
                                               characters: "q", charactersIgnoringModifiers: "q", isARepeat: false,
                                               keyCode: 12))
     #expect(input.handle(event) === event)
-    #expect(skips == 1)
+    try #require(event.window === window)
+    #expect(skips == expectedSkips)
     #expect(!window.isVisible)
+}
+
+@MainActor
+@Test(arguments: [false, true])
+func mouseInputLetsTitleBarAndWindowlessEventsThrough(quick: Bool) throws {
+    let input = LaunchWordmarkIntro.InputMonitor.InputView()
+    let window = launchWindow()
+    window.contentView = input
+    defer { window.contentView = nil }
+    var skips = 0
+    input.mode = quick ? .quick : .guided
+    input.skip = { skips += 1 }
+
+    func mouseDown(_ type: NSEvent.EventType, y: CGFloat, windowNumber: Int) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(with: type, location: NSPoint(x: 20, y: y), modifierFlags: [],
+                                        timestamp: 0, windowNumber: windowNumber, context: nil,
+                                        eventNumber: 1, clickCount: 1, pressure: 1))
+    }
+
+    let title = try mouseDown(.leftMouseDown, y: window.contentLayoutRect.maxY, windowNumber: window.windowNumber)
+    try #require(title.window === window)
+    #expect(input.handle(title) === title)
+    let windowless = try mouseDown(.leftMouseDown, y: 20, windowNumber: 0)
+    #expect(input.handle(windowless) === windowless)
+    #expect(skips == 0)
+
+    for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
+        let click = try mouseDown(type, y: 20, windowNumber: window.windowNumber)
+        try #require(click.window === window)
+        #expect(input.handle(click) == nil)
+    }
+    #expect(skips == (quick ? 3 : 0))
+    #expect(!window.isVisible)
+}
+
+@MainActor
+@Test(arguments: [
+    (0.0 as TimeInterval?, 0.35, 0.55),
+    (1.0 as TimeInterval?, 1.0, 1.2),
+    (nil as TimeInterval?, 2.5, 2.7),
+])
+func quickOpacityHoldsThenFades(readyAt: TimeInterval?, departure: TimeInterval, end: TimeInterval) {
+    for (elapsed, expected) in [
+        (0, 1.0), (departure.nextDown, 1), (departure, 1),
+        ((departure + end) / 2, 0.5), (end, 0), (end.nextUp, 0),
+    ] {
+        let opacity = LaunchWordmarkIntro.quickOpacity(at: elapsed, readyAt: readyAt)
+        #expect(abs(opacity - expected) < 1e-12, "elapsed: \(elapsed), ready: \(String(describing: readyAt))")
+    }
 }

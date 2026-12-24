@@ -18,13 +18,13 @@ struct WindowHitTestingTests {
         }
     }
 
-    @Test func railPassesThroughPageHitTests() throws {
+    @Test func railPassesThroughPageHitTests() async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let preferences = InMemoryTestPreferences(values: ["launchIntroPlayed": true])
-        let state = makeState(in: directory, preferences: preferences)
-
         for page in Page.allCases {
+            let state = makeState(in: directory, preferences: preferences)
+            state.initialLoadDone = false
             let baseline = pageWindow(page, overlay: false, state: state, preferences: preferences)
             let overlaid = pageWindow(page, overlay: true, state: state, preferences: preferences)
             defer {
@@ -36,6 +36,22 @@ struct WindowHitTestingTests {
             #expect(plain.bounds.size == covered.bounds.size)
             try #require(String(describing: type(of: plain)).contains("NSHostingView"))
             try #require(String(describing: type(of: covered)).contains("NSHostingView"))
+
+            try await wait(in: covered, "Quick veil mounts") { self.introInput(in: covered) != nil }
+            let input = try #require(introInput(in: covered))
+            let inputParent = try #require(input.superview)
+            var pointsInsideInput = 0
+            for x in stride(from: 200, through: 1100, by: 150) {
+                for y in stride(from: 100, through: 800, by: 140) {
+                    let point = NSPoint(x: x, y: y)
+                    #expect(!(covered.hitTest(point) is LaunchWordmarkIntro.InputMonitor.InputView))
+                    if input.bounds.contains(input.convert(point, from: covered)) { pointsInsideInput += 1 }
+                    #expect(input.hitTest(inputParent.convert(point, from: covered)) == nil)
+                }
+            }
+            #expect(pointsInsideInput > 0)
+            state.initialLoadDone = true
+            try await wait(in: covered, "Quick veil finishes") { state.introFinished }
 
             // The sidebar lists have their own AppKit hosts. Check their native hit paths
             // and require the full detail grid to stay free of any representable host.
@@ -72,6 +88,7 @@ struct WindowHitTestingTests {
         .defaultAppStorage(preferences))
         defer { close(window) }
         let content = try #require(window.contentView)
+        try await wait(in: content, "Quick veil finishes") { state.introFinished }
         let location = NSPoint(x: 900, y: 450)
         let detail = try #require(descendants(of: content).compactMap { $0 as? NSScrollView }.first { scroll in
             scroll.bounds.contains(scroll.convert(location, from: nil))
@@ -97,16 +114,17 @@ struct WindowHitTestingTests {
     }
 
     private enum Launch: CaseIterable {
-        case play, skip, command, alreadyPlayed
+        case guidedPlays, guidedSwallowsKey, guidedCommand, quickSkip, quickReady
     }
 
     @Test(arguments: Launch.allCases)
     private func launchIntroBehavior(_ launch: Launch) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
-        let startPlayed = launch == .alreadyPlayed
+        let startPlayed = launch == .quickSkip || launch == .quickReady
         let preferences = InMemoryTestPreferences(values: ["launchIntroPlayed": startPlayed])
         let state = makeState(in: directory, preferences: preferences)
+        state.initialLoadDone = !startPlayed
         var mounts = 0
         var mounted = false
         let window = offscreenWindow(FloatingRailOverlay { _ in }
@@ -118,27 +136,40 @@ struct WindowHitTestingTests {
             })
         defer { close(window) }
         let content = try #require(window.contentView)
-        if launch == .skip || launch == .command {
-            try await wait(in: content, "First intro mounts") { mounted && self.introInput(in: content) != nil }
-            let input = try #require(introInput(in: content))
-            let flags: NSEvent.ModifierFlags = launch == .command ? .command : []
+        try await wait(in: content, "Intro mounts once") { mounted && self.introInput(in: content) != nil }
+        let input = try #require(introInput(in: content))
+        if launch == .guidedSwallowsKey || launch == .guidedCommand || launch == .quickSkip {
+            let flags: NSEvent.ModifierFlags = launch == .guidedCommand ? .command : []
             let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
                                                     timestamp: 0, windowNumber: window.windowNumber, context: nil,
                                                     characters: "a", charactersIgnoringModifiers: "a",
                                                     isARepeat: false, keyCode: 0))
+            try #require(key.window === window)
             let result = input.handle(key)
-            if launch == .command { #expect(result === key) } else { #expect(result == nil) }
+            if launch == .guidedCommand { #expect(result === key) } else { #expect(result == nil) }
+        }
+        if launch == .quickReady {
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(!state.introFinished)
+            state.initialLoadDone = true
+        }
+        if startPlayed {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !state.introFinished, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+                content.layoutSubtreeIfNeeded()
+            }
+            #expect(state.introFinished, "Quick ready and quick skip should finish before the timeout")
         }
         try await wait(in: content, "Initial intro settles") {
             state.introFinished && !mounted && self.introInput(in: content) == nil
         }
-        #expect(preferences.object(forKey: "launchIntroPlayed") as? Bool == (startPlayed || launch == .play))
-        if startPlayed {
-            setPlayed(false, in: preferences)
-            try await Task.sleep(for: .seconds(1))
-            content.layoutSubtreeIfNeeded()
-        }
-        #expect(mounts == (startPlayed ? 0 : 1))
+        #expect(preferences.object(forKey: "launchIntroPlayed") as? Bool == true)
+        #expect(state.gazePulseToken == (startPlayed ? 0 : 1))
+        setPlayed(false, in: preferences)
+        try await Task.sleep(for: .seconds(1))
+        content.layoutSubtreeIfNeeded()
+        #expect(mounts == 1)
         #expect(!mounted)
         #expect(state.introFinished)
         #expect(introInput(in: content) == nil)

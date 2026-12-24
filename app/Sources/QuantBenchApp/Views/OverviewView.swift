@@ -1211,6 +1211,67 @@ private struct RecentTradeDetails: View {
     }
 }
 
+struct DsrHoverState {
+    enum Timer: Equatable {
+        case open, close
+
+        var delay: Duration {
+            switch self {
+            case .open: .milliseconds(220)
+            case .close: .milliseconds(250)
+            }
+        }
+    }
+
+    private(set) var overCard = false
+    private(set) var overPopover = false
+    private(set) var pinned = false
+    private(set) var isPresented = false
+    private var waitForCardExit = false
+
+    var timer: Timer? {
+        if isPresented {
+            return !pinned && !overCard && !overPopover ? .close : nil
+        }
+        return overCard && !waitForCardExit ? .open : nil
+    }
+
+    mutating func hoverCard(_ hovering: Bool) {
+        overCard = hovering
+        if !hovering { waitForCardExit = false }
+    }
+
+    mutating func hoverPopover(_ hovering: Bool) {
+        overPopover = hovering && isPresented
+    }
+
+    mutating func click(isEnabled: Bool = true) {
+        guard isEnabled else { return }
+        if pinned {
+            dismissed()
+        } else {
+            isPresented = true
+            pinned = true
+        }
+    }
+
+    mutating func openTimerFired(isEnabled: Bool = true) {
+        guard isEnabled, timer == .open else { return }
+        isPresented = true
+    }
+
+    mutating func closeTimerFired() {
+        if timer == .close { dismissed() }
+    }
+
+    mutating func dismissed() {
+        isPresented = false
+        pinned = false
+        overPopover = false
+        waitForCardExit = overCard
+    }
+}
+
 struct DsrCard: View {
     let client: EngineClient
     let runId: String
@@ -1220,9 +1281,14 @@ struct DsrCard: View {
         let runId: String
         let runIds: [String]
     }
+
+    private struct TimerID: Equatable {
+        let refresh: RefreshID
+        let timer: DsrHoverState.Timer
+    }
     let audit: SnoopingGuard
     @Binding var report: RunDsr?
-    @State private var showingDetails = false
+    @State private var hover = DsrHoverState()
 
     static func isFlagged(_ report: RunDsr) -> Bool {
         (report.effectiveDsr ?? 0) < 0.95 || !(report.reason ?? "").isEmpty
@@ -1239,7 +1305,13 @@ struct DsrCard: View {
         let current = report?.runId == runId ? report : nil
         let flagged = current.map(Self.isFlagged) ?? false
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        Button { showingDetails = true } label: {
+        let refresh = RefreshID(runId: runId, runIds: runIds)
+        let timerID = current == nil ? nil : hover.timer.map { TimerID(refresh: refresh, timer: $0) }
+        let showingDetails = Binding(
+            get: { current != nil && hover.isPresented },
+            set: { if !$0 { hover.dismissed() } }
+        )
+        Button { hover.click(isEnabled: current != nil) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("防过拟合 DSR")
@@ -1263,10 +1335,25 @@ struct DsrCard: View {
         }
         .buttonStyle(.plain)
         .disabled(current == nil)
-        .popover(isPresented: $showingDetails) { if let current { details(current) } }
-        .task(id: RefreshID(runId: runId, runIds: runIds)) {
+        .onHover { hover.hoverCard($0) }
+        .popover(isPresented: showingDetails, arrowEdge: .bottom) {
+            if let current {
+                details(current)
+                    .onHover { hover.hoverPopover($0) }
+            }
+        }
+        .task(id: timerID) {
+            guard let timer = timerID?.timer else { return }
+            do { try await Task.sleep(for: timer.delay) } catch { return }
+            guard !Task.isCancelled else { return }
+            switch timer {
+            case .open: hover.openTimerFired(isEnabled: current != nil)
+            case .close: hover.closeTimerFired()
+            }
+        }
+        .task(id: refresh) {
+            hover = DsrHoverState()
             report = nil
-            showingDetails = false
             let result = try? await client.fetchRunDsr(runId: runId)
             if !Task.isCancelled { report = result }
         }
@@ -1277,17 +1364,24 @@ struct DsrCard: View {
     }
 
     private func details(_ report: RunDsr) -> some View {
-        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 7) {
-            row(String(localized: "有效 DSR"), Self.number(report.effectiveDsr))
-            row(String(localized: "同族 DSR"), Self.number(report.family.dsr))
-            row(String(localized: "全局 DSR"), Self.number(report.global.dsr))
-            row(String(localized: "同族试错次数"), String(report.family.nTrials))
-            row(String(localized: "全局试错次数"), String(report.global.nTrials))
-            row(String(localized: "同族夏普阈值"), QB.num(report.family.srZero, digits: 4))
-            row(String(localized: "全局夏普阈值"), QB.num(report.global.srZero, digits: 4))
-            row(String(localized: "原因"), report.reason ?? report.family.reason ?? report.global.reason ?? "—")
-            row(String(localized: "样本区间"), segmentLabel(report.segment))
+        VStack(alignment: .leading, spacing: 10) {
+            Text("DSR 衡量多次调参试错后，策略表现仍然不是碰巧的概率。越高越稳健，通常看 0.95 以上。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 7) {
+                row(String(localized: "有效 DSR"), Self.number(report.effectiveDsr))
+                row(String(localized: "同族 DSR"), Self.number(report.family.dsr))
+                row(String(localized: "全局 DSR"), Self.number(report.global.dsr))
+                row(String(localized: "同族试错次数"), String(report.family.nTrials))
+                row(String(localized: "全局试错次数"), String(report.global.nTrials))
+                row(String(localized: "同族夏普阈值"), QB.num(report.family.srZero, digits: 4))
+                row(String(localized: "全局夏普阈值"), QB.num(report.global.srZero, digits: 4))
+                row(String(localized: "原因"), report.reason ?? report.family.reason ?? report.global.reason ?? "—")
+                row(String(localized: "样本区间"), segmentLabel(report.segment))
+            }
         }
+        .frame(width: 300, alignment: .leading)
         .padding()
     }
 
