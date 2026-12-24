@@ -130,6 +130,7 @@ struct LayoutOverflowTests {
     }
 
     private func chartControls(in hostView: NSView) throws -> CGRect {
+        dumpAccessibilityDiagnostic("chart-controls", hostView)
         let views = descendants(of: hostView)
         let split = try #require(views.compactMap { $0 as? NSSplitView }.first { !$0.isVertical })
         let splitTop = split.convert(split.bounds, to: hostView).minY
@@ -148,6 +149,7 @@ struct LayoutOverflowTests {
             abs(scroll.convert(scroll.bounds, to: hostView).minX - viewport.minX) <= 0.5
         })
         let document = try #require(scroll.documentView)
+        dumpAccessibilityDiagnostic("data-fields", document)
         let fields = descendants(of: document).compactMap { $0 as? NSTextField }
             .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }
         try #require(!fields.isEmpty)

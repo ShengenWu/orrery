@@ -54,6 +54,7 @@ struct DataCreateSheetTests {
                 let save = tab == .source ? register : create
                 #expect(abs(actions.width - footerWidth(cancel: cancel, save: save)) <= 2)
                 if tab == .source {
+                    dumpAccessibilityDiagnostic("data-create", controller.view)
                     let pickerTitles = popUpTitles(in: controller.view)
                     #expect(pickerTitles.contains(frequency), "Rendered picker titles: \(pickerTitles)")
                 }

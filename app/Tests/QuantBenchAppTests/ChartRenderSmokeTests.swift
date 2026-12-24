@@ -118,6 +118,7 @@ struct ChartRenderSmokeTests {
         await Self.layout(controller.view)
         let base = try Self.rasterize(controller.view)
         try #require(!base.hasRisesAndFalls(in: Self.accent), "The base strategy curve is linear")
+        dumpAccessibilityDiagnostic("sandbox-slider", controller.view)
         let sliders = Self.descendants(of: controller.view).compactMap { $0 as? NSSlider }
         // The weight slider has 41 ticks from -1 to 1, represented by AppKit as 0...1.
         let slider = try #require(sliders.first { $0.numberOfTickMarks == 41 })
