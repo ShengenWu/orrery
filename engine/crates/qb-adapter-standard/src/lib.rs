@@ -26,14 +26,15 @@ use qb_adapter_sdk::{
     Adapter, AdapterArgs, Bar, BarSink, InstrumentEntry, NaturalOrder, OPTIONAL_FIELDS,
     REQUIRED_FIELDS, ReadRequest, SourceDescription, Ts, date_from_days, is_reserved_field,
 };
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -125,31 +126,7 @@ impl StandardAdapter {
     }
 
     fn file_stamps(&self) -> Result<Vec<FileStamp>> {
-        let mut files = Vec::new();
-        for entry in fs::read_dir(&self.root)
-            .with_context(|| format!("cannot read {}", self.root.display()))?
-        {
-            let path = entry?.path();
-            if !matches!(ext(&path).as_deref(), Some("parquet" | "csv")) {
-                continue;
-            }
-            let metadata = match fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| format!("cannot stat {}", path.display()));
-                }
-            };
-            if metadata.is_file() {
-                files.push(FileStamp {
-                    path,
-                    modified: metadata.modified()?,
-                    len: metadata.len(),
-                });
-            }
-        }
-        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        Ok(files)
+        file_stamps(&self.root, || Ok(()))
     }
 
     fn data_files(&self) -> Result<Vec<FileStamp>> {
@@ -235,35 +212,34 @@ impl StandardAdapter {
                 .map(|field| (field.name().clone(), parquet_column_kind(field.data_type())))
                 .collect()
         } else {
-            csv_columns(&first)?
+            csv_columns(&mut csv::Reader::from_path(&first)?, |_| Ok(()), false)?
         };
         let cols: Vec<_> = columns.iter().map(|(name, _)| name.as_str()).collect();
         let mut fields = Vec::new();
-        for f in REQUIRED_FIELDS {
+        for f in required_columns(self.layout == Layout::Long) {
             if !cols.contains(&f) {
-                bail!(
-                    "{}: missing required column '{}' (columns: {})",
-                    first.display(),
-                    f,
-                    cols.join(", ")
-                );
+                match f {
+                    "ts" => bail!("{}: missing required column 'ts'", first.display()),
+                    "symbol" => bail!(
+                        "{}: layout 'long' requires a 'symbol' column",
+                        first.display()
+                    ),
+                    _ => bail!(
+                        "{}: missing required column '{}' (columns: {})",
+                        first.display(),
+                        f,
+                        cols.join(", ")
+                    ),
+                }
             }
-            fields.push(f.to_string());
         }
-        for f in OPTIONAL_FIELDS {
-            if cols.contains(&f) {
-                fields.push(f.to_string());
-            }
-        }
-        if !cols.contains(&"ts") {
-            bail!("{}: missing required column 'ts'", first.display());
-        }
-        if self.layout == Layout::Long && !cols.contains(&"symbol") {
-            bail!(
-                "{}: layout 'long' requires a 'symbol' column",
-                first.display()
-            );
-        }
+        fields.extend(
+            REQUIRED_FIELDS
+                .iter()
+                .chain(OPTIONAL_FIELDS.iter())
+                .filter(|f| cols.contains(f))
+                .map(|f| f.to_string()),
+        );
         let mut categorical_fields = Vec::new();
         let mut seen = HashSet::new();
         let mut extra_count = 0;
@@ -522,6 +498,33 @@ fn parquet_reader(
     Ok(builder.build()?)
 }
 
+fn file_stamps(root: &Path, mut check_entry: impl FnMut() -> Result<()>) -> Result<Vec<FileStamp>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(root).with_context(|| format!("cannot read {}", root.display()))? {
+        check_entry()?;
+        let path = entry?.path();
+        if !matches!(ext(&path).as_deref(), Some("parquet" | "csv")) {
+            continue;
+        }
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot stat {}", path.display()));
+            }
+        };
+        if metadata.is_file() {
+            files.push(FileStamp {
+                path,
+                modified: metadata.modified()?,
+                len: metadata.len(),
+            });
+        }
+    }
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
 fn ext(p: &Path) -> Option<String> {
     p.extension()
         .and_then(|e| e.to_str())
@@ -554,15 +557,23 @@ fn integer_precision_warning(path: &Path, name: &str) -> String {
     )
 }
 
-fn csv_columns(path: &Path) -> Result<Vec<(String, ColumnKind)>> {
-    let mut reader = csv::Reader::from_path(path)?;
+fn csv_columns(
+    reader: &mut csv::Reader<impl Read>,
+    mut observe: impl FnMut(&csv::StringRecord) -> Result<()>,
+    allow_byte_limit: bool,
+) -> Result<Vec<(String, ColumnKind)>> {
     let headers = reader.headers()?.clone();
     let mut numeric = vec![true; headers.len()];
     for row in reader.records().take(CSV_SAMPLE_ROWS) {
-        for (is_numeric, cell) in numeric.iter_mut().zip(row?.iter()) {
+        let row = match row {
+            Err(error) if allow_byte_limit && csv_byte_limit(&error) => break,
+            result => result?,
+        };
+        for (is_numeric, cell) in numeric.iter_mut().zip(row.iter()) {
             let cell = cell.trim();
             *is_numeric = *is_numeric && (cell.is_empty() || cell.parse::<f64>().is_ok());
         }
+        observe(&row)?;
     }
     Ok(headers
         .iter()
@@ -576,6 +587,676 @@ fn csv_columns(path: &Path) -> Result<Vec<(String, ColumnKind)>> {
             (name.to_string(), kind)
         })
         .collect())
+}
+
+fn csv_byte_limit(error: &csv::Error) -> bool {
+    matches!(error.kind(), csv::ErrorKind::Io(error) if error.kind() == ErrorKind::FileTooLarge)
+}
+
+const PROBE_FILE_LIMIT: usize = 10_000;
+const PROBE_COMPARE_FILES: usize = 20;
+const PROBE_CSV_BYTES: u64 = 1024 * 1024;
+const PROBE_CELL_CHARS: usize = 200;
+pub const PROBE_MAX_SAMPLE_ROWS: usize = 50;
+
+#[derive(Debug)]
+pub struct ProbeError {
+    pub code: &'static str,
+    pub filename: String,
+}
+
+impl ProbeError {
+    fn new(code: &'static str, path: &Path) -> Self {
+        Self {
+            code,
+            filename: filename(path),
+        }
+    }
+
+    fn io(error: &io::Error, fallback: &'static str, path: &Path) -> Self {
+        let code = match error.kind() {
+            ErrorKind::PermissionDenied => "permission_denied",
+            ErrorKind::NotFound | ErrorKind::NotADirectory => "path_not_found",
+            _ => fallback,
+        };
+        Self::new(code, path)
+    }
+
+    fn read(error: anyhow::Error, fallback: &'static str, path: &Path) -> Self {
+        if let Some(error) = error.downcast_ref::<Self>() {
+            return Self::new(error.code, path);
+        }
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return Self::io(error, fallback, path);
+        }
+        if let Some(error) = error.downcast_ref::<csv::Error>()
+            && let csv::ErrorKind::Io(error) = error.kind()
+        {
+            return Self::io(error, fallback, path);
+        }
+        Self::new(fallback, path)
+    }
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.filename)
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+pub struct SourceProbe {
+    pub path: PathBuf,
+    pub kind: &'static str,
+    pub format: &'static str,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub inspected_files: Vec<String>,
+    pub layout_guess: &'static str,
+    pub columns: Vec<ProbeColumn>,
+    pub standard_ready: bool,
+    pub missing_required: Vec<&'static str>,
+    pub suggested_mapping: BTreeMap<&'static str, String>,
+    pub time: Option<ProbeTime>,
+    pub symbols: Option<ProbeSymbols>,
+    pub sample: Vec<Vec<String>>,
+    pub warnings: Vec<String>,
+}
+
+pub struct ProbeColumn {
+    pub name: String,
+    pub kind: &'static str,
+    pub arrow_type: Option<String>,
+    pub null_ratio: f64,
+    pub role_guess: &'static str,
+    pub reason: Option<&'static str>,
+}
+
+pub struct ProbeTime {
+    pub column: String,
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub frequency_guess: Option<&'static str>,
+}
+
+pub struct ProbeSymbols {
+    pub column: String,
+    pub distinct_in_sample: usize,
+    pub examples: Vec<String>,
+}
+
+fn filename(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn check_probe_deadline(path: &Path, deadline: Instant) -> Result<(), ProbeError> {
+    if Instant::now() >= deadline {
+        return Err(ProbeError::new("probe_timeout", path));
+    }
+    Ok(())
+}
+
+fn probe_open(path: &Path) -> Result<fs::File> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(ProbeError::new("unsupported_file", path).into());
+    }
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(ProbeError::new("unsupported_file", path).into());
+    }
+    Ok(file)
+}
+
+/// Inspect the original files without constructing an adapter, registry, or cache.
+pub fn probe(
+    path: &Path,
+    sample_rows: usize,
+    deadline: Instant,
+) -> Result<SourceProbe, ProbeError> {
+    if !path.is_absolute() {
+        return Err(ProbeError::new("path_not_absolute", path));
+    }
+    if !(1..=PROBE_MAX_SAMPLE_ROWS).contains(&sample_rows) {
+        return Err(ProbeError::new("invalid_sample_rows", path));
+    }
+    check_probe_deadline(path, deadline)?;
+    let canonical =
+        fs::canonicalize(path).map_err(|e| ProbeError::io(&e, "unreadable_file", path))?;
+    let metadata =
+        fs::metadata(&canonical).map_err(|e| ProbeError::io(&e, "unreadable_file", path))?;
+    let directory = metadata.is_dir();
+    let files = if directory {
+        let mut entries = 0;
+        file_stamps(&canonical, || {
+            entries += 1;
+            if entries > PROBE_FILE_LIMIT {
+                return Err(ProbeError::new("too_many_files", path).into());
+            }
+            Ok(check_probe_deadline(path, deadline)?)
+        })
+        .map_err(|e| ProbeError::read(e, "unreadable_file", path))?
+    } else if metadata.is_file() && matches!(ext(&canonical).as_deref(), Some("csv" | "parquet")) {
+        vec![FileStamp {
+            path: canonical.clone(),
+            len: metadata.len(),
+            modified: SystemTime::UNIX_EPOCH,
+        }]
+    } else {
+        return Err(ProbeError::new("unsupported_file", path));
+    };
+    let first = &files
+        .first()
+        .ok_or_else(|| ProbeError::new("no_data_files", path))?
+        .path;
+    let parquet = ext(first).as_deref() == Some("parquet");
+    let format = if files
+        .iter()
+        .any(|file| (ext(&file.path).as_deref() == Some("parquet")) != parquet)
+    {
+        "mixed"
+    } else if parquet {
+        "parquet"
+    } else {
+        "csv"
+    };
+    let mut warnings = Vec::new();
+    let inspection = if parquet {
+        probe_parquet(first, sample_rows, deadline)
+    } else {
+        probe_csv(first, sample_rows, deadline, &mut warnings)
+    }
+    .map_err(|e| ProbeError::read(e, "unreadable_file", first))?;
+    let mut inspected_files = vec![filename(first)];
+    for file in files.iter().take(PROBE_COMPARE_FILES).skip(1) {
+        check_probe_deadline(path, deadline)?;
+        let other = &file.path;
+        let names =
+            probe_header(other).map_err(|e| ProbeError::read(e, "unreadable_file", other))?;
+        if names
+            .iter()
+            .map(String::as_str)
+            .ne(inspection.columns.iter().map(|column| column.name.as_str()))
+        {
+            warnings.push(format!(
+                "{}: column names differ from {}",
+                filename(other),
+                filename(first)
+            ));
+        }
+        inspected_files.push(filename(other));
+    }
+
+    let has = |name: &str| inspection.columns.iter().any(|column| column.name == name);
+    let layout = if inspection.symbols.is_some() {
+        "long"
+    } else if inspection.time.is_some() {
+        "per_symbol"
+    } else {
+        "unknown"
+    };
+    let missing_required: Vec<_> = required_columns(layout == "long")
+        .filter(|name| !has(name))
+        .collect();
+    let mut suggested_mapping = BTreeMap::new();
+    for column in &inspection.columns {
+        if let Some(role) = named_role(&column.name)
+            && !has(role)
+        {
+            suggested_mapping
+                .entry(role)
+                .or_insert_with(|| column.name.clone());
+        }
+    }
+
+    check_probe_deadline(path, deadline)?;
+    Ok(SourceProbe {
+        path: canonical,
+        kind: if directory { "directory" } else { "file" },
+        format,
+        file_count: files.len(),
+        total_bytes: files
+            .iter()
+            .fold(0u64, |total, file| total.saturating_add(file.len)),
+        inspected_files,
+        layout_guess: layout,
+        columns: inspection.columns,
+        standard_ready: missing_required.is_empty(),
+        missing_required,
+        suggested_mapping,
+        time: inspection.time,
+        symbols: inspection.symbols,
+        sample: inspection.sample,
+        warnings,
+    })
+}
+
+fn required_columns(long: bool) -> impl Iterator<Item = &'static str> {
+    REQUIRED_FIELDS
+        .into_iter()
+        .chain(["ts"])
+        .chain(long.then_some("symbol"))
+}
+
+fn named_role(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ts" | "date" | "trade_date" | "time" | "datetime" | "timestamp" => Some("ts"),
+        "symbol" | "code" | "ticker" => Some("symbol"),
+        "open" | "o" => Some("open"),
+        "high" | "h" => Some("high"),
+        "low" | "l" => Some("low"),
+        "close" | "c" => Some("close"),
+        "volume" | "vol" => Some("volume"),
+        "vwap" => Some("vwap"),
+        "amount" => Some("amount"),
+        "dividend" => Some("dividend"),
+        "split_ratio" => Some("split_ratio"),
+        _ => None,
+    }
+}
+
+fn preferred_column(names: &[String], role: &str) -> Option<usize> {
+    names
+        .iter()
+        .position(|n| n == role)
+        .or_else(|| names.iter().position(|n| named_role(n) == Some(role)))
+}
+
+fn truncate_cell(cell: &str) -> String {
+    cell.chars().take(PROBE_CELL_CHARS).collect()
+}
+
+struct CsvBudget<'a> {
+    file: fs::File,
+    remaining: u64,
+    limited: &'a Cell<bool>,
+}
+
+impl Read for CsvBudget<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            self.limited.set(true);
+            return Err(io::Error::from(ErrorKind::FileTooLarge));
+        }
+        let len = buffer.len().min(self.remaining as usize);
+        let read = self.file.read(&mut buffer[..len])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+fn probe_csv_reader<'a>(
+    path: &Path,
+    limited: &'a Cell<bool>,
+) -> Result<csv::Reader<CsvBudget<'a>>> {
+    let file = probe_open(path)?;
+    let len = file.metadata()?.len();
+    // Leave room to observe EOF on a file whose actual length is exactly the budget.
+    let remaining = if len == PROBE_CSV_BYTES {
+        len + 1
+    } else {
+        PROBE_CSV_BYTES
+    };
+    Ok(csv::Reader::from_reader(CsvBudget {
+        file,
+        remaining,
+        limited,
+    }))
+}
+
+fn probe_header(path: &Path) -> Result<Vec<String>> {
+    let names: Vec<String> = if ext(path).as_deref() == Some("parquet") {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(probe_open(path)?)?;
+        reader
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect()
+    } else {
+        probe_csv_reader(path, &Cell::new(false))?
+            .headers()?
+            .iter()
+            .map(str::to_owned)
+            .collect()
+    };
+    ensure_nonempty_header(&names)?;
+    Ok(names)
+}
+
+fn ensure_nonempty_header(names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        bail!("missing header");
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ColumnProfile {
+    nulls: usize,
+    dates: usize,
+    timestamps: usize,
+}
+
+struct ProbeInspection {
+    columns: Vec<ProbeColumn>,
+    time: Option<ProbeTime>,
+    symbols: Option<ProbeSymbols>,
+    sample: Vec<Vec<String>>,
+}
+
+struct ProbeRows {
+    time_index: Option<usize>,
+    symbol_index: Option<usize>,
+    times: BTreeMap<i64, String>,
+    symbols: HashSet<String>,
+    profiles: Vec<ColumnProfile>,
+    sample_limit: usize,
+    sample: Vec<Vec<String>>,
+    rows: usize,
+}
+
+impl ProbeRows {
+    fn new(names: &[String], sample_limit: usize) -> Self {
+        Self {
+            time_index: preferred_column(names, "ts"),
+            symbol_index: preferred_column(names, "symbol"),
+            times: BTreeMap::new(),
+            symbols: HashSet::new(),
+            profiles: (0..names.len()).map(|_| ColumnProfile::default()).collect(),
+            sample_limit,
+            sample: Vec::new(),
+            rows: 0,
+        }
+    }
+
+    fn push<'a>(&mut self, cells: impl Iterator<Item = Option<Cow<'a, str>>>, infer_csv: bool) {
+        let save = self.sample.len() < self.sample_limit;
+        let mut row = Vec::new();
+        for (index, cell) in cells.enumerate() {
+            let profile = &mut self.profiles[index];
+            if let Some(cell) = cell.as_deref() {
+                if (infer_csv || self.time_index == Some(index))
+                    && let Some((instant, date_only)) = parse_probe_time(cell.trim())
+                {
+                    profile.dates += usize::from(date_only);
+                    profile.timestamps += usize::from(!date_only);
+                    if self.time_index == Some(index) {
+                        self.times
+                            .entry(instant)
+                            .or_insert_with(|| truncate_cell(cell.trim()));
+                    }
+                }
+                if self.symbol_index == Some(index) && !cell.trim().is_empty() {
+                    self.symbols.insert(cell.trim().to_owned());
+                }
+            } else {
+                profile.nulls += 1;
+            }
+            if save {
+                row.push(cell.as_deref().map_or_else(String::new, truncate_cell));
+            }
+        }
+        if save {
+            self.sample.push(row);
+        }
+        self.rows += 1;
+    }
+
+    fn finish(
+        self,
+        columns: impl Iterator<Item = (String, ColumnKind, Option<DataType>)>,
+    ) -> ProbeInspection {
+        let mut extra_count = 0;
+        let mut seen = HashSet::new();
+        let columns: Vec<_> = columns
+            .zip(self.profiles)
+            .map(|((name, kind, arrow), profile)| {
+                let named = named_role(&name);
+                let present = self.rows - profile.nulls;
+                let kind_name = match arrow.as_ref() {
+                    Some(DataType::Date32 | DataType::Date64) => "date",
+                    Some(DataType::Timestamp(..)) => "timestamp",
+                    None if present != 0 && profile.dates == present => "date",
+                    None if present != 0 && profile.dates + profile.timestamps == present => {
+                        "timestamp"
+                    }
+                    _ => match kind {
+                        ColumnKind::Numeric if arrow.is_none() && named == Some("symbol") => {
+                            "category"
+                        }
+                        ColumnKind::Numeric => "numeric",
+                        ColumnKind::Category => "category",
+                        ColumnKind::Other if arrow.is_none() => {
+                            if named == Some("symbol") {
+                                "category"
+                            } else {
+                                "text"
+                            }
+                        }
+                        _ => "unsupported",
+                    },
+                };
+                let (role_guess, reason) = if !seen.insert(name.clone()) {
+                    ("ignored", Some("duplicate column name"))
+                } else if let Some(role) = named {
+                    (role, None)
+                } else if matches!(kind, ColumnKind::Category) && !is_reserved_field(&name) {
+                    ("categorical", None)
+                } else if !valid_extra_name(&name) || is_reserved_field(&name) || name == "member" {
+                    ("ignored", Some("invalid or reserved column name"))
+                } else if kind_name == "numeric" && extra_count < MAX_EXTRA_FIELDS {
+                    extra_count += 1;
+                    ("extra_numeric", None)
+                } else if kind_name == "numeric" {
+                    ("ignored", Some("standard adapter extension column limit"))
+                } else {
+                    ("ignored", Some("type is not a standard extension field"))
+                };
+                ProbeColumn {
+                    name,
+                    kind: kind_name,
+                    arrow_type: arrow.map(|data_type| format!("{data_type:?}")),
+                    null_ratio: if self.rows == 0 {
+                        0.0
+                    } else {
+                        profile.nulls as f64 / self.rows as f64
+                    },
+                    role_guess,
+                    reason,
+                }
+            })
+            .collect();
+        let time = self.time_index.map(|index| ProbeTime {
+            column: columns[index].name.clone(),
+            min: self.times.first_key_value().map(|(_, value)| value.clone()),
+            max: self.times.last_key_value().map(|(_, value)| value.clone()),
+            frequency_guess: probe_frequency(self.times.keys().copied()),
+        });
+        let symbols = self.symbol_index.map(|index| {
+            let mut examples: Vec<_> = self.symbols.iter().collect();
+            examples.sort_unstable();
+            ProbeSymbols {
+                column: columns[index].name.clone(),
+                distinct_in_sample: examples.len(),
+                examples: examples
+                    .into_iter()
+                    .take(10)
+                    .map(|value| truncate_cell(value))
+                    .collect(),
+            }
+        });
+        ProbeInspection {
+            columns,
+            time,
+            symbols,
+            sample: self.sample,
+        }
+    }
+}
+
+fn parse_probe_time(value: &str) -> Option<(i64, bool)> {
+    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        return Some((
+            date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis(),
+            true,
+        ));
+    }
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| (time.timestamp_millis(), false))
+}
+
+fn probe_frequency(times: impl Iterator<Item = i64> + Clone) -> Option<&'static str> {
+    let mut counts = BTreeMap::<i64, usize>::new();
+    for (a, b) in times.clone().zip(times.skip(1)) {
+        *counts.entry(b - a).or_default() += 1;
+    }
+    match counts
+        .into_iter()
+        .max_by_key(|&(gap, count)| (count, std::cmp::Reverse(gap)))?
+        .0
+    {
+        60_000 => Some("1m"),
+        300_000 => Some("5m"),
+        900_000 => Some("15m"),
+        3_600_000 => Some("1h"),
+        14_400_000 => Some("4h"),
+        86_400_000 => Some("1d"),
+        604_800_000 => Some("1w"),
+        _ => None,
+    }
+}
+
+fn probe_csv(
+    path: &Path,
+    sample_limit: usize,
+    deadline: Instant,
+    warnings: &mut Vec<String>,
+) -> Result<ProbeInspection> {
+    let limited = Cell::new(false);
+    let mut reader = probe_csv_reader(path, &limited)?;
+    let names: Vec<_> = reader.headers()?.iter().map(str::to_owned).collect();
+    ensure_nonempty_header(&names)?;
+    let mut rows = ProbeRows::new(&names, sample_limit);
+    let columns = csv_columns(
+        &mut reader,
+        |row| {
+            check_probe_deadline(path, deadline)?;
+            rows.push(
+                row.iter()
+                    .map(|cell| (!cell.trim().is_empty()).then(|| Cow::Borrowed(cell))),
+                true,
+            );
+            Ok(())
+        },
+        true,
+    )?;
+    if limited.get() {
+        warnings.push(format!(
+            "{}: CSV sample reached the byte limit",
+            filename(path)
+        ));
+    }
+    Ok(rows.finish(columns.into_iter().map(|(name, kind)| (name, kind, None))))
+}
+
+fn probe_parquet(path: &Path, sample_limit: usize, deadline: Instant) -> Result<ProbeInspection> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(probe_open(path)?)?;
+    let schema = builder.schema().clone();
+    let names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    ensure_nonempty_header(&names)?;
+    let mut rows = ProbeRows::new(&names, sample_limit);
+    if builder.metadata().num_row_groups() != 0 {
+        let reader = builder
+            .with_row_groups(vec![0])
+            .with_batch_size(CSV_SAMPLE_ROWS)
+            .with_limit(CSV_SAMPLE_ROWS)
+            .build()?;
+        for batch in reader {
+            let batch = batch?;
+            for index in 0..batch.num_rows() {
+                check_probe_deadline(path, deadline)?;
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| parquet_probe_cell(column.as_ref(), index)),
+                    false,
+                );
+            }
+        }
+    }
+    Ok(rows.finish(schema.fields().iter().map(|field| {
+        let data_type = field.data_type();
+        (
+            field.name().clone(),
+            parquet_column_kind(data_type),
+            Some(data_type.clone()),
+        )
+    })))
+}
+
+fn parquet_probe_cell(column: &dyn Array, row: usize) -> Option<Cow<'_, str>> {
+    if column.is_null(row) {
+        return None;
+    }
+    macro_rules! value {
+        ($ty:ty) => {
+            column.as_primitive::<$ty>().value(row)
+        };
+    }
+    let text = match column.data_type() {
+        DataType::Int8 => value!(Int8Type).to_string(),
+        DataType::Int16 => value!(Int16Type).to_string(),
+        DataType::Int32 => value!(Int32Type).to_string(),
+        DataType::Int64 => value!(Int64Type).to_string(),
+        DataType::UInt8 => value!(UInt8Type).to_string(),
+        DataType::UInt16 => value!(UInt16Type).to_string(),
+        DataType::UInt32 => value!(UInt32Type).to_string(),
+        DataType::UInt64 => value!(UInt64Type).to_string(),
+        DataType::Float16 => value!(Float16Type).to_string(),
+        DataType::Float32 => value!(Float32Type).to_string(),
+        DataType::Float64 => value!(Float64Type).to_string(),
+        DataType::Boolean => column.as_boolean().value(row).to_string(),
+        DataType::Date32 => {
+            chrono::DateTime::from_timestamp(i64::from(value!(Date32Type)) * 86_400, 0)?
+                .date_naive()
+                .to_string()
+        }
+        DataType::Date64 => {
+            chrono::DateTime::from_timestamp_millis(value!(arrow_array::types::Date64Type))?
+                .date_naive()
+                .to_string()
+        }
+        DataType::Timestamp(unit, _) => {
+            let time = match unit {
+                TimeUnit::Second => {
+                    chrono::DateTime::from_timestamp(value!(TimestampSecondType), 0)?
+                }
+                TimeUnit::Millisecond => {
+                    chrono::DateTime::from_timestamp_millis(value!(TimestampMillisecondType))?
+                }
+                TimeUnit::Microsecond => {
+                    chrono::DateTime::from_timestamp_micros(value!(TimestampMicrosecondType))?
+                }
+                TimeUnit::Nanosecond => {
+                    chrono::DateTime::from_timestamp_nanos(value!(TimestampNanosecondType))
+                }
+            };
+            time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        }
+        _ => {
+            return Some(match CategoryArray::new(column) {
+                Some(values) => Cow::Borrowed(values.get(row)?),
+                None => Cow::Borrowed(""),
+            });
+        }
+    };
+    Some(Cow::Owned(text))
 }
 
 fn parquet_column_kind(data_type: &DataType) -> ColumnKind {
