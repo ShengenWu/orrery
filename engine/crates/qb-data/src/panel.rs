@@ -60,6 +60,8 @@ pub struct MarketPanel {
     pub vwap_filled: Vec<bool>,
     /// Number of data-quality warnings the source produced while building this panel.
     pub quality_warnings: usize,
+    /// Raw observations sorted by (bar index, symbol index), outside factor inputs and hashes.
+    pub split_adjustments: Vec<(usize, usize, f64)>,
     /// Bar start times in UTC milliseconds. Daily bars begin at UTC midnight.
     pub bars: Vec<i64>,
     /// Exclusive coverage ends in UTC milliseconds, aligned with `bars`.
@@ -142,6 +144,12 @@ impl MarketPanel {
             .unwrap_or_else(|| qb_schema::bars_per_year(&self.market, self.timeframe))
     }
 
+    pub fn splits_at(&self, t: usize) -> &[(usize, usize, f64)] {
+        let events = &self.split_adjustments;
+        let start = events.partition_point(|e| e.0 < t);
+        &events[start..events.partition_point(|e| e.0 <= t)]
+    }
+
     pub fn n_dates(&self) -> usize {
         self.bars.len()
     }
@@ -185,6 +193,7 @@ impl MarketPanel {
         let cells = self.n_dates() * self.n_symbols();
         cells * ((11 + self.extra.len()) * 8 + 1)
             + self.symbols.len() * 48
+            + self.split_adjustments.capacity() * size_of::<(usize, usize, f64)>()
             + self.bars.capacity() * size_of::<i64>()
             + self.bar_ends.capacity() * size_of::<i64>()
             + self.bar_to_idx.capacity() * size_of::<(i64, usize)>()
@@ -623,6 +632,7 @@ impl MarketPanel {
             has_vwap: false,
             vwap_filled: Vec::new(),
             quality_warnings: 0,
+            split_adjustments: Vec::new(),
             bar_to_idx: bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect(),
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
             bar_ends: bars.iter().map(|&bar| native_bar_end("US", Timeframe::D1, bar)).collect(),
@@ -811,27 +821,27 @@ impl PanelBuilder {
     }
 
     /// Native split observations, collected before resampling can combine ratios.
-    pub(crate) fn split_events(&self) -> Vec<i64> {
+    pub(crate) fn split_events(&self) -> Vec<(i64, usize, f64)> {
         let Some(slot) = self.extra_names.iter().position(|field| field == "split_ratio") else {
             return Vec::new();
         };
         let mut events = Vec::new();
-        for (symbol, rows) in &self.rows {
+        for (s, (symbol, rows)) in self.rows.iter().enumerate() {
             let Some(values) = self.extra_rows.get(symbol) else { continue };
-            let mut symbol_events = BTreeSet::new();
+            let mut symbol_events = BTreeMap::new();
             for ((bar, row), values) in rows.iter().zip(values) {
                 let Some(&ratio) = values.get(slot) else { continue };
                 if row.close.is_finite() {
-                    if ratio.is_finite() && ratio != 1.0 {
-                        symbol_events.insert(*bar);
+                    if ratio != 1.0 {
+                        symbol_events.insert(*bar, ratio);
                     } else {
                         symbol_events.remove(bar);
                     }
                 }
             }
-            events.extend(symbol_events);
+            events.extend(symbol_events.into_iter().map(|(bar, ratio)| (bar, s, ratio)));
         }
-        events.sort_unstable();
+        events.sort_unstable_by_key(|&(bar, s, _)| (bar, s));
         events
     }
 
@@ -964,6 +974,7 @@ impl PanelBuilder {
             has_vwap: self.has_vwap,
             vwap_filled,
             quality_warnings,
+            split_adjustments: Vec::new(),
             bar_to_idx,
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
             bars,

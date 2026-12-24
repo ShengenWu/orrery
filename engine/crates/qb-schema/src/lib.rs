@@ -684,6 +684,10 @@ pub struct ExecutionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub borrow_rate_annual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_rules: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_rebate_rate_annual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting: Option<AccountingMode>,
@@ -729,6 +733,8 @@ impl ExecutionConfig {
             spread_bps,
             cash_rate_annual: 0.0,
             borrow_rate_annual: None,
+            boundary_rules: Some(1),
+            short_rebate_rate_annual: Some(0.0),
             account: None,
             accounting: None,
             min_commission: None,
@@ -756,6 +762,9 @@ impl ExecutionConfig {
         }
         if let Some(v) = o.cash_rate_annual {
             self.cash_rate_annual = v;
+        }
+        if let Some(v) = o.short_rebate_rate_annual {
+            self.short_rebate_rate_annual = Some(v);
         }
         if let Some(v) = o.borrow_rate_annual {
             self.borrow_rate_annual = Some(v);
@@ -947,6 +956,8 @@ pub struct ExecutionOverrides {
     /// Annualized short borrow fee rate (e.g. `0.03` for 3%/yr). Requires `account` and is overridden per bar by a panel `borrow_rate` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub borrow_rate_annual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_rebate_rate_annual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

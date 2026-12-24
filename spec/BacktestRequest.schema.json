@@ -248,6 +248,13 @@
             "null"
           ]
         },
+        "short_rebate_rate_annual": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "signal_lag_bars": {
           "format": "uint",
           "minimum": 0.0,

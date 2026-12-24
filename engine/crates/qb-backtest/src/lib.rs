@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
 pub struct BacktestOutput {
+    pub execution_limitations: Vec<String>,
     pub summary: BacktestRunSummary,
     pub equity_curve: Vec<EquityPoint>,
     pub trades: Vec<TradeRecord>,
@@ -734,7 +735,11 @@ fn simulate_targets(
     }
     let range = (t_start, t_end);
     let rf_annual = exec.cash_rate_annual;
-    let cash_daily_rate = if rf_annual.abs() > 1e-12 && annual_days > 0.0 {
+    financing::validate_short_rebate(exec.short_rebate_rate_annual)?;
+    let boundaries = (exec.boundary_rules >= Some(1)).then(|| Boundaries::new(panel, exec, range));
+    let cash_daily_rate = if boundaries.is_some() {
+        financing::daily_rate(rf_annual, annual_days)
+    } else if rf_annual.abs() > 1e-12 && annual_days > 0.0 {
         (1.0 + rf_annual).max(1e-9).powf(1.0 / annual_days) - 1.0
     } else {
         0.0
@@ -761,14 +766,14 @@ fn simulate_targets(
                 (exec.commission_bps * scale, spread_and_slippage * scale)
             };
             account::simulate(
-                account, panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
+                account, boundaries.as_ref(), panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
                 account.costs(bps, commission, spread_and_slippage),
                 cash_daily_rate, bench_idx, run_id, record_trades, range, is_cancelled,
                 orders, settlement, strategy.budget.max_turnover,
             )
         } else {
             simulate_with_cost(
-                panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
+                boundaries.as_ref(), panel, signal_targets, &rebalance, reason_at, &exec.fill_price,
                 bps, cash_daily_rate, bench_idx, run_id, record_trades, range, is_cancelled,
                 settlement.overlay, strategy.budget.max_turnover,
             )
@@ -778,6 +783,18 @@ fn simulate_targets(
     };
     let sim = simulate(total_bps, true)?;
     warnings.extend(sim.warnings);
+    let mut execution_limitations = Vec::new();
+    if let Some(rules) = &boundaries {
+        if rules.invalid > 0 {
+            execution_limitations.push(format!("invalid split_ratio {} 处", rules.invalid));
+        }
+        if sim.liquidated > 0 {
+            execution_limitations.push(format!("{} 个标的因数据结束被强平", sim.liquidated));
+        }
+        if !sim.had_short && exec.short_rebate_rate_annual.unwrap_or_default() != 0.0 {
+            execution_limitations.push("short_rebate_rate_annual 非零，区间内无空头仓位".into());
+        }
+    }
     if let Some(callback) = callback {
         callback.replay_decisions(&mut warnings);
     }
@@ -911,6 +928,7 @@ fn simulate_targets(
 
     Ok(BacktestOutput {
         summary,
+        execution_limitations,
         equity_curve: sim.equity_curve,
         trades: sim.trades,
         composite_signal: Vec::new(),
@@ -959,6 +977,7 @@ pub fn run_from_equity(
     warnings: Vec<String>,
     origin: RunOrigin,
 ) -> Result<BacktestOutput> {
+    financing::validate_short_rebate(ctx.execution.short_rebate_rate_annual)?;
     let market = ctx.benchmark.split_once(':').map(|(m, _)| m).unwrap_or("US");
     let strategy = resolve_strategy(spec, ctx.execution.clone(), market, spec.timeframe.unwrap_or(Timeframe::D1))?;
     let annual_days = bars_per_year(market, Timeframe::D1);
@@ -1047,6 +1066,7 @@ pub fn run_from_equity(
     };
     Ok(BacktestOutput {
         summary,
+        execution_limitations: Vec::new(),
         equity_curve: curve,
         trades: Vec::new(),
         composite_signal: Vec::new(),
@@ -1054,7 +1074,39 @@ pub fn run_from_equity(
     })
 }
 
+struct Boundaries {
+    // First permanently missing bar per symbol, computed over the whole panel.
+    ends: Vec<usize>,
+    ratios: BTreeMap<(usize, usize), f64>,
+    invalid: usize,
+    rebate: f64,
+}
+
+impl Boundaries {
+    fn new(panel: &MarketPanel, exec: &ExecutionConfig, range: (usize, usize)) -> Self {
+        let ends = (0..panel.n_symbols()).map(|s| {
+            (0..panel.n_dates()).rev().find(|&t| panel.close[panel.idx(t, s)].is_finite())
+                .map_or(usize::MAX, |t| t + 1)
+        }).collect();
+        let mut ratios = BTreeMap::new();
+        let mut invalid = 0;
+        if !panel.price_adjusted {
+            for &(t, s, ratio) in &panel.split_adjustments {
+                if !ratio.is_finite() || ratio <= 0.0 {
+                    invalid += usize::from((range.0..=range.1).contains(&t));
+                } else if ratio != 1.0 {
+                    *ratios.entry((t, s)).or_insert(1.0) *= ratio;
+                }
+            }
+        }
+        let rebate = financing::daily_rate(exec.short_rebate_rate_annual.unwrap_or_default(), panel.effective_bars_per_year());
+        Self { ends, ratios, invalid, rebate }
+    }
+}
+
 struct SimResult {
+    liquidated: usize,
+    had_short: bool,
     equity_curve: Vec<EquityPoint>,
     trades: Vec<TradeRecord>,
     realized_weights: Vec<f64>,
@@ -1758,23 +1810,37 @@ fn vwap_next_return(panel: &MarketPanel, t: usize, s: usize) -> Option<f64> {
     ret.is_finite().then_some(ret)
 }
 
-fn benchmark_return(panel: &MarketPanel, t: usize, fill_price: &FillPrice, bench_idx: Option<usize>) -> f64 {
-    if let Some(bi) = bench_idx {
-        let i = panel.idx(t, bi);
-        let r = match fill_price {
-            FillPrice::NextOpen => panel.open_to_next_open_ret[i],
-            FillPrice::NextClose => panel.close_to_next_close_ret[i],
-            FillPrice::VwapNext => vwap_next_return(panel, t, bi).unwrap_or(0.0),
+fn interval_return(panel: &MarketPanel, t: usize, s: usize, fill: &FillPrice, rules: Option<&Boundaries>) -> f64 {
+    let i = panel.idx(t, s);
+    if let Some(&ratio) = rules.and_then(|r| r.ratios.get(&(t + 1, s))) {
+        let next = panel.idx(t + 1, s);
+        let price = |i| match fill {
+            FillPrice::NextOpen => panel.open[i],
+            FillPrice::NextClose => panel.close[i],
+            FillPrice::VwapNext => vwap_price(panel, i).unwrap_or(f64::NAN),
         };
+        let dividend = panel.dividend[next];
+        return if price(i) > 0.0 {
+            (price(next) * ratio + if dividend.is_finite() { dividend } else { 0.0 }) / price(i) - 1.0
+        } else { f64::NAN };
+    }
+    match fill {
+        FillPrice::NextOpen => panel.open_to_next_open_ret[i],
+        FillPrice::NextClose => panel.close_to_next_close_ret[i],
+        FillPrice::VwapNext => vwap_next_return(panel, t, s).unwrap_or(f64::NAN),
+    }
+}
+
+fn benchmark_return(panel: &MarketPanel, t: usize, fill_price: &FillPrice, bench_idx: Option<usize>, rules: Option<&Boundaries>) -> f64 {
+    if let Some(bi) = bench_idx {
+        let r = interval_return(panel, t, bi, fill_price, rules);
         if r.is_finite() { r } else { 0.0 }
     } else {
         let mut s_ret = 0.0;
         let mut cnt = 0usize;
         for s in 0..panel.n_symbols() {
-            let r = match fill_price {
-                FillPrice::VwapNext => vwap_next_return(panel, t, s).unwrap_or(f64::NAN),
-                _ => panel.open_to_next_open_ret[panel.idx(t, s)],
-            };
+            let fill = if matches!(fill_price, FillPrice::VwapNext) { fill_price } else { &FillPrice::NextOpen };
+            let r = interval_return(panel, t, s, fill, rules);
             if r.is_finite() && panel.is_member(t, s) {
                 s_ret += r;
                 cnt += 1;
@@ -1812,6 +1878,7 @@ fn weights_at_close(panel: &MarketPanel, t: usize, weights: &[f64], fill_price: 
 
 #[allow(clippy::too_many_arguments)]
 fn simulate_with_cost(
+    rules: Option<&Boundaries>,
     panel: &MarketPanel,
     signal_targets: SignalTargets<'_>,
     rebalance: &RebalancePlan<'_>,
@@ -1845,6 +1912,8 @@ fn simulate_with_cost(
 
     let mut equity_curve = Vec::with_capacity(range.1.saturating_sub(range.0) + 1);
     let mut trades = Vec::new();
+    let mut liquidated = 0;
+    let mut had_short = false;
     let mut trade_seq = 0usize;
     let mut pending = VecDeque::new();
     let mut overlay_rebalance = OverlayRebalance::default();
@@ -1880,14 +1949,27 @@ fn simulate_with_cost(
 
         for s in 0..n_len {
             let w_old = cur_w[s];
-            let px = match fill_price {
-                FillPrice::NextOpen => open_price(panel, t * n_len + s),
-                FillPrice::NextClose => panel.close[t * n_len + s],
-                FillPrice::VwapNext => vwap_price(panel, t * n_len + s).unwrap_or(f64::NAN),
+            let ended = rules.is_some_and(|r| t >= r.ends[s]);
+            if let Some(ratio) = rules.and_then(|r| r.ratios.get(&(t, s)))
+                && let Some((_, price)) = &mut basis[s]
+            {
+                *price /= ratio;
+            }
+            let px = if ended && w_old != 0.0 {
+                liquidated += 1;
+                panel.close[panel.idx(t - 1, s)]
+            } else {
+                match fill_price {
+                    FillPrice::NextOpen => open_price(panel, t * n_len + s),
+                    FillPrice::NextClose => panel.close[t * n_len + s],
+                    FillPrice::VwapNext => vwap_price(panel, t * n_len + s).unwrap_or(f64::NAN),
+                }
             };
             let tradable = px.is_finite() && px > 0.0;
 
-            let w_new = if let Some(target) = target {
+            let w_new = if ended {
+                0.0
+            } else if let Some(target) = target {
                 let desired = target[s];
                 let delta = (desired - w_old).abs();
                 let below_minimum = desired != 0.0 && rebalance.min_trade_weight.is_some_and(|min| delta < min);
@@ -1905,13 +1987,17 @@ fn simulate_with_cost(
             turnover += dw.abs();
             gross += w_new.abs();
 
-            if record_trades && dw.abs() > trade_epsilon && tradable {
+            if record_trades && ((dw.abs() > trade_epsilon && tradable) || (ended && dw != 0.0)) {
                 trade_seq += 1;
                 let side = if dw > 0.0 { TradeSide::Buy } else { TradeSide::Sell };
                 let (realized_pnl_pct, holding_days) = update_basis_on_trade(&mut basis[s], t, px, w_old, w_new, trade_epsilon);
-                let reason = order.as_ref().map(|order| {
-                    rebalance_reason(rebalance, order, reason_at, s, w_old, w_new).into_record_reason()
-                }).unwrap_or_default();
+                let reason = if ended {
+                    "data_end_liquidation".into()
+                } else {
+                    order.as_ref().map(|order| {
+                        rebalance_reason(rebalance, order, reason_at, s, w_old, w_new).into_record_reason()
+                    }).unwrap_or_default()
+                };
                 trades.push(TradeRecord {
                     id: format!("tr_{:05}", trade_seq),
                     run_id: run_id.to_string(),
@@ -1986,21 +2072,26 @@ fn simulate_with_cost(
         // Daily portfolio return from holding `cur_w` across bar t -> t+1, plus risk-free interest on uninvested cash `(1 - sum w_s)`.
         let mut risky_ret = 0.0;
         let mut net_w = 0.0;
+        let mut long = 0.0;
+        let mut short = 0.0;
         for s in 0..n_len {
             let w = cur_w[s];
             net_w += w;
+            long += w.max(0.0);
+            short += (-w).max(0.0);
             if w.abs() > 1e-12 {
-                let r = match fill_price {
-                    FillPrice::NextOpen => panel.open_to_next_open_ret[t * n_len + s],
-                    FillPrice::NextClose => panel.close_to_next_close_ret[t * n_len + s],
-                    FillPrice::VwapNext => vwap_next_return(panel, t, s).unwrap_or(0.0),
-                };
+                let r = interval_return(panel, t, s, fill_price, rules);
                 if r.is_finite() {
                     risky_ret += w * r;
                 }
             }
         }
-        let port_ret = risky_ret + (1.0 - net_w) * cash_daily_rate;
+        had_short |= short > 0.0;
+        let port_ret = if let Some(rules) = rules {
+            risky_ret + (1.0 - long) * cash_daily_rate + short * rules.rebate
+        } else {
+            risky_ret + (1.0 - net_w) * cash_daily_rate
+        };
         let net_ret = port_ret - turnover * cost_rate;
         equity *= 1.0 + net_ret;
         peak = peak.max(equity);
@@ -2011,11 +2102,7 @@ fn simulate_with_cost(
         if denom > 1e-9 {
             for s in 0..n_len {
                 if cur_w[s].abs() > 1e-12 {
-                    let r = match fill_price {
-                        FillPrice::NextOpen => panel.open_to_next_open_ret[t * n_len + s],
-                        FillPrice::NextClose => panel.close_to_next_close_ret[t * n_len + s],
-                        FillPrice::VwapNext => vwap_next_return(panel, t, s).unwrap_or(0.0),
-                    };
+                    let r = interval_return(panel, t, s, fill_price, rules);
                     let r_eff = if r.is_finite() { r } else { 0.0 };
                     cur_w[s] = cur_w[s] * (1.0 + r_eff) / denom;
                 } else {
@@ -2024,7 +2111,7 @@ fn simulate_with_cost(
             }
         }
 
-        let b_ret = benchmark_return(panel, t, fill_price, bench_idx);
+        let b_ret = benchmark_return(panel, t, fill_price, bench_idx, rules);
         bench_eq *= 1.0 + b_ret;
         bench_peak = bench_peak.max(bench_eq);
         let bench_dd = bench_eq / bench_peak - 1.0;
@@ -2039,11 +2126,13 @@ fn simulate_with_cost(
             gross_exposure: gross,
             cash: None,
             margin_used: None,
-            net_exposure: None,
+            net_exposure: rules.map(|_| net_w),
         });
     }
 
     Ok(SimResult {
+        liquidated,
+        had_short,
         equity_curve,
         trades,
         realized_weights,
@@ -2301,6 +2390,7 @@ mod tests {
             has_vwap: true,
             vwap_filled: Vec::new(),
             quality_warnings: 0,
+            split_adjustments: Vec::new(),
             member: vec![true; total],
             bar_to_idx: bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect(),
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
@@ -2350,6 +2440,8 @@ mod tests {
             &s.timeframe, &s.window, &s.benchmark, &s.parent_run_id, &s.change_note, &s.created_by,
         ));
         let execution = format!("{:?}", s.execution)
+            .replace(", boundary_rules: None", "")
+            .replace(", short_rebate_rate_annual: None", "")
             .replace(", accounting: None", "")
             .replace(", constraints: None", "");
         let metrics = &s.metrics;
@@ -2549,6 +2641,8 @@ mod tests {
         let signals = (0..total).map(|i| ((i % 5 + i / 15) % 5) as f64 - 2.25).collect::<Vec<_>>();
         let factors = HashMap::from([("f".into(), signals)]);
         let mut ctx = full_panel_context(&panel);
+        ctx.execution.boundary_rules = None;
+        ctx.execution.short_rebate_rate_annual = None;
         ctx.window.in_sample = [panel.bar_label(21), panel.bar_label(30)];
         ctx.window.out_of_sample = [panel.bar_label(31), panel.bar_label(41)];
         ctx.benchmark = "US:0".into();
@@ -3764,8 +3858,8 @@ mod tests {
             }
         }
         let expected = (0.22 + (204.0 / 210.0 - 1.0)) / 2.0;
-        assert_near(benchmark_return(&panel, 1, &FillPrice::VwapNext, None), expected, "universe benchmark");
-        assert_eq!(benchmark_return(&panel, 3, &FillPrice::VwapNext, Some(0)), 0.0);
+        assert_near(benchmark_return(&panel, 1, &FillPrice::VwapNext, None, None), expected, "universe benchmark");
+        assert_eq!(benchmark_return(&panel, 3, &FillPrice::VwapNext, Some(0), None), 0.0);
     }
 
     #[test]
@@ -3850,6 +3944,8 @@ mod tests {
                         min_trade_weight: Some(0.0001),
                     });
                     let mut ctx = account_context(&panel);
+                    ctx.execution.boundary_rules = None;
+                    ctx.execution.short_rebate_rate_annual = None;
                     ctx.window.in_sample[1] = panel.bar_label(11);
                     ctx.window.out_of_sample = [panel.bar_label(12), panel.bar_label(23)];
                     ctx.execution.fill_price = fill.clone();
@@ -4937,6 +5033,20 @@ mod tests {
         assert!((target[1] - 0.25).abs() < 1e-12);
         assert!((target[2] - 0.25).abs() < 1e-12);
         assert!((target.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn no_liquidation_beyond_simulated_window() {
+        let p = panel_from_prices(&[[100.0], [100.0], [100.0], [f64::NAN]]);
+        let mut ctx = account_context(&p);
+        ctx.window.in_sample[1] = p.bar_label(2);
+        for account in [Some(share_account()), None] {
+            ctx.execution.account = account;
+            let out = replay_account(&p, &[0.5; 4], &[true, false, false, false], &ctx);
+            assert_eq!(out.trades.len(), 1);
+            assert!(out.equity_curve.last().unwrap().gross_exposure > 0.0);
+            assert!(out.execution_limitations.is_empty());
+        }
     }
 
     #[test]

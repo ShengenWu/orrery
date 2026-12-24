@@ -1210,6 +1210,36 @@ async fn ordinary_run_keeps_baseline_params_hash_and_dsr_reports_missing_frozen_
     assert!(stored["replay_inputs"].get("shared_read").is_none());
     assert_eq!(
         evidence.params_sha256,
+        "86ed6c7ea91f074907b9599e16f304d3db84c3b2ab8615655b4f915083122096"
+    );
+    let canonical = |mut params: Value| {
+        params.sort_all_objects();
+        sha256_hex(&serde_json::to_vec(&params).unwrap())
+    };
+    let params = json!({
+        "window": run.window,
+        "benchmark": run.benchmark,
+        "source_id": run.source_id,
+        "universe_id": run.universe_id,
+        "timeframe": run.timeframe,
+        "execution": run.execution,
+        "hypothesis_id": run.hypothesis_id,
+        "inputs": stored["replay_inputs"],
+    });
+    assert_eq!(params["execution"]["boundary_rules"], json!(1));
+    assert_eq!(params["execution"]["short_rebate_rate_annual"], json!(0.0));
+    assert_eq!(canonical(params.clone()), evidence.params_sha256);
+
+    let mut old = params.clone();
+    let execution = old["execution"].as_object_mut().unwrap();
+    assert_eq!(execution.remove("boundary_rules"), Some(json!(1)));
+    assert_eq!(execution.remove("short_rebate_rate_annual"), Some(json!(0.0)));
+    let mut restored = old.clone();
+    restored["execution"]["boundary_rules"] = json!(1);
+    restored["execution"]["short_rebate_rate_annual"] = json!(0.0);
+    assert_eq!(restored, params);
+    assert_eq!(
+        canonical(old),
         "72c7f956b6eca6e2b47f5f99c9ec43cb56b0d0b74491f123966921c818f56fe9"
     );
     fixture.replay(id).await;

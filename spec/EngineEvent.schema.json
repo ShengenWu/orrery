@@ -104,9 +104,11 @@
             }
           ],
           "default": {
+            "boundary_rules": 1,
             "cash_rate_annual": 0.0,
             "commission_bps": 0.0,
             "fill_price": "next_open",
+            "short_rebate_rate_annual": 0.0,
             "signal_lag_bars": 1,
             "slippage_bps": 5.0,
             "spread_bps": 2.0
@@ -566,6 +568,14 @@
             "null"
           ]
         },
+        "boundary_rules": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "cash_rate_annual": {
           "default": 0.0,
           "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",
@@ -615,6 +625,13 @@
         },
         "min_commission": {
           "description": "Minimum commission per fill, in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "short_rebate_rate_annual": {
           "format": "double",
           "type": [
             "number",
@@ -725,6 +742,13 @@
         },
         "min_commission": {
           "description": "Minimum commission per fill, in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "short_rebate_rate_annual": {
           "format": "double",
           "type": [
             "number",

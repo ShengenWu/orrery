@@ -2964,7 +2964,7 @@ impl DataManager {
                         Ok(())
                     },
                 )?;
-                let split_events = if track_splits { builder.split_events() } else { Vec::new() };
+                let observations = if track_splits { builder.split_events() } else { Vec::new() };
                 let mut incomplete = Vec::new();
                 let resample_warnings = if needs_resample {
                     resample(
@@ -2990,6 +2990,15 @@ impl DataManager {
                     },
                     warning_count + dividend_warnings + resample_warnings,
                 )?;
+                // Preserve the native finite-event count used by frozen executions.
+                let split_events = observations.iter().filter(|e| e.2.is_finite()).map(|e| e.0).collect();
+                for (bar, s, ratio) in observations {
+                    if let Some(t) = panel.bars.partition_point(|&start| start <= bar).checked_sub(1)
+                        && (bar == panel.bars[t] || (needs_resample && bar < panel.bar_ends[t]))
+                    {
+                        panel.split_adjustments.push((t, s, ratio));
+                    }
+                }
                 if split_only_for_warning {
                     panel.extra.remove("split_ratio");
                 }

@@ -1213,6 +1213,7 @@ impl EngineState {
         }
         let execution = strategy.execution();
         validate_borrow_rate(execution.borrow_rate_annual, execution.account.is_some())?;
+        qb_backtest::financing::validate_short_rebate(execution.short_rebate_rate_annual)?;
         validate_execution_costs(execution)?;
         qb_backtest::validate_account_config(execution.account.as_ref(), &binding.market)?;
         Ok(PreparedBacktest {
@@ -4530,14 +4531,45 @@ done
             req.timeframe = stored.timeframe;
             req.window = stored.window;
 
-            let assert_summary = |mut summary: BacktestRunSummary| {
+            // Rebuilding the saved spec creates a new run. Check each addition before
+            // comparing the remaining typed fields to the original bytes.
+            let legacy_curve = |curve: &[qb_schema::EquityPoint]| {
+                let before = serde_json::to_value(curve).unwrap();
+                let mut copy = before.clone();
+                assert_eq!(curve.len(), 4);
+                for (i, expected) in [0.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
+                    assert_eq!(copy[i].as_object_mut().unwrap().remove("net_exposure"), Some(json!(expected)));
+                }
+                let curve: Vec<qb_schema::EquityPoint> = serde_json::from_value(copy).unwrap();
+                let mut restored = serde_json::to_value(&curve).unwrap();
+                for (i, expected) in [0.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
+                    assert!(restored[i].get("net_exposure").is_none());
+                    restored[i]["net_exposure"] = json!(expected);
+                }
+                assert_eq!(restored, before);
+                curve
+            };
+            let assert_summary = |summary: BacktestRunSummary| {
+                let before = serde_json::to_value(&summary).unwrap();
+                let mut copy = before.clone();
+                let execution = copy["execution"].as_object_mut().unwrap();
+                assert_eq!(execution.remove("boundary_rules"), Some(json!(1)));
+                assert_eq!(execution.remove("short_rebate_rate_annual"), Some(json!(0.0)));
+                let mut summary: BacktestRunSummary = serde_json::from_value(copy).unwrap();
+                let mut restored = serde_json::to_value(&summary).unwrap();
+                assert!(restored["execution"].get("boundary_rules").is_none());
+                assert!(restored["execution"].get("short_rebate_rate_annual").is_none());
+                restored["execution"]["boundary_rules"] = json!(1);
+                restored["execution"]["short_rebate_rate_annual"] = json!(0.0);
+                assert_eq!(restored, before);
                 summary.run_id.clone_from(&old.run_id);
                 summary.created_at.clone_from(&old.created_at);
                 summary.execution_assumptions = None;
                 summary.evidence_sha256 = None;
                 assert_eq!(serde_json::to_string(&summary).unwrap(), LEGACY_SUMMARY);
             };
-            let preview = state.preview_backtest(req.clone()).unwrap();
+            let mut preview = state.preview_backtest(req.clone()).unwrap();
+            preview.equity_curve = legacy_curve(&preview.equity_curve);
             assert_summary(preview.summary);
             assert_eq!(serde_json::to_string(&preview.equity_curve).unwrap(), LEGACY_EQUITY);
             assert_eq!(state.store.list_runs().unwrap().len(), 1);
@@ -4550,7 +4582,7 @@ done
             let saved = state.store.get_run(&run_id).unwrap().unwrap();
             assert_eq!(serde_json::to_string(&saved.spec).unwrap(), LEGACY_SPEC);
             assert!(saved.execution.accounting.is_none());
-            let equity = state.store.get_equity_curve(&run_id).unwrap();
+            let equity = legacy_curve(&state.store.get_equity_curve(&run_id).unwrap());
             assert_eq!(serde_json::to_string(&equity).unwrap(), LEGACY_EQUITY);
             let (mut trades, count) = state.store.query_trades_page(&run_id, None, None, None, 0, 100).unwrap();
             assert_eq!(count, 3);
@@ -4605,13 +4637,17 @@ done
             let legacy = body_json(legacy).await;
             assert!(legacy["execution"].get("account").is_none());
             let legacy_path = format!("/api/v1/runs/{}", legacy["run_id"].as_str().unwrap());
-            for (endpoint, keys) in [("equity", &["cash", "margin_used", "net_exposure"][..]), ("trades", &["quantity"][..])] {
+            for (endpoint, keys) in [("equity", &["cash", "margin_used"][..]), ("trades", &["quantity"][..])] {
                 let response = account_route(router.as_service(), &format!("{legacy_path}/{endpoint}"), None).await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let response = body_json(response).await;
                 let rows = response.as_array().unwrap();
                 assert!(!rows.is_empty());
                 assert!(rows.iter().all(|row| keys.iter().all(|key| row.get(key).is_none())));
+                if endpoint == "equity" {
+                    assert_eq!(rows.iter().map(|row| row["net_exposure"].as_f64().unwrap()).collect::<Vec<_>>(),
+                        [0.0, 1.0, 1.0, 1.0]);
+                }
             }
 
             let configured = json!({"initial_capital": 1000.0, "initial_margin_rate": 0.5, "maintenance_margin_rate": 0.25});

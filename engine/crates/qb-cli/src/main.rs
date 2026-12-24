@@ -679,6 +679,7 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
         has_vwap: false,
         vwap_filled: Vec::new(),
         quality_warnings: 0,
+        split_adjustments: Vec::new(),
         bar_to_idx: bars
             .iter()
             .enumerate()

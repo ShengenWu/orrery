@@ -126,6 +126,14 @@
             "null"
           ]
         },
+        "boundary_rules": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "cash_rate_annual": {
           "default": 0.0,
           "description": "Annualized risk-free cash rate (e.g. `0.04` for 4%/yr); accrues on uninvested cash and is subtracted in Sharpe/Sortino.",
@@ -175,6 +183,13 @@
         },
         "min_commission": {
           "description": "Minimum commission per fill, in account currency.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "short_rebate_rate_annual": {
           "format": "double",
           "type": [
             "number",
