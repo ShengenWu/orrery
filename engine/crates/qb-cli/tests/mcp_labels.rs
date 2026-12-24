@@ -292,6 +292,29 @@ async fn labels_validation_and_analytics_use_the_workspace_daemon() {
     assert_eq!(restored["tags"], json!([TAG, "new"]));
     assert_eq!(mcp.call("list_runs", json!({})).await, runs);
 
+    let cleared = workspace
+        .cli(&["labels", "set", "run", id, "--clear-tags"])
+        .await;
+    assert_eq!(cleared["tags"], json!([]));
+    assert_eq!(cleared["archived"], false);
+    assert_eq!(
+        workspace
+            .cli(&["labels", "list", "--kind", "run", "--tag", "new"])
+            .await,
+        json!({"labels":[]})
+    );
+    let conflict = workspace
+        .qb(&["labels", "set", "run", id, "--tag", "x", "--clear-tags"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!conflict.status.success(), "{conflict:?}");
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
     let mut active_factors = mcp.call("list_factors", json!({})).await;
     active_factors
         .as_array_mut()
@@ -322,21 +345,27 @@ async fn labels_validation_and_analytics_use_the_workspace_daemon() {
         .await;
     assert_eq!(valid["ok"], true);
     assert_eq!(valid["requires"], json!(["close"]));
-    assert_eq!(
-        workspace
-            .cli(&["factor", "validate", "--source", "prices", "--", "-close"])
-            .await,
-        valid
-    );
+    let valid_output = workspace
+        .qb(&["factor", "validate", "--source", "prices", "--", "-close"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(valid_output.status.code(), Some(0));
+    let valid_cli: Value = serde_json::from_slice(&valid_output.stdout).unwrap();
+    assert_eq!(valid_cli, valid);
     let invalid = mcp
         .call("validate_factor", json!({"expression":"close +"}))
         .await;
     assert_eq!(invalid["ok"], false);
     assert_eq!(invalid["error"]["kind"], "parse");
-    assert_eq!(
-        workspace.cli(&["factor", "validate", "close +"]).await,
-        invalid
-    );
+    let invalid_output = workspace
+        .qb(&["factor", "validate", "close +"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(invalid_output.status.code(), Some(1));
+    let invalid_cli: Value = serde_json::from_slice(&invalid_output.stdout).unwrap();
+    assert_eq!(invalid_cli, invalid);
 
     let analytics = mcp.call("get_run_analytics", json!({"run_id":id})).await;
     assert_keys(
