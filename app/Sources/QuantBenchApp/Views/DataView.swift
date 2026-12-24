@@ -233,6 +233,9 @@ struct DataView: View {
                     Text(verbatim: s.name)
                         .font(.largeTitle.weight(.semibold))
                         .textSelection(.enabled)
+#if DEBUG
+                        .layoutProbe("source-field-name")
+#endif
                     if isPrimary {
                         Text("默认数据源")
                             .font(.callout.weight(.medium))
@@ -262,6 +265,9 @@ struct DataView: View {
                         .truncationMode(.middle)
                         .help(s.id)
                         .textSelection(.enabled)
+#if DEBUG
+                        .layoutProbe("source-field-id")
+#endif
                 }
             }
 
@@ -315,12 +321,19 @@ struct DataView: View {
                     GridRow {
                         Text("数据路径").foregroundStyle(.secondary)
                         Text(verbatim: s.path).font(.callout.monospaced()).textSelection(.enabled)
+                            .accessibilityIdentifier("source-detail-path")
+#if DEBUG
+                            .layoutProbe("source-field-path")
+#endif
                     }
                     GridRow {
                         Text("适配器").foregroundStyle(.secondary)
                         Text(s.adapter == "standard" ? String(localized: "内置标准格式 (standard)") : s.adapter)
                             .font(.callout.monospaced())
                             .textSelection(.enabled)
+#if DEBUG
+                            .layoutProbe("source-field-adapter")
+#endif
                     }
                     if let order = s.naturalOrder, !order.isEmpty {
                         GridRow {
@@ -373,6 +386,9 @@ struct DataView: View {
                 Text(verbatim: f)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
+#if DEBUG
+                    .layoutProbe("source-field-\(f)")
+#endif
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -727,6 +743,16 @@ private struct RegisterSourceSheet: View {
     @State private var name = ""
     @State private var path = ""
     @State private var market = "US"
+    struct FrequencyChoice {
+        let id: String
+        let title: (Bundle) -> String
+    }
+    static let frequencyChoices: [FrequencyChoice] = [
+        .init(id: "1d", title: { String(localized: "日线 (1d)", bundle: $0) }),
+        .init(id: "1h", title: { String(localized: "1 小时 (1h)", bundle: $0) }),
+        .init(id: "5m", title: { String(localized: "5 分钟 (5m)", bundle: $0) }),
+        .init(id: "1m", title: { String(localized: "1 分钟 (1m)", bundle: $0) })
+    ]
     @State private var frequency = "1d"
     @State private var timezone = "America/New_York"
     @State private var currency = "USD"
@@ -790,11 +816,14 @@ private struct RegisterSourceSheet: View {
                     if let d = Self.marketDefaults[m] { timezone = d.0; currency = d.1 }
                 }
                 Picker(String(localized: "频率", bundle: localizationBundle), selection: $frequency) {
-                    Text("日线 (1d)", bundle: localizationBundle).tag("1d")
-                    Text("1 小时 (1h)", bundle: localizationBundle).tag("1h")
-                    Text("5 分钟 (5m)", bundle: localizationBundle).tag("5m")
-                    Text("1 分钟 (1m)", bundle: localizationBundle).tag("1m")
+                    ForEach(Self.frequencyChoices, id: \.id) { choice in
+                        Text(verbatim: choice.title(localizationBundle)).tag(choice.id)
+                    }
                 }
+                .accessibilityIdentifier("source-frequency")
+#if DEBUG
+                .layoutProbe("source-frequency", titles: Self.frequencyChoices.map { $0.title(localizationBundle) }, selected: frequency)
+#endif
                 TextField(String(localized: "时区", bundle: localizationBundle), text: $timezone)
                     .focused($focusedField, equals: .timezone)
                 TextField(String(localized: "币种", bundle: localizationBundle), text: $currency)

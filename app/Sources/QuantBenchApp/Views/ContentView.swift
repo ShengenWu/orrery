@@ -229,6 +229,10 @@ struct FloatingRailOverlay: View {
     @State private var introCompleted = false
     @State private var landingPulseToken: Int?
 
+    static func shouldPulse(completed: Bool, reduceMotion: Bool) -> Bool {
+        completed && !reduceMotion
+    }
+
     var body: some View {
         let introCompleted = self.introCompleted
         let toast = appState.agentToast
@@ -310,7 +314,7 @@ struct FloatingRailOverlay: View {
                             onFinished: { completed in
                                 if completed { launchIntroPlayed = true }
                                 self.introCompleted = true
-                                if completed && !reduceMotion {
+                                if Self.shouldPulse(completed: completed, reduceMotion: reduceMotion) {
                                     let token = appState.gazePulseToken + 1
                                     landingPulseToken = token
                                     appState.gazePulseToken = token
@@ -572,3 +576,31 @@ struct StatusBanner: View {
         .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
     }
 }
+
+#if DEBUG
+struct LayoutProbe {
+    let anchor: Anchor<CGRect>
+    var titles: [String] = []
+    var selected: String? = nil
+    var value: Binding<Double>? = nil
+    var range: ClosedRange<Double>? = nil
+    var step: Double? = nil
+}
+
+struct LayoutProbeKey: PreferenceKey {
+    static var defaultValue: [String: LayoutProbe] { [:] }
+    static func reduce(value: inout [String: LayoutProbe], nextValue: () -> [String: LayoutProbe]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+extension View {
+    func layoutProbe(_ id: String, titles: [String] = [], selected: String? = nil,
+                     value: Binding<Double>? = nil, range: ClosedRange<Double>? = nil,
+                     step: Double? = nil) -> some View {
+        anchorPreference(key: LayoutProbeKey.self, value: .bounds) {
+            [id: LayoutProbe(anchor: $0, titles: titles, selected: selected, value: value, range: range, step: step)]
+        }
+    }
+}
+#endif

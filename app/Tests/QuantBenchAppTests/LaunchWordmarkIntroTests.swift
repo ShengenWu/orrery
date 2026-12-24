@@ -53,7 +53,7 @@ func guidedKeyIsSwallowedAndFullPlaybackPersists() async throws {
     #expect(input.handle(key) == nil)
     try await pollIntro("intro finished") { state.introFinished }
     #expect(defaults.bool(forKey: "launchIntroPlayed"))
-    #expect(state.gazePulseToken == 1)
+    #expect(state.gazePulseToken == (NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 1))
     #expect(!window.isVisible)
 }
 
@@ -188,4 +188,11 @@ func quickOpacityHoldsThenFades(readyAt: TimeInterval?, departure: TimeInterval,
         let opacity = LaunchWordmarkIntro.quickOpacity(at: elapsed, readyAt: readyAt)
         #expect(abs(opacity - expected) < 1e-12, "elapsed: \(elapsed), ready: \(String(describing: readyAt))")
     }
+}
+
+@Test func landingPulseRespectsCompletionAndReducedMotion() {
+    #expect(!FloatingRailOverlay.shouldPulse(completed: false, reduceMotion: false))
+    #expect(!FloatingRailOverlay.shouldPulse(completed: false, reduceMotion: true))
+    #expect(FloatingRailOverlay.shouldPulse(completed: true, reduceMotion: false))
+    #expect(!FloatingRailOverlay.shouldPulse(completed: true, reduceMotion: true))
 }

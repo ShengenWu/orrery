@@ -17,6 +17,9 @@ private struct StrategyCharts {
 }
 
 struct OverviewView: View {
+    static let sandboxWeightRange = -1.0...1.0
+    static let sandboxWeightStep = 0.05
+
     enum SymbolSort: String, CaseIterable, Identifiable {
         case pnl = "按盈亏"
         case count = "按笔数"
@@ -521,7 +524,11 @@ struct OverviewView: View {
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1)
                                     .frame(width: 200, alignment: .leading)
-                                Slider(value: $sig.weight, in: -1.0...1.0, step: 0.05)
+                                Slider(value: $sig.weight, in: Self.sandboxWeightRange, step: Self.sandboxWeightStep)
+                                    .accessibilityIdentifier("sandbox-weight-\(sig.factorId)")
+#if DEBUG
+                                    .layoutProbe("sandbox-weight-\(sig.factorId)", value: $sig.weight, range: Self.sandboxWeightRange, step: Self.sandboxWeightStep)
+#endif
                                     .onChange(of: sig.weight) { _, _ in schedulePreview(baseRun: baseRun) }
                                 Text(String(format: "%+.2f", sig.weight))
                                     .font(.callout.monospacedDigit())
@@ -1294,6 +1301,14 @@ struct DsrCard: View {
     @Binding var report: RunDsr?
     @State private var hover = DsrHoverState()
 
+    static func load(client: EngineClient, runId: String) async -> RunDsr? {
+        try? await client.fetchRunDsr(runId: runId)
+    }
+
+    static func current(_ report: RunDsr?, runId: String) -> RunDsr? {
+        report?.runId == runId ? report : nil
+    }
+
     static func isFlagged(_ report: RunDsr) -> Bool {
         (report.effectiveDsr ?? 0) < 0.95 || !(report.reason ?? "").isEmpty
     }
@@ -1306,7 +1321,16 @@ struct DsrCard: View {
     }
 
     var body: some View {
-        let current = report?.runId == runId ? report : nil
+        content.task(id: RefreshID(runId: runId, runIds: runIds)) {
+            hover = DsrHoverState()
+            report = nil
+            let result = await Self.load(client: client, runId: runId)
+            if !Task.isCancelled { report = result }
+        }
+    }
+
+    var content: some View {
+        let current = Self.current(report, runId: runId)
         let flagged = current.map(Self.isFlagged) ?? false
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let refresh = RefreshID(runId: runId, runIds: runIds)
@@ -1315,7 +1339,7 @@ struct DsrCard: View {
             get: { current != nil && hover.isPresented },
             set: { if !$0 { hover.dismissed(at: .now) } }
         )
-        Button { hover.click(isEnabled: current != nil, at: .now) } label: {
+        return Button { hover.click(isEnabled: current != nil, at: .now) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("防过拟合 DSR")
@@ -1354,12 +1378,6 @@ struct DsrCard: View {
             case .open: hover.openTimerFired(isEnabled: current != nil)
             case .close: hover.closeTimerFired(at: .now)
             }
-        }
-        .task(id: refresh) {
-            hover = DsrHoverState()
-            report = nil
-            let result = try? await client.fetchRunDsr(runId: runId)
-            if !Task.isCancelled { report = result }
         }
     }
 

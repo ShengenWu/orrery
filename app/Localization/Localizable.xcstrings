@@ -1878,13 +1878,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "前 %lld 名（保留 %lld 名）"
+            "value": "前 %lld（留 %lld）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "前 %lld 名（保留 %lld 名）"
+            "value": "前 %lld（留 %lld）"
           }
         },
         "en": {

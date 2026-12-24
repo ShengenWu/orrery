@@ -49,13 +49,14 @@ struct LayoutOverflowTests {
         #expect(width > 0 && width <= Self.pageWidth)
     }
 
-    @Test(arguments: SidebarTab.allCases)
-    func pageAndRailStayWithinWindowBounds(_ tab: SidebarTab) async throws {
+    @Test(arguments: SidebarTab.allCases, [false, true])
+    func pageAndRailStayWithinWindowBounds(_ tab: SidebarTab, _ forceProbe: Bool) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: tab, in: directory.url)
         var railMinX: CGFloat?
         var pageFrames: [PageBoundsKey.Part: CGRect] = [:]
+        var probeFrames: [String: CGRect] = [:]
         let root = ProposalFillLayout(minWidth: ContentView.minimumWindowWidth, minHeight: Self.height) {
             ContentView(chartReplay: ChartReplayView(includesWebChart: false))
                 .overlayPreferenceValue(RailAnchorKey.self) { anchors in
@@ -74,6 +75,7 @@ struct LayoutOverflowTests {
                 }
         }
         .clipped()
+        .modifier(LayoutProbeObserver { _, frames in probeFrames = frames })
         let controller = host(root, state: state, preferences: preferences)
         let proposal = CGSize(width: Self.windowWidth, height: Self.height)
         controller.view.setFrameSize(proposal)
@@ -93,7 +95,7 @@ struct LayoutOverflowTests {
         #expect(content.minX >= viewport.minX && content.maxX <= viewport.maxX)
 
         if tab == .chart {
-            expectHorizontalContainment(try chartControls(in: controller.view), in: viewport,
+            expectHorizontalContainment(try chartControls(in: controller.view, probes: probeFrames, forceProbe: forceProbe), in: viewport,
                                         label: "chart controls")
             return
         }
@@ -105,7 +107,7 @@ struct LayoutOverflowTests {
         expectHorizontalContainment(detailContent, in: detailViewport, label: "\(tab.rawValue) detail")
 
         if tab == .data {
-            let fields = try dataDetailFields(in: controller.view, viewport: detailViewport)
+            let fields = try dataDetailFields(in: controller.view, viewport: detailViewport, probes: probeFrames, forceProbe: forceProbe)
             expectHorizontalContainment(fields, in: detailViewport, label: "data detail document fields")
         } else {
             let body = try #require(pageFrames[.detailBody])
@@ -129,7 +131,7 @@ struct LayoutOverflowTests {
         #expect(overflow <= 0.5, Comment(rawValue: measurement))
     }
 
-    private func chartControls(in hostView: NSView) throws -> CGRect {
+    private func chartControls(in hostView: NSView, probes: [String: CGRect], forceProbe: Bool) throws -> CGRect {
         let views = descendants(of: hostView)
         let split = try #require(views.compactMap { $0 as? NSSplitView }.first { !$0.isVertical })
         let splitTop = split.convert(split.bounds, to: hostView).minY
@@ -138,20 +140,47 @@ struct LayoutOverflowTests {
                 && control.convert(control.bounds, to: hostView).maxY <= splitTop + 0.5
         }
         // Require both selector- and replay-row controls before using their union.
-        #expect(controls.contains { $0 is NSPopUpButton })
+        let selector = try #require(probes["chart-source"])
+        let replay = try #require(probes["chart-replay"])
+        #expect(selector.width > 0 && selector.height > 0 && selector.maxY <= splitTop + 0.5)
+        #expect(replay.width > 0 && replay.height > 0 && replay.maxY <= splitTop + 0.5)
         #expect(controls.contains { $0 is NSSegmentedControl })
-        return controls.reduce(CGRect.null) { $0.union($1.convert($1.bounds, to: hostView)) }
+        if !forceProbe && controls.contains(where: { $0 is NSPopUpButton }) {
+            print("CONTROL PATH chart-source AppKit")
+            return controls.reduce(CGRect.null) { $0.union($1.convert($1.bounds, to: hostView)) }
+        }
+        if !forceProbe, let element = accessibilityNode("chart-source", in: hostView) {
+            print("CONTROL PATH chart-source AX")
+            #expect(!element.accessibilityFrame().isEmpty)
+        } else {
+            print("CONTROL PATH chart-source anchor")
+            #expect(forceProbe || ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27)
+        }
+        return controls.reduce(selector.union(replay)) { $0.union($1.convert($1.bounds, to: hostView)) }
     }
 
-    private func dataDetailFields(in hostView: NSView, viewport: CGRect) throws -> CGRect {
+    private func dataDetailFields(in hostView: NSView, viewport: CGRect, probes: [String: CGRect], forceProbe: Bool) throws -> CGRect {
         let scroll = try #require(descendants(of: hostView).compactMap { $0 as? NSScrollView }.first { scroll in
             abs(scroll.convert(scroll.bounds, to: hostView).minX - viewport.minX) <= 0.5
         })
         let document = try #require(scroll.documentView)
         let fields = descendants(of: document).compactMap { $0 as? NSTextField }
             .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }
-        try #require(!fields.isEmpty)
-        return fields.reduce(CGRect.null) { $0.union($1.convert($1.bounds, to: hostView)) }
+        let observed = probes.filter { $0.key.hasPrefix("source-field-") }.map(\.value)
+        try #require(observed.count == 6)
+        #expect(observed.allSatisfy { $0.width > 0 && $0.height > 0 })
+        if !forceProbe && !fields.isEmpty {
+            print("CONTROL PATH source-fields AppKit")
+            return fields.reduce(CGRect.null) { $0.union($1.convert($1.bounds, to: hostView)) }
+        }
+        if !forceProbe, let element = accessibilityNode("source-detail-path", in: hostView) {
+            print("CONTROL PATH source-fields AX")
+            #expect(!element.accessibilityFrame().isEmpty)
+        } else {
+            print("CONTROL PATH source-fields anchor")
+            #expect(forceProbe || ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27)
+        }
+        return observed.reduce(CGRect.null) { $0.union($1) }
     }
 
     private func descendants(of view: NSView) -> [NSView] {

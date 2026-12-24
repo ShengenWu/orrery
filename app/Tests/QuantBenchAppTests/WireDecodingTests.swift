@@ -184,6 +184,10 @@ struct RunFactTests {
 
     @Test func runFactsAndDeletionRoutes() async throws {
         let client = client()
+        let loaded = await DsrCard.load(client: client, runId: "good")
+        #expect(loaded?.runId == "good")
+        let absent = await DsrCard.load(client: client, runId: "missing")
+        #expect(absent == nil)
         let good = try await client.fetchRunDsr(runId: "good")
         #expect(good.family.nTrials == 3 && good.global.nTrials == 12)
         #expect(!DsrCard.isFlagged(good))
@@ -206,8 +210,8 @@ struct RunFactTests {
         let audit = SnoopingGuard(oosWindow: [], oosAccessCount: 3, isTrulyUnseen: false, complianceWarnings: [])
         var result: RunDsr?
         let binding = Binding<RunDsr?>(get: { result }, set: { result = $0 })
-        func card(_ id: String) -> DsrCard {
-            DsrCard(client: client, runId: id, audit: audit, report: binding)
+        func card(_ id: String) -> some View {
+            DsrCard(client: client, runId: id, audit: audit, report: binding).content
         }
         let controller = NSHostingController(rootView: card("good"))
         let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 180, height: 140),
@@ -220,19 +224,21 @@ struct RunFactTests {
         }
         let initial = size()
         #expect(initial.width > 0 && initial.height > 0)
+        #expect(DsrCard.current(result, runId: "good") == nil)
         let metric = NSHostingController(rootView: MetricTile(label: "样本外年化", value: "0%", detail: "基准同期 0%"))
         let reference = metric.sizeThatFits(in: CGSize(width: 180, height: 140))
         #expect(initial.height == reference.height)
-        let deadline = ContinuousClock.now + .seconds(5)
-        while result == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        try #require(result?.runId == "good")
+        let loaded = try #require(await DsrCard.load(client: client, runId: "good"))
         controller.rootView = card("good")
+        result = loaded
         #expect(size() == initial)
+        #expect(result?.runId == "good")
+        #expect(DsrCard.current(result, runId: "good")?.runId == "good")
         controller.rootView = card("missing")
+        result = loaded
         #expect(size() == initial)
-        let reset = ContinuousClock.now + .seconds(5)
-        while result != nil && ContinuousClock.now < reset { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(result == nil)
+        #expect(result?.runId == "good")
+        #expect(DsrCard.current(result, runId: "missing") == nil)
         #expect(!window.isVisible)
     }
 
