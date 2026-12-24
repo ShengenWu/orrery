@@ -821,7 +821,7 @@ struct OverviewView: View {
             let original = base.map { NativeChartModel.Point(date: $0.date, value: $0.equity) }
             lines.append(.init(points: original, color: QB.strategy.opacity(0.38), width: 1.3, dash: [3, 3]))
         }
-        lines.append(.init(points: strategy, color: QB.strategy, width: 2, name: String(localized: "策略")))
+        lines.append(.init(points: strategy, color: QB.strategy, width: 2, name: String(localized: "策略曲线")))
         let band: ClosedRange<Double>?
         if let start = input.oosStart?.timeIntervalSinceReferenceDate, let end = strategy.last?.x, start <= end {
             band = start...end
