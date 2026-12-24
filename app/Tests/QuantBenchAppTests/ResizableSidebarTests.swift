@@ -20,12 +20,15 @@ struct ResizableSidebarTests {
         #expect(pages.map(\.defaultWidth) == [280, 300, 280])
     }
 
-    @Test func minimumWindowWithWidestSidebarSelectsTheTwoRowScope() {
+    @Test func minimumWindowWithWidestSidebarSelectsTheTwoRowScope() async throws {
         let available = ContentView.minimumWindowWidth - ContentView.contentLeading
             - CGFloat(ResizableSidebarPage.widthRange.upperBound) - ResizableSidebarPage.dividerWidth
             - 2 * FactorsView.detailHorizontalPadding
         #expect(available == 600)
-        #expect(available < FactorsView.singleRowScopeMinimumWidth)
+        let frames = try await HorizonTests().scopeFrames(width: available + 2 * FactorsView.detailHorizontalPadding
+            + ResizableSidebarPage.widthRange.upperBound + ResizableSidebarPage.dividerWidth,
+            sidebar: ResizableSidebarPage.widthRange.upperBound)
+        #expect(frames.window.minY >= frames.viewport.maxY)
     }
 
     @Test(arguments: [220.0, 420.0])

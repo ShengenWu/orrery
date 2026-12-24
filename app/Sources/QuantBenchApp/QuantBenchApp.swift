@@ -140,13 +140,13 @@ struct FactorEvaluationScope: Hashable {
 struct FactorEvaluationKey: Hashable {
     let scope: FactorEvaluationScope
     let factorId: String
-    let forwardDays = 5
     let quantiles = 5
+    var forwardDays: Int { 5 }
 }
 
 struct DisplayedFactorEvaluation {
     let key: FactorEvaluationKey
-    let result: FactorEvaluation
+    let result: FactorHorizonBatch
     let factorName: String
     let universeName: String
     let window: EvalWindow
@@ -206,7 +206,7 @@ final class AppState: ObservableObject {
     private var factorCorrGen: UInt64 = 0
     private(set) var dataRevision: UInt64 = 0
     /// Most recently displayed results come first.
-    private(set) var cachedFactorEvaluations: [(key: FactorEvaluationKey, result: FactorEvaluation)] = []
+    private(set) var cachedFactorEvaluations: [(key: FactorEvaluationKey, result: FactorHorizonBatch)] = []
     let client: EngineClient
     let engineManager: EngineProcessManager
     private let preferences: UserDefaults
@@ -319,7 +319,7 @@ final class AppState: ObservableObject {
     @Published private(set) var displayedFactorEvaluation: DisplayedFactorEvaluation?
     @Published private var activeFactorEvaluation: (key: FactorEvaluationKey, startedAt: ContinuousClock.Instant)?
     @Published private var failedFactorEvaluation: (key: FactorEvaluationKey, message: String)?
-    var factorEval: FactorEvaluation? { displayedFactorEvaluation?.result }
+    var factorEval: FactorHorizonBatch? { displayedFactorEvaluation?.result }
     var factorEvalError: String? {
         guard let failure = failedFactorEvaluation, failure.key == selectedFactorEvaluationKey else { return nil }
         return failure.message
@@ -1402,12 +1402,12 @@ final class AppState: ObservableObject {
             if workspaceGeneration == generation, factorEvalGen == gen { activeFactorEvaluation = nil }
         }
         do {
-            let result = try await client.evaluateFactor(
+            let result = try await client.evaluateFactorHorizons(
                 id: factorId,
                 universeId: scope.universeId,
                 sourceId: scope.sourceId,
                 window: scope.window,
-                forwardDays: key.forwardDays,
+                primaryHorizon: key.forwardDays,
                 quantiles: key.quantiles
             )
             guard isCurrentGeneration(generation), factorEvalGen == gen, selectedFactorEvaluationKey == key else { return }
@@ -1433,7 +1433,7 @@ final class AppState: ObservableObject {
         return true
     }
 
-    private func displayEvaluation(_ result: FactorEvaluation, for key: FactorEvaluationKey) {
+    private func displayEvaluation(_ result: FactorHorizonBatch, for key: FactorEvaluationKey) {
         displayedFactorEvaluation = DisplayedFactorEvaluation(
             key: key, result: result,
             factorName: factors.first { $0.id == key.factorId }?.name ?? key.factorId,
