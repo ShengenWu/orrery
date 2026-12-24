@@ -2326,9 +2326,22 @@ mod tests {
         }
     }
 
-    // Originally frozen against 3551c6cf. Refreshed for the OOS anchor in
-    // metrics and cost sensitivity, with trades, NAVs and matrix bits unchanged.
-    // Use round-trippable float formatting for all records and raw bits for the matrices.
+    // Scalar metrics use 12 significant digits to absorb platform libm rounding.
+    // Curves and trades retain round-trippable Debug output; matrices use raw bits.
+    struct MatrixScalar(f64);
+
+    impl std::fmt::Debug for MatrixScalar {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let value = if self.0 == 0.0 { 0.0 } else { self.0 };
+            write!(f, "{value:.11e}")
+        }
+    }
+
+    fn matrix_metrics(m: &qb_schema::PerformanceMetrics) -> ([MatrixScalar; 9], usize) {
+        ([m.total_return, m.cagr, m.annual_vol, m.sharpe, m.sortino, m.max_dd,
+          m.calmar, m.turnover_annual, m.win_rate].map(MatrixScalar), m.trade_count)
+    }
+
     // The spec is compared separately and created_at is assigned by the clock.
     fn v1_matrix_fingerprint(output: &BacktestOutput) -> u128 {
         let s = &output.summary;
@@ -2339,9 +2352,18 @@ mod tests {
         let execution = format!("{:?}", s.execution)
             .replace(", accounting: None", "")
             .replace(", constraints: None", "");
+        let metrics = &s.metrics;
+        let metrics = [ &metrics.full, &metrics.in_sample, &metrics.out_of_sample,
+            &metrics.benchmark_full, &metrics.benchmark_oos ].map(matrix_metrics);
+        let costs: Vec<_> = s.cost_sensitivity.iter().map(|p| {
+            [p.total_bps, p.full_cagr, p.full_sharpe, p.oos_cagr, p.oos_sharpe].map(MatrixScalar)
+        }).collect();
+        let yearly: Vec<_> = s.yearly_returns.iter().map(|p| {
+            (p.year, [p.strategy_return, p.benchmark_return, p.excess_return, p.max_dd].map(MatrixScalar))
+        }).collect();
         let result = format!("{:?}", (
-            &s.verdict, &s.verdict_reason, &s.snooping_guard, &s.metrics, &s.cost_sensitivity,
-            &s.yearly_returns, &s.origin, &output.equity_curve, &output.trades,
+            &s.verdict, &s.verdict_reason, &s.snooping_guard, metrics, costs,
+            yearly, &s.origin, &output.equity_curve, &output.trades,
         ));
         header.bytes().chain(execution.bytes()).chain(result.bytes())
             .chain(output.composite_signal.iter().chain(&output.realized_weights)
@@ -2352,120 +2374,162 @@ mod tests {
     }
 
     #[test]
+    fn v1_matrix_scalar_precision_and_exact_records() {
+        let a = 9.994804447108903_f64;
+        let b = 9.994804447108905_f64;
+        assert_eq!(a.to_bits() + 1, b.to_bits());
+        assert_eq!(format!("{:?}", MatrixScalar(a)), format!("{:?}", MatrixScalar(b)));
+        assert_ne!(format!("{:?}", MatrixScalar(a)), format!("{:?}", MatrixScalar(9.994804448_f64)));
+        assert_eq!(format!("{:?}", MatrixScalar(-0.0)), format!("{:?}", MatrixScalar(0.0)));
+        assert_ne!(format!("{:?}", MatrixScalar(f64::NAN)), format!("{:?}", MatrixScalar(f64::INFINITY)));
+        assert_ne!(format!("{:?}", MatrixScalar(f64::INFINITY)), format!("{:?}", MatrixScalar(f64::NEG_INFINITY)));
+
+        let panel = synthetic_panel(false);
+        let mut ctx = full_panel_context(&panel);
+        ctx.cost_sensitivity_bps = vec![0.0];
+        let factors = flip_factor(&panel);
+        let spec = spec_top1("precision");
+        let mut output = run_backtest(&panel, &factors, &spec, &ctx, "precision", 1).unwrap();
+        output.summary.cost_sensitivity[0].full_cagr = a;
+        let original = v1_matrix_fingerprint(&output);
+        output.summary.cost_sensitivity[0].full_cagr = b;
+        assert_eq!(original, v1_matrix_fingerprint(&output));
+        output.summary.cost_sensitivity[0].full_cagr = 9.994804448_f64;
+        assert_ne!(original, v1_matrix_fingerprint(&output));
+        output.summary.cost_sensitivity[0].full_cagr = a;
+        let equity = output.equity_curve[0].equity;
+        output.equity_curve[0].equity = f64::from_bits(equity.to_bits() + 1);
+        assert_ne!(original, v1_matrix_fingerprint(&output));
+        output.equity_curve[0].equity = equity;
+        assert!(!output.trades.is_empty());
+        let price = output.trades[0].price;
+        output.trades[0].price = f64::from_bits(price.to_bits() + 1);
+        assert_ne!(original, v1_matrix_fingerprint(&output));
+        output.trades[0].price = price;
+        let signal = output.composite_signal[0];
+        output.composite_signal[0] = f64::from_bits(signal.to_bits() ^ 1);
+        assert_ne!(original, v1_matrix_fingerprint(&output));
+        output.composite_signal[0] = signal;
+        let weight = output.realized_weights[0];
+        output.realized_weights[0] = f64::from_bits(weight.to_bits() ^ 1);
+        assert_ne!(original, v1_matrix_fingerprint(&output));
+    }
+
+    #[test]
     fn v1_strategy_upgrade_matrix() {
         const BASELINE: &str = "
-            8d0f9be8158da1208379258588d2ea6f 384d26bcf60e1bef1ce86056b153750e 6958a4cecfac64cb31f512aad2ac99fe
-            c0bfb45dd72252794371399ee15546c9 992cf5540fe6171d57cac2cf9250e5fe c906e09f73190fb9054a24b912d5519b
-            89686bfdef9a90a01923b70408b97f5c 28824b844ecfede5933dfbdc0fc896ed 8d0f9be8158da1208379258588d2ea6f
-            384d26bcf60e1bef1ce86056b153750e 6958a4cecfac64cb31f512aad2ac99fe c0bfb45dd72252794371399ee15546c9
-            992cf5540fe6171d57cac2cf9250e5fe c906e09f73190fb9054a24b912d5519b 89686bfdef9a90a01923b70408b97f5c
-            28824b844ecfede5933dfbdc0fc896ed 8d0f9be8158da1208379258588d2ea6f 384d26bcf60e1bef1ce86056b153750e
-            6958a4cecfac64cb31f512aad2ac99fe c0bfb45dd72252794371399ee15546c9 6d53e874ec7989134bbdf45331375002
-            5819ad863e0a4f1869e2c6366cf93be8 5fc60bd7619deece1adb376e5b10ef0a b14935ff03ce6dc440c6e50dd0ec1c5c
-            8d0f9be8158da1208379258588d2ea6f 384d26bcf60e1bef1ce86056b153750e 6958a4cecfac64cb31f512aad2ac99fe
-            c0bfb45dd72252794371399ee15546c9 6d53e874ec7989134bbdf45331375002 5819ad863e0a4f1869e2c6366cf93be8
-            5fc60bd7619deece1adb376e5b10ef0a b14935ff03ce6dc440c6e50dd0ec1c5c 8d0f9be8158da1208379258588d2ea6f
-            384d26bcf60e1bef1ce86056b153750e 6958a4cecfac64cb31f512aad2ac99fe c0bfb45dd72252794371399ee15546c9
-            6df485da9fd22bebc868fd506cc8a2c0 86c11aaef2f8bf2bd2edf5c57ed29fe1 c9ac4e7244171223f44cecca9120d7b5
-            797cc150b14275930b103152d869b5e9 8d0f9be8158da1208379258588d2ea6f 384d26bcf60e1bef1ce86056b153750e
-            6958a4cecfac64cb31f512aad2ac99fe c0bfb45dd72252794371399ee15546c9 6df485da9fd22bebc868fd506cc8a2c0
-            86c11aaef2f8bf2bd2edf5c57ed29fe1 c9ac4e7244171223f44cecca9120d7b5 797cc150b14275930b103152d869b5e9
-            392c4a83db5157125fd4112eab60fe42 086a1f9315b9580bf130afe0e3bf5735 f9f36c6455c58af485e934d33ca5d8e2
-            63cd65dd8534d39ea2d9101fd6a8dba1 392c4a83db5157125fd4112eab60fe42 086a1f9315b9580bf130afe0e3bf5735
-            f9f36c6455c58af485e934d33ca5d8e2 63cd65dd8534d39ea2d9101fd6a8dba1 392c4a83db5157125fd4112eab60fe42
-            086a1f9315b9580bf130afe0e3bf5735 f9f36c6455c58af485e934d33ca5d8e2 63cd65dd8534d39ea2d9101fd6a8dba1
-            392c4a83db5157125fd4112eab60fe42 086a1f9315b9580bf130afe0e3bf5735 f9f36c6455c58af485e934d33ca5d8e2
-            63cd65dd8534d39ea2d9101fd6a8dba1 f6a1cc17463a6b9ee5d4d2e18f77d38d 6efd2cc1dbf76000f1d51ac1d69ea19a
-            53655d4634410132310f8ff5ddeed17d 3199908b9502d08b7b0beb18eb13018d cc8680a49c30e8b32687cef686292d4d
-            baabf67ff4dcb6640de74058eb7ff0a7 9c77f06c699a74b82966767a743a814f 0db674ac6ab1b6420b81de58e980e1a8
-            f6a1cc17463a6b9ee5d4d2e18f77d38d 6efd2cc1dbf76000f1d51ac1d69ea19a 53655d4634410132310f8ff5ddeed17d
-            3199908b9502d08b7b0beb18eb13018d cc8680a49c30e8b32687cef686292d4d baabf67ff4dcb6640de74058eb7ff0a7
-            9c77f06c699a74b82966767a743a814f 0db674ac6ab1b6420b81de58e980e1a8 5856d0da48fc01fc6527b79933b6a2a0
-            ecf28b310cd8f0e0f05580b99c6765a4 53655d4634410132310f8ff5ddeed17d c9855173ae3d65d7538f01f9afa376f2
-            29f818685010c3b9be6e75c5af1d14af 0cd92d0ddf0b0f4205e1e9848eb7dd54 3f51fff6896008813f32da913269488e
-            87e27ef0c901842d6c80665763bb795b 5856d0da48fc01fc6527b79933b6a2a0 ecf28b310cd8f0e0f05580b99c6765a4
-            53655d4634410132310f8ff5ddeed17d c9855173ae3d65d7538f01f9afa376f2 29f818685010c3b9be6e75c5af1d14af
-            0cd92d0ddf0b0f4205e1e9848eb7dd54 3f51fff6896008813f32da913269488e 87e27ef0c901842d6c80665763bb795b
-            8d0f9be8158da1208379258588d2ea6f 384d26bcf60e1bef1ce86056b153750e 6958a4cecfac64cb31f512aad2ac99fe
-            c0bfb45dd72252794371399ee15546c9 992cf5540fe6171d57cac2cf9250e5fe c906e09f73190fb9054a24b912d5519b
-            89686bfdef9a90a01923b70408b97f5c 28824b844ecfede5933dfbdc0fc896ed 8d0f9be8158da1208379258588d2ea6f
-            384d26bcf60e1bef1ce86056b153750e 6958a4cecfac64cb31f512aad2ac99fe c0bfb45dd72252794371399ee15546c9
-            992cf5540fe6171d57cac2cf9250e5fe c906e09f73190fb9054a24b912d5519b 89686bfdef9a90a01923b70408b97f5c
-            28824b844ecfede5933dfbdc0fc896ed 8d0f9be8158da1208379258588d2ea6f 384d26bcf60e1bef1ce86056b153750e
-            6958a4cecfac64cb31f512aad2ac99fe c0bfb45dd72252794371399ee15546c9 6d53e874ec7989134bbdf45331375002
-            5819ad863e0a4f1869e2c6366cf93be8 5fc60bd7619deece1adb376e5b10ef0a b14935ff03ce6dc440c6e50dd0ec1c5c
-            8d0f9be8158da1208379258588d2ea6f 384d26bcf60e1bef1ce86056b153750e 6958a4cecfac64cb31f512aad2ac99fe
-            c0bfb45dd72252794371399ee15546c9 6d53e874ec7989134bbdf45331375002 5819ad863e0a4f1869e2c6366cf93be8
-            5fc60bd7619deece1adb376e5b10ef0a b14935ff03ce6dc440c6e50dd0ec1c5c 8d0f9be8158da1208379258588d2ea6f
-            384d26bcf60e1bef1ce86056b153750e 6958a4cecfac64cb31f512aad2ac99fe c0bfb45dd72252794371399ee15546c9
-            6df485da9fd22bebc868fd506cc8a2c0 86c11aaef2f8bf2bd2edf5c57ed29fe1 c9ac4e7244171223f44cecca9120d7b5
-            797cc150b14275930b103152d869b5e9 8d0f9be8158da1208379258588d2ea6f 384d26bcf60e1bef1ce86056b153750e
-            6958a4cecfac64cb31f512aad2ac99fe c0bfb45dd72252794371399ee15546c9 6df485da9fd22bebc868fd506cc8a2c0
-            86c11aaef2f8bf2bd2edf5c57ed29fe1 c9ac4e7244171223f44cecca9120d7b5 797cc150b14275930b103152d869b5e9
-            67487750480ac85011153887e907430f 0a768706ac304ad362a7e7cb2f3ea949 8964e4cfa0bd53f9ac0775e06f5ced3e
-            2a8e0c781e1457d2d04e307e0d757113 e805439680603812f74836f61af34e88 a8c4175585704fa765aa42955c0277b9
-            efd2ded0c40d911ae58d9c438e472345 5c155ababa007c9d3f09ed1f7f0adbf3 67487750480ac85011153887e907430f
-            0a768706ac304ad362a7e7cb2f3ea949 8964e4cfa0bd53f9ac0775e06f5ced3e 2a8e0c781e1457d2d04e307e0d757113
-            e805439680603812f74836f61af34e88 a8c4175585704fa765aa42955c0277b9 efd2ded0c40d911ae58d9c438e472345
-            5c155ababa007c9d3f09ed1f7f0adbf3 67487750480ac85011153887e907430f 0a768706ac304ad362a7e7cb2f3ea949
-            8964e4cfa0bd53f9ac0775e06f5ced3e 2a8e0c781e1457d2d04e307e0d757113 eef876b9f6af174c3856f0efae9668cb
-            8f05a323263b03d752445b999669ffab 89dbd615d7e3c0a042864f8006175e2a 502581f2b4eb40fff0ff80ada19cacb6
-            67487750480ac85011153887e907430f 0a768706ac304ad362a7e7cb2f3ea949 8964e4cfa0bd53f9ac0775e06f5ced3e
-            2a8e0c781e1457d2d04e307e0d757113 eef876b9f6af174c3856f0efae9668cb 8f05a323263b03d752445b999669ffab
-            89dbd615d7e3c0a042864f8006175e2a 502581f2b4eb40fff0ff80ada19cacb6 67487750480ac85011153887e907430f
-            0a768706ac304ad362a7e7cb2f3ea949 8964e4cfa0bd53f9ac0775e06f5ced3e 2a8e0c781e1457d2d04e307e0d757113
-            9478e6eb126fe63d895f317a1dddff85 473b8e428493bb59d186ed2a75a893cd 73e1df35530d4d9d65980d7e5ec11f95
-            5a2f5c3b95ad23bba0abba440c116fe5 67487750480ac85011153887e907430f 0a768706ac304ad362a7e7cb2f3ea949
-            8964e4cfa0bd53f9ac0775e06f5ced3e 2a8e0c781e1457d2d04e307e0d757113 9478e6eb126fe63d895f317a1dddff85
-            473b8e428493bb59d186ed2a75a893cd 73e1df35530d4d9d65980d7e5ec11f95 5a2f5c3b95ad23bba0abba440c116fe5
-            9c7228e099aa042e70e994adcae4bd6a 8cd1ec4d5a3bf373b08bf630e8243074 17d18e797dbfd7bd04aaf0d850a3733e
-            8c2837745ebd72c21bb41c88520b4c0d c545268288083c424f95ee457368546d 319606ad51981767c472bcda77ddadb9
-            3b593509caab2d777681f666e0d90e4f dc44f12278d2a898d4b704e9088afce0 15873d8ae3c50d8c0a080859e990fdfb
-            573f6afe973ef1b65592f651511bbc5c 90f05a5b79b258a34c12c004788cb0a7 ca358a4bf84083f5c97c7240b2e017b7
-            51495500c134c695afbb0255837bc331 9040432ec3dc0fc16ec96550f5523111 acef4ab6a9ecdbaeff6e953c8f4917da
-            bfc89c561eb813c089d8158a1f51456b 95b39a15c599cd60d0060d34ac6a4419 59e628b7c8937619d215239e19462489
-            3b778d89b366de7f60f2928de537f966 43bb6b021a3d1ab896f047abe265c175 f0feacac79bc8adcb09ad40470fbd3a7
-            7f2779efad5682bca1fdf647f4272e65 ce4ab1ace27283dae0c2e3dcffa5a439 5079534979928e830861b93daca5104b
-            15873d8ae3c50d8c0a080859e990fdfb 573f6afe973ef1b65592f651511bbc5c 90f05a5b79b258a34c12c004788cb0a7
-            ca358a4bf84083f5c97c7240b2e017b7 fad22a3b1c250a58c3ce3e1a5f5a33dc 86ef5e5aa96d14316e960d86019b2c0c
-            3b2cce46673f34a74dd020b3005aca20 db4045f2f284d3165d42f4fedf8ba312 d3f12048d8309fe5c5da4cdebb73d808
-            4126a6e512217e9133df44d8fd758454 58f73aa50fe73de1d716c424eac4e715 59dadf641f1c4405a8dbc93791b36035
-            a46ff9c048b5a1dcf5b7e3fdcf0f0c83 33ed11a47b55691c633ffedb73bc0e2b c8eb63d2955bb9a9dc0e4c8fba319ae0
-            f5822c22914dff5538ae25f23e42cf74 15873d8ae3c50d8c0a080859e990fdfb 573f6afe973ef1b65592f651511bbc5c
-            90f05a5b79b258a34c12c004788cb0a7 ca358a4bf84083f5c97c7240b2e017b7 7317f960cf396e676ba3b59bd914dc2a
-            67a7908e067ac1f598d0f00a8bd97b6f 8ab2e01fc326577e74c0266d9e0d1b35 78d4bc4cb7a80c4262ee1c0d239eb55e
-            946283b8e21ec67ac40ba7bf7b8bbdca a5272b45719c20bfdd5c7884f9043e82 be2520aa10f02d94a496af818a637ac6
-            2308a9c4cf1054f2e02cfb275ada0101 6f8cd912853ac7e70bbb080cdc2c81e9 dec65273bfd0c50e74151244acfbab94
-            ec314595b99b31817748b271846fcddd 3020cfbfbc7bbb29967b852f3ddfca81 15873d8ae3c50d8c0a080859e990fdfb
-            573f6afe973ef1b65592f651511bbc5c 90f05a5b79b258a34c12c004788cb0a7 ca358a4bf84083f5c97c7240b2e017b7
-            ff7e98b17dc3989e22614850844c7fbb 2c9e93d1dfb149d6930b4f2027b646f2 f657c70a6555d46558ae304021b325ad
-            18d00904f07c046d72ecd12fafc5b513 1214f947cb1d050d36698ce60114d82f a57451bffb5b4bce5b30bff9a858da61
-            ed24d57a403fffa999e7f71afbded5d3 6fad13d6cd13f4e9e74d6afb84774590 ad18b64a385ae928280209a65f7c19d1
-            8cc6b8cd940b290d6a54086e3b6cf594 a063facef905546a959c0a384b02e6df 91922db2542940adff71cec67d8fca7f
-            f9611e480c69d700ac1240f1b6a41769 05c8e287949002b769f27329e530f9de 5a1dd8a07705fbac6f6e8b483ed16fd4
-            3349d40deb227648a3e56ee1d5dd98a3 7128d210f6de83190721d1d6f2f278c2 dd524391c22d370f793742a1041aba00
-            61de97c24f1e5d5a5e1c68acc9ba36df 891bf123f9b53efc91609de2a78fac7f e6443d2db29c55b2d674e6dda8168d0c
-            3c0f9480edc0426e1ac9e750a6630373 696cf1e5dc3eac40c19c095fa4ad7063 c94e961cc11abfb84e3f3011498e9322
-            35ef10ece5579dbe1875d07680aaa5fd b41d6965c968b1d86b79ef65eb541414 af5eaf84c77b67689eac52b0b08275ee
-            dc62b16647d06f3723f3dad27613be15 d43a31b6734efc60a0f9eb7d41e97096 b933c33f4567d99e497e75eaffc97eee
-            5a1dd8a07705fbac6f6e8b483ed16fd4 097c736c47951f49ea63204a6c7e0830 162011ba1510642b8d2a6fd43482397e
-            aead2a238522b9538c0ff7366ef44297 e03c0fa2ba2546d360bc097383c6ca49 4fcccdbc057e634e671cf23f835951d8
-            9c7228e099aa042e70e994adcae4bd6a 8cd1ec4d5a3bf373b08bf630e8243074 17d18e797dbfd7bd04aaf0d850a3733e
-            8c2837745ebd72c21bb41c88520b4c0d c545268288083c424f95ee457368546d 319606ad51981767c472bcda77ddadb9
-            3b593509caab2d777681f666e0d90e4f dc44f12278d2a898d4b704e9088afce0 15873d8ae3c50d8c0a080859e990fdfb
-            573f6afe973ef1b65592f651511bbc5c 90f05a5b79b258a34c12c004788cb0a7 ca358a4bf84083f5c97c7240b2e017b7
-            51495500c134c695afbb0255837bc331 9040432ec3dc0fc16ec96550f5523111 acef4ab6a9ecdbaeff6e953c8f4917da
-            bfc89c561eb813c089d8158a1f51456b 95b39a15c599cd60d0060d34ac6a4419 59e628b7c8937619d215239e19462489
-            3b778d89b366de7f60f2928de537f966 43bb6b021a3d1ab896f047abe265c175 f0feacac79bc8adcb09ad40470fbd3a7
-            7f2779efad5682bca1fdf647f4272e65 ce4ab1ace27283dae0c2e3dcffa5a439 5079534979928e830861b93daca5104b
-            15873d8ae3c50d8c0a080859e990fdfb 573f6afe973ef1b65592f651511bbc5c 90f05a5b79b258a34c12c004788cb0a7
-            ca358a4bf84083f5c97c7240b2e017b7 fad22a3b1c250a58c3ce3e1a5f5a33dc 86ef5e5aa96d14316e960d86019b2c0c
-            3b2cce46673f34a74dd020b3005aca20 db4045f2f284d3165d42f4fedf8ba312 d3f12048d8309fe5c5da4cdebb73d808
-            4126a6e512217e9133df44d8fd758454 58f73aa50fe73de1d716c424eac4e715 59dadf641f1c4405a8dbc93791b36035
-            a46ff9c048b5a1dcf5b7e3fdcf0f0c83 33ed11a47b55691c633ffedb73bc0e2b c8eb63d2955bb9a9dc0e4c8fba319ae0
-            f5822c22914dff5538ae25f23e42cf74 15873d8ae3c50d8c0a080859e990fdfb 573f6afe973ef1b65592f651511bbc5c
-            90f05a5b79b258a34c12c004788cb0a7 ca358a4bf84083f5c97c7240b2e017b7 7317f960cf396e676ba3b59bd914dc2a
-            67a7908e067ac1f598d0f00a8bd97b6f 8ab2e01fc326577e74c0266d9e0d1b35 78d4bc4cb7a80c4262ee1c0d239eb55e
+            4143cbce75f8025a5bf3d2f824531919 eedd3e51c57f271b8b1b0049d05db71e 5091c8e090429b903770ed47dfff7803
+            aba90cef3f6c30dbd1247cbbbe41d67b 1a5bcebde8aa55d55902352edba061cf ef4a9ded52061b9e88312b5016711956
+            7da36c0664bc0d5a975d84c2d33b7713 932b77e3af19ed9127aa21f43a903969 4143cbce75f8025a5bf3d2f824531919
+            eedd3e51c57f271b8b1b0049d05db71e 5091c8e090429b903770ed47dfff7803 aba90cef3f6c30dbd1247cbbbe41d67b
+            1a5bcebde8aa55d55902352edba061cf ef4a9ded52061b9e88312b5016711956 7da36c0664bc0d5a975d84c2d33b7713
+            932b77e3af19ed9127aa21f43a903969 4143cbce75f8025a5bf3d2f824531919 eedd3e51c57f271b8b1b0049d05db71e
+            5091c8e090429b903770ed47dfff7803 aba90cef3f6c30dbd1247cbbbe41d67b 801976d46310e3c5eb87e6cd4bf4cef3
+            6088662184b6f5fdb1dc6fced5df28d2 08287faccd76b30e54405fc28935b69d c02e90316b89c7f698b30bb60f27e8c3
+            4143cbce75f8025a5bf3d2f824531919 eedd3e51c57f271b8b1b0049d05db71e 5091c8e090429b903770ed47dfff7803
+            aba90cef3f6c30dbd1247cbbbe41d67b 801976d46310e3c5eb87e6cd4bf4cef3 6088662184b6f5fdb1dc6fced5df28d2
+            08287faccd76b30e54405fc28935b69d c02e90316b89c7f698b30bb60f27e8c3 4143cbce75f8025a5bf3d2f824531919
+            eedd3e51c57f271b8b1b0049d05db71e 5091c8e090429b903770ed47dfff7803 aba90cef3f6c30dbd1247cbbbe41d67b
+            298179f7eba72c6f91280be749eaed2f b09b795523f15611cdb98f522ca3a590 6c7b67ed56a716b4ea0945695e8cb637
+            9096b8e8c0ed88df18b92e72f73087e8 4143cbce75f8025a5bf3d2f824531919 eedd3e51c57f271b8b1b0049d05db71e
+            5091c8e090429b903770ed47dfff7803 aba90cef3f6c30dbd1247cbbbe41d67b 298179f7eba72c6f91280be749eaed2f
+            b09b795523f15611cdb98f522ca3a590 6c7b67ed56a716b4ea0945695e8cb637 9096b8e8c0ed88df18b92e72f73087e8
+            3fe360014ae02eb7017bfea29379e901 27ef3c7cd726a82cf64f0fff7b9d0d17 be1da84d90d87036542cb322a1717868
+            e21ab0d48e49a88035e03cd17a047434 3fe360014ae02eb7017bfea29379e901 27ef3c7cd726a82cf64f0fff7b9d0d17
+            be1da84d90d87036542cb322a1717868 e21ab0d48e49a88035e03cd17a047434 3fe360014ae02eb7017bfea29379e901
+            27ef3c7cd726a82cf64f0fff7b9d0d17 be1da84d90d87036542cb322a1717868 e21ab0d48e49a88035e03cd17a047434
+            3fe360014ae02eb7017bfea29379e901 27ef3c7cd726a82cf64f0fff7b9d0d17 be1da84d90d87036542cb322a1717868
+            e21ab0d48e49a88035e03cd17a047434 fabced431a57a2daff086cba6e0d1275 ef9eda98aad301566c983371de56ad6a
+            d49672f66e4fb0b92677177e11bc8bc9 78a8034c01a0901a73a150e6c12b3806 7ffd0051c6c5e5991e5a7b6eb0f9f62d
+            a6af7a3f6089cb2828da909cc5f337f0 010c4a452992ad509fa03dcb5528b6bf 0001c462b8e21180ecc9cdd933e031c9
+            fabced431a57a2daff086cba6e0d1275 ef9eda98aad301566c983371de56ad6a d49672f66e4fb0b92677177e11bc8bc9
+            78a8034c01a0901a73a150e6c12b3806 7ffd0051c6c5e5991e5a7b6eb0f9f62d a6af7a3f6089cb2828da909cc5f337f0
+            010c4a452992ad509fa03dcb5528b6bf 0001c462b8e21180ecc9cdd933e031c9 b1ef45820c8acf64826678780faf890e
+            d586d9c9e333ea42d2159ebc54ec90b7 d49672f66e4fb0b92677177e11bc8bc9 6dcab1568ff0636db30ef3d4df6c42cf
+            202ba19f3209c471404333b12f6e1db9 6284df9b0bf5e92a97eae998a0379f44 196b033d784e66fba0688eb2f80492db
+            1291de25ce4bc48839e6cac4ee54cbea b1ef45820c8acf64826678780faf890e d586d9c9e333ea42d2159ebc54ec90b7
+            d49672f66e4fb0b92677177e11bc8bc9 6dcab1568ff0636db30ef3d4df6c42cf 202ba19f3209c471404333b12f6e1db9
+            6284df9b0bf5e92a97eae998a0379f44 196b033d784e66fba0688eb2f80492db 1291de25ce4bc48839e6cac4ee54cbea
+            4143cbce75f8025a5bf3d2f824531919 eedd3e51c57f271b8b1b0049d05db71e 5091c8e090429b903770ed47dfff7803
+            aba90cef3f6c30dbd1247cbbbe41d67b 1a5bcebde8aa55d55902352edba061cf ef4a9ded52061b9e88312b5016711956
+            7da36c0664bc0d5a975d84c2d33b7713 932b77e3af19ed9127aa21f43a903969 4143cbce75f8025a5bf3d2f824531919
+            eedd3e51c57f271b8b1b0049d05db71e 5091c8e090429b903770ed47dfff7803 aba90cef3f6c30dbd1247cbbbe41d67b
+            1a5bcebde8aa55d55902352edba061cf ef4a9ded52061b9e88312b5016711956 7da36c0664bc0d5a975d84c2d33b7713
+            932b77e3af19ed9127aa21f43a903969 4143cbce75f8025a5bf3d2f824531919 eedd3e51c57f271b8b1b0049d05db71e
+            5091c8e090429b903770ed47dfff7803 aba90cef3f6c30dbd1247cbbbe41d67b 801976d46310e3c5eb87e6cd4bf4cef3
+            6088662184b6f5fdb1dc6fced5df28d2 08287faccd76b30e54405fc28935b69d c02e90316b89c7f698b30bb60f27e8c3
+            4143cbce75f8025a5bf3d2f824531919 eedd3e51c57f271b8b1b0049d05db71e 5091c8e090429b903770ed47dfff7803
+            aba90cef3f6c30dbd1247cbbbe41d67b 801976d46310e3c5eb87e6cd4bf4cef3 6088662184b6f5fdb1dc6fced5df28d2
+            08287faccd76b30e54405fc28935b69d c02e90316b89c7f698b30bb60f27e8c3 4143cbce75f8025a5bf3d2f824531919
+            eedd3e51c57f271b8b1b0049d05db71e 5091c8e090429b903770ed47dfff7803 aba90cef3f6c30dbd1247cbbbe41d67b
+            298179f7eba72c6f91280be749eaed2f b09b795523f15611cdb98f522ca3a590 6c7b67ed56a716b4ea0945695e8cb637
+            9096b8e8c0ed88df18b92e72f73087e8 4143cbce75f8025a5bf3d2f824531919 eedd3e51c57f271b8b1b0049d05db71e
+            5091c8e090429b903770ed47dfff7803 aba90cef3f6c30dbd1247cbbbe41d67b 298179f7eba72c6f91280be749eaed2f
+            b09b795523f15611cdb98f522ca3a590 6c7b67ed56a716b4ea0945695e8cb637 9096b8e8c0ed88df18b92e72f73087e8
+            0c7c82336c24ac56eddab73172610287 3a93621253d358dd9fc6a0239fa3cdac 9a34ec0b72bb9a18a1faefaecb0f7101
+            9ef009a2329aff4aafb9a88c3e837f89 21efe491fef998a3e783f516bc47c163 650d19dd2e47dab54c31ff880e95f34d
+            a9be80d759ad2a0bb15a0f3755a756b8 e28b7489e6105a76cd0d1bdb47078ab2 0c7c82336c24ac56eddab73172610287
+            3a93621253d358dd9fc6a0239fa3cdac 9a34ec0b72bb9a18a1faefaecb0f7101 9ef009a2329aff4aafb9a88c3e837f89
+            21efe491fef998a3e783f516bc47c163 650d19dd2e47dab54c31ff880e95f34d a9be80d759ad2a0bb15a0f3755a756b8
+            e28b7489e6105a76cd0d1bdb47078ab2 0c7c82336c24ac56eddab73172610287 3a93621253d358dd9fc6a0239fa3cdac
+            9a34ec0b72bb9a18a1faefaecb0f7101 9ef009a2329aff4aafb9a88c3e837f89 26a11c889a2abaf74185f5c91aff185e
+            51c8c17a329a9c7d488687e7137b12ed 473bb40825f7c3e8f3b0f55e8bacbd63 9d448faac38bb200c7bd13e63931e5b0
+            0c7c82336c24ac56eddab73172610287 3a93621253d358dd9fc6a0239fa3cdac 9a34ec0b72bb9a18a1faefaecb0f7101
+            9ef009a2329aff4aafb9a88c3e837f89 26a11c889a2abaf74185f5c91aff185e 51c8c17a329a9c7d488687e7137b12ed
+            473bb40825f7c3e8f3b0f55e8bacbd63 9d448faac38bb200c7bd13e63931e5b0 0c7c82336c24ac56eddab73172610287
+            3a93621253d358dd9fc6a0239fa3cdac 9a34ec0b72bb9a18a1faefaecb0f7101 9ef009a2329aff4aafb9a88c3e837f89
+            4d4b30faea1a6d3e625a3d11109c5127 054798c73f93e3ebaac2680f30f73562 da751d60a392180cb9df0bca9f204086
+            db27bb5c9e2ae8171e73b5bdc8ab2918 0c7c82336c24ac56eddab73172610287 3a93621253d358dd9fc6a0239fa3cdac
+            9a34ec0b72bb9a18a1faefaecb0f7101 9ef009a2329aff4aafb9a88c3e837f89 4d4b30faea1a6d3e625a3d11109c5127
+            054798c73f93e3ebaac2680f30f73562 da751d60a392180cb9df0bca9f204086 db27bb5c9e2ae8171e73b5bdc8ab2918
+            c5f81f9c4511b3a78d7e0a98fd249a1b b19a5ba36e4c21d9047ed9eae54a8068 10b0efc7a8bd53e055aa970194a7d7fd
+            63672a7869d0e61cb06d8b08a5c10d40 bfb9b92b0c70b273f598a78492ecb0a3 221dd663ead774b5d0bfd911f1d0d0bb
+            5281b155d18f21033814f891b44ce4a0 a1f718faf5d7cebed93c3b866a8927d0 ae2e1d20a437fb353bc58f3b24409432
+            8f69c4964593d982a55a478d389ee932 902258c71cdfd7608d3a5927d88f047c c1e1e150e5bb545c263ae2ae0336fe28
+            396ddf5f38b429be8d87e0012ee60554 276cc0930a6fb57aea0c80dbb953c05b 13903128d36f413d6e5c3e5aea4e8240
+            eb843bfdb0761655afa703d3f084052d db4f3bbe4e32674533668c578d12d6a3 f5afcc83981154fc6674a31522057270
+            c4a51eb604b2a53587ddea6cba57a65d 211309188ac7b0187bfe43600b1aab60 550115b479acf9ae7c310c32c5c2c481
+            88432ca58cbabc724e6199957c6b7d1c b5f42381c89d8fc99b043ea2a34f7daa 95797a2ecfb8c3a0debe10431165f7dc
+            ae2e1d20a437fb353bc58f3b24409432 8f69c4964593d982a55a478d389ee932 902258c71cdfd7608d3a5927d88f047c
+            c1e1e150e5bb545c263ae2ae0336fe28 b9c119f6c1ebdc4770f3e8f17d6419ab 7a3b0233186b9d3cb3264d1d2e64a39e
+            6cd3abe961df9225ed9da4cd64485a8b 3c4b407b4dfacb91e1ea236cc6a66525 7538de2406614ef2433fb4ddb5b7056e
+            1626bce6de375edec7319fa7e6e662c2 aa48605fdef6b12f3678f4cbd9f919d4 9cdb915d8524bf92939724927e323ef4
+            7efbaad730964c555b88d50b9f0d35a4 becbe2bcd1b49447729e67895e7beb4b 37c96d26ca5b7fab3e1ab7b15a222efa
+            e9e965240216f9576b91634ce08b6d3b ae2e1d20a437fb353bc58f3b24409432 8f69c4964593d982a55a478d389ee932
+            902258c71cdfd7608d3a5927d88f047c c1e1e150e5bb545c263ae2ae0336fe28 616061b35cea106b0d5b3e2966d4912e
+            d0151a85de2f1e340f163378c9f1584d 1dd4d522008d8f8833df9513d0e0f435 3e45a6d2cbf21e616f58adc76390f22a
+            5b237dda43a07a77658df1db8774c3f3 70dd69f932320682ba1370fe96e4508c c289124d68f78b49e4326c762447e943
+            92b4a1d81e0c4c37a1029d0165ed2318 1f8a3272f43146c5df90c35ddaa1c07c fac98462a6582d76092df54d076e8a2a
+            f457804948adb1d01e7cb1dd304e5f15 523d52b269cec8fa51da944a8067ea1f ae2e1d20a437fb353bc58f3b24409432
+            8f69c4964593d982a55a478d389ee932 902258c71cdfd7608d3a5927d88f047c c1e1e150e5bb545c263ae2ae0336fe28
+            682a1ae30ec0c6d2e47c809052285277 be65bc23d9a58bdd28566e5ef0c6f4d7 251f842c5ed2ad4328b9d16f731d749a
+            fdedc3ba0cb8465b5265a197ef2668fa 7dad0b8bdfea06003b8825db0d755b52 8198d8a56beb487c1ba475268fbc9721
+            7e0a5868f533680e7905a3ab30d4ed5f f3e12faaf8920e49d64cd07399844d54 09f7abcd6aec114e21abdb8b08514d11
+            e6db7c732d2725760321ae2891be936c 04cfb0f7c6f606bd275f6880d6b4f07b d194ec1dd030480d2030753e9ebbefff
+            01422272d30cb2c21c3f373949b17e06 da4e9f271fe6c8903c2d41d702bfd8d8 b7a768f00e1d5e7906e26936dd2161df
+            8b4c6306290855dceb8881e19a107e6a df994f8a5bae4ba80eb7f7188c703dce 1dc8fc05eeede1cd941be99c3eef5193
+            0bf95dc8e5f44644d00152e2904fc072 fca48acca3a2f24f350e402ad2c47bba 3299e59eb7130d7f1ff640e3f0dd01f4
+            a8b4d970cea2222aec0769db31bb9269 f10cc1760461e1a50201bca4f3e28976 7f3ac0bbf00f5dbe189cc4f38f39254c
+            e32f27d9ce68a3d791ef416f975e7bb8 2e5e11b48420d9e4cad40fdcc384e4cc 901d704f05f9be5192f2183b270f62b9
+            a5b905fe5522221eba7bfcbcc87e5b74 9c0648f30e92c2658fa2b6e3cc232f1f a9566d26301a7994d00996603cb608ce
+            b7a768f00e1d5e7906e26936dd2161df 32dda1e8d9e973bbb542664e059df643 50ffc0a88d6abc93535df9825373bbc1
+            25721152c640e5c58489cbb0255cf6b9 c24474068d3055553393ef3364872370 b353cd99fa90f19c39c6b34249d83f99
+            c5f81f9c4511b3a78d7e0a98fd249a1b b19a5ba36e4c21d9047ed9eae54a8068 10b0efc7a8bd53e055aa970194a7d7fd
+            63672a7869d0e61cb06d8b08a5c10d40 bfb9b92b0c70b273f598a78492ecb0a3 221dd663ead774b5d0bfd911f1d0d0bb
+            5281b155d18f21033814f891b44ce4a0 a1f718faf5d7cebed93c3b866a8927d0 ae2e1d20a437fb353bc58f3b24409432
+            8f69c4964593d982a55a478d389ee932 902258c71cdfd7608d3a5927d88f047c c1e1e150e5bb545c263ae2ae0336fe28
+            396ddf5f38b429be8d87e0012ee60554 276cc0930a6fb57aea0c80dbb953c05b 13903128d36f413d6e5c3e5aea4e8240
+            eb843bfdb0761655afa703d3f084052d db4f3bbe4e32674533668c578d12d6a3 f5afcc83981154fc6674a31522057270
+            c4a51eb604b2a53587ddea6cba57a65d 211309188ac7b0187bfe43600b1aab60 550115b479acf9ae7c310c32c5c2c481
+            88432ca58cbabc724e6199957c6b7d1c b5f42381c89d8fc99b043ea2a34f7daa 95797a2ecfb8c3a0debe10431165f7dc
+            ae2e1d20a437fb353bc58f3b24409432 8f69c4964593d982a55a478d389ee932 902258c71cdfd7608d3a5927d88f047c
+            c1e1e150e5bb545c263ae2ae0336fe28 b9c119f6c1ebdc4770f3e8f17d6419ab 7a3b0233186b9d3cb3264d1d2e64a39e
+            6cd3abe961df9225ed9da4cd64485a8b 3c4b407b4dfacb91e1ea236cc6a66525 7538de2406614ef2433fb4ddb5b7056e
+            1626bce6de375edec7319fa7e6e662c2 aa48605fdef6b12f3678f4cbd9f919d4 9cdb915d8524bf92939724927e323ef4
+            7efbaad730964c555b88d50b9f0d35a4 becbe2bcd1b49447729e67895e7beb4b 37c96d26ca5b7fab3e1ab7b15a222efa
+            e9e965240216f9576b91634ce08b6d3b ae2e1d20a437fb353bc58f3b24409432 8f69c4964593d982a55a478d389ee932
+            902258c71cdfd7608d3a5927d88f047c c1e1e150e5bb545c263ae2ae0336fe28 616061b35cea106b0d5b3e2966d4912e
+            d0151a85de2f1e340f163378c9f1584d 1dd4d522008d8f8833df9513d0e0f435 3e45a6d2cbf21e616f58adc76390f22a
         ";
         let mut expected = BASELINE.split_ascii_whitespace();
         let dates: Vec<_> = (0..42)
