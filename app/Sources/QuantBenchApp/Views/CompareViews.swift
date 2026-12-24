@@ -190,7 +190,7 @@ struct RunCompareView: View {
             return .init(date: date, value: row.benchmarkEquity / base)
         }
         guard !points.isEmpty else { return nil }
-        return .init(points: points, color: .secondary, width: 1, dash: [4, 3])
+        return .init(points: points, color: .secondary, width: 1, dash: [4, 3], name: String(localized: "基准"))
     }
 
     private func refreshChart(_ input: ChartInput) {
@@ -202,7 +202,7 @@ struct RunCompareView: View {
                 guard point.date >= start, let date = QB.date(point.date) else { return nil }
                 return .init(date: date, value: point.equity / base)
             }.sorted { $0.x < $1.x }
-            return .init(points: points, color: ComparePalette.color(index), width: 1.6)
+            return .init(points: points, color: ComparePalette.color(index), width: 1.6, name: input.names[index])
         }
         let benchmark = Self.benchmarkLine(ids: input.benchmarks, curve: input.curves.first ?? nil,
                                            window: input.firstWindow, start: input.start)

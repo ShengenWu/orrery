@@ -415,6 +415,15 @@ struct FactorsView: View {
         }
     }
 
+    static func quantileTimeStyle(curves: [QuantileCurve], timezone: String?) -> QB.BarTimeStyle {
+        // The evaluation request and response have no timeframe. A timestamp label can include midnight.
+        let hasTime = curves.contains { curve in
+            curve.points.contains { $0.date.utf8.count > 10 && QB.date($0.date) != nil }
+        }
+        guard hasTime else { return .date }
+        return .intraday(timezone.flatMap(TimeZone.init(identifier:)) ?? .gmt)
+    }
+
     private func refreshCachedEval() {
         guard let ev = appState.factorEval else {
             quantileChart = NativeChartModel(yAxis: .multiple)
@@ -428,11 +437,10 @@ struct FactorsView: View {
                 QB.date(point.date).map { NativeChartModel.Point(date: $0, value: point.value) }
             }.sorted { $0.x < $1.x }
             return .init(points: points, color: quantileColors[quantile - 1],
-                         width: quantile == 5 ? 2 : 1.5)
+                         width: quantile == 5 ? 2 : 1.5, name: curve.label)
         }
         let series = String(localized: "系列") + " " + ev.quantileCurves.map(\.label).joined(separator: ", ")
-        let timeframe = registeredSources.first { $0.id == ev.sourceId }?.frequency
-        let timeStyle = QB.BarTimeStyle(timeframe: timeframe, timezone: appState.sourceTimezone(ev.sourceId))
+        let timeStyle = Self.quantileTimeStyle(curves: ev.quantileCurves, timezone: appState.sourceTimezone(ev.sourceId))
         quantileChart = NativeChartModel(lines: lines, yAxis: .multiple, timeAxisGranularity: timeStyle,
                                          accessibilityContext: [series])
 

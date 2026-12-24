@@ -70,7 +70,7 @@ enum EngineErrorText {
             guard let timeframe = parameter("timeframe"),
                   let frequency = parameter("frequency"),
                   ["4h", "1d", "1w"].contains(timeframe),
-                  ["1m", "5m", "1h", "4h", "1d"].contains(frequency) else { return fallback }
+                  frequency.wholeMatch(of: #/^\d+[mhdw]$/#) != nil else { return fallback }
             return String(localized: "Timeframe \(timeframe) is finer than source frequency \(frequency).", bundle: bundle, locale: locale)
         case "timeframe_required":
             guard let sourceID = parameter("source_id") else { return fallback }

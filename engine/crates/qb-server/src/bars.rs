@@ -24,11 +24,15 @@ use qb_data::{
 use qb_schema::{BarsRequest, Timeframe, bars_per_day};
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     io,
     ops::Range,
+    pin::pin,
     sync::Arc,
+    task::{Context as TaskContext, Poll, Wake, Waker},
+    thread,
 };
-use tokio::{runtime::Handle, sync::mpsc};
+use tokio::sync::mpsc;
 
 const DEFAULT_MAX_ROWS: u64 = 5_000_000;
 const MAX_SYMBOLS: usize = 500;
@@ -205,23 +209,28 @@ impl BarsExport {
             return Ok(());
         }
 
-        let runtime = Handle::current();
+        let waker = Waker::from(Arc::new(WriterWake(thread::current())));
         let mut emitted_rows = 0;
         let mut start = self.first_date;
         loop {
             // Wait for output capacity before the next adapter call. This is the only sender.
-            if runtime.block_on(tx.reserve()).is_err() || tx.is_closed() {
+            if wait_for_capacity(&tx, &waker).is_err() || tx.is_closed() {
                 return Ok(());
             }
             let days_left = (self.last_date - start).num_days() as u64;
             let end = start + Days::new(days_left.min(self.chunk_days - 1));
-            let (batches, _) = data.read_raw_chunk(
+            let chunk = data.read_raw_chunk(
                 &self.source_id,
                 Some(self.symbols.clone()),
                 Some(start.format("%Y-%m-%d").to_string()),
                 Some(end.format("%Y-%m-%d").to_string()),
                 self.fields.clone(),
-            )?;
+            );
+            // A synchronous adapter read may finish after the body has been dropped.
+            if tx.is_closed() {
+                return Ok(());
+            }
+            let (batches, _) = chunk?;
             let chunk_bounds = self
                 .bounds
                 .start
@@ -346,5 +355,33 @@ impl BarsExport {
             arrays.push(projected);
         }
         Ok(Some(RecordBatch::try_new(self.schema.clone(), arrays)?))
+    }
+}
+
+struct WriterWake(thread::Thread);
+
+impl Wake for WriterWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn wait_for_capacity(
+    tx: &mpsc::Sender<Bytes>,
+    waker: &Waker,
+) -> Result<(), mpsc::error::SendError<()>> {
+    let mut reserve = pin!(tx.reserve());
+    let mut cx = TaskContext::from_waker(waker);
+    loop {
+        match reserve.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => return result.map(drop),
+            // The channel wakes this thread on capacity or receiver closure, even during runtime
+            // shutdown. park also handles a wake that arrives before the thread reaches it.
+            Poll::Pending => thread::park(),
+        }
     }
 }

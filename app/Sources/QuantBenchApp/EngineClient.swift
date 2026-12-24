@@ -286,20 +286,42 @@ final class EngineClient {
         wsTask = nil
     }
 
-    private func getQuery<T: Decodable>(_ path: String, _ items: [URLQueryItem]) async throws -> T {
+    func getQuery<T: Decodable>(_ path: String, _ items: [URLQueryItem]) async throws -> T {
         var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !items.isEmpty { comps.queryItems = items }
         return try await request(URLRequest(url: comps.url!))
     }
 
-    private func get<T: Decodable>(_ path: String) async throws -> T {
+    func get<T: Decodable>(_ path: String) async throws -> T {
         let url = baseURL.appendingPathComponent(path)
         return try await request(URLRequest(url: url))
     }
 
-    private func post<Req: Encodable, Res: Decodable>(_ path: String, body: Req) async throws -> Res {
+    func post<Req: Encodable, Res: Decodable>(_ path: String, body: Req) async throws -> Res {
         let data = try JSONEncoder().encode(body)
         return try await postRaw(path, data: data)
+    }
+
+    func patch<Req: Encodable, Res: Decodable>(_ path: String, body: Req) async throws -> Res {
+        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(body)
+        return try await request(req)
+    }
+
+    func delete<Res: Decodable>(_ path: String) async throws -> Res {
+        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        req.httpMethod = "DELETE"
+        return try await request(req)
+    }
+
+    func delete(_ path: String) async throws {
+        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        req.httpMethod = "DELETE"
+        try await request(req) { data, response in
+            try validate(resp: response, data: data)
+        }
     }
 
     private func postRaw<Res: Decodable>(_ path: String, data: Data, headers: [String: String] = [:]) async throws -> Res {
@@ -311,14 +333,14 @@ final class EngineClient {
         return try await request(req)
     }
 
-    private func request<T: Decodable>(_ request: URLRequest) async throws -> T {
+    func request<T: Decodable>(_ request: URLRequest) async throws -> T {
         try await self.request(request) { data, response in
             try validate(resp: response, data: data)
             return try await decodeOffMain(T.self, from: data)
         }
     }
 
-    private func request<T>(
+    func request<T>(
         _ request: URLRequest, decode: (Data, URLResponse) async throws -> T
     ) async throws -> T {
         let generation = requestGeneration

@@ -1437,6 +1437,7 @@ dependencies = [
  "chrono",
  "csv",
  "futures-util",
+ "qb-adapter-standard",
  "qb-backtest",
  "qb-data",
  "qb-dsl",

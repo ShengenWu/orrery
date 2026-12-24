@@ -21,6 +21,7 @@ uuid.workspace = true
 csv.workspace = true
 qb-schema.workspace = true
 qb-data.workspace = true
+qb-adapter-standard.workspace = true
 qb-dsl.workspace = true
 qb-factor.workspace = true
 qb-backtest.workspace = true
