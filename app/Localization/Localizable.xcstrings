@@ -288,6 +288,28 @@
         }
       }
     },
+    "%@，非完整月份": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@，非完整月份"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@，非完整月份"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@, partial month"
+          }
+        }
+      }
+    },
     "%@：%@": {
       "localizations": {
         "zh-Hans": {
@@ -418,6 +440,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld bp"
+          }
+        }
+      }
+    },
+    "%lld 个交易日": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个交易日"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 個交易日"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld trading days"
           }
         }
       }
@@ -775,6 +819,28 @@
         }
       }
     },
+    "%lld 根 K 线": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 根 K 线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 根 K 線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld bars"
+          }
+        }
+      }
+    },
     "%lld 次运行": {
       "comment": "maxWidthPt: 240; font: 26 semibold mono; Run comparison heading: 1180 - 88 rail - 420 maximum sidebar - 8 divider - 64 content edges - 18 date capsule padding - 240 date/peer reservation - 102 gap and breathing room.",
       "localizations": {
@@ -912,6 +978,28 @@
         }
       }
     },
+    "%lld月": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld月"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld月"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld"
+          }
+        }
+      }
+    },
     "%lld：%@": {
       "localizations": {
         "zh-Hans": {
@@ -930,6 +1018,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$lld: %2$@"
+          }
+        }
+      }
+    },
+    "1 个交易日": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 个交易日"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 個交易日"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 trading day"
           }
         }
       }
@@ -999,6 +1109,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "1 year"
+          }
+        }
+      }
+    },
+    "1 根 K 线": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 根 K 线"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 根 K 線"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 bar"
           }
         }
       }
@@ -3526,6 +3658,28 @@
         }
       }
     },
+    "信息比率 (IR)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "信息比率 (IR)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資訊比率 (IR)"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Information Ratio (IR)"
+          }
+        }
+      }
+    },
     "倍数": {
       "comment": "maxWidthPt: 92; font: 12 regular; Indicator editor label shares the 92 pt parameter field column.",
       "localizations": {
@@ -3703,6 +3857,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Dynamic market coverage"
+          }
+        }
+      }
+    },
+    "全年": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全年"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全年"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Year"
           }
         }
       }
@@ -3952,6 +4128,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Equity curve"
+          }
+        }
+      }
+    },
+    "净敞口": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "净敞口"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "淨曝險"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Net Exposure"
           }
         }
       }
@@ -7078,6 +7276,28 @@
         }
       }
     },
+    "年化跟踪误差": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年化跟踪误差"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年化追蹤誤差"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Annualized Tracking Error"
+          }
+        }
+      }
+    },
     "应用包中的示例工作区无效": {
       "localizations": {
         "zh-Hans": {
@@ -7654,6 +7874,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "The fast period must be shorter than the slow period."
+          }
+        }
+      }
+    },
+    "总仓位": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "总仓位"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總部位"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gross Exposure"
           }
         }
       }
@@ -8331,6 +8573,50 @@
         }
       }
     },
+    "月度收益": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月度收益"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月度報酬"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly Returns"
+          }
+        }
+      }
+    },
+    "月度胜率": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月度胜率"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月度勝率"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly Win Rate"
+          }
+        }
+      }
+    },
     "有效 DSR": {
       "comment": "maxWidthPt: 170; font: 13 regular; DSR details reserve a separate 200 pt value column and an 18 pt gap.",
       "localizations": {
@@ -8754,6 +9040,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Sortino"
+          }
+        }
+      }
+    },
+    "组合仓位与净敞口": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组合仓位与净敞口"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "組合部位與淨曝險"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Portfolio Exposure"
           }
         }
       }
@@ -9934,6 +10242,28 @@
         }
       }
     },
+    "数据不足": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据不足"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料不足"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Insufficient data"
+          }
+        }
+      }
+    },
     "数据位置": {
       "localizations": {
         "zh-Hans": {
@@ -10356,6 +10686,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Could not load %@"
+          }
+        }
+      }
+    },
+    "无法加载策略分析": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载策略分析"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法載入策略分析"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load strategy analytics"
           }
         }
       }
@@ -11002,6 +11354,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Recent Agent Activity"
+          }
+        }
+      }
+    },
+    "最长水下时长": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最长水下时长"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最長水下期間"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Longest Time Underwater"
           }
         }
       }
@@ -12611,6 +12985,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "Slippage"
+          }
+        }
+      }
+    },
+    "滚动 6 个月": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滚动 6 个月"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滾動 6 個月"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rolling 6 Months"
+          }
+        }
+      }
+    },
+    "滚动夏普": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "夏普"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "夏普"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sharpe"
           }
         }
       }
@@ -15267,6 +15685,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Quota %@ → %@"
+          }
+        }
+      }
+    },
+    "风险与超额": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "风险与超额"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "風險與超額"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Risk and Excess Return"
           }
         }
       }

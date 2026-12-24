@@ -871,6 +871,7 @@ struct OverviewView: View {
                 }
                 .gridCellColumns(2)
             }
+            StrategyDepthSection(run: run, isPreview: sandboxOpen && (sandboxPreview != nil || (previewTask != nil && sandboxError == nil)), priceColorMode: PriceColorMode(rawValue: priceColorRaw) ?? .greenUp)
 
             GridRow {
                 Panel(title: String(localized: "成本 → 样本外年化")) {
