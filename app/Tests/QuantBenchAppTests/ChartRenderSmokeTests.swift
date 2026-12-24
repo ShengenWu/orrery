@@ -44,23 +44,101 @@ struct ChartRenderSmokeTests {
             curve.points.count == 320 && curve.points.allSatisfy { QB.date($0.date) != nil && $0.value.isFinite }
         })
 
-        let controller = host(FactorsView(), state: state, preferences: preferences)
-        await layout(controller.view)
-        let detail = try #require(descendants(of: controller.view).compactMap { $0 as? NSScrollView }
-            .first { $0.bounds.width > size.width / 2 }?.documentView)
-        // Include the lower IC card as well as the quantile lines above it.
-        let bottom = detail.isFlipped ? detail.bounds.maxY - 1 : detail.bounds.minY
-        detail.scrollToVisible(CGRect(x: 0, y: bottom, width: 1, height: 1))
-        controller.view.layoutSubtreeIfNeeded()
-        let pixels = try rasterize(controller.view)
+        var chartFrame: CGRect?
+        let controller = host(FactorsView().modifier(LayoutProbeObserver { _, frames in
+            chartFrame = frames["factor-monthly-ic-chart"]
+        }), state: state, preferences: preferences)
+        let notifications = NotificationCenter.default
+        let activationObserver = notifications.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                                                           object: nil, queue: .main) { _ in
+            Issue.record("The offscreen chart renderer became active")
+        }
+        let windowFrame = CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size)
+        let window = NSWindow(contentRect: windowFrame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let keyObserver = notifications.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                                                    object: window, queue: .main) { _ in
+            Issue.record("The offscreen chart window became key")
+        }
+        defer {
+            window.contentViewController = nil
+            window.close()
+            notifications.removeObserver(keyObserver)
+            notifications.removeObserver(activationObserver)
+        }
+
+        controller.sizingOptions = []
+        window.contentViewController = controller
+        window.setFrame(windowFrame, display: false)
+        try #require(NSScreen.screens.allSatisfy { !$0.frame.intersects(window.frame) })
+        let view = controller.view
+        await layout(view)
+        let scroll = try #require(descendants(of: view).compactMap { $0 as? NSScrollView }
+            .first { $0.bounds.width > size.width / 2 })
+        let document = try #require(scroll.documentView)
+        let clip = scroll.contentView
+        let bounds = view.bounds
+
+        // SwiftUI reports the Canvas frame from the top left. AppKit conversion uses the view's orientation.
+        func viewRect(for frame: CGRect) -> CGRect {
+            CGRect(x: bounds.minX + frame.minX,
+                   y: view.isFlipped ? bounds.minY + frame.minY : bounds.maxY - frame.maxY,
+                   width: frame.width, height: frame.height)
+        }
+
+        let initialChart = viewRect(for: try #require(chartFrame))
+        let chartInClip = clip.convert(initialChart, from: view)
+        let origin = CGPoint(x: clip.bounds.minX,
+                             y: clip.isFlipped ? chartInClip.maxY - clip.bounds.height : chartInClip.minY)
+        clip.scroll(to: clip.constrainBoundsRect(CGRect(origin: origin, size: clip.bounds.size)).origin)
+        scroll.reflectScrolledClipView(clip)
+
+        var previousVisible: CGRect?
+        var previousChart: CGRect?
+        var visibleChart: CGRect?
+        for _ in 0..<30 {
+            try await Task.sleep(for: .milliseconds(10))
+            view.layoutSubtreeIfNeeded()
+            let visible = scroll.documentVisibleRect
+            let frame = try #require(chartFrame)
+            let chart = viewRect(for: frame)
+            if visible == previousVisible, frame == previousChart, visible.contains(document.convert(chart, from: view)) {
+                visibleChart = chart
+                break
+            }
+            previousVisible = visible
+            previousChart = frame
+        }
+        let chart = try #require(visibleChart, "Wait for two stable layouts with the entire Rank IC chart visible")
+        try #require(bounds.contains(chart) && !chart.isEmpty)
+        try #require(!window.isVisible && !window.isKeyWindow && !NSApp.isActive)
+        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: bounds))
+        view.cacheDisplay(in: bounds, to: bitmap)
+        try #require(!window.isVisible && !window.isKeyWindow && !NSApp.isActive)
+        try #require(bitmap.pixelsWide > 0 && bitmap.pixelsHigh > 0 && bitmap.bitmapData != nil)
+        let pixels = try RenderedPixels(bitmap)
+
+        // The bitmap rows run from top to bottom. Round each edge once at the actual backing scale.
+        let scaleX = CGFloat(pixels.width) / bounds.width
+        let scaleY = CGFloat(pixels.height) / bounds.height
+        let top = view.isFlipped ? chart.minY - bounds.minY : bounds.maxY - chart.maxY
+        let left = chart.minX - bounds.minX
+        let minX = (left * scaleX).rounded()
+        let minY = (top * scaleY).rounded()
+        let maxX = ((left + chart.width) * scaleX).rounded()
+        let maxY = ((top + chart.height) * scaleY).rounded()
+        let scan = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        try #require(!scan.isEmpty && CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height).contains(scan))
+        try #require(abs(scan.width - chart.width * scaleX) <= 1)
+        try #require(abs(scan.height - chart.height * scaleY) <= 1)
         let colors = FactorsView.quantileRGB(.light)
         for rgb in colors.suffix(scenario == .mixed ? 5 : 1) {
             let color = Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
                               blue: Double(rgb & 255) / 255)
             try #require(pixels.columnsPainted(with: color) > 200, "Quantile lines must span the plot")
         }
-        #expect(pixels.hasVerticalFill(QB.gain) == scenario.hasGain, "Gain bars for \(scenario.rawValue)")
-        #expect(pixels.hasVerticalFill(QB.loss) == scenario.hasLoss, "Loss bars for \(scenario.rawValue)")
+        #expect(pixels.hasVerticalFill(QB.gain, in: scan) == scenario.hasGain, "Gain bars for \(scenario.rawValue)")
+        #expect(pixels.hasVerticalFill(QB.loss, in: scan) == scenario.hasLoss, "Loss bars for \(scenario.rawValue)")
     }
 
     @Test func overviewChartsRasterize() async throws {
@@ -340,13 +418,12 @@ private struct RenderedPixels {
         }
     }
 
-    func hasVerticalFill(_ color: Color) -> Bool {
+    func hasVerticalFill(_ color: Color, in rect: CGRect) -> Bool {
         let target = rgb(color)
         let minimum = 7 * height / 900
-        // The IC chart occupies the bottom left of the detail pane. Exclude the metric tiles above it.
-        for x in (width / 4)..<(width * 3 / 5) {
+        for x in Int(rect.minX)..<Int(rect.maxX) {
             var streak = 0
-            for y in (height * 2 / 3)..<height {
+            for y in Int(rect.minY)..<Int(rect.maxY) {
                 streak = matches((y * width + x) * 4, target) ? streak + 1 : 0
                 if streak >= minimum { return true }
             }

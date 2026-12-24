@@ -175,6 +175,7 @@ struct OverviewView: View {
                     }
                     .toggleStyle(.button)
                 }
+                LabelArchiveButton(key: run.labelKey)
             }
             HStack(spacing: 8) {
                 if CreatorBadge.displayName(run.createdBy) != nil {
@@ -194,6 +195,9 @@ struct OverviewView: View {
             }
             .font(.callout)
             .foregroundStyle(.secondary)
+
+            LabelEditor(key: run.labelKey)
+                .id(run.labelKey)
         }
         .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.strategyHeader: $0] }
     }

@@ -7,6 +7,8 @@ struct FactorsView: View {
     @AppStorage("priceColorMode") private var priceColorRaw: String = PriceColorMode.greenUp.rawValue
     @State private var panelWarmer: PanelWarmer?
     @State private var isSingleRowScope = false
+    @State private var sidebarQuery = ""
+    @State private var sidebarTag: String?
     @State private var quantileChart = NativeChartModel(yAxis: .multiple)
     @State private var icChart = NativeChartModel(yAxis: .fixed2)
     @State private var annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
@@ -53,34 +55,44 @@ struct FactorsView: View {
 
     var body: some View {
         let warmRequest = panelWarmRequest
+        let filtered = SidebarFilter.apply(appState.factors, appState.labels, query: sidebarQuery, tag: sidebarTag)
         ResizableSidebar(.factors) {
-            List(selection: Binding(
-                get: { listSelection },
-                set: { select($0) }
-            )) {
-                ForEach(FactorCategory.groups(appState.factors)) { group in
-                    Section {
-                        ForEach(group.factors) { factor in
-                            FactorRow(
-                                factor: factor,
-                                isComparing: comparing,
-                                isIncludedInCompare: comparing
-                                    ? appState.compareFactorIds.contains(factor.id)
-                                    : appState.selectedFactorId == factor.id,
-                                canToggleCompare: comparing || appState.selectedFactorId != factor.id
-                            ) { [appState, id = factor.id] in
-                                appState.toggleCompareFactor(id)
+            VStack(spacing: 0) {
+                LabelSidebarFilter(query: $sidebarQuery, selection: $sidebarTag,
+                                   tags: SidebarFilter.tags(in: appState.factors, labels: appState.labels))
+                List(selection: Binding(
+                    get: { listSelection },
+                    set: { select($0) }
+                )) {
+                    ForEach(FactorCategory.groups(filtered.visible)) { group in
+                        Section {
+                            ForEach(group.factors) { factor in
+                                FactorRow(
+                                    factor: factor,
+                                    isComparing: comparing,
+                                    isIncludedInCompare: comparing
+                                        ? appState.compareFactorIds.contains(factor.id)
+                                        : appState.selectedFactorId == factor.id,
+                                    canToggleCompare: comparing || appState.selectedFactorId != factor.id
+                                ) { [appState, id = factor.id] in
+                                    appState.toggleCompareFactor(id)
+                                }
+                                .equatable()
+                                .tag(factor.id)
                             }
-                            .equatable()
-                            .tag(factor.id)
+                        } header: {
+                            Text(verbatim: FactorCategory.name(group.tag))
                         }
-                    } header: {
-                        Text(verbatim: FactorCategory.name(group.tag))
                     }
                 }
+                .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.list: $0] }
+
+                LabelSidebarArchive(items: filtered.archived, select: { select([$0.id]) }) { factor in
+                    FactorRow(factor: factor, canToggleCompare: false)
+                }
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
         } detail: {
             ScrollView {
                 if appState.initialLoadDone && appState.factors.isEmpty {
@@ -140,6 +152,10 @@ struct FactorsView: View {
         }
         .onChange(of: appState.selectedFactorId) { _, _ in
             Task { await appState.syncUiContext() }
+        }
+        .onChange(of: appState.workspaceGeneration) { _, _ in
+            sidebarQuery = ""
+            sidebarTag = nil
         }
     }
 
@@ -389,6 +405,9 @@ struct FactorsView: View {
                     NativeChart(model: icChart, title: String(localized: "月度 Rank IC"))
                         .equatable()
                         .frame(height: 180)
+#if DEBUG
+                        .layoutProbe("factor-monthly-ic-chart")
+#endif
                 }
                 ChartCard(title: String(localized: "分组年化")) {
                     EmptyView()
@@ -624,7 +643,7 @@ struct NewFactorSheet: View {
                                         .font(.caption)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
-                                        .background(.fill.quaternary, in: Capsule())
+                                        .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 5))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -804,13 +823,17 @@ private struct FactorDefinition: View {
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
                 Spacer()
                 Text(verbatim: factor.id)
                     .font(.callout.monospaced())
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+                LabelArchiveButton(key: factor.labelKey)
             }
+
+            LabelEditor(key: factor.labelKey)
+                .id(factor.labelKey)
 
             if let expr = factor.source.expression {
                 Text(verbatim: expr)

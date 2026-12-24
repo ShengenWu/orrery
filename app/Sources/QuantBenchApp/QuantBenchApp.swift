@@ -306,6 +306,15 @@ final class AppState: ObservableObject {
     private var sourceLoadGeneration: UInt64 = 0
 
     @Published var factors: [FactorSpec] = []
+    @Published var labels: [LabelKey: ResearchLabel] = [:]
+    private struct PendingLabelEdits {
+        var confirmed: ResearchLabel?
+        var edits: [LabelEdit]
+    }
+    private var pendingLabelEdits: [LabelKey: PendingLabelEdits] = [:]
+    private var labelRevision: UInt64 = 0
+    private var labelWriteRevisions: [LabelKey: UInt64] = [:]
+    private var latestLabelLoad: UInt64 = 0
     @Published var selectedFactorId: String?
     @Published private(set) var displayedFactorEvaluation: DisplayedFactorEvaluation?
     @Published private var activeFactorEvaluation: (key: FactorEvaluationKey, startedAt: ContinuousClock.Instant)?
@@ -588,6 +597,9 @@ final class AppState: ObservableObject {
         isLoadingSources = false
         isReloadingRegistry = false
         factors = []
+        labels = [:]
+        pendingLabelEdits = [:]
+        labelWriteRevisions = [:]
         selectedFactorId = nil
         displayedFactorEvaluation = nil
         invalidateFactorEvaluation()
@@ -953,15 +965,20 @@ final class AppState: ObservableObject {
         guard canUseWorkspace, !recovery.isInterrupted else { return }
         let generation = workspaceGeneration
         let epoch = recoveryEpoch
+        labelRevision &+= 1
+        let labelLoad = labelRevision
         do {
             async let wsReq = client.fetchWorkspace()
             async let facReq = client.fetchFactors()
             async let runsReq = client.fetchRuns()
+            // Core workspace loading also supports engines that predate labels.
+            async let labelsReq = try? client.fetchLabels()
             let (ws, fetchedFactors, fetchedRuns) = try await (wsReq, facReq, runsReq)
             guard isCurrentConnection(generation: generation, epoch: epoch) else { return }
 
             let symbol = selectedSymbol
             let fallback = await benchmarkFallback(for: symbol, in: ws)
+            let fetchedLabels = await labelsReq
             guard isCurrentConnection(generation: generation, epoch: epoch) else { return }
 
             let priorEval = evalSourceId ?? defaultEvalSourceId
@@ -993,6 +1010,18 @@ final class AppState: ObservableObject {
                 selectedRunId = fetchedRuns.first { $0.sweepId == nil }?.runId
             }
 
+            if let fetchedLabels, labelLoad > latestLabelLoad {
+                latestLabelLoad = labelLoad
+                var merged = Dictionary(fetchedLabels.map { ($0.key, $0) }, uniquingKeysWith: { _, last in last })
+                // A GET that overlapped an edit cannot replace its optimistic or acknowledged value.
+                for key in Set(pendingLabelEdits.keys).union(labelWriteRevisions.keys.filter {
+                    labelWriteRevisions[$0, default: 0] > labelLoad
+                }) {
+                    merged[key] = labels[key]
+                }
+                labels = merged
+            }
+
             // Load only what the active tab immediately shows; other tabs load lazily when visited.
             switch selectedTab {
             case .factors:
@@ -1015,6 +1044,68 @@ final class AppState: ObservableObject {
         if isCurrentConnection(generation: generation, epoch: epoch) {
             initialLoadDone = true
             if isConnected { seedDemoWorkspace(automatically: true) }
+        }
+    }
+
+    func editLabel(_ key: LabelKey, _ edit: LabelEdit) throws {
+        guard canUseWorkspace, !recovery.isInterrupted, !isSwitchingWorkspace else {
+            statusBanner = String(localized: "无法保存标签")
+            return
+        }
+        let original = labels[key]
+        let current = original ?? emptyLabel(key)
+        let updated = try edit.applying(to: current)
+        guard updated != current else { return }
+        labels[key] = updated
+        labelRevision &+= 1
+        labelWriteRevisions[key] = labelRevision
+        if pendingLabelEdits[key] != nil {
+            pendingLabelEdits[key]?.edits.append(edit)
+        } else {
+            pendingLabelEdits[key] = PendingLabelEdits(confirmed: original, edits: [edit])
+            let generation = workspaceGeneration
+            let epoch = recoveryEpoch
+            Task { await sendLabelEdits(key, generation: generation, epoch: epoch) }
+        }
+    }
+
+    private func emptyLabel(_ key: LabelKey) -> ResearchLabel {
+        ResearchLabel(kind: key.kind, id: key.id, tags: [], archived: false)
+    }
+
+    private func sendLabelEdits(_ key: LabelKey, generation: UInt64, epoch: UInt64) async {
+        // Send one edit at a time per label. Reapply later edits to the last acknowledged label.
+        while workspaceGeneration == generation, let pending = pendingLabelEdits[key],
+              let edit = pending.edits.first {
+            var confirmed = pending.confirmed
+            do {
+                guard isCurrentConnection(generation: generation, epoch: epoch) else { throw CancellationError() }
+                let next = try edit.applying(to: confirmed ?? emptyLabel(key))
+                switch edit {
+                case .add, .remove:
+                    confirmed = try await client.setLabels(kind: key.kind, id: key.id, tags: next.tags, archived: nil)
+                case .archive:
+                    confirmed = try await client.setLabels(kind: key.kind, id: key.id, tags: nil, archived: next.archived)
+                }
+            } catch {
+                if isCurrentConnection(generation: generation, epoch: epoch) {
+                    statusBanner = String(localized: "无法保存标签：\(error.localizedDescription)")
+                }
+            }
+            guard workspaceGeneration == generation, !isShuttingDown, var remaining = pendingLabelEdits[key] else { return }
+            if !isCurrentConnection(generation: generation, epoch: epoch) {
+                labels[key] = pending.confirmed
+                pendingLabelEdits[key] = nil
+                return
+            }
+            remaining.confirmed = confirmed
+            remaining.edits.removeFirst()
+            labelRevision &+= 1
+            labelWriteRevisions[key] = labelRevision
+            pendingLabelEdits[key] = remaining.edits.isEmpty ? nil : remaining
+            labels[key] = remaining.edits.reduce(confirmed) { label, edit in
+                (try? edit.applying(to: label ?? emptyLabel(key))) ?? label
+            }
         }
     }
 

@@ -37,6 +37,56 @@ struct LayoutOverflowTests {
         #expect(wrapped.height > single.height)
     }
 
+    @Test(arguments: [SidebarTab.factors, .strategies])
+    func thirtyFilterChipsStayInNarrowSidebar(_ tab: SidebarTab) async throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let (state, preferences) = try fixture(tab: tab, in: directory.url)
+        let sidebar = tab == .factors ? ResizableSidebarPage.factors : .strategies
+        let width = ResizableSidebarPage.widthRange.lowerBound
+        preferences.set(width, forKey: sidebar.widthKey)
+        let key = try #require(tab == .factors ? state.factors.first?.labelKey : state.runs.first?.labelKey)
+        state.labels[key] = ResearchLabel(kind: key.kind, id: key.id,
+                                          tags: (1...30).map { "Tag \($0) with a long label" }, archived: false)
+
+        var frames: [LabelSidebarBounds.Part: CGRect] = [:]
+        let controller = host(page(tab).overlayPreferenceValue(LabelSidebarBounds.self) { anchors in
+            GeometryReader { _ in
+                Color.clear.onGeometryChange(for: [LabelSidebarBounds.Part: CGRect].self) { geometry in
+                    anchors.mapValues { geometry[$0] }
+                } action: { frames = $0 }
+            }
+            .allowsHitTesting(false)
+        }, state: state, preferences: preferences)
+        let frame = CGRect(x: -10_000, y: -10_000, width: Self.windowWidth, height: Self.height)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.setFrame(frame, display: false)
+        defer {
+            window.contentViewController = nil
+            window.close()
+        }
+        controller.view.layoutSubtreeIfNeeded()
+        await Task.yield()
+        controller.view.layoutSubtreeIfNeeded()
+
+        let filter = try #require(frames[.filter])
+        let list = try #require(frames[.list])
+        let archive = try #require(frames[.archive])
+        let sidebarBounds = CGRect(x: 0, y: 0, width: width, height: Self.height)
+        expectHorizontalContainment(filter, in: sidebarBounds, label: "tag filter viewport")
+        expectHorizontalContainment(list, in: sidebarBounds, label: "filtered list")
+        expectHorizontalContainment(archive, in: sidebarBounds, label: "archive disclosure")
+        let strip = try #require(descendants(of: controller.view).compactMap { $0 as? NSScrollView }.first {
+            $0.bounds.width <= width && ($0.documentView?.bounds.width ?? 0) > width
+        })
+        #expect((strip.documentView?.bounds.width ?? 0) > width * 10)
+        #expect(filter.maxY <= list.minY)
+        #expect(list.maxY <= archive.minY)
+        #expect(!window.isVisible && !window.isKeyWindow)
+    }
+
     @Test(arguments: SidebarTab.allCases)
     func pageFitsNarrowWindow(_ tab: SidebarTab) throws {
         let directory = try TemporaryTestDirectory()
