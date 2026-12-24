@@ -22,7 +22,8 @@ use std::{
     future::poll_fn,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
+    thread,
     time::Duration,
 };
 
@@ -52,7 +53,18 @@ while IFS= read -r request; do
                 [ "$day" \> "$end" ] && continue
                 cat "$file"
             done
+            if [ -f "$3/pause-before-end" ]; then
+                : > "$3/before-end"
+                attempts=0
+                while [ ! -f "$3/release-end" ] && [ "$attempts" -lt 300 ]; do
+                    sleep 0.01
+                    attempts=$((attempts + 1))
+                done
+            fi
             cat "$3/end.ipc"
+            if [ -f "$3/pause-before-end" ]; then
+                : > "$3/sent-end"
+            fi
             ;;
     esac
 done
@@ -607,9 +619,14 @@ async fn adapter_and_projection_failures_abort_the_http_body() {
     );
 }
 
-#[tokio::test]
-async fn read_loop_waits_for_body_capacity_and_stops_on_disconnect() {
-    let fixture = Fixture::new();
+#[test]
+fn read_loop_waits_for_body_capacity_and_stops_on_disconnect() {
+    check_runtime_shutdown(|runtime, fixture, shutdown| {
+        runtime.block_on(check_read_loop(fixture, shutdown));
+    });
+}
+
+async fn check_read_loop(fixture: &Fixture, shutdown: mpsc::Sender<()>) {
     let first: NaiveDate = "2024-01-01".parse().unwrap();
     let times: Vec<_> = (0..8)
         .map(|idx| i64::from((first + Days::new(idx * 14)).to_epoch_days()) * MILLIS_PER_DAY)
@@ -623,17 +640,14 @@ async fn read_loop_waits_for_body_capacity_and_stops_on_disconnect() {
 
     let mut body = fixture.post(req).await.into_body().into_data_stream();
     body.next().await.unwrap().unwrap(); // Schema, then at most four queued data frames.
-    let wait_for_reads = |count| {
-        let fixture = &fixture;
-        async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while fixture.reads("fine").len() < count {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-        }
+    let wait_for_reads = |count| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.reads("fine").len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     };
     wait_for_reads(4).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -644,6 +658,7 @@ async fn read_loop_waits_for_body_capacity_and_stops_on_disconnect() {
     );
     body.next().await.unwrap().unwrap();
     wait_for_reads(5).await;
+    shutdown.send(()).unwrap();
     drop(body);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
@@ -651,4 +666,105 @@ async fn read_loop_waits_for_body_capacity_and_stops_on_disconnect() {
         5,
         "adapter read another chunk after disconnect"
     );
+}
+
+fn check_runtime_shutdown(
+    run: impl FnOnce(&tokio::runtime::Runtime, &Fixture, mpsc::Sender<()>) + Send + 'static,
+) {
+    let (shutdown_started, started) = mpsc::channel();
+    let (shutdown_finished, finished) = mpsc::channel();
+    let owner = thread::spawn(move || {
+        // The adapter can still be reading fixture IPC files when the response is dropped.
+        // Keep those files alive until the runtime has joined the blocking writer.
+        let fixture = Fixture::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        run(&runtime, &fixture, shutdown_started);
+        drop(runtime);
+        drop(fixture);
+        shutdown_finished.send(()).unwrap();
+    });
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("test did not reach runtime shutdown");
+    finished
+        .recv_timeout(Duration::from_secs(2))
+        .expect("bars writer and runtime did not shut down within 2 seconds");
+    owner.join().unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum DisconnectAt {
+    Capacity,
+    Send,
+    Read,
+}
+
+fn check_disconnect(point: DisconnectAt) {
+    check_runtime_shutdown(move |runtime, fixture, shutdown| {
+        runtime.block_on(async {
+            let first = ms("2024-01-01");
+            let batches = match point {
+                DisconnectAt::Capacity => 4,
+                DisconnectAt::Send => 5,
+                DisconnectAt::Read => 1,
+            };
+            let times: Vec<_> = (0..batches)
+                .map(|day| first + day * MILLIS_PER_DAY)
+                .collect();
+            fixture.source("fine", "CRYPTO", "5m", "raw", &times);
+            let adapter = fixture.root.join("fine");
+            fs::write(adapter.join("pause-before-end"), "").unwrap();
+
+            let req = request("fine", "CRYPTO", "2024-01-01", "2024-02-01");
+            let response = fixture.post(req).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            body.next().await.unwrap().unwrap(); // Leave all four slots for data frames.
+            wait_for_file(&adapter.join("before-end")).await;
+
+            if matches!(point, DisconnectAt::Read) {
+                assert!(!adapter.join("sent-end").exists());
+                shutdown.send(()).unwrap();
+                drop(body);
+                fs::write(adapter.join("release-end"), "").unwrap();
+            } else {
+                fs::write(adapter.join("release-end"), "").unwrap();
+                wait_for_file(&adapter.join("sent-end")).await;
+                // Four batches fill the queue before the next reservation. A fifth batch
+                // in the same read instead blocks sending that batch.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(fixture.reads("fine").len(), 1);
+                shutdown.send(()).unwrap();
+                drop(body);
+            }
+        });
+    });
+}
+
+async fn wait_for_file(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("adapter did not reach {}", path.display()));
+}
+
+#[test]
+fn disconnect_exits_while_waiting_for_capacity() {
+    check_disconnect(DisconnectAt::Capacity);
+}
+
+#[test]
+fn disconnect_exits_while_waiting_to_send() {
+    check_disconnect(DisconnectAt::Send);
+}
+
+#[test]
+fn disconnect_exits_after_an_in_flight_adapter_read() {
+    check_disconnect(DisconnectAt::Read);
 }
