@@ -1,5 +1,15 @@
 //! Cash settlements for perpetual funding and short borrow fees.
 
+pub fn validate_short_rebate(rate: Option<f64>) -> anyhow::Result<()> {
+    anyhow::ensure!(rate.is_none_or(|r| (-1.0..=1.0).contains(&r)),
+        "short_rebate_rate_annual 须为 [-1, 1] 内的有限数");
+    Ok(())
+}
+
+pub(super) fn daily_rate(annual: f64, bars: f64) -> f64 {
+    (1.0 + annual).powf(1.0 / bars) - 1.0
+}
+
 pub(super) fn funding_cash_flow(
     quantity: f64,
     multiplier: f64,
@@ -17,13 +27,10 @@ pub(super) fn funding_cash_flow(
 }
 
 pub(super) fn borrow_fee(
-    quantity: f64,
-    multiplier: f64,
+    short_value: f64,
     annual_rate: Option<f64>,
     default_rate: f64,
     bars_per_year: f64,
-    close: f64,
-    last_tradable: impl FnOnce() -> Option<f64>,
 ) -> f64 {
     let rate = annual_rate
         .filter(|rate| rate.is_finite() && *rate >= 0.0)
@@ -31,13 +38,10 @@ pub(super) fn borrow_fee(
     if rate == 0.0 {
         return 0.0;
     }
-    let Some(price) = positive_price(close).or_else(last_tradable) else {
-        return 0.0;
-    };
-    quantity.abs() * price * multiplier * (rate / bars_per_year)
+    short_value * (rate / bars_per_year)
 }
 
-fn positive_price(price: f64) -> Option<f64> {
+pub(super) fn positive_price(price: f64) -> Option<f64> {
     (price.is_finite() && price > 0.0).then_some(price)
 }
 
@@ -49,6 +53,16 @@ mod tests {
         AccountConfig, Direction, ExecutionConfig, FillPrice, InstrumentInfo, PortfolioConfig,
         RebalanceSchedule, RunWindow, SelectionRule, StrategySpec, WeightingScheme,
     };
+
+    #[test]
+    fn rebate_rate_must_be_finite_and_bounded() {
+        for rate in [-1.0, 0.0, 1.0] {
+            assert!(super::validate_short_rebate(Some(rate)).is_ok());
+        }
+        for rate in [f64::NEG_INFINITY, -1.01, 1.01, f64::INFINITY, f64::NAN] {
+            assert!(super::validate_short_rebate(Some(rate)).is_err());
+        }
+    }
 
     fn panel<const N: usize>(
         open: &[[f64; N]],
@@ -175,6 +189,132 @@ mod tests {
 
     fn cash(out: &BacktestOutput, t: usize) -> f64 {
         out.equity_curve[t].cash.unwrap()
+    }
+
+    #[test]
+    fn split_and_adjusted_prices_match_in_both_ledgers_and_benchmark() {
+        let prices = [[100.0], [100.0], [50.0], [55.0], [55.0]];
+        let adjusted = [[50.0], [50.0], [50.0], [55.0], [55.0]];
+        let mut raw = panel(&prices, &prices, &[[0.0]; 5]);
+        raw.price_adjusted = false;
+        raw.split_adjustments.push((2, 0, 2.0));
+        let reference = panel(&adjusted, &adjusted, &[[0.0]; 5]);
+        for shares in [false, true] {
+            for fill in [FillPrice::NextOpen, FillPrice::NextClose, FillPrice::VwapNext] {
+                let mut exec = execution();
+                exec.fill_price = fill;
+                if !shares { exec.account = None; }
+                let simulate = |p, e| run(p, &[[0.5], [0.5], [0.5], [0.5], [0.0]],
+                    &[true, false, false, false, true], e);
+                let actual = simulate(&raw, exec.clone());
+                let expected = simulate(&reference, exec.clone());
+                for (a, b) in actual.equity_curve.iter().zip(&expected.equity_curve) {
+                    near(a.equity, b.equity);
+                    near(a.daily_return, b.daily_return);
+                    near(a.benchmark_equity, b.benchmark_equity);
+                }
+                near(actual.equity_curve[1].equity, 1.0);
+                near(actual.equity_curve[2].equity, 1.05);
+                near(actual.trades[1].realized_pnl_pct.unwrap(), 0.1);
+                if shares {
+                    assert_eq!(actual.trades[0].quantity, Some(2.5));
+                    assert_eq!(actual.trades[1].quantity, Some(-5.0));
+                }
+                exec.boundary_rules = None;
+                near(simulate(&raw, exec).equity_curve[1].equity, 0.75);
+            }
+        }
+    }
+
+    #[test]
+    fn short_proceeds_and_rebate_compound_on_both_paths() {
+        let p = panel(&[[100.0]; 4], &[[100.0]; 4], &[[0.0]; 4]);
+        for shares in [false, true] {
+            let mut exec = execution();
+            if !shares { exec.account = None; }
+            exec.cash_rate_annual = 0.1;
+            let simulate = |e| run(&p, &[[-0.5]; 4], &[true, false, false, false], e);
+            let zero = simulate(exec.clone());
+            exec.short_rebate_rate_annual = Some(0.1);
+            let matched = simulate(exec.clone());
+            exec.boundary_rules = None;
+            exec.short_rebate_rate_annual = None;
+            let legacy = simulate(exec);
+            for (i, (a, b)) in matched.equity_curve.iter().zip(&legacy.equity_curve).enumerate() {
+                let factor = 1.1_f64.powf((i + 1) as f64 / 100.0);
+                assert!((a.equity - b.equity).abs() < 1e-12);
+                assert!((a.equity - (1.5 * factor - 0.5)).abs() < 1e-12);
+                assert!((zero.equity_curve[i].equity - factor).abs() < 1e-12);
+                if shares {
+                    assert!((cash(&zero, i) - (1000.0 * factor + 500.0)).abs() < 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_exposure_uses_the_same_weights_as_gross() {
+        let p = panel(&[[100.0; 2]; 3], &[[100.0; 2]; 3], &[[0.0; 2]; 3]);
+        let mut exec = execution();
+        exec.account = None;
+        exec.short_rebate_rate_annual = Some(0.03);
+        let targets = [[0.3, -0.6], [0.6, -0.3], [0.5, 0.0]];
+        let out = run(&p, &targets, &[true; 3], exec.clone());
+        assert!(out.execution_limitations.is_empty());
+        for (point, w) in out.equity_curve.iter().zip(out.realized_weights.chunks_exact(2)) {
+            assert_eq!(point.net_exposure, Some(w[0] + w[1]));
+            assert_eq!(point.gross_exposure, w[0].abs() + w[1].abs());
+            assert_eq!((point.cash, point.margin_used), (None, None));
+        }
+        assert_eq!(out.equity_curve[0].net_exposure, Some(-0.3));
+        let long = run(&p, &[[0.3, 0.0]; 3], &[true; 3], exec.clone());
+        assert_eq!(long.execution_limitations, ["short_rebate_rate_annual 非零，区间内无空头仓位"]);
+        exec.boundary_rules = None;
+        assert!(run(&p, &targets, &[true; 3], exec).equity_curve.iter().all(|pt| pt.net_exposure.is_none()));
+    }
+
+    #[test]
+    fn data_end_closes_longs_and_shorts_at_last_close_with_costs_only_once() {
+        let mut prices = [[100.0]; 12];
+        prices[10..].fill([f64::NAN]);
+        let mut closes = prices;
+        closes[9] = [101.0];
+        let p = panel(&prices, &closes, &[[0.0]; 12]);
+        let mut schedule = [false; 12];
+        schedule[0] = true;
+        for shares in [false, true] {
+            for w in [0.5, -0.5] {
+                let mut exec = execution();
+                if !shares { exec.account = None; }
+                exec.commission_bps = 3.0;
+                exec.slippage_bps = 5.0;
+                exec.spread_bps = 2.0;
+                let out = run(&p, &[[w]; 12], &schedule, exec.clone());
+                assert_eq!(out.trades.len(), 2);
+                let close = &out.trades[1];
+                assert_eq!(close.date, p.bar_label(10));
+                assert_eq!(close.price, 101.0);
+                assert_eq!(close.reason, "data_end_liquidation");
+                assert_eq!(close.side, if w < 0.0 { qb_schema::TradeSide::Buy } else { qb_schema::TradeSide::Sell });
+                assert_eq!(out.execution_limitations, ["1 个标的因数据结束被强平"]);
+                assert_eq!(out.equity_curve[10].gross_exposure, 0.0);
+                if shares {
+                    assert_eq!(close.quantity, Some(-5.0 * w));
+                    near(cash(&out, 10), 1000.0 - 0.5 + 10.0 * w - 0.505);
+                } else {
+                    near(out.equity_curve[10].daily_return, -0.0005);
+                }
+                exec.boundary_rules = None;
+                let frozen = run(&p, &[[w]; 12], &schedule, exec.clone());
+                assert_eq!(frozen.trades.len(), 1);
+                assert!(frozen.equity_curve[11].gross_exposure > 0.0);
+                let mut resumed = p.clone();
+                resumed.close[11] = 100.0;
+                resumed.open[11] = 100.0;
+                exec.boundary_rules = Some(1);
+                assert_eq!(run(&resumed, &[[w]; 12], &schedule, exec).trades.len(), 1);
+            }
+        }
     }
 
     #[test]

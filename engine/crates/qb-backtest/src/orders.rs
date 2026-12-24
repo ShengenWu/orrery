@@ -160,6 +160,23 @@ impl OrderBook {
         Ok(())
     }
 
+    pub(super) fn adjust_split(&mut self, symbol: usize, ratio: f64) {
+        fn adjust(order: &mut OrderSpec, ratio: f64) {
+            order.quantity *= ratio;
+            match &mut order.kind {
+                OrderKind::Limit { limit_price } => *limit_price /= ratio,
+                OrderKind::Stop { stop_price } => *stop_price /= ratio,
+                OrderKind::Market => {}
+            }
+            for child in [&mut order.attached_stop, &mut order.on_full_close].into_iter().flatten() {
+                adjust(child, ratio);
+            }
+        }
+        for order in self.pending.iter_mut().filter(|o| o.symbol_idx == symbol) {
+            adjust(order, ratio);
+        }
+    }
+
     pub fn pending(&self) -> &[OrderSpec] {
         &self.pending
     }
@@ -975,6 +992,21 @@ mod tests {
             "capped-orders",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn split_rescales_pending_limit_and_attached_stop_before_matching() {
+        let mut p = panel(&[QUIET, [50.0, 52.0, 44.0, 50.0, 10.0]]);
+        p.price_adjusted = false;
+        p.split_adjustments.push((1, 0, 2.0));
+        let mut entry = order("entry", TradeSide::Buy, LIMIT_BUY);
+        let mut stop = order("exit", TradeSide::Sell, OrderKind::Stop { stop_price: 90.0 });
+        stop.reduce_only = true;
+        entry.attached_stop = Some(Box::new(stop));
+        let out = run_account_orders(&p, entry, None);
+        assert_eq!(out.trades.len(), 2);
+        assert_eq!((out.trades[0].price, out.trades[0].quantity), (47.5, Some(2.0)));
+        assert_eq!((out.trades[1].price, out.trades[1].quantity), (45.0, Some(-2.0)));
     }
 
     #[test]

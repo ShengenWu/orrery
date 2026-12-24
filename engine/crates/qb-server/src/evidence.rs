@@ -536,11 +536,13 @@ impl RunCapture {
     }
 
     pub(super) fn save(
-        self,
+        mut self,
         st: &EngineState,
         output: &mut BacktestOutput,
         access: Option<i64>,
     ) -> Result<()> {
+        self.assumptions.known_limitations.extend_from_slice(&output.execution_limitations);
+        self.evidence.execution_assumptions.known_limitations.extend_from_slice(&output.execution_limitations);
         output.summary.execution_assumptions = Some(self.assumptions);
         let evidence = serde_json::to_vec_pretty(&self.evidence)?;
         let inputs = serde_json::to_value(self.inputs)?;
@@ -592,7 +594,11 @@ fn execution_assumptions<'a>(
         }
     }
     if accounting == AccountingMode::Weights {
-        limitations.push("权重路径不模拟股数、现金、保证金或强平".into());
+        limitations.push(if execution.boundary_rules >= Some(1) {
+            "权重路径不模拟股数、现金、保证金或保证金强平".into()
+        } else {
+            "权重路径不模拟股数、现金、保证金或强平".into()
+        });
     }
     if execution.account.is_some()
         && matches!(source.adjustment.as_str(), "raw" | "split")
@@ -608,13 +614,16 @@ fn execution_assumptions<'a>(
     {
         limitations.push(warning.into());
     }
-    if split_count > 0 {
+    if execution.boundary_rules >= Some(1) {
+        limitations.push("标的数据结束后首根 bar 按末次收盘价强平，因缺少行情不受涨跌停、T+1、整手和成交量参与上限约束".into());
+    } else if split_count > 0 {
         limitations.push(format!(
             "原始价格未复权：区间内有 {split_count} 次拆股，持仓股数与价格未做调整，收益可能失真"
         ));
     }
     let has_financing = execution.cash_rate_annual != 0.0
         || execution.borrow_rate_annual.is_some()
+        || (execution.boundary_rules >= Some(1) && execution.short_rebate_rate_annual.unwrap_or_default() != 0.0)
         || (execution.account.is_some()
             && ["funding_rate", "borrow_rate"]
                 .iter()

@@ -596,6 +596,7 @@ pub(super) fn fill_at(panel: &MarketPanel, i: usize, fill_price: &FillPrice) -> 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn simulate(
     settings: &Settings,
+    boundaries: Option<&super::Boundaries>,
     panel: &MarketPanel,
     signal_targets: SignalTargets<'_>,
     rebalance: &RebalancePlan<'_>,
@@ -635,6 +636,8 @@ pub(super) fn simulate(
         entry_atr,
     };
     let mut out = SimResult {
+        liquidated: 0,
+        had_short: false,
         equity_curve: Vec::with_capacity(range.1 - range.0 + 1),
         trades: Vec::new(),
         realized_weights: if record_trades {
@@ -702,6 +705,51 @@ pub(super) fn simulate(
         {
             t_plus_one.0.fill(0.0);
         }
+        let mut fees = 0.0;
+        if let Some(boundaries) = boundaries {
+            for (&(_, s), &ratio) in boundaries.ratios.range((t, 0)..=(t, usize::MAX)) {
+                let position = &mut book.positions[s];
+                position.quantity *= ratio;
+                if let Some((_, average)) = &mut position.basis {
+                    *average /= ratio;
+                }
+                position.last_close = position.last_close.map(|p| p / ratio);
+                position.last_fill = position.last_fill.map(|p| p / ratio);
+                if let Some(tracker) = book.position_state.get_mut(s) {
+                    tracker.adjust_split(ratio);
+                }
+                if let Some(locked) = book.market_rules.as_mut().and_then(|m| m.t_plus_one.as_mut()) {
+                    locked.0[s] *= ratio;
+                }
+                if let Some(target) = &mut liquidation {
+                    target[s] *= ratio;
+                }
+                if let Some(remainder) = &mut remainders[s] {
+                    remainder.delta *= ratio;
+                }
+                if let Some(orders) = &mut order_book {
+                    orders.adjust_split(s, ratio);
+                }
+            }
+            if let Some(orders) = &mut order_book {
+                orders.retain(|order, _| boundaries.ends.get(order.symbol_idx).is_none_or(|&end| t < end));
+            }
+            for (s, &end) in boundaries.ends.iter().enumerate() {
+                if t != end { continue; }
+                remainders[s] = None;
+                if let Some(target) = &mut liquidation {
+                    target[s] = 0.0;
+                }
+                if book.positions[s].quantity != 0.0 {
+                    let price = panel.close[panel.idx(t - 1, s)];
+                    fees += record_fill(
+                        &mut book, &mut out, panel, run_id, t, s, price, 0.0, period_start_equity,
+                        Some(TradeReason::Legacy("data_end_liquidation".into())), Some(t - 1), false,
+                    );
+                    out.liquidated += 1;
+                }
+            }
+        }
         if !bankrupt && let Some(rates) = funding_rates {
             for (s, (position, instrument)) in
                 book.positions.iter().zip(book.instruments).enumerate()
@@ -717,7 +765,8 @@ pub(super) fn simulate(
             }
         }
         for (s, position) in book.positions.iter_mut().enumerate() {
-            let price = fill_at(panel, panel.idx(t, s), fill_price);
+            let price = fill_at(panel, panel.idx(t, s), fill_price)
+                .filter(|_| boundaries.is_none_or(|r| t < r.ends[s]));
             fill_prices[s] = price;
             position.last_fill = price.or(position.last_fill);
             marks[s] = position.last_fill.or(position.last_close).unwrap_or(0.0);
@@ -749,7 +798,6 @@ pub(super) fn simulate(
             None
         };
 
-        let mut fees = 0.0;
         let liquidating = liquidation.is_some();
         if liquidating || order.is_some() {
             remainders.fill_with(|| None);
@@ -1040,19 +1088,20 @@ pub(super) fn simulate(
             order_book.retire_unreducible(|s| book.positions.get(s).map(|position| position.quantity));
         }
 
+        // Both borrow fees and rebates use the same mark, before last_close rolls forward.
+        let mut short_mv = 0.0;
         // Margin and drift decisions only use information available at this bar's close.
         for (s, position) in book.positions.iter_mut().enumerate() {
             let i = panel.idx(t, s);
             let close = panel.close[i];
             if !bankrupt && position.quantity < 0.0 {
+                out.had_short = true;
+                let price = financing::positive_price(close)
+                    .or(fill_prices[s]).or_else(|| position.last_tradable()).unwrap_or_default();
+                let value = position.quantity.abs() * price * book.instruments[s].multiplier;
+                short_mv += value;
                 book.cash -= financing::borrow_fee(
-                    position.quantity,
-                    book.instruments[s].multiplier,
-                    borrow_rates.map(|rates| rates[i]),
-                    settings.borrow_rate_annual,
-                    bars_per_year,
-                    close,
-                    || fill_prices[s].or_else(|| position.last_tradable()),
+                    value, borrow_rates.map(|rates| rates[i]), settings.borrow_rate_annual, bars_per_year,
                 );
             }
             position.last_close = (close.is_finite() && close >= 0.0)
@@ -1292,7 +1341,11 @@ pub(super) fn simulate(
 
         if !bankrupt {
             // Settle interest on post-fill cash, with this bar's fees added back to its base.
-            book.cash += (book.cash + fees) * cash_daily_rate;
+            if let Some(rules) = boundaries {
+                book.cash += (book.cash + fees - short_mv) * cash_daily_rate + short_mv * rules.rebate;
+            } else {
+                book.cash += (book.cash + fees) * cash_daily_rate;
+            }
         }
         for (s, mark) in marks.iter_mut().enumerate() {
             let i = panel.idx(t, s);
@@ -1304,7 +1357,9 @@ pub(super) fn simulate(
             if t + 1 < panel.n_dates() {
                 let next = panel.idx(t + 1, s);
                 if !matches!(fill_price, FillPrice::VwapNext) || interval_return.is_finite() {
-                    *mark = fill_at(panel, next, fill_price).unwrap_or(*mark);
+                    // The next quote is ex-split, but the ledger still holds pre-split units.
+                    let ratio = boundaries.and_then(|r| r.ratios.get(&(t + 1, s))).copied().unwrap_or(1.0);
+                    *mark = fill_at(panel, next, fill_price).map_or(*mark, |price| price * ratio);
                 }
                 let dividend = panel.dividend[next];
                 // The position held across the ex-date boundary earns (or owes) this cash flow.
@@ -1322,7 +1377,7 @@ pub(super) fn simulate(
             panel.bar_label(t)
         );
         peak = peak.max(equity);
-        bench_equity *= 1.0 + benchmark_return(panel, t, fill_price, bench_idx);
+        bench_equity *= 1.0 + benchmark_return(panel, t, fill_price, bench_idx, boundaries);
         bench_peak = bench_peak.max(bench_equity);
         out.equity_curve.push(EquityPoint {
             date: panel.bar_label(t),
@@ -1594,6 +1649,7 @@ mod tests {
                 t_plus_one: false,
                 min_notional: None,
             },
+            None,
             panel,
             SignalTargets::Precomputed(targets.as_flattened()),
             plan,
@@ -1663,6 +1719,7 @@ mod tests {
         .unwrap();
         simulate(
             &settings,
+            None,
             panel,
             SignalTargets::Precomputed(targets),
             &RebalancePlan {
@@ -2610,6 +2667,7 @@ mod tests {
             let plan = plan(minimum);
             let out = run(&panel, &targets, [1.0, 1.0], &plan, 0.0, true);
             let legacy = simulate_with_cost(
+                None,
                 &panel,
                 SignalTargets::Precomputed(targets.as_flattened()),
                 &plan,

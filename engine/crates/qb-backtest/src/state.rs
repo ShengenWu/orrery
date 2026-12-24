@@ -49,6 +49,18 @@ pub(super) struct PositionTracker {
 }
 
 impl PositionTracker {
+    pub(super) fn adjust_split(&mut self, ratio: f64) {
+        self.quantity *= ratio;
+        self.unit_qty *= ratio;
+        self.entry_price /= ratio;
+        self.last_entry_price /= ratio;
+        self.avg_price /= ratio;
+        self.entry_atr /= ratio;
+        self.peak_price /= ratio;
+        self.trough_price /= ratio;
+        self.close /= ratio;
+    }
+
     pub fn fill(&mut self, quantity: f64, price: f64, average: f64, atr: f64) {
         if quantity.abs() <= POSITION_TOLERANCE {
             if self.quantity != 0.0 {
@@ -344,6 +356,18 @@ impl<'a> Overlay<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_split_keeps_fractional_units_and_trailing_returns() {
+        let mut p = PositionTracker::default();
+        p.fill(-3.0, 100.0, 100.0, 2.0);
+        p.mark(100.0, 100.0, 100.0);
+        p.mark(110.0, 90.0, 95.0);
+        p.adjust_split(0.5);
+        assert_eq!((p.quantity, p.unit_qty), (-1.5, 1.5));
+        assert_eq!((p.peak_price, p.trough_price, p.avg_price), (220.0, 180.0, 200.0));
+        assert_eq!((p.get("return"), p.get("mfe_atr")), (0.05, 5.0));
+    }
 
     #[test]
     fn position_uses_only_fill_and_close_on_entry_even_after_same_bar_reversal() {

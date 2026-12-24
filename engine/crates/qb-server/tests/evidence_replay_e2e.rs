@@ -378,7 +378,8 @@ async fn frozen_registry_execution_and_factor_definition_replay_and_symbol_drift
         json!([
             "市价单与条件单价格不按 tick_size 取整",
             "v1 不支持期货换月",
-            "权重路径不模拟股数、现金、保证金或强平",
+            "权重路径不模拟股数、现金、保证金或保证金强平",
+            "标的数据结束后首根 bar 按末次收盘价强平，因缺少行情不受涨跌停、T+1、整手和成交量参与上限约束",
         ])
     );
     assert_eq!(
@@ -537,6 +538,102 @@ async fn conditional_rule_backtest_replays_frozen_trigger_and_price_expressions(
         .get(&format!("/api/v1/runs/{new_id}/dsr"), StatusCode::OK)
         .await;
     assert_eq!(replay_dsr["param_count"], dsr["param_count"]);
+}
+
+// Captured from f2ee27e7. Only the temporary source paths are relocated.
+// Rust float literals keep every bit of the original store values.
+#[tokio::test]
+async fn frozen_pre_boundary_evidence_replays_exactly() {
+    let f = Fixture::new();
+    let evidence = json!({
+        "schema_version": 1,
+        "run_id": "run_20261224_074013_76938f",
+        "engine_version": "0.1.1",
+        "created_at": "2026-12-24T07:40:13.951367+00:00",
+        "strategy_sha256": "a7e3262a1d191a22e952fdb02728b18e11d9d82f75ddb518360648f9d2d850ec",
+        "params_sha256": "a0b481919bd724859356e0f351dffd21c23ed47cf846fe1ee8eaeec4cbff4806",
+        "source_id": "bars",
+        "source_snapshot": {"adapter":f.root.join("adapter"),"adjustment":"raw","currency":"USD","frequency":"1d","market":"US","name":"Bars","path":f.root,"timezone":"America/New_York"},
+        "redacted_keys": [],
+        "universe_snapshot": {"id":"pool","kind":"static","market":"US","name":null,"symbols":["US:A","US:B"],"membership_sha256":"8d38b4e0e35b7e9c8b6b218c54e135659e3c66d86270623699596e8239173c98"},
+        "data_hash": {"total_sha256":"f8bb7fb780db0acadf0d646fd94a9c97197f1ef1cb2406b57b3d233b40912d22","symbol_sha256":{"US:A":"0f82f38b1d1cea349c56731d7d12c86e16c835c33f101f975c5dd9029063b033","US:B":"36680cc6506e62dc448268f501c047789fd0e8517a3753f85e79089f02ae2d18","US:SPY":"07a82587b92bb0b68b6b2b85b0e5a2254892cebe27c218198ffc9b367ece863f"}},
+        "artifacts": [],
+        "execution_assumptions": {"timeframe":"1d","accounting":"weights","execution":{"signal_lag_bars":1,"fill_price":"vwap_next","commission_bps":0.0,"slippage_bps":0.125,"spread_bps":2.0,"cash_rate_annual":0.0},"known_limitations":["市价单与条件单价格不按 tick_size 取整","v1 不支持期货换月","权重路径不模拟股数、现金、保证金或强平"]}
+    });
+    let inputs = json!({
+        "auxiliary_symbols": {},
+        "cost_sensitivity_bps": [0.125],
+        "signal_factors": [{"category":"custom","coverage":null,"created_by":"user","description":"","id":"score","name":"score","requires":["close"],"scope":"time_series","source":{"expression":"close","type":"dsl"},"tags":[],"version":"1.0.0"}],
+        "universe": {"market":"US","symbols":["US:B","US:A"],"type":"static"}
+    });
+    let strategy = json!({"total_return":1.128392537202381,"cagr":21559039874.860184,"annual_vol":1.4005809051981535,"sharpe":18.337541230808228,"sortino":0.0,"max_dd":0.0,"calmar":0.0,"turnover_annual":31.5,"win_rate":0.0,"trade_count":1});
+    let benchmark = json!({"total_return":1.4210526315789473,"cagr":1247766346089.6028,"annual_vol":1.7051728640865824,"sharpe":17.888379316712275,"sortino":0.0,"max_dd":0.0,"calmar":0.0,"turnover_annual":-0.0,"win_rate":0.0,"trade_count":0});
+    let mut original: BacktestRunSummary = serde_json::from_value(json!({
+        "metrics": {"full":strategy, "in_sample":strategy, "out_of_sample":strategy,
+            "benchmark_full":benchmark, "benchmark_oos":benchmark},
+        "run_id": "run_20261224_074013_76938f",
+        "strategy_id": "toy",
+        "strategy_name": "Toy",
+        "universe_id": "pool",
+        "source_id": "bars",
+        "timeframe": "1d",
+        "window": {"in_sample":["2024-01-02","2024-01-12"],"out_of_sample":["",""]},
+        "benchmark": "US:SPY",
+        "execution": {"signal_lag_bars":1,"fill_price":"vwap_next","commission_bps":0.0,"slippage_bps":0.125,"spread_bps":2.0,"cash_rate_annual":0.0},
+        "parent_run_id": null,
+        "change_note": "",
+        "created_at": "2026-12-24T07:40:13.951367+00:00",
+        "created_by": "user",
+        "verdict": "unreviewed",
+        "verdict_reason": "",
+        "snooping_guard": {"oos_window":["2024-01-02","2024-01-12"],"oos_access_count":0,"is_truly_unseen":false,"compliance_warnings":[]},
+        "cost_sensitivity": [{"total_bps":0.125,"full_cagr":21680121318.211952,"full_sharpe":18.340493991058974,"oos_cagr":21680121318.211952,"oos_sharpe":18.340493991058974}],
+        "yearly_returns": [{"year":2024,"strategy_return":1.128392537202381,"benchmark_return":1.4210526315789473,"excess_return":-0.29266009437656626,"max_dd":0.0}],
+        "spec": {"id":"toy","name":"Toy","parent_run_id":null,"change_note":"","signals":[{"factor_id":"score","weight":1.0}],"portfolio":{"direction":"long_only","selection":{"type":"top_n","n":1},"weighting":"equal","rebalance":"daily","max_position_weight":1.0},"execution_overrides":{"fill_price":"vwap_next","slippage_bps":0.125},"created_by":"user"},
+        "execution_assumptions": {"timeframe":"1d","accounting":"weights","fill_price":"vwap_next","signal_lag_bars":1,"commission_bps":0.0,"slippage_bps":0.125,"spread_bps":2.0,"has_min_commission":false,"has_impact":false,"has_max_participation":false,"has_constraints":false,"has_financing":false,"known_limitations":["市价单与条件单价格不按 tick_size 取整","v1 不支持期货换月","权重路径不模拟股数、现金、保证金或强平"]},
+        "evidence_sha256": "779ac995e338f8b235a9b160ad29762aafe3dab90b62d5ae1a38543b02779bfa"
+    })).unwrap();
+    let curve: Vec<qb_schema::EquityPoint> = serde_json::from_value(json!([
+        {"date":"2024-01-02","equity":1.0,"drawdown":0.0,"benchmark_equity":1.1875,"benchmark_drawdown":0.0,"daily_return":0.0,"gross_exposure":0.0},
+        {"date":"2024-01-03","equity":1.1247875,"drawdown":0.0,"benchmark_equity":1.375,"benchmark_drawdown":0.0,"daily_return":0.1247875,"gross_exposure":1.0},
+        {"date":"2024-01-04","equity":1.249763888888889,"drawdown":0.0,"benchmark_equity":1.5625000000000002,"benchmark_drawdown":0.0,"daily_return":0.11111111111111116,"gross_exposure":1.0},
+        {"date":"2024-01-05","equity":1.6246930555555557,"drawdown":0.0,"benchmark_equity":2.1250000000000004,"benchmark_drawdown":0.0,"daily_return":0.30000000000000004,"gross_exposure":1.0},
+        {"date":"2024-01-08","equity":1.7527938541666668,"drawdown":0.0,"benchmark_equity":2.3125000000000004,"benchmark_drawdown":0.0,"daily_return":0.07884615384615379,"gross_exposure":1.0},
+        {"date":"2024-01-09","equity":1.8779934151785715,"drawdown":0.0,"benchmark_equity":2.5000000000000004,"benchmark_drawdown":0.0,"daily_return":0.0714285714285714,"gross_exposure":1.0},
+        {"date":"2024-01-10","equity":2.0031929761904763,"drawdown":0.0,"benchmark_equity":2.6875000000000004,"benchmark_drawdown":0.0,"daily_return":0.06666666666666665,"gross_exposure":1.0},
+        {"date":"2024-01-11","equity":2.128392537202381,"drawdown":0.0,"benchmark_equity":2.875,"benchmark_drawdown":0.0,"daily_return":0.0625,"gross_exposure":1.0},
+        {"date":"2024-01-12","equity":2.128392537202381,"drawdown":0.0,"benchmark_equity":2.875,"benchmark_drawdown":0.0,"daily_return":0.0,"gross_exposure":1.0}
+    ])).unwrap();
+    let trades: Vec<qb_schema::TradeRecord> = serde_json::from_value(json!([{"id":"tr_00001","run_id":"run_20261224_074013_76938f","date":"2024-01-03","symbol":"US:B","side":"buy","price":16.0,"weight_before":0.0,"weight_after":1.0,"weight_delta":1.0,"realized_pnl_pct":null,"holding_days":null,"reason":"rank=1/2, score=14.000, score=14.00"}])).unwrap();
+    assert_eq!(original.execution.boundary_rules, None);
+    assert_eq!(sha256_hex(&serde_json::to_vec(&curve).unwrap()),
+        "2cbc3b3d602244b1e53936c7f00b31cfccb0b55a16f5ca845b536083dfea5f0f");
+    let store = &f.state.store;
+    store.save_run_with_evidence(&mut original, &curve, &trades, None,
+        &serde_json::to_vec(&evidence).unwrap(), &inputs).unwrap();
+    let replay = f.post(&format!("/api/v1/runs/{}/replay", original.run_id),
+        json!({}), StatusCode::CREATED).await;
+    assert_eq!(replay["reproduced"], true);
+    assert_eq!(replay["evidence_verified"], true);
+    assert_eq!(replay["summary"]["execution"], evidence["execution_assumptions"]["execution"]);
+    assert_eq!(replay["summary"]["execution_assumptions"]["known_limitations"],
+        evidence["execution_assumptions"]["known_limitations"]);
+    let id = replay["replay_run_id"].as_str().unwrap();
+    assert_eq!(serde_json::to_vec(&store.get_equity_curve(id).unwrap()).unwrap(),
+        serde_json::to_vec(&curve).unwrap(), "frozen equity bytes");
+    let mut replayed = store.query_trades(id, None, None, None, 100).unwrap();
+    for trade in &mut replayed {
+        assert_eq!(trade.run_id, id);
+        trade.run_id.clone_from(&original.run_id);
+    }
+    assert_eq!(serde_json::to_vec(&replayed).unwrap(), serde_json::to_vec(&trades).unwrap());
+    let metric_bytes = |id: &str| {
+        let raw = store.get_run_replay_json(id).unwrap().unwrap();
+        let fields: std::collections::HashMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(&raw).unwrap();
+        fields["metrics"].get().to_owned()
+    };
+    assert_eq!(metric_bytes(id), metric_bytes(&original.run_id));
 }
 
 #[tokio::test]
