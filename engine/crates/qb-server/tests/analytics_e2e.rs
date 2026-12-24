@@ -208,7 +208,7 @@ async fn analytics_matches_backtest_and_independent_nav_calculations() {
     );
     let oos = analytics(&app, &summary.run_id, "?segment=out_of_sample").await;
     assert_eq!(oos["rolling"]["dates"][0], "2024-02-05");
-    assert_eq!(oos["rolling_bars"], 63);
+    assert_eq!(oos["rolling_bars"], 150);
     assert_eq!(stored_counters(&state), before);
     assert_eq!(
         state
@@ -381,6 +381,7 @@ async fn analytics_matches_backtest_and_independent_nav_calculations() {
 
     let thin = analytics(&app, &hand.run_id, "?segment=in_sample").await;
     assert_eq!(thin["segment"], "in_sample");
+    assert_eq!(thin["rolling_bars"], 126);
     assert_eq!(
         thin["warnings"],
         json!(["annualization_fallback", "insufficient_bars"])
@@ -419,7 +420,7 @@ async fn analytics_matches_backtest_and_independent_nav_calculations() {
     let no_bench = analytics(&app, &hand.run_id, "").await;
     assert_eq!(no_bench["bars_per_year"], 504.0);
     assert_eq!(no_bench["annualization"], "market_default");
-    assert_eq!(no_bench["rolling_bars"], 126);
+    assert_eq!(no_bench["rolling_bars"], 252);
     assert_eq!(no_bench["warnings"], json!(["no_benchmark"]));
     assert_eq!(no_bench["relative"], null_relative);
     assert_eq!(
@@ -492,7 +493,7 @@ async fn analytics_matches_backtest_and_independent_nav_calculations() {
     state.store.save_run(&hand, &intraday, &[]).unwrap();
     let intraday = analytics(&app, &hand.run_id, "?segment=out_of_sample").await;
     assert_eq!(intraday["bars_per_year"], 2190.0);
-    assert_eq!(intraday["rolling_bars"], 378);
+    assert_eq!(intraday["rolling_bars"], 1095);
     assert_eq!(
         intraday["rolling"]["dates"],
         json!(["2024-02-01T00:00:00Z", "2024-02-01T04:00:00Z"])
@@ -520,4 +521,61 @@ async fn analytics_matches_backtest_and_independent_nav_calculations() {
     assert!(extreme["rolling"]["sharpe"][20].is_null());
     assert!(extreme["rolling"]["excess_return"][20].is_null());
     assert_eq!(extreme["relative"], null_relative);
+
+    for (annualizer, expected) in [(301.0, 151), (4.19, 20)] {
+        state
+            .data
+            .update_registry(|registry| {
+                registry
+                    .sources
+                    .get_mut(&summary.source_id)
+                    .unwrap()
+                    .bars_per_year
+                    .insert(Timeframe::D1, annualizer);
+                Ok(())
+            })
+            .unwrap();
+        let default = analytics(&app, &summary.run_id, "").await;
+        assert_eq!(default["bars_per_year"], annualizer);
+        assert_eq!(default["annualization"], "source_override");
+        assert_eq!(default["rolling_bars"], expected);
+    }
+
+    // floor(5 * 4.19) is 20, so only that explicit size is permitted.
+    let exact = analytics(&app, &summary.run_id, "?rolling_bars=20").await;
+    assert_eq!(exact["rolling_bars"], 20);
+    let route = format!("/api/v1/runs/{}/analytics", summary.run_id);
+    for query in ["?rolling_bars=19", "?rolling_bars=21"] {
+        let invalid = request(
+            &app,
+            &format!("{route}{query}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(invalid["error_code"], "invalid_request");
+    }
+
+    state
+        .data
+        .update_registry(|registry| {
+            registry
+                .sources
+                .get_mut(&summary.source_id)
+                .unwrap()
+                .bars_per_year
+                .insert(Timeframe::D1, 3.99);
+            Ok(())
+        })
+        .unwrap();
+    for query in ["", "?rolling_bars=20"] {
+        let invalid = request(
+            &app,
+            &format!("{route}{query}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(invalid["error_code"], "invalid_request");
+    }
 }

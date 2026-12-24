@@ -7,7 +7,7 @@ use axum::{
 };
 use chrono::{Datelike, NaiveDate};
 use qb_data::{Registry, panel::bar_window_bound};
-use qb_schema::{BacktestRunSummary, EquityPoint, bars_per_day, bars_per_year};
+use qb_schema::{BacktestRunSummary, EquityPoint, bars_per_year};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -140,14 +140,21 @@ fn read_analytics(
         }
     };
     let registry = state.data.registry();
-    let (annualizer, annualization, default_window) = annualization(&registry, &run);
-    let rolling_bars = query.rolling_bars.unwrap_or(default_window);
-    if rolling_bars < 20 || rolling_bars as f64 > 5.0 * annualizer {
-        return Err(invalid_request(format!(
-            "rolling_bars must be between 20 and {}",
-            (5.0 * annualizer).floor()
-        )));
-    }
+    let (annualizer, annualization) = annualization(&registry, &run);
+    let min_window = 20;
+    let max_window = (5.0 * annualizer).floor() as usize;
+    let invalid_window = || {
+        invalid_request(format!(
+            "rolling_bars must be between {min_window} and {max_window}"
+        ))
+    };
+    let rolling_bars = match query.rolling_bars {
+        Some(bars) if (min_window..=max_window).contains(&bars) => bars,
+        None if min_window <= max_window => {
+            ((annualizer / 2.0).round() as usize).clamp(min_window, max_window)
+        }
+        _ => return Err(invalid_window()),
+    };
     let equity = state.store.get_equity_curve(id).map_err(internal_error)?;
     let (points, anchor) = segment(&equity, window).map_err(internal_error)?;
     let has_benchmark = !run.benchmark.trim().is_empty()
@@ -268,25 +275,20 @@ fn read_analytics(
     })
 }
 
-fn annualization(registry: &Registry, run: &BacktestRunSummary) -> (f64, &'static str, usize) {
+fn annualization(registry: &Registry, run: &BacktestRunSummary) -> (f64, &'static str) {
     let timeframe = run.timeframe.unwrap_or_default();
     let source = registry.sources.get(&run.source_id);
     let market = source
         .map(|entry| entry.market.as_str())
         .or_else(|| run.benchmark.split_once(':').map(|(market, _)| market))
         .unwrap_or("US");
-    let (bpy, method) = match source {
+    match source {
         Some(entry) => match entry.bars_per_year.get(&timeframe) {
             Some(&bpy) => (bpy, "source_override"),
             None => (bars_per_year(market, timeframe), "market_default"),
         },
         None => (bars_per_year(market, timeframe), "fallback"),
-    };
-    (
-        bpy,
-        method,
-        63 * bars_per_day(market, timeframe).unwrap_or(1),
-    )
+    }
 }
 
 fn segment<'a>(
