@@ -175,6 +175,10 @@ struct OverviewView: View {
                     }
                     .toggleStyle(.button)
                 }
+                StrategyExportButton(
+                    run: run,
+                    isPreview: { sandboxOpen && (sandboxPreview != nil || (previewTask != nil && sandboxError == nil)) }
+                )
                 LabelArchiveButton(key: run.labelKey)
             }
             HStack(spacing: 8) {
