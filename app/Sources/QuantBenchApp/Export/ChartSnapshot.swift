@@ -75,7 +75,7 @@ enum ChartSnapshot {
         switch kind {
         case .equity:
             HStack(spacing: 14) {
-                LegendItem(label: String(localized: "策略", bundle: bundle), color: QB.strategy)
+                LegendItem(label: String(localized: "策略曲线", bundle: bundle), color: QB.strategy)
                 LegendItem(label: String(localized: "基准", bundle: bundle), color: QB.benchmark, dashed: true)
             }
         case .exposure:

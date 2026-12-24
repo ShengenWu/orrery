@@ -157,7 +157,7 @@ struct StrategyExport {
         let style = QB.BarTimeStyle(timeframe: run.timeframe, timezone: names.timezone)
         let lastPoint = data.equity.last(where: { $0.equity.isFinite && QB.date($0.date) != nil })
         let columnNames = [String(localized: "指标", bundle: bundle), String(localized: "数值", bundle: bundle)]
-        let strategy = String(localized: "策略", bundle: bundle)
+        let strategy = String(localized: "策略曲线", bundle: bundle)
         let benchmark = String(localized: "基准", bundle: bundle)
         let excess = String(localized: "超额", bundle: bundle)
         let date = String(localized: "日期", bundle: bundle)

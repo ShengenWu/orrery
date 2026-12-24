@@ -248,51 +248,70 @@ struct StrategyExportTests {
     }
 
     @Test func localizedSheetRendersOffscreen() throws {
-        let directory = try TemporaryTestDirectory()
+        let directory = try checking("Create screenshot test directory") { try TemporaryTestDirectory() }
         defer { directory.remove() }
-        let catalog = try CompiledCatalog(in: directory.url)
+        let catalog = try checking("Compile screenshot localization catalog") { try CompiledCatalog(in: directory.url) }
         let output = ProcessInfo.processInfo.environment["ORRERY_EXPORT_SCREENSHOTS"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
         }
-        for (language, notice) in [
-            ("en", "Trades truncated to the first 200,000 records"),
-            ("zh-Hans", "成交记录已截断，仅包含前 200000 条"),
-            ("zh-Hant", "成交紀錄已截斷，僅包含前 200000 筆")
+        for (language, fileCount, notice) in [
+            ("en", "3 files will be created", "Trades truncated to the first 200,000 records"),
+            ("zh-Hans", "将生成 3 个文件", "成交记录已截断，仅包含前 200000 条"),
+            ("zh-Hant", "將產生 3 個檔案", "成交紀錄已截斷，僅包含前 200000 筆")
         ] {
-            let bundle = try catalog.bundle(for: language)
+            let bundle = try checking("Load screenshot localization \(language)") { try catalog.bundle(for: language) }
+            #expect(bundle.localizedString(forKey: "将生成 3 个文件", value: nil, table: nil) == fileCount)
             #expect(ExportSheet.truncationNotice(bundle: bundle) == notice)
             let localized = StrategyExport(data: sample(), metadata: metadata, bundle: bundle)
-            #expect(localized.html(images: [:]).contains("lang=\"\(language)\""))
-            if language == "zh-Hant" { continue }
+            let html = localized.html(images: [:])
+            #expect(html.contains("lang=\"\(language)\""))
+            if language == "en" {
+                let equity = try #require(localized.sections.first { $0.chart == .equity }, "Missing English equity section")
+                #expect(equity.table.headers == ["Date", "Strategy", "Benchmark"])
+                #expect(html.contains("<th scope=\"col\">Strategy</th>"))
+                #expect(localized.markdown().contains("| Date | Strategy | Benchmark |"))
+                #expect(!html.contains("Strategies") && !localized.markdown().contains("Strategies"))
+            }
+
             for scheme in [ColorScheme.light, .dark] {
-                let view = sheet(fixture: LoaderFixture(sample()), model: ExportSheetModel(format: .csv),
-                                 bundle: bundle) { _, _ in Issue.record("Unexpected save panel"); return nil }
-                let bitmap = try capture(view, language: language, scheme: scheme)
-                let image = try #require(bitmap.cgImage)
-                #expect(bitmap.size.width == 390 && bitmap.size.height > 180)
-                if language == "en" {
-                    let strings = try recognizedText(in: image)
-                    #expect(strings.contains("Export Strategy Report"))
-                    #expect(strings.contains("3 files will be created"))
-                    #expect(strings.contains("Markdown"))
+                let style = scheme == .light ? "light" : "dark"
+                let context = "\(language) \(style)"
+                func render(_ format: StrategyExportFormat, _ phase: ExportSheetModel.Phase = .idle) throws -> SheetPNG {
+                    let view = sheet(fixture: LoaderFixture(sample()), model: ExportSheetModel(format: format, phase: phase),
+                                     bundle: bundle) { _, _ in Issue.record("Unexpected save panel"); return nil }
+                    return try capture(view, language: language, scheme: scheme, context: "\(context) \(format) \(phase)")
                 }
-                if let output {
-                    let png = try #require(bitmap.representation(using: .png, properties: [:]))
-                    let style = scheme == .light ? "light" : "dark"
-                    try png.write(to: output.appending(component: "export-\(language)-\(style).png"), options: .atomic)
+                let htmlSheet = try render(.html)
+                let csv = try render(.csv)
+                let truncated = try render(.csv, .truncated)
+                expectNotice(fileCount, in: csv.bitmap, comparedTo: htmlSheet.bitmap, context: context)
+                expectNotice(notice, in: truncated.bitmap, comparedTo: csv.bitmap, context: context)
+
+                if let output, language != "zh-Hant" {
+                    if language == "en" {
+                        let image = try #require(csv.bitmap.cgImage, "Missing \(context) CSV image for OCR")
+                        let strings = try checking("\(context) CSV Vision OCR") { try recognizedText(in: image) }
+                        #expect(strings.contains("Export Strategy Report"))
+                        #expect(strings.contains("3 files will be created"))
+                        #expect(strings.contains("Markdown"))
+                        print("Local OCR \(context) CSV: \(strings)")
+                        if scheme == .light {
+                            let image = try #require(truncated.bitmap.cgImage, "Missing \(context) truncated image for OCR")
+                            let strings = try checking("\(context) truncated Vision OCR") { try recognizedText(in: image) }
+                            #expect(strings.contains("Trades truncated to the first 200,000 records"))
+                            print("Local OCR \(context) truncated: \(strings)")
+                        }
+                    }
+                    let file = output.appending(component: "export-\(language)-\(style).png")
+                    try checking("Write \(file.lastPathComponent)") { try csv.data.write(to: file, options: .atomic) }
                 }
             }
         }
-        let view = sheet(fixture: LoaderFixture(sample()),
-                         model: ExportSheetModel(format: .csv, phase: .truncated),
-                         bundle: try catalog.bundle(for: "en")) { _, _ in
-            Issue.record("Unexpected save panel"); return nil
-        }
-        let bitmap = try capture(view, language: "en", scheme: .light)
-        #expect(try recognizedText(in: #require(bitmap.cgImage)).contains("Trades truncated to the first 200,000 records"))
     }
 
-    private func capture(_ sheet: ExportSheet, language: String, scheme: ColorScheme) throws -> NSBitmapImageRep {
+    private typealias SheetPNG = (bitmap: NSBitmapImageRep, data: Data)
+
+    private func capture(_ sheet: ExportSheet, language: String, scheme: ColorScheme, context: String) throws -> SheetPNG {
         let content = sheet
             .environment(\.locale, Locale(identifier: language))
             .environment(\.colorScheme, scheme)
@@ -312,7 +331,7 @@ struct StrategyExportTests {
         ) { _ in Issue.record("The offscreen export sheet activated the application") }
         defer {
             NotificationCenter.default.removeObserver(observer)
-            #expect(!window.isVisible && !window.isKeyWindow && NSApp.keyWindow === keyWindow)
+            #expect(!window.isVisible && !window.isKeyWindow && NSApp.keyWindow === keyWindow, "\(context) focus")
             window.contentViewController = nil
             window.close()
         }
@@ -320,11 +339,55 @@ struct StrategyExportTests {
         window.setFrame(frame, display: false)
         let view = controller.view
         view.layoutSubtreeIfNeeded()
-        #expect(NSScreen.screens.allSatisfy { !$0.frame.intersects(window.frame) })
-        #expect(!window.isVisible && !window.isKeyWindow)
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        #expect(NSScreen.screens.allSatisfy { !$0.frame.intersects(window.frame) }, "\(context) offscreen frame")
+        #expect(!window.isVisible && !window.isKeyWindow, "\(context) window visibility")
+        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds), "\(context) bitmap allocation")
         view.cacheDisplay(in: view.bounds, to: bitmap)
-        return bitmap
+        #expect(bitmap.size.width == 390 && bitmap.size.height > 150, "\(context) sheet size")
+        let png = try #require(bitmap.representation(using: .png, properties: [:]), "\(context) PNG encoding")
+        #expect(png.prefix(8) == Data([137, 80, 78, 71, 13, 10, 26, 10]), "\(context) PNG signature")
+        let decoded = try #require(NSBitmapImageRep(data: png), "\(context) PNG decoding")
+        #expect(decoded.pixelsWide == bitmap.pixelsWide && decoded.pixelsHigh == bitmap.pixelsHigh, "\(context) PNG dimensions")
+        return (bitmap, png)
+    }
+
+    private func expectNotice(_ notice: String, in withNotice: NSBitmapImageRep,
+                              comparedTo withoutNotice: NSBitmapImageRep, context: String) {
+        // An inserted text row pushes the footer down by its height plus the VStack spacing.
+        // Compare the same left-side pixels, clear of the right-aligned footer actions.
+        let top = Int(withoutNotice.size.height) - 52
+        let band = top..<(top + 27)
+        #expect(withNotice.size.height > withoutNotice.size.height + 20, "\(context) added row for \(notice)")
+        #expect(!hasTextInk(in: withoutNotice, band: band), "\(context) empty baseline for \(notice)")
+        #expect(hasTextInk(in: withNotice, band: band), "\(context) visible pixels for \(notice)")
+    }
+
+    private func hasTextInk(in bitmap: NSBitmapImageRep, band: Range<Int>) -> Bool {
+        let scale = Double(bitmap.pixelsWide) / bitmap.size.width
+        let columns = Int(24 * scale)..<Int(180 * scale)
+        let rows = Int(Double(band.lowerBound) * scale)..<Int(Double(band.upperBound) * scale)
+        guard let background = bitmap.colorAt(x: 10, y: rows.lowerBound)?.usingColorSpace(.deviceRGB) else { return false }
+        return rows.contains { y in
+            columns.contains { x in
+                guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                return abs(pixel.whiteEquivalent - background.whiteEquivalent) > 0.35
+            }
+        }
+    }
+
+    private struct ScreenshotFailure: Error, CustomStringConvertible {
+        let stage: String
+        let cause: Error
+
+        var description: String { "\(stage) failed: \(String(reflecting: cause))" }
+    }
+
+    private func checking<T>(_ stage: String, _ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch {
+            throw ScreenshotFailure(stage: stage, cause: error)
+        }
     }
 
     private func waitForModel(_ model: ExportSheetModel) async {

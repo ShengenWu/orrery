@@ -213,7 +213,7 @@ struct ExportDestination {
             name.append(character)
             bytes += count
         }
-        if name.isEmpty { name = String(localized: "策略") }
+        if name.isEmpty { name = String(localized: "策略曲线") }
         let day = date.formatted(
             Date.ISO8601FormatStyle(dateSeparator: .dash, timeZone: .current).year().month().day()
         )
