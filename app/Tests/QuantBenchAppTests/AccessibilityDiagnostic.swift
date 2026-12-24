@@ -6,8 +6,8 @@ func dumpAccessibilityDiagnostic(_ label: String, _ root: NSView) {
     func walk(_ node: Any, _ depth: Int) {
         guard depth < 30, let element = node as? NSObject,
               seen.insert(ObjectIdentifier(element)).inserted else { return }
-        let role = element.accessibilityAttributeValue(.role) ?? "nil"
-        let identifier = element.accessibilityAttributeValue(.identifier) ?? "nil"
+        let role = String(describing: (element as? any NSAccessibilityProtocol)?.accessibilityRole())
+        let identifier = (element as? any NSAccessibilityProtocol)?.accessibilityIdentifier() ?? "nil"
         print("AXDIAG \(label) depth=\(depth) class=\(type(of: node)) role=\(role) id=\(identifier)")
         for child in element.accessibilityAttributeValue(.children) as? [Any] ?? [] { walk(child, depth + 1) }
     }

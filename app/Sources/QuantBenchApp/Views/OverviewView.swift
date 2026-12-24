@@ -1299,6 +1299,10 @@ struct DsrCard: View {
         try? await client.fetchRunDsr(runId: runId)
     }
 
+    static func current(_ report: RunDsr?, runId: String) -> RunDsr? {
+        report?.runId == runId ? report : nil
+    }
+
     static func isFlagged(_ report: RunDsr) -> Bool {
         (report.effectiveDsr ?? 0) < 0.95 || !(report.reason ?? "").isEmpty
     }
@@ -1311,7 +1315,16 @@ struct DsrCard: View {
     }
 
     var body: some View {
-        let current = report?.runId == runId ? report : nil
+        content.task(id: RefreshID(runId: runId, runIds: runIds)) {
+            hover = DsrHoverState()
+            report = nil
+            let result = await Self.load(client: client, runId: runId)
+            if !Task.isCancelled { report = result }
+        }
+    }
+
+    var content: some View {
+        let current = Self.current(report, runId: runId)
         let flagged = current.map(Self.isFlagged) ?? false
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let refresh = RefreshID(runId: runId, runIds: runIds)
@@ -1320,7 +1333,7 @@ struct DsrCard: View {
             get: { current != nil && hover.isPresented },
             set: { if !$0 { hover.dismissed(at: .now) } }
         )
-        Button { hover.click(isEnabled: current != nil, at: .now) } label: {
+        return Button { hover.click(isEnabled: current != nil, at: .now) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("防过拟合 DSR")
@@ -1359,12 +1372,6 @@ struct DsrCard: View {
             case .open: hover.openTimerFired(isEnabled: current != nil)
             case .close: hover.closeTimerFired(at: .now)
             }
-        }
-        .task(id: refresh) {
-            hover = DsrHoverState()
-            report = nil
-            let result = await Self.load(client: client, runId: runId)
-            if !Task.isCancelled { report = result }
         }
     }
 

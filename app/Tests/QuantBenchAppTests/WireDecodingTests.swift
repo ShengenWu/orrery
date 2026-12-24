@@ -210,8 +210,8 @@ struct RunFactTests {
         let audit = SnoopingGuard(oosWindow: [], oosAccessCount: 3, isTrulyUnseen: false, complianceWarnings: [])
         var result: RunDsr?
         let binding = Binding<RunDsr?>(get: { result }, set: { result = $0 })
-        func card(_ id: String) -> DsrCard {
-            DsrCard(client: client, runId: id, audit: audit, report: binding)
+        func card(_ id: String) -> some View {
+            DsrCard(client: client, runId: id, audit: audit, report: binding).content
         }
         let controller = NSHostingController(rootView: card("good"))
         let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 180, height: 140),
@@ -224,15 +224,21 @@ struct RunFactTests {
         }
         let initial = size()
         #expect(initial.width > 0 && initial.height > 0)
+        #expect(DsrCard.current(result, runId: "good") == nil)
         let metric = NSHostingController(rootView: MetricTile(label: "样本外年化", value: "0%", detail: "基准同期 0%"))
         let reference = metric.sizeThatFits(in: CGSize(width: 180, height: 140))
         #expect(initial.height == reference.height)
         let loaded = try #require(await DsrCard.load(client: client, runId: "good"))
-        result = loaded
         controller.rootView = card("good")
+        result = loaded
         #expect(size() == initial)
+        #expect(result?.runId == "good")
+        #expect(DsrCard.current(result, runId: "good")?.runId == "good")
         controller.rootView = card("missing")
+        result = loaded
         #expect(size() == initial)
+        #expect(result?.runId == "good")
+        #expect(DsrCard.current(result, runId: "missing") == nil)
         #expect(!window.isVisible)
     }
 
