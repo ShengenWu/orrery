@@ -84,7 +84,20 @@ struct EngineErrorTextTests {
               "A newer request replaced this preview.",
               "此预览已被更新的请求替代。",
               "此預覽已被更新的請求取代。"),
-    ]
+    ] + ["15m", "30m", "2h", "1w"].map { frequency in
+        Example("timeframe_finer_than_source", ["timeframe": "4h", "frequency": frequency],
+                "Timeframe 4h is finer than source frequency \(frequency).",
+                "周期 4h 小于数据源频率 \(frequency) 对应的周期。",
+                "週期 4h 小於資料來源頻率 \(frequency) 對應的週期。")
+    }
+
+    @Test(arguments: ["abc", "15x", "", "15m\n"])
+    func invalidFrequencyPreservesTheOriginalMessage(frequency: String) {
+        let fallback = "Original engine message"
+        #expect(EngineErrorText.message(code: "timeframe_finer_than_source",
+                                       params: ["timeframe": "4h", "frequency": frequency],
+                                       fallback: fallback) == fallback)
+    }
 
     @Test func invalidOrUnrecognizedMetadataPreservesTheOriginalMessage() {
         let fallback = "Original engine message"

@@ -33,14 +33,14 @@ struct DsrHoverTests {
         #expect(state.timer?.delay == .milliseconds(250))
         state.hoverPopover(true)
         #expect(state.timer == nil)
-        state.closeTimerFired()
+        state.closeTimerFired(at: .now)
         #expect(state.isPresented)
         state.hoverCard(true)
         state.hoverPopover(false)
         #expect(state.timer == nil)
         state.hoverCard(false)
         #expect(state.timer == .close)
-        state.closeTimerFired()
+        state.closeTimerFired(at: .now)
         #expect(!state.isPresented)
     }
 
@@ -49,14 +49,14 @@ struct DsrHoverTests {
         var state = DsrHoverState()
         state.hoverCard(true)
         if alreadyHoveredOpen { state.openTimerFired() }
-        state.click()
+        state.click(at: .now)
         #expect(state.isPresented && state.pinned)
         state.hoverCard(false)
         #expect(state.timer == nil)
-        state.closeTimerFired()
+        state.closeTimerFired(at: .now)
         #expect(state.isPresented)
         state.hoverCard(true)
-        state.click()
+        state.click(at: .now)
         #expect(!state.isPresented && !state.pinned)
         #expect(state.timer == nil)
     }
@@ -64,9 +64,9 @@ struct DsrHoverTests {
     @Test func dismissalClearsPinAndRequiresAnotherCardEntry() {
         var state = DsrHoverState()
         state.hoverCard(true)
-        state.click()
+        state.click(at: .now)
         state.hoverPopover(true)
-        state.dismissed()
+        state.dismissed(at: .now)
         #expect(!state.isPresented && !state.pinned && !state.overPopover)
         #expect(state.timer == nil)
         state.openTimerFired()
@@ -78,11 +78,24 @@ struct DsrHoverTests {
         #expect(state.isPresented)
     }
 
+    @Test(arguments: [300, 400])
+    func dismissalSuppressesClickUntilCooldownEnds(milliseconds: Int) {
+        var state = DsrHoverState()
+        let now = ContinuousClock.Instant.now
+        state.click(at: now)
+        let dismissedAt = now + .seconds(1)
+        state.dismissed(at: dismissedAt)
+        state.click(at: dismissedAt + .milliseconds(100))
+        #expect(!state.isPresented && !state.pinned)
+        state.click(at: dismissedAt + .milliseconds(milliseconds))
+        #expect(state.isPresented && state.pinned)
+    }
+
     @Test func loadingRejectsClickAndPendingOpen() {
         var state = DsrHoverState()
         state.hoverCard(true)
         state.hoverPopover(true)
-        state.click(isEnabled: false)
+        state.click(isEnabled: false, at: .now)
         state.openTimerFired(isEnabled: false)
         #expect(!state.isPresented && !state.pinned && !state.overPopover)
     }

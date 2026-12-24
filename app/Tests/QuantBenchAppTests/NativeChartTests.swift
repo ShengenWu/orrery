@@ -7,6 +7,36 @@ struct NativeChartTests {
     private typealias Point = NativeChartModel.Point
     private typealias Math = NativeChartMath
 
+    @Test func multiLineReadoutIncludesNamesAndPreservesUnnamedValues() {
+        let points = [Point(x: 0, y: 1.25)]
+        let named = NativeChartModel.Line(points: points, color: .blue, width: 1, name: "Q1")
+        let other = NativeChartModel.Line(points: points, color: .green, width: 1, name: "Q5")
+        let unnamed = NativeChartModel.Line(points: points, color: .red, width: 1)
+        let chart = NativeChartModel(lines: [named, other, unnamed], yAxis: .multiple)
+        #expect(chart.lines.map { chart.hoverValue($0.points[0].y, name: $0.name) } == ["Q1 1.25×", "Q5 1.25×", "1.25×"])
+        let single = NativeChartModel(lines: [named], yAxis: .multiple)
+        #expect(single.hoverValue(1.25, name: named.name) == "1.25×")
+        let unnamedChart = NativeChartModel(lines: [unnamed, unnamed], yAxis: .percent(digits: 0))
+        #expect(unnamedChart.hoverValue(0.0125, name: unnamed.name) == QB.pct(0.0125, digits: 2))
+    }
+
+    @Test(arguments: [
+        ("2024-07-08", "2024-07-08"),
+        ("2024-07-08T00:00:00Z", "2024-07-08 00:00"),
+        ("2024-07-08T09:30:00Z", "2024-07-08 09:30"),
+    ])
+    func quantileHoverHeadingUsesEvaluationLabelsForHourlySource(label: String, expected: String) throws {
+        let source = try decodeWire(SourceInfo.self, from: """
+        {"id":"hourly","name":"Hourly","market":"US","frequency":"1h","timezone":"UTC",
+         "currency":"USD","adjustment":"raw","path":"fixture","adapter":"csv","fields":["close"],"memberships":[]}
+        """)
+        let curve = QuantileCurve(quantile: 1, label: "Q1", points: [.init(date: label, value: 1)])
+        let style = FactorsView.quantileTimeStyle(curves: [curve], timezone: source.timezone)
+        let chart = NativeChartModel(yAxis: .multiple, timeAxisGranularity: style)
+        let date = try #require(QB.date(label))
+        #expect(chart.hoverHeading(at: date.timeIntervalSinceReferenceDate) == expected)
+    }
+
     @Test func hoverHeadingUsesExplicitBarTimeGranularity() throws {
         let midnight = try #require(QB.date("2024-07-08T00:00:00Z")).timeIntervalSinceReferenceDate
         let noon = midnight + 43_200
