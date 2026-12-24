@@ -1,4 +1,5 @@
 mod columnar;
+mod labels;
 mod migration;
 mod research;
 mod run_files;
@@ -340,6 +341,7 @@ impl Store {
         )?;
         let runs = migration::open(&mut conn, state_dir, hooks)?;
         research::migrate(&mut conn)?;
+        labels::init(&conn)?;
         let store = Self {
             writer: Mutex::new(conn),
             readers: ReadPool::open(&db_path)?,
