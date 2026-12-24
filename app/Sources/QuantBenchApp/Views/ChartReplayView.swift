@@ -197,6 +197,7 @@ struct ChartReplayView: View {
                     Text(verbatim: s.name).tag(Optional(s.id))
                 }
             }
+            .accessibilityIdentifier("chart-source")
             .frame(minWidth: 0, maxWidth: 210)
             .clipped()
 

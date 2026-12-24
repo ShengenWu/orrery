@@ -229,6 +229,10 @@ struct FloatingRailOverlay: View {
     @State private var introCompleted = false
     @State private var landingPulseToken: Int?
 
+    static func shouldPulse(completed: Bool, reduceMotion: Bool) -> Bool {
+        completed && !reduceMotion
+    }
+
     var body: some View {
         let introCompleted = self.introCompleted
         let toast = appState.agentToast
@@ -310,7 +314,7 @@ struct FloatingRailOverlay: View {
                             onFinished: { completed in
                                 if completed { launchIntroPlayed = true }
                                 self.introCompleted = true
-                                if completed && !reduceMotion {
+                                if Self.shouldPulse(completed: completed, reduceMotion: reduceMotion) {
                                     let token = appState.gazePulseToken + 1
                                     landingPulseToken = token
                                     appState.gazePulseToken = token

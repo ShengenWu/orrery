@@ -522,6 +522,7 @@ struct OverviewView: View {
                                     .lineLimit(1)
                                     .frame(width: 200, alignment: .leading)
                                 Slider(value: $sig.weight, in: -1.0...1.0, step: 0.05)
+                                    .accessibilityIdentifier("sandbox-weight-\(sig.factorId)")
                                     .onChange(of: sig.weight) { _, _ in schedulePreview(baseRun: baseRun) }
                                 Text(String(format: "%+.2f", sig.weight))
                                     .font(.callout.monospacedDigit())
@@ -1294,6 +1295,10 @@ struct DsrCard: View {
     @Binding var report: RunDsr?
     @State private var hover = DsrHoverState()
 
+    static func load(client: EngineClient, runId: String) async -> RunDsr? {
+        try? await client.fetchRunDsr(runId: runId)
+    }
+
     static func isFlagged(_ report: RunDsr) -> Bool {
         (report.effectiveDsr ?? 0) < 0.95 || !(report.reason ?? "").isEmpty
     }
@@ -1358,7 +1363,7 @@ struct DsrCard: View {
         .task(id: refresh) {
             hover = DsrHoverState()
             report = nil
-            let result = try? await client.fetchRunDsr(runId: runId)
+            let result = await Self.load(client: client, runId: runId)
             if !Task.isCancelled { report = result }
         }
     }

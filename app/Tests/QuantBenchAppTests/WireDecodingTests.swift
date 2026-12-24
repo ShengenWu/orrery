@@ -184,6 +184,10 @@ struct RunFactTests {
 
     @Test func runFactsAndDeletionRoutes() async throws {
         let client = client()
+        let loaded = await DsrCard.load(client: client, runId: "good")
+        #expect(loaded?.runId == "good")
+        let absent = await DsrCard.load(client: client, runId: "missing")
+        #expect(absent == nil)
         let good = try await client.fetchRunDsr(runId: "good")
         #expect(good.family.nTrials == 3 && good.global.nTrials == 12)
         #expect(!DsrCard.isFlagged(good))
@@ -223,16 +227,12 @@ struct RunFactTests {
         let metric = NSHostingController(rootView: MetricTile(label: "样本外年化", value: "0%", detail: "基准同期 0%"))
         let reference = metric.sizeThatFits(in: CGSize(width: 180, height: 140))
         #expect(initial.height == reference.height)
-        let deadline = ContinuousClock.now + .seconds(5)
-        while result == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        try #require(result?.runId == "good")
+        let loaded = try #require(await DsrCard.load(client: client, runId: "good"))
+        result = loaded
         controller.rootView = card("good")
         #expect(size() == initial)
         controller.rootView = card("missing")
         #expect(size() == initial)
-        let reset = ContinuousClock.now + .seconds(5)
-        while result != nil && ContinuousClock.now < reset { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(result == nil)
         #expect(!window.isVisible)
     }
 

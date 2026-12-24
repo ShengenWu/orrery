@@ -165,7 +165,7 @@ struct WindowHitTestingTests {
             state.introFinished && !mounted && self.introInput(in: content) == nil
         }
         #expect(preferences.object(forKey: "launchIntroPlayed") as? Bool == true)
-        #expect(state.gazePulseToken == (startPlayed ? 0 : 1))
+        #expect(state.gazePulseToken == (startPlayed || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 1))
         setPlayed(false, in: preferences)
         try await Task.sleep(for: .seconds(1))
         content.layoutSubtreeIfNeeded()

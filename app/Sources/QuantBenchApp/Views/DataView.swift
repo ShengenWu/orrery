@@ -315,6 +315,7 @@ struct DataView: View {
                     GridRow {
                         Text("数据路径").foregroundStyle(.secondary)
                         Text(verbatim: s.path).font(.callout.monospaced()).textSelection(.enabled)
+                            .accessibilityIdentifier("source-detail-path")
                     }
                     GridRow {
                         Text("适配器").foregroundStyle(.secondary)
@@ -795,6 +796,7 @@ private struct RegisterSourceSheet: View {
                     Text("5 分钟 (5m)", bundle: localizationBundle).tag("5m")
                     Text("1 分钟 (1m)", bundle: localizationBundle).tag("1m")
                 }
+                .accessibilityIdentifier("source-frequency")
                 TextField(String(localized: "时区", bundle: localizationBundle), text: $timezone)
                     .focused($focusedField, equals: .timezone)
                 TextField(String(localized: "币种", bundle: localizationBundle), text: $currency)
