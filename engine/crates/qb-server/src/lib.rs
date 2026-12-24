@@ -1,3 +1,7 @@
+mod labels;
+mod probe;
+mod factor_check;
+mod analytics;
 mod bars;
 mod datasets;
 mod error_codes;
@@ -1894,6 +1898,10 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
     Router::new()
         .merge(datasets::router())
         .merge(research::router())
+        .merge(labels::router())
+        .merge(probe::router())
+        .merge(factor_check::router())
+        .merge(analytics::router())
         .route("/api/v1/health", get(health))
         .route("/api/v1/workspace", get(get_workspace))
         .route("/api/v1/schemas", get(get_schemas))
@@ -1978,7 +1986,7 @@ fn typed_err_resp(status: StatusCode, error: &anyhow::Error, message: impl ToStr
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "engine": "quant-bench-engine", "version": "0.2.0" }))
+    Json(serde_json::json!({ "status": "ok", "engine": "quant-bench-engine", "version": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn get_workspace(State(st): State<Arc<EngineState>>) -> Result<impl IntoResponse, ApiError> {
@@ -2670,6 +2678,25 @@ mod tests {
     use qb_schema::{TradeRecord, TradeSide};
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn health_version_matches_package() {
+        async fn request(
+            mut service: impl axum::ServiceExt<axum::extract::Request, Response = Response, Error = std::convert::Infallible>,
+            request: axum::extract::Request,
+        ) -> Response {
+            std::future::poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+            service.call(request).await.unwrap()
+        }
+        let router = Router::new().route("/api/v1/health", get(health));
+        let req = axum::extract::Request::get("/api/v1/health")
+            .body(axum::body::Body::empty()).unwrap();
+        let response = request(router, req).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    }
 
     #[cfg(unix)]
     mod raw_split_evidence {

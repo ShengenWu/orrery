@@ -146,7 +146,7 @@ where
             "initialize" => ok(json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
-                "serverInfo": { "name": "quant-bench-mcp", "version": "0.2.0" },
+                "serverInfo": { "name": "quant-bench-mcp", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": INSTRUCTIONS
             })),
             "notifications/initialized" => None,
@@ -1706,6 +1706,7 @@ mod tests {
         let responses: Vec<Value> = std::str::from_utf8(&output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(responses.len(), 9);
+        assert_eq!(responses[0]["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
         for (i, response) in responses.iter().enumerate() {
             assert_eq!(response["id"], i + 1);
             assert!(response.get("result").is_some(), "{response}");
