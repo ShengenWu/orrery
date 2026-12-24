@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -155,6 +155,9 @@ where
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let call = async {
+                    if is_offline_tool(name) {
+                        return dispatch_tool(&client, "", name, args).await;
+                    }
                     if let Some(path) = app_pointer {
                         let current = AppTarget::read(path);
                         if current.as_ref().ok() != target.as_ref() {
@@ -237,6 +240,10 @@ where
     Ok(())
 }
 
+fn is_offline_tool(name: &str) -> bool {
+    matches!(name, "get_guide" | "scaffold_adapter")
+}
+
 async fn dispatch_with_resolver<F, Fut>(
     client: &reqwest::Client,
     cached_url: &mut Option<String>,
@@ -248,7 +255,7 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    if matches!(name, "get_guide" | "scaffold_adapter") {
+    if is_offline_tool(name) {
         return dispatch_tool(client, "", name, args).await;
     }
     if cached_url.is_none() {
@@ -349,6 +356,13 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value> {
 }
 
 fn tool_definitions() -> Value {
+    let label_kind = json!({ "type": "string", "enum": ["factor", "run"] });
+    let label_filters = json!({
+        "tag": { "type": "string", "description": "Match this tag case-insensitively." },
+        "include_archived": { "type": "boolean", "default": false }
+    });
+    let mut label_list_properties = label_filters.clone();
+    label_list_properties["kind"] = label_kind.clone();
     let exported = qb_schema::export_all_schemas();
     let mut correlation_input_schema = mcp_input_schema(&exported, "FactorCorrelationRequest", &[]);
     correlation_input_schema["properties"]["factor_ids"]["minItems"] = json!(2);
@@ -504,13 +518,22 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_factors",
-            "description": "List registered factors. DSL factors carry derived `requires` (fields) and `scope` (time_series / cross_sectional); artifact factors carry `coverage`.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "List registered factors, excluding archived factors by default. Archiving does not affect DSR trial counts. DSL factors carry derived `requires` (fields) and `scope` (time_series / cross_sectional); artifact factors carry `coverage`.",
+            "inputSchema": { "type": "object", "properties": label_filters.clone() }
         },
         {
             "name": "register_factor",
             "description": "Register a DSL factor ({type: \"dsl\", expression}) or a Parquet/CSV artifact ({type: \"artifact\", path, date_col?, symbol_col?, value_col?}). Set parent_factor_id when deriving it from a registered factor. Factors never bind data. 写公式前先读 qb://guides/factor-dsl Set created_by to your own name (for example \"Claude\" or \"Codex\"); it defaults to \"Agent\".",
             "inputSchema": factor_input_schema
+        },
+        {
+            "name": "validate_factor",
+            "description": "Validate a DSL expression and optionally check the required fields against a registered data source. Returns ok=false with a diagnostic for an invalid expression.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": { "type": "object", "required": ["expression"], "properties": {
+                "expression": { "type": "string" },
+                "source_id": { "type": "string" }
+            } }
         },
         {
             "name": "factor_correlation",
@@ -540,8 +563,34 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_runs",
-            "description": "List all backtest runs with their universe, source, window, IS/OOS metrics, benchmark comparison and verdict.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "List backtest runs with their universe, source, window, IS/OOS metrics, benchmark comparison and verdict. Archived runs are excluded by default. Archiving does not affect DSR trial counts.",
+            "inputSchema": { "type": "object", "properties": label_filters }
+        },
+        {
+            "name": "list_labels",
+            "description": "List factor and run labels, excluding archived items by default. Returns a labels array.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": { "type": "object", "properties": label_list_properties }
+        },
+        {
+            "name": "set_labels",
+            "description": "Replace the tags or change the archive status of a factor or run. Omitted fields keep their current values.",
+            "inputSchema": { "type": "object", "required": ["kind", "id"], "properties": {
+                "kind": label_kind,
+                "id": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "archived": { "type": "boolean" }
+            } }
+        },
+        {
+            "name": "get_run_analytics",
+            "description": "Get monthly returns, rolling statistics, benchmark-relative metrics and drawdown durations for a saved run.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": { "type": "object", "required": ["run_id"], "properties": {
+                "run_id": { "type": "string" },
+                "segment": { "type": "string", "enum": ["full", "in_sample", "out_of_sample"] },
+                "rolling_bars": { "type": "integer", "description": "Rolling window in bars. Omit to use the engine default." }
+            } }
         },
         {
             "name": "get_run_evidence",
@@ -1070,6 +1119,14 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
     let get = |path: &str| request(reqwest::Method::GET, url(path));
     let post = |path: &str| request(reqwest::Method::POST, url(path));
     let patch = |path: &str| request(reqwest::Method::PATCH, url(path));
+    let labels = |kind: Option<&Value>| {
+        let query = [
+            ("kind", kind),
+            ("tag", args.get("tag")),
+            ("include_archived", args.get("include_archived")),
+        ].into_iter().filter_map(|(key, value)| value.map(|value| (key, value))).collect::<Vec<_>>();
+        get("/api/v1/labels").query(&query)
+    };
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let hypothesis_url = |action: Option<&str>| -> Result<String> {
         let id = s("hypothesis_id");
@@ -1203,7 +1260,38 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
             let (_, out) = run_local(exe, a, None).await?;
             return Ok(Value::String(out));
         }
-        "list_factors" => get("/api/v1/factors").send().await?,
+        "list_factors" | "list_runs" => {
+            let (path, kind, id_key) = if name == "list_factors" {
+                ("/api/v1/factors", "factor", "id")
+            } else {
+                ("/api/v1/runs", "run", "run_id")
+            };
+            let mut body = engine_json(get(path).send().await?).await?;
+            if args.get("include_archived").and_then(Value::as_bool) != Some(true) || args.get("tag").is_some() {
+                let labels = engine_json(labels(Some(&json!(kind))).send().await?).await?;
+                let labels = labels["labels"].as_array().context("invalid labels response from the engine")?;
+                let ids = labels.iter().map(|label| {
+                    label["id"].as_str().context("invalid label ID from the engine")
+                }).collect::<Result<HashSet<_>>>()?;
+                let items = body.as_array_mut().context("invalid list response from the engine")?;
+                items.retain(|item| item[id_key].as_str().is_some_and(|id| ids.contains(id)));
+            }
+            return Ok(body);
+        }
+        "list_labels" => labels(args.get("kind")).send().await?,
+        "set_labels" => {
+            let kind = s("kind");
+            let id = s("id");
+            if [&kind, &id].into_iter().any(|part| matches!(part.as_str(), "" | "." | "..")) {
+                bail!("set_labels requires a valid kind and id");
+            }
+            let mut target = reqwest::Url::parse(&url("/api/v1/labels"))?;
+            target.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?.extend([kind, id]);
+            let body: Map<_, _> = ["tags", "archived"].into_iter()
+                .filter_map(|key| args.get(key).map(|value| (key.into(), value.clone()))).collect();
+            request(reqwest::Method::PATCH, target.into()).json(&body).send().await?
+        }
+        "validate_factor" => post("/api/v1/factors/validate").json(&args).send().await?,
         "register_factor" | "create_factor" => post("/api/v1/factors").json(&args).send().await?,
         "factor_correlation" => post("/api/v1/factors/correlation").json(&args).send().await?,
         "evaluate_factor" => {
@@ -1236,7 +1324,6 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         }
         "get_trial_counts" => get("/api/v1/trials").send().await?,
         "import_run" => post("/api/v1/runs/import").json(&args).send().await?,
-        "list_runs" => get("/api/v1/runs").send().await?,
         "create_sweep" => post("/api/v1/sweeps").json(&args).send().await?,
         "list_sweeps" => get("/api/v1/sweeps").send().await?,
         "get_sweep" | "cancel_sweep" => {
@@ -1286,16 +1373,23 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
             }
             return Ok(body);
         }
-        "get_run_dsr" => {
+        "get_run_dsr" | "get_run_analytics" => {
             let id = s("run_id");
             if id.trim().is_empty() {
                 bail!("{name} requires run_id");
             }
+            let resource = if name == "get_run_dsr" { "dsr" } else { "analytics" };
+            if resource == "analytics" && matches!(id.as_str(), "." | "..") {
+                bail!("invalid run_id");
+            }
             let mut target = reqwest::Url::parse(&url("/api/v1/runs"))?;
-            target.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?.extend([id.as_str(), "dsr"]);
+            target.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?.extend([id.as_str(), resource]);
             let mut req = request(reqwest::Method::GET, target.into());
             if let Some(segment) = args.get("segment").and_then(Value::as_str) {
                 req = req.query(&[("segment", segment)]);
+            }
+            if resource == "analytics" && let Some(rolling_bars) = args.get("rolling_bars") {
+                req = req.query(&[("rolling_bars", rolling_bars)]);
             }
             req.send().await?
         }
@@ -1408,13 +1502,9 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         "ui_focus" => post("/api/v1/ui/focus").json(&args).send().await?,
         _ => bail!("unknown tool '{}'", name),
     };
-    let status = resp.status();
     let total = resp.headers().get("x-total-count").and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    let mut body: Value = resp.json().await?;
-    if !status.is_success() {
-        bail!("HTTP {}: {}", status, body.get("error").cloned().unwrap_or(body));
-    }
+    let mut body = engine_json(resp).await?;
     match name {
         "evaluate_factor" | "factor_correlation" if !include_series => {
             summarize_array(&mut body, "ic_series");
@@ -1431,6 +1521,18 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         }
         _ => Ok(body),
     }
+}
+
+async fn engine_json(resp: reqwest::Response) -> Result<Value> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json().await?);
+    }
+    let text = resp.text().await?;
+    if let Ok(body) = serde_json::from_str::<Value>(&text) {
+        bail!("HTTP {}: {}", status, body.get("error").cloned().unwrap_or(body));
+    }
+    bail!("HTTP {status}: {text}");
 }
 
 fn summarize_array(body: &mut Value, field: &str) {
@@ -1626,10 +1728,14 @@ mod tests {
         let server = tokio::spawn(async move {
             for (path, status, body) in [
                 ("/api/v1/runs", "200 OK", "[]"),
+                ("/api/v1/labels?kind=run", "200 OK", r#"{"labels":[]}"#),
                 ("/api/v1/workspace", "200 OK", r#"{"name":"研究室"}"#),
                 ("/api/v1/factors", "200 OK", r#"[{"id":"price"}]"#),
+                ("/api/v1/labels?kind=factor", "200 OK", r#"{"labels":[{"id":"price"}]}"#),
                 ("/api/v1/hypotheses", "200 OK", "[]"),
                 ("/api/v1/workspace", "503 Service Unavailable", r#"{"error":"unavailable"}"#),
+                ("/api/v1/runs", "200 OK", r#"[{"run_id":"archived"}]"#),
+                ("/api/v1/labels?kind=run", "503 Service Unavailable", r#"{"error":"labels unavailable"}"#),
             ] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
@@ -1648,7 +1754,7 @@ mod tests {
                 socket.get_mut().write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let input = ["list_runs", "list_factors", "list_hypotheses"].iter().enumerate()
+        let input = ["list_runs", "list_factors", "list_hypotheses", "list_runs"].iter().enumerate()
             .map(|(id, name)| json!({"id": id, "method": "tools/call", "params": {"name": name}}).to_string())
             .collect::<Vec<_>>().join("\n");
         let mut output = Vec::new();
@@ -1658,7 +1764,7 @@ mod tests {
         server.await.unwrap();
         let replies: Vec<Value> = std::str::from_utf8(&output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(replies.len(), 3);
+        assert_eq!(replies.len(), 4);
         for (index, hint) in [
             (0, "当前工作区「研究室」里还没有 回测记录。"),
             (2, "当前工作区里还没有 研究假设。"),
@@ -1675,8 +1781,11 @@ mod tests {
         let result = &replies[1]["result"];
         assert_eq!(result["content"].as_array().unwrap().len(), 1);
         assert_eq!(result["content"][0]["text"], serde_json::to_string_pretty(&json!([{"id":"price"}])).unwrap());
+        let result = &replies[3]["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], "Error: HTTP 503 Service Unavailable: \"labels unavailable\"");
         let tools = tool_definitions();
-        for tool in tools.as_array().unwrap().iter().filter(|t| t["name"].as_str().unwrap().starts_with("list_")) {
+        for tool in tools.as_array().unwrap().iter().filter(|t| t["name"].as_str().and_then(list_object).is_some()) {
             assert!(tool["description"].as_str().unwrap().ends_with("为空时返回 []。"));
             assert!(tool.get("outputSchema").is_none());
         }
@@ -1839,10 +1948,12 @@ mod tests {
             "create_hypothesis", "get_hypothesis", "archive_hypothesis", "create_finding",
             "list_factor_evals", "get_trial_counts", "get_run_evidence", "replay_run",
             "get_run_dsr", "create_sweep", "get_sweep", "list_sweeps", "cancel_sweep", "list_local_strategies",
+            "list_labels", "set_labels", "validate_factor", "get_run_analytics",
         ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }
         assert!(names.iter().all(|name| !name.contains("grant")));
+        assert!(!names.contains(&"probe"));
         for tool in arr {
             let name = tool["name"].as_str().unwrap();
             let schema = &tool["inputSchema"];
@@ -1965,6 +2076,10 @@ mod tests {
             ("get_trial_counts", "GET /api/v1/trials", json!({}), None),
             ("get_run_dsr", "GET /api/v1/runs/saved/dsr", json!({"run_id":"saved"}), None),
             ("get_run_dsr", "GET /api/v1/runs/study%2F2024/dsr?segment=out_of_sample", json!({"run_id":"study/2024","segment":"out_of_sample"}), None),
+            ("list_labels", "GET /api/v1/labels?kind=run&tag=alpha+%26+beta&include_archived=true", json!({"kind":"run","tag":"alpha & beta","include_archived":true}), None),
+            ("set_labels", "PATCH /api/v1/labels/factor/study%2F2024%3F", json!({"kind":"factor","id":"study/2024?","archived":true}), Some(json!({"archived":true}))),
+            ("validate_factor", "POST /api/v1/factors/validate", json!({"expression":"close","source_id":"prices"}), Some(json!({"expression":"close","source_id":"prices"}))),
+            ("get_run_analytics", "GET /api/v1/runs/study%2F2024/analytics?segment=in_sample&rolling_bars=20", json!({"run_id":"study/2024","segment":"in_sample","rolling_bars":20}), None),
             ("create_sweep", "POST /api/v1/sweeps", json!({"base":{"hypothesis_id":"study"},"kind":{"type":"grid"}}), Some(json!({"base":{"hypothesis_id":"study"},"kind":{"type":"grid"}}))),
             ("get_sweep", "GET /api/v1/sweeps/study%2F2024", json!({"sweep_id":"study/2024"}), None),
             ("list_sweeps", "GET /api/v1/sweeps", json!({}), None),

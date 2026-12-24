@@ -97,6 +97,12 @@ enum Commands {
     /// List research hypotheses or approve additional out-of-sample access.
     #[command(subcommand)]
     Hypothesis(hypothesis::HypothesisCmd),
+    /// List, tag or archive research items.
+    #[command(subcommand)]
+    Labels(LabelsCmd),
+    /// Work with factor expressions.
+    #[command(subcommand)]
+    Factor(FactorCmd),
     /// Manage categorical datasets for a workspace.
     Dataset {
         #[command(subcommand)]
@@ -106,6 +112,47 @@ enum Commands {
     Strategy {
         #[command(subcommand)]
         command: StrategyCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum LabelsCmd {
+    /// List labels for factors and runs.
+    List {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        include_archived: bool,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Replace tags or change the archive status of a factor or run.
+    Set {
+        kind: String,
+        id: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long, conflicts_with = "unarchive")]
+        archive: bool,
+        #[arg(long)]
+        unarchive: bool,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum FactorCmd {
+    /// Validate the DSL expression and optionally check a registered source's fields.
+    Validate {
+        #[arg(allow_negative_numbers = true)]
+        expression: String,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
     },
 }
 
@@ -310,6 +357,10 @@ fn main() -> Result<()> {
         }
         Commands::Workspace(command) => workspace_cmd(command),
         Commands::Hypothesis(command) => tokio::runtime::Runtime::new()?.block_on(hypothesis::run(command)),
+        Commands::Labels(command) => tokio::runtime::Runtime::new()?.block_on(labels_cmd(command)),
+        Commands::Factor(FactorCmd::Validate { expression, source, workspace }) => {
+            tokio::runtime::Runtime::new()?.block_on(validate_factor(expression, source, &workspace))
+        }
         Commands::Mcp { engine_url, workspace, follow_app } => tokio::runtime::Runtime::new()?.block_on(async {
             if follow_app {
                 qb_mcp::run_stdio_mcp_following_app(|workspace| async move {
@@ -900,13 +951,17 @@ struct LocalDaemon {
 }
 
 async fn resolve_workspace_engine(workspace: &Path) -> Result<String> {
-    let absolute = fs::canonicalize(workspace)
-        .with_context(|| format!("workspace not found: {}; open it in Orrery to start the engine", workspace.display()))?;
-    LocalDaemon::for_workspace(&absolute).await?.map(|daemon| daemon.base)
-        .ok_or_else(|| anyhow!("no running engine for {}; open it in Orrery or run qb serve", absolute.display()))
+    Ok(LocalDaemon::require_for_workspace(workspace).await?.base)
 }
 
 impl LocalDaemon {
+    async fn require_for_workspace(workspace: &Path) -> Result<Self> {
+        let absolute = fs::canonicalize(workspace)
+            .with_context(|| format!("workspace not found: {}; open it in Orrery to start the engine", workspace.display()))?;
+        Self::for_workspace(&absolute).await?
+            .ok_or_else(|| anyhow!("no running engine for {}; open it in Orrery or run qb serve", absolute.display()))
+    }
+
     async fn for_workspace(workspace: &Path) -> Result<Option<Self>> {
         const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -974,6 +1029,53 @@ impl LocalDaemon {
             .unwrap_or(body);
         bail!("HTTP {status} from the local daemon: {error}");
     }
+}
+
+async fn labels_cmd(command: LabelsCmd) -> Result<()> {
+    use serde_json::json;
+
+    const LABELS: &str = "/api/v1/labels";
+    let response = match command {
+        LabelsCmd::List { kind, tag, include_archived, workspace } => {
+            let daemon = LocalDaemon::require_for_workspace(&workspace).await?;
+            let url = daemon.url(LABELS)?;
+            let query: Vec<_> = [("kind", kind), ("tag", tag)]
+                .into_iter().filter_map(|(key, value)| value.map(|value| (key, value))).collect();
+            LocalDaemon::check_status(daemon.client.get(url).query(&query)
+                .query(&[("include_archived", include_archived)]).send().await?).await?
+        }
+        LabelsCmd::Set { kind, id, tags, archive, unarchive, workspace } => {
+            anyhow::ensure!(
+                [&kind, &id].into_iter().all(|part| !matches!(part.as_str(), "" | "." | "..")),
+                "labels set requires a valid kind and id"
+            );
+            let daemon = LocalDaemon::require_for_workspace(&workspace).await?;
+            let mut url = daemon.url(LABELS)?;
+            url.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?.extend([kind, id]);
+            let mut body = json!({});
+            if !tags.is_empty() {
+                body["tags"] = json!(tags);
+            }
+            if archive || unarchive {
+                body["archived"] = json!(archive);
+            }
+            LocalDaemon::check_status(daemon.client.patch(url).json(&body).send().await?).await?
+        }
+    };
+    print_json_response(response).await
+}
+
+async fn validate_factor(expression: String, source: Option<String>, workspace: &Path) -> Result<()> {
+    let daemon = LocalDaemon::require_for_workspace(workspace).await?;
+    let body = serde_json::json!({ "expression": expression, "source_id": source });
+    let response = daemon.post_json(daemon.url("/api/v1/factors/validate")?, &body).await?;
+    print_json_response(response).await
+}
+
+async fn print_json_response(response: reqwest::Response) -> Result<()> {
+    let body: serde_json::Value = response.json().await?;
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
 }
 
 /// Return whether the reload was confirmed once a daemon's workspace identity is verified.
