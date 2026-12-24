@@ -17,6 +17,9 @@ private struct StrategyCharts {
 }
 
 struct OverviewView: View {
+    static let sandboxWeightRange = -1.0...1.0
+    static let sandboxWeightStep = 0.05
+
     enum SymbolSort: String, CaseIterable, Identifiable {
         case pnl = "按盈亏"
         case count = "按笔数"
@@ -521,8 +524,11 @@ struct OverviewView: View {
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1)
                                     .frame(width: 200, alignment: .leading)
-                                Slider(value: $sig.weight, in: -1.0...1.0, step: 0.05)
+                                Slider(value: $sig.weight, in: Self.sandboxWeightRange, step: Self.sandboxWeightStep)
                                     .accessibilityIdentifier("sandbox-weight-\(sig.factorId)")
+#if DEBUG
+                                    .layoutProbe("sandbox-weight-\(sig.factorId)", value: $sig.weight, range: Self.sandboxWeightRange, step: Self.sandboxWeightStep)
+#endif
                                     .onChange(of: sig.weight) { _, _ in schedulePreview(baseRun: baseRun) }
                                 Text(String(format: "%+.2f", sig.weight))
                                     .font(.callout.monospacedDigit())

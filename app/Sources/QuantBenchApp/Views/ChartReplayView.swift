@@ -161,6 +161,9 @@ struct ChartReplayView: View {
         return layout {
             chartSelectors
             replayControls
+#if DEBUG
+                .layoutProbe("chart-replay")
+#endif
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: Bool.self) { proxy in
@@ -198,6 +201,9 @@ struct ChartReplayView: View {
                 }
             }
             .accessibilityIdentifier("chart-source")
+#if DEBUG
+            .layoutProbe("chart-source")
+#endif
             .frame(minWidth: 0, maxWidth: 210)
             .clipped()
 

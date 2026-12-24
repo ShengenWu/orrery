@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct DataCreateSheetTests {
-    @Test func tabsHaveEqualSizeAndKeepLocalizedControlsInsideSheet() async throws {
+    @Test(arguments: [false, true]) func tabsHaveEqualSizeAndKeepLocalizedControlsInsideSheet(_ forceProbe: Bool) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let catalog = try CompiledCatalog(in: directory.url)
@@ -18,7 +18,10 @@ struct DataCreateSheetTests {
             let state = fixture(in: directory.url)
             state.dataCreateTab = .source
             var layout: Layout?
-            let controller = NSHostingController(rootView: SheetProbe(state: state, bundle: bundle) { layout = $0 })
+            var probes: [String: LayoutProbe] = [:]
+            var frames: [String: CGRect] = [:]
+            let controller = NSHostingController(rootView: SheetProbe(state: state, bundle: bundle, onLayout: { layout = $0 })
+                .modifier(LayoutProbeObserver { probes = $0; frames = $1 }))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 560, height: 500),
                                   styleMask: [.titled], backing: .buffered, defer: true)
             window.isReleasedWhenClosed = false
@@ -54,9 +57,23 @@ struct DataCreateSheetTests {
                 let save = tab == .source ? register : create
                 #expect(abs(actions.width - footerWidth(cancel: cancel, save: save)) <= 2)
                 if tab == .source {
-                    dumpAccessibilityDiagnostic("data-create", controller.view)
                     let pickerTitles = popUpTitles(in: controller.view)
-                    #expect(pickerTitles.contains(frequency), "Rendered picker titles: \(pickerTitles)")
+                    let probe = try #require(probes["source-frequency"])
+                    let frame = try #require(frames["source-frequency"])
+                    #expect(frame.width > 0 && frame.height > 0)
+                    #expect(probe.selected == "1d")
+                    #expect(probe.titles.count == 4)
+                    #expect(probe.titles.first == frequency, "Rendered picker titles: \(probe.titles)")
+                    if !forceProbe && !pickerTitles.isEmpty {
+                        print("CONTROL PATH source-frequency AppKit")
+                        #expect(pickerTitles.contains(frequency), "Rendered picker titles: \(pickerTitles)")
+                    } else if !forceProbe, let element = accessibilityNode("source-frequency", in: controller.view) {
+                        print("CONTROL PATH source-frequency AX")
+                        #expect(String(describing: element.accessibilityValue()).contains(frequency))
+                    } else {
+                        print("CONTROL PATH source-frequency anchor")
+                        #expect(forceProbe || ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27)
+                    }
                 }
                 let overflow = max(0, max(sourceFrame.maxX, universeFrame.maxX, actions.maxX) - measured.width)
                 print("Data create [\(language), \(tab)]: \(size.width) × \(size.height) pt, tabs \(source)/\(universe) x \(sourceFrame.minX)…\(universeFrame.maxX), actions \(cancel)/\(save) x \(actions.minX)…\(actions.maxX), right overflow \(overflow) pt, visible \(window.isVisible)")

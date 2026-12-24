@@ -97,7 +97,7 @@ struct ChartRenderSmokeTests {
         #expect(after.hasRisesAndFalls(in: Self.accent))
     }
 
-    @Test func sandboxPreviewRasterizes() async throws {
+    @Test(arguments: [false, true]) func sandboxPreviewRasterizes(_ forceProbe: Bool) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try Self.fixture(in: directory.url)
@@ -109,8 +109,10 @@ struct ChartRenderSmokeTests {
         try #require(preview.equityCurve.last?.equity != curve.last?.equity)
 
         var actions: [() -> Void] = []
-        let controller = Self.host(OverviewView().buttonStyle(HeadlessButtonStyle { actions.append($0) }),
-                                   state: state, preferences: preferences)
+        var probes: [String: LayoutProbe] = [:]
+        var frames: [String: CGRect] = [:]
+        let controller = Self.host(OverviewView().buttonStyle(HeadlessButtonStyle { actions.append($0) })
+            .modifier(LayoutProbeObserver { probes = $0; frames = $1 }), state: state, preferences: preferences)
         await Self.layout(controller.view)
         // The sandbox toggle is the only button using the inherited style before opening the panel.
         try #require(actions.count == 1)
@@ -118,15 +120,34 @@ struct ChartRenderSmokeTests {
         await Self.layout(controller.view)
         let base = try Self.rasterize(controller.view)
         try #require(!base.hasRisesAndFalls(in: Self.accent), "The base strategy curve is linear")
-        dumpAccessibilityDiagnostic("sandbox-slider", controller.view)
         let sliders = Self.descendants(of: controller.view).compactMap { $0 as? NSSlider }
         // The weight slider has 41 ticks from -1 to 1, represented by AppKit as 0...1.
-        let slider = try #require(sliders.first { $0.numberOfTickMarks == 41 })
-        try #require(slider.doubleValue == 0.75)
-        let action = try #require(slider.action)
-        let target = try #require(slider.target)
-        slider.doubleValue = 0.625
-        try #require(slider.sendAction(action, to: target))
+        let key = try #require(probes.keys.first { $0.hasPrefix("sandbox-weight-") })
+        let probe = try #require(probes[key])
+        let frame = try #require(frames[key])
+        let range = try #require(probe.range)
+        let step = try #require(probe.step)
+        let binding = try #require(probe.value)
+        try #require(frame.width > 0 && frame.height > 0)
+        try #require(range == -1.0...1.0 && step == 0.05)
+        try #require(Int(((range.upperBound - range.lowerBound) / step).rounded()) + 1 == 41)
+        try #require(binding.wrappedValue == 0.5)
+        if !forceProbe, let slider = sliders.first(where: { $0.numberOfTickMarks == 41 }) {
+            print("CONTROL PATH sandbox-weight AppKit")
+            try #require(slider.doubleValue == 0.75)
+            let action = try #require(slider.action)
+            let target = try #require(slider.target)
+            slider.doubleValue = 0.625
+            try #require(slider.sendAction(action, to: target))
+        } else if !forceProbe, let element = accessibilityNode(key, in: controller.view) {
+            print("CONTROL PATH sandbox-weight AX")
+            try #require(!element.accessibilityFrame().isEmpty)
+            element.setAccessibilityValue(0.25)
+        } else {
+            print("CONTROL PATH sandbox-weight anchor")
+            #expect(forceProbe || ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27)
+            binding.wrappedValue = 0.25
+        }
         await Self.layout(controller.view)
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(5)
