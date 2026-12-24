@@ -6,6 +6,7 @@ use qb_data::{
 };
 use qb_dsl::EvalContext;
 use qb_schema::{DateValuePoint, FactorCorrelation, FactorEvaluation, FactorScope, FactorSource, FactorSpec, QuantileCurve, Timeframe};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -155,6 +156,18 @@ pub fn evaluate_factor(
     n_quantiles: usize,
     window: [&str; 2],
 ) -> Result<FactorEvaluation> {
+    evaluate_factor_with_rank(panel, factor_mat, factor_id, forward_days, n_quantiles, window, None)
+}
+
+fn evaluate_factor_with_rank(
+    panel: &MarketPanel,
+    factor_mat: &[f64],
+    factor_id: &str,
+    forward_days: usize,
+    n_quantiles: usize,
+    window: [&str; 2],
+    mut rank_series: Option<&mut Vec<DateValuePoint>>,
+) -> Result<FactorEvaluation> {
     let bounds = bar_window_bounds(window[0], window[1])?;
     let t_len = panel.n_dates();
     let n_len = panel.n_symbols();
@@ -217,6 +230,9 @@ pub fn evaluate_factor(
         }
         if let Some(ric) = spearman(&xs, &ys) {
             rank_ics.push(ric);
+            if let Some(series) = &mut rank_series {
+                series.push(DateValuePoint { date: panel.bar_label(t), value: ric });
+            }
         }
 
         // Quantile portfolios (daily rebalanced 1-day open-to-open return for clean curve)
@@ -319,6 +335,174 @@ pub fn evaluate_factor(
         long_short_cagr,
         ic_series,
         quantile_curves,
+    })
+}
+
+pub struct HorizonEvaluation {
+    pub horizon: usize,
+    /// The original single-horizon statistics and curve, suitable for the research record.
+    pub legacy: Result<FactorEvaluation>,
+    pub rank_ic_series: Vec<DateValuePoint>,
+    pub staggered: Option<Result<StaggeredCurve>>,
+}
+
+pub struct StaggeredCurve {
+    pub quantile_curves: Vec<QuantileCurve>,
+    pub quantile_annual: Vec<f64>,
+    pub long_short_annual: f64,
+    pub turnover: f64,
+    pub cohorts: usize,
+}
+
+/// Score each requested horizon using the same panel and factor matrix.
+pub fn evaluate_factor_horizons(
+    panel: &MarketPanel,
+    factor_mat: &[f64],
+    factor_id: &str,
+    horizons: &[usize],
+    quantiles: usize,
+    window: [&str; 2],
+) -> Vec<HorizonEvaluation> {
+    horizons.iter().map(|&horizon| {
+        let mut rank_ic_series = Vec::new();
+        let legacy = evaluate_factor_with_rank(
+            panel, factor_mat, factor_id, horizon, quantiles, window, Some(&mut rank_ic_series),
+        );
+        let staggered = (horizon > 1).then(|| {
+            staggered_curve(panel, factor_mat, horizon, quantiles.max(2), window)
+        });
+        HorizonEvaluation { horizon, legacy, rank_ic_series, staggered }
+    }).collect()
+}
+
+/// Bartlett-kernel HAC t statistic and effective lag for the supplied ordered observations.
+pub fn newey_west(series: &[DateValuePoint], horizon: usize) -> (Option<f64>, usize) {
+    let n = series.len();
+    let lag = horizon.saturating_sub(1).min(n.saturating_sub(1));
+    if n < 2 {
+        return (None, lag);
+    }
+    let mean = series.iter().map(|p| p.value).sum::<f64>() / n as f64;
+    let residuals: Vec<_> = series.iter().map(|p| p.value - mean).collect();
+    let covariance = |k| {
+        residuals[k..].iter().zip(&residuals).map(|(a, b)| a * b).sum::<f64>() / n as f64
+    };
+    let mut variance = covariance(0);
+    for k in 1..=lag {
+        variance += 2.0 * (1.0 - k as f64 / (lag + 1) as f64) * covariance(k);
+    }
+    ((variance.is_finite() && variance > 1e-18).then(|| mean / (variance / n as f64).sqrt()), lag)
+}
+
+fn staggered_curve(
+    panel: &MarketPanel,
+    factor_mat: &[f64],
+    horizon: usize,
+    quantiles: usize,
+    window: [&str; 2],
+) -> Result<StaggeredCurve> {
+    let bounds = bar_window_bounds(window[0], window[1])?;
+    let n = panel.n_symbols();
+    let bars = (1..panel.n_dates().saturating_sub(1))
+        .filter(|&entry| panel.bars[entry - 1] >= bounds.start && panel.bars[entry + 1] < bounds.end);
+    let entries = bars.map(|entry| {
+        let t = entry - 1;
+        let mut members: Vec<_> = (0..n)
+            .filter(|&s| factor_mat[t * n + s].is_finite() && panel.is_member(t, s)
+                && panel.open_to_next_open_ret[entry * n + s].is_finite())
+            .collect();
+        let cohort = if members.len() >= quantiles.max(4) {
+            members.sort_by(|&a, &b| factor_mat[t * n + a].total_cmp(&factor_mat[t * n + b]));
+            (0..quantiles).map(|q| {
+                members[q * members.len() / quantiles..(q + 1) * members.len() / quantiles].to_vec()
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        (entry, cohort)
+    });
+    staggered_portfolios(panel, horizon, quantiles, entries)
+}
+
+/// Each entry supplies the symbols in each quantile, or an empty cohort for that bar.
+fn staggered_portfolios(
+    panel: &MarketPanel,
+    horizon: usize,
+    quantiles: usize,
+    entries: impl IntoIterator<Item = (usize, Vec<Vec<usize>>)>,
+) -> Result<StaggeredCurve> {
+    let n = panel.n_symbols();
+    let mut active = VecDeque::new();
+    let mut cohorts = 0;
+    let mut equity = vec![1.0; quantiles];
+    let mut curves: Vec<_> = (1..=quantiles).map(|quantile| QuantileCurve {
+        quantile, label: format!("Q{quantile}"), points: Vec::new(),
+    }).collect();
+    let mut previous_weights = vec![0.0; n];
+    let mut weights = vec![0.0; n];
+    let mut has_portfolio = false;
+    let mut turnovers = Vec::new();
+    for (bar, cohort) in entries {
+        while active.front().is_some_and(|(entry, _)| bar - entry >= horizon) {
+            active.pop_front();
+        }
+        if !cohort.is_empty() {
+            active.push_back((bar, cohort));
+            cohorts += 1;
+        }
+        weights.fill(0.0);
+        for (_, cohort) in &active {
+            let top = &cohort[quantiles - 1];
+            let weight = 1.0 / active.len() as f64 / top.len() as f64;
+            for &s in top {
+                weights[s] += weight;
+            }
+        }
+        // An empty bar liquidates the book; bars before the first cohort charge nothing.
+        if has_portfolio {
+            let change: f64 = weights.iter().zip(&previous_weights).map(|(w, prev)| (w - prev).abs()).sum();
+            turnovers.push(0.5 * change);
+        }
+        std::mem::swap(&mut weights, &mut previous_weights);
+        has_portfolio |= !active.is_empty();
+        // A bar with nothing held emits no point.
+        if active.is_empty() {
+            continue;
+        }
+        let returns = &panel.open_to_next_open_ret[bar * n..(bar + 1) * n];
+        let label = panel.bar_label(bar);
+        for q in 0..quantiles {
+            let (mut sum, mut count) = (0.0, 0);
+            for (_, cohort) in &active {
+                let (mut cohort_sum, mut members) = (0.0, 0);
+                for &s in &cohort[q] {
+                    if returns[s].is_finite() {
+                        cohort_sum += returns[s];
+                        members += 1;
+                    }
+                }
+                if members > 0 {
+                    sum += cohort_sum / members as f64;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                equity[q] *= 1.0 + sum / count as f64;
+                curves[q].points.push(DateValuePoint { date: label.clone(), value: equity[q] });
+            }
+        }
+    }
+    if curves.iter().all(|curve| curve.points.is_empty()) {
+        bail!("no valid bars for staggered quantile portfolios");
+    }
+    let annual_bars = panel.effective_bars_per_year();
+    let quantile_annual: Vec<_> = equity.iter().zip(&curves).map(|(&eq, curve)| {
+        let years = (curve.points.len() as f64 / annual_bars).max(1.0 / annual_bars);
+        if eq > 0.0 { eq.powf(1.0 / years) - 1.0 } else { -1.0 }
+    }).collect();
+    let long_short_annual = quantile_annual[quantiles - 1] - quantile_annual[0];
+    Ok(StaggeredCurve {
+        quantile_curves: curves, quantile_annual, long_short_annual, turnover: mean(&turnovers), cohorts,
     })
 }
 
@@ -534,6 +718,126 @@ mod tests {
         }
         let member = (0..t_len * n).map(|i| member(i / n, i % n)).collect();
         MarketPanel::from_prices(dates, symbols, open.clone(), open, vec![0.0; t_len * n], member)
+    }
+
+    #[test]
+    fn newey_west_truncates_the_bartlett_lag() {
+        let points: Vec<_> = [1.0, 2.0, 3.0].into_iter().enumerate().map(|(i, value)| {
+            DateValuePoint { date: format!("2024-01-{:02}", 2 * i + 1), value }
+        }).collect();
+        // Mean 2, residuals [-1, 0, 1], gamma [2/3, 0, -1/3], S = 4/9.
+        let (stat, lag) = newey_west(&points, 10);
+        assert_eq!(lag, 2);
+        assert!((stat.unwrap() - 3.0 * 3.0_f64.sqrt()).abs() < 1e-12);
+        let (stat, lag) = newey_west(&points, 1);
+        assert_eq!(lag, 0);
+        assert!((stat.unwrap() - 3.0 * 2.0_f64.sqrt()).abs() < 1e-12);
+        assert_eq!(newey_west(&points[..1], 10), (None, 0));
+        assert_eq!(newey_west(&[], 10), (None, 0));
+        let constant = vec![points[0].clone(); 3];
+        assert_eq!(newey_west(&constant, 10), (None, 2));
+    }
+
+    #[test]
+    fn newey_west_weights_every_autocovariance_by_hand() {
+        let points: Vec<_> = [1.0, 2.0, 4.0, 3.0].into_iter().enumerate().map(|(i, value)| {
+            DateValuePoint { date: format!("2024-01-{:02}", 2 * i + 1), value }
+        }).collect();
+        // Mean 2.5, residuals [-1.5, -0.5, 1.5, 0.5], gamma [5/4, 3/16, -5/8, -3/16].
+        let cases: [(usize, usize, f64); 4] = [
+            (1, 0, 5.0 / 4.0),
+            (2, 1, 5.0 / 4.0 + 3.0 / 16.0),
+            (4, 3, 13.0 / 16.0),
+            // h - 1 >= n stops the lag at n - 1 instead of reaching for gamma_4.
+            (10, 3, 13.0 / 16.0),
+        ];
+        for (horizon, lag, variance) in cases {
+            let (stat, actual) = newey_west(&points, horizon);
+            assert_eq!(actual, lag, "h = {horizon}");
+            let expected = 2.5 / (variance / 4.0).sqrt();
+            assert!((stat.unwrap() - expected).abs() < 1e-12, "h = {horizon}");
+        }
+    }
+
+    #[test]
+    fn staggered_cohort_curve_and_turnover_match_hand_calculation() {
+        let mut panel = MarketPanel::from_prices(
+            (1..=8).map(|d| format!("2024-01-{d:02}")).collect(),
+            ["A", "B", "C"].map(str::to_owned).to_vec(),
+            vec![100.0; 24], vec![100.0; 24], vec![0.0; 24], vec![true; 24],
+        );
+        panel.open_to_next_open_ret = [
+            [0.0; 3],
+            [0.10, 0.20, 0.30],
+            [0.10, 0.20, 0.30],
+            [0.10, 0.20, f64::NAN],
+            [0.10, 0.20, 0.30],
+            [0.10, 0.20, 0.30],
+            [0.10, 0.20, 0.30],
+            [f64::NAN; 3],
+        ].concat();
+        let entries = [
+            (1, vec![vec![0], vec![1, 2]]),
+            (2, vec![vec![1, 2], vec![0]]),
+            (3, vec![]),
+            (4, vec![vec![0, 1], vec![2]]),
+            (5, vec![vec![0], vec![1, 2]]),
+            (6, vec![]),
+        ];
+        let curve = staggered_portfolios(&panel, 2, 2, entries).unwrap();
+        assert_eq!(curve.cohorts, 4);
+        for (points, returns) in curve.quantile_curves.iter().zip([
+            [0.10, 0.175, 0.20, 0.15, 0.125, 0.10],
+            [0.25, 0.175, 0.10, 0.30, 0.275, 0.25],
+        ]) {
+            assert_eq!(points.points.len(), 6);
+            let mut expected = 1.0;
+            for (i, (point, daily)) in points.points.iter().zip(returns).enumerate() {
+                expected *= 1.0 + daily;
+                assert_eq!(point.date, panel.bar_label(i + 1));
+                assert!((point.value - expected).abs() < 1e-12);
+            }
+        }
+        // Top weights: (0,.5,.5), (.5,.25,.25), (1,0,0), (0,0,1), (0,.25,.75), (0,.5,.5).
+        assert!((curve.turnover - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn staggered_turnover_charges_the_empty_bars_inside_the_book_only() {
+        let panel = MarketPanel::from_prices(
+            (1..=7).map(|d| format!("2024-01-{d:02}")).collect(),
+            ["A", "B"].map(str::to_owned).to_vec(),
+            vec![100.0; 14], vec![100.0; 14], vec![0.0; 14], vec![true; 14],
+        );
+        let book = || vec![vec![0], vec![1]];
+        let entries = [
+            (1, Vec::new()),
+            (2, book()),
+            (3, Vec::new()),
+            (4, book()),
+            (5, book()),
+        ];
+        let curve = staggered_portfolios(&panel, 1, 2, entries).unwrap();
+        assert_eq!(curve.cohorts, 3);
+        assert!(curve.quantile_curves.iter().all(|curve| curve.points.len() == 3));
+        // The same book leaves at bar 3 and returns at bar 4: 0.5 out, 0.5 back, then
+        // unchanged. Bar 1 precedes the first cohort and charges nothing.
+        assert!((curve.turnover - 1.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn staggered_uses_entry_eligibility_without_requiring_later_returns() {
+        let mut panel = panel(|t, s| t == 0 && s < 4);
+        let matrix = panel.open.clone();
+        let second_holding_bar = 2 * panel.n_symbols();
+        panel.open_to_next_open_ret[second_holding_bar..second_holding_bar + 4].fill(f64::NAN);
+        let window = whole(&panel);
+        let results = evaluate_factor_horizons(&panel, &matrix, "test", &[2], 2, [&window[0], &window[1]]);
+        let result = &results[0];
+        assert!(result.legacy.is_err());
+        let curve = result.staggered.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(curve.cohorts, 1);
+        assert!(curve.quantile_curves.iter().all(|curve| curve.points.len() == 1));
     }
 
     /// Factor at t = the very forward return the evaluation scores against (t+1 open -> t+2 open).

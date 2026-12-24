@@ -65,6 +65,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS factor_eval_light (
             light_key TEXT PRIMARY KEY, scope_key TEXT NOT NULL, created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS factor_horizon_cache (
+            logical_key TEXT PRIMARY KEY, cache_key TEXT NOT NULL, metrics_json TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS oos_accesses (
             hypothesis_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('preview', 'run')),
             run_id TEXT, window TEXT NOT NULL, origin TEXT NOT NULL, created_at TEXT NOT NULL
@@ -638,6 +641,42 @@ impl Store {
         let metrics = cached_factor_eval(&tx, scope_key, hypothesis_id)?;
         tx.commit()?;
         Ok(metrics)
+    }
+
+    pub fn scoped_factor_eval_id(
+        &self,
+        scope_key: &str,
+        hypothesis_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let conn = self.readers.borrow();
+        let tx = conn.unchecked_transaction()?;
+        let eval_id = tx.query_row(
+            "SELECT eval_id FROM factor_evals WHERE scope_key = ?1",
+            [scope_key],
+            |row| row.get(0),
+        ).optional()?;
+        if eval_id.is_some() && let Some(id) = hypothesis_id {
+            open_hypothesis(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(eval_id)
+    }
+
+    pub fn cached_factor_horizons(&self, logical_key: &str, cache_key: &str) -> Result<Option<String>> {
+        Ok(self.readers.borrow().query_row(
+            "SELECT metrics_json FROM factor_horizon_cache WHERE logical_key = ?1 AND cache_key = ?2",
+            params![logical_key, cache_key],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub fn save_factor_horizons(&self, logical_key: &str, cache_key: &str, metrics_json: &str) -> Result<()> {
+        self.writer.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO factor_horizon_cache (logical_key, cache_key, metrics_json)
+             VALUES (?1, ?2, ?3)",
+            params![logical_key, cache_key, metrics_json],
+        )?;
+        Ok(())
     }
 
     /// Return the winning evaluation if another request saved this scope first.

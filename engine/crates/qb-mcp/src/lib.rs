@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
@@ -377,6 +377,21 @@ fn tool_definitions() -> Value {
     eval_input_schema["properties"]["include_series"] = series_option(
         "Return full dated series. By default, ic_series is {points: count} and each quantile curve retains its quantile and label with points set to the count.",
     );
+    let mut horizons_input_schema = eval_input_schema.clone();
+    let horizon_properties = horizons_input_schema["properties"].as_object_mut().unwrap();
+    horizon_properties.remove("forward_days");
+    horizon_properties["include_series"] = series_option(
+        "Return full dated series. By default, each horizon's ic_series and rank_ic_series are {points: count} and each quantile curve retains its quantile and label with points set to the count.",
+    );
+    horizon_properties.insert("horizons".into(), json!({
+        "type": "array", "minItems": 1, "default": [1, 5, 10, 20],
+        "items": { "type": "integer", "minimum": 1, "maximum": 60 },
+        "description": "Up to four distinct holding periods in bars; duplicates are removed."
+    }));
+    horizon_properties.insert("primary_horizon".into(), json!({
+        "type": "integer", "minimum": 1, "maximum": 60, "default": 5,
+        "description": "Holding period in horizons to record as the research trial."
+    }));
     let timeframes = &eval_input_schema["properties"]["timeframe"]["enum"];
     // Native source frequencies and resampling targets only overlap at daily and four-hour bars.
     let source_frequencies = json!([
@@ -754,6 +769,11 @@ fn tool_definitions() -> Value {
     ]);
     tools.as_array_mut().unwrap().extend([
         json!({
+            "name": "evaluate_factor_horizons",
+            "description": "Evaluate up to four holding periods in a single request. Returns Pearson and Spearman IC, Newey-West t statistics, and staggered curves for periods above one bar. Only the primary holding period is recorded as a research trial. The hypothesis and OOS rules match evaluate_factor, and dated series are point counts unless include_series is true.",
+            "inputSchema": horizons_input_schema
+        }),
+        json!({
             "name": "get_guide",
             "description": "Read a built-in Markdown guide by topic or qb://guides/ URI. Works without an engine connection.",
             "annotations": { "readOnlyHint": true },
@@ -1102,7 +1122,7 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         let name = normalize_creator(spec.get("created_by"));
         spec.insert("created_by".into(), json!(name));
     }
-    let include_series = if matches!(name, "evaluate_factor" | "factor_correlation" | "get_chart_bundle") {
+    let include_series = if matches!(name, "evaluate_factor" | "evaluate_factor_horizons" | "factor_correlation" | "get_chart_bundle") {
         match args.as_object_mut().and_then(|args| args.remove("include_series")) {
             Some(Value::Bool(include)) => include,
             None => false,
@@ -1299,6 +1319,15 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
                 .json(&args)
                 .send()
                 .await?
+        }
+        "evaluate_factor_horizons" => {
+            let factor_id = s("factor_id");
+            ensure!(!factor_id.is_empty(), "factor_id is required");
+            let mut target = reqwest::Url::parse(&url("/api/v1/factors"))?;
+            target.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?
+                .extend([factor_id.as_str(), "evaluate_horizons"]);
+            args.as_object_mut().unwrap().remove("factor_id");
+            request(reqwest::Method::POST, target.into()).json(&args).send().await?
         }
         "run_backtest" => post("/api/v1/runs").json(&args).send().await?,
         "list_local_strategies" => get("/api/v1/strategies/local").send().await?,
@@ -1509,6 +1538,16 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         "evaluate_factor" | "factor_correlation" if !include_series => {
             summarize_array(&mut body, "ic_series");
             summarize_curve_points(&mut body, "quantile_curves");
+            Ok(body)
+        }
+        "evaluate_factor_horizons" if !include_series => {
+            if let Some(items) = body.get_mut("horizons").and_then(Value::as_array_mut) {
+                for item in items {
+                    summarize_array(item, "ic_series");
+                    summarize_array(item, "rank_ic_series");
+                    summarize_curve_points(item, "quantile_curves");
+                }
+            }
             Ok(body)
         }
         "get_run_symbols" | "query_trades" => {
@@ -2073,6 +2112,9 @@ mod tests {
             ("archive_hypothesis", "POST /api/v1/hypotheses/study/archive", json!({"hypothesis_id":"study"}), None),
             ("create_finding", "POST /api/v1/hypotheses/study/findings", json!({"hypothesis_id":"study","summary":"evidence","verdict":"supported"}), Some(json!({"summary":"evidence","verdict":"supported"}))),
             ("list_factor_evals", "GET /api/v1/factor-evals?hypothesis_id=study&factor_id=child", json!({"hypothesis_id":"study","factor_id":"child"}), None),
+            ("evaluate_factor_horizons", "POST /api/v1/factors/family%2Fchild/evaluate_horizons",
+                json!({"factor_id":"family/child","hypothesis_id":"study","horizons":[1,5]}),
+                Some(json!({"hypothesis_id":"study","horizons":[1,5]}))),
             ("get_trial_counts", "GET /api/v1/trials", json!({}), None),
             ("get_run_dsr", "GET /api/v1/runs/saved/dsr", json!({"run_id":"saved"}), None),
             ("get_run_dsr", "GET /api/v1/runs/study%2F2024/dsr?segment=out_of_sample", json!({"run_id":"study/2024","segment":"out_of_sample"}), None),
@@ -2175,5 +2217,75 @@ mod tests {
         let later = dispatch_tool(&client, &base, "query_trades", json!({"run_id":"a","offset":7,"limit":1})).await.unwrap();
         assert_eq!(later, json!({"total":10,"offset":7,"trades":[{"id":"t8"}]}));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn horizon_tool_counts_series_per_horizon_unless_include_series_is_set() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "POST /api/v1/factors/child/evaluate_horizons HTTP/1.1\r\n");
+                let mut headers = HashMap::new();
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap();
+                    headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                let mut bytes = vec![0; headers["content-length"].parse().unwrap()];
+                socket.read_exact(&mut bytes).await.unwrap();
+                // include_series only shapes the tool's reply; the engine always sees the same request.
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"hypothesis_id":"study"}));
+                let body = json!({"horizons":[{
+                    "horizon":5, "ic":0.1, "ic_t_stat_nw":2.5,
+                    "ic_series":[{"date":"2024-01-02","value":0.1},{"date":"2024-01-03","value":0.2}],
+                    "rank_ic_series":[{"date":"2024-01-02","value":0.3},{"date":"2024-01-03","value":0.4}],
+                    "quantile_curves":[{"quantile":1,"label":"Q1","points":[{"date":"2024-01-02","value":1.0}]}]
+                }]}).to_string();
+                socket.get_mut().write_all(format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy()
+            .timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let args = json!({"factor_id":"child","hypothesis_id":"study"});
+        let counted = dispatch_tool(&client, &base, "evaluate_factor_horizons", args.clone()).await.unwrap();
+        assert_eq!(counted["horizons"][0], json!({
+            "horizon":5, "ic":0.1, "ic_t_stat_nw":2.5,
+            "ic_series":{"points":2}, "rank_ic_series":{"points":2},
+            "quantile_curves":[{"quantile":1,"label":"Q1","points":1}]
+        }));
+        let mut args = args;
+        args["include_series"] = json!(true);
+        let full = dispatch_tool(&client, &base, "evaluate_factor_horizons", args).await.unwrap();
+        let item = &full["horizons"][0];
+        assert_eq!(item["ic_series"].as_array().unwrap().len(), 2);
+        assert_eq!(item["rank_ic_series"].as_array().unwrap().len(), 2);
+        assert_eq!(item["quantile_curves"][0]["points"].as_array().unwrap().len(), 1);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn horizon_tool_schema_trades_forward_days_for_horizons() {
+        let tools = tool_definitions();
+        let tool = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "evaluate_factor_horizons").unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["required"], json!(["factor_id", "hypothesis_id"]));
+        assert!(schema["properties"].get("forward_days").is_none());
+        assert_eq!(schema["properties"]["horizons"]["default"], json!([1, 5, 10, 20]));
+        assert_eq!(schema["properties"]["horizons"]["items"], json!({"type":"integer","minimum":1,"maximum":60}));
+        assert_eq!(schema["properties"]["primary_horizon"]["default"], 5);
+        assert_eq!(schema["properties"]["include_series"]["type"], "boolean");
     }
 }
