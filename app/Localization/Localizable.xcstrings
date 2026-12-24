@@ -12077,6 +12077,28 @@
         }
       }
     },
+    "策略曲线": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "策略"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "策略"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Strategy"
+          }
+        }
+      }
+    },
     "策略名称": {
       "localizations": {
         "zh-Hans": {

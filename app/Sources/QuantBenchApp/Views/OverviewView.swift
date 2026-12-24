@@ -814,13 +814,14 @@ struct OverviewView: View {
         let strategy = active.map { NativeChartModel.Point(date: $0.date, value: $0.equity) }
         let benchmark = active.map { NativeChartModel.Point(date: $0.date, value: $0.benchmark) }
         var lines: [NativeChartModel.Line] = [
-            .init(points: benchmark, color: QB.benchmark.opacity(0.7), width: 1.2, dash: [4, 3]),
+            .init(points: benchmark, color: QB.benchmark.opacity(0.7), width: 1.2, dash: [4, 3],
+                  name: String(localized: "基准")),
         ]
         if input.preview != nil {
             let original = base.map { NativeChartModel.Point(date: $0.date, value: $0.equity) }
             lines.append(.init(points: original, color: QB.strategy.opacity(0.38), width: 1.3, dash: [3, 3]))
         }
-        lines.append(.init(points: strategy, color: QB.strategy, width: 2))
+        lines.append(.init(points: strategy, color: QB.strategy, width: 2, name: String(localized: "策略曲线")))
         let band: ClosedRange<Double>?
         if let start = input.oosStart?.timeIntervalSinceReferenceDate, let end = strategy.last?.x, start <= end {
             band = start...end
@@ -1227,6 +1228,7 @@ struct DsrHoverState {
     private(set) var overPopover = false
     private(set) var pinned = false
     private(set) var isPresented = false
+    private var dismissedAt: ContinuousClock.Instant?
     private var waitForCardExit = false
 
     var timer: Timer? {
@@ -1245,10 +1247,11 @@ struct DsrHoverState {
         overPopover = hovering && isPresented
     }
 
-    mutating func click(isEnabled: Bool = true) {
+    mutating func click(isEnabled: Bool = true, at now: ContinuousClock.Instant) {
         guard isEnabled else { return }
+        if !isPresented, let dismissedAt, dismissedAt.duration(to: now) < .milliseconds(300) { return }
         if pinned {
-            dismissed()
+            dismissed(at: now)
         } else {
             isPresented = true
             pinned = true
@@ -1260,11 +1263,12 @@ struct DsrHoverState {
         isPresented = true
     }
 
-    mutating func closeTimerFired() {
-        if timer == .close { dismissed() }
+    mutating func closeTimerFired(at now: ContinuousClock.Instant) {
+        if timer == .close { dismissed(at: now) }
     }
 
-    mutating func dismissed() {
+    mutating func dismissed(at now: ContinuousClock.Instant) {
+        dismissedAt = now
         isPresented = false
         pinned = false
         overPopover = false
@@ -1309,9 +1313,9 @@ struct DsrCard: View {
         let timerID = current == nil ? nil : hover.timer.map { TimerID(refresh: refresh, timer: $0) }
         let showingDetails = Binding(
             get: { current != nil && hover.isPresented },
-            set: { if !$0 { hover.dismissed() } }
+            set: { if !$0 { hover.dismissed(at: .now) } }
         )
-        Button { hover.click(isEnabled: current != nil) } label: {
+        Button { hover.click(isEnabled: current != nil, at: .now) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("防过拟合 DSR")
@@ -1348,7 +1352,7 @@ struct DsrCard: View {
             guard !Task.isCancelled else { return }
             switch timer {
             case .open: hover.openTimerFired(isEnabled: current != nil)
-            case .close: hover.closeTimerFired()
+            case .close: hover.closeTimerFired(at: .now)
             }
         }
         .task(id: refresh) {

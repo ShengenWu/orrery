@@ -48,6 +48,8 @@ struct LocalizationRenderingTests {
 
         let bundle = try compiled.bundle(for: "en")
         let locale = Locale(identifier: "en")
+        #expect(String(localized: "策略曲线", bundle: bundle, locale: locale) == "Strategy")
+        #expect(String(localized: "策略", bundle: bundle, locale: locale) == "Strategies")
         for (number, noun, trade, run, task, bar, row, client) in [
             (0, "symbols", "trades", "runs", "tasks", "bars", "rows", "clients"),
             (1, "symbol", "trade", "run", "task", "bar", "row", "client"),

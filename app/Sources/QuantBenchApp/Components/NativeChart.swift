@@ -26,6 +26,7 @@ struct NativeChartModel: Equatable {
         let color: Color
         let width: CGFloat
         var dash: [CGFloat] = []
+        var name: String? = nil
     }
 
     struct Area: Equatable {
@@ -84,6 +85,17 @@ struct NativeChartModel: Equatable {
         case .time, .hidden:
             return QB.formatBarTime(Date(timeIntervalSinceReferenceDate: x), style: timeAxisGranularity)
         }
+    }
+
+    func hoverValue(_ value: Double, name: String?) -> String {
+        let formatted: String
+        switch yAxis {
+        case .percent: formatted = QB.pct(value, digits: 2)
+        case .multiple: formatted = QB.num(value) + "×"
+        case .fixed2: formatted = QB.num(value)
+        }
+        if lines.count > 1, let name { return name + " " + formatted }
+        return formatted
     }
 
     init(lines: [Line] = [], area: Area? = nil, bars: [Bar] = [], rule: Rule? = nil,
@@ -178,8 +190,8 @@ enum NativeChartMath {
         let step = unit * power
         guard step.isFinite else { return [lower, upper] }
         let first = ceil(lower / step - 1e-10)
-        let ticks = (0..<limit).map { (first + Double($0)) * step }
-            .filter { $0.isFinite && $0 >= lower - step * 1e-10 && $0 <= upper + step * 1e-10 }
+        let candidates = (0..<limit).map { (first + Double($0)) * step }
+        let ticks = candidates.filter { $0.isFinite && $0 >= lower - step * 1e-10 && $0 <= upper + step * 1e-10 }
         return ticks.count >= 2 ? ticks : [lower, upper]
     }
 
@@ -382,7 +394,7 @@ struct NativeChart: View, Equatable {
 
     private func drawReadout(_ context: GraphicsContext, plot: NativeChartPlot, value: Double) {
         typealias Point = NativeChartModel.Point
-        var marks: [(point: Point, color: Color)] = []
+        var marks: [(point: Point, color: Color, name: String?)] = []
         if let index = NativeChartMath.nearestIndex(xs: model.bars.lazy.map { $0.point.x }, to: value) {
             let bar = model.bars[index]
             guard bar.point.isFinite else { return }
@@ -391,12 +403,12 @@ struct NativeChart: View, Equatable {
             let rect = CGRect(x: plot.x(bar.point.x) - width / 2, y: min(y, baseline),
                               width: width, height: abs(y - baseline))
             context.stroke(Path(roundedRect: rect, cornerRadius: bar.radius), with: .color(.primary), lineWidth: 1)
-            marks.append((bar.point, bar.color))
+            marks.append((bar.point, bar.color, nil))
         }
         for line in model.lines {
             guard let index = NativeChartMath.nearestIndex(xs: line.points.lazy.map { $0.x }, to: value),
                   line.points[index].isFinite else { continue }
-            marks.append((line.points[index], line.color))
+            marks.append((line.points[index], line.color, line.name))
         }
         guard let nearest = marks.min(by: { abs($0.point.x - value) < abs($1.point.x - value) }) else { return }
         let x = plot.x(nearest.point.x)
@@ -411,17 +423,11 @@ struct NativeChart: View, Equatable {
         var rows = [Text(verbatim: heading)]
         for offset in stride(from: 0, to: min(snapped.count, 6), by: 2) {
             var row = AttributedString()
-            for (point, color) in snapped.dropFirst(offset).prefix(2) {
-                let value: String
-                switch model.yAxis {
-                case .percent: value = QB.pct(point.y, digits: 2)
-                case .multiple: value = QB.num(point.y) + "×"
-                case .fixed2: value = QB.num(point.y)
-                }
+            for (point, color, name) in snapped.dropFirst(offset).prefix(2) {
                 var dot = AttributedString("  ●")
                 dot.foregroundColor = color
                 row.append(dot)
-                row.append(AttributedString(" " + value))
+                row.append(AttributedString(" " + model.hoverValue(point.y, name: name)))
             }
             rows.append(Text(row))
         }
