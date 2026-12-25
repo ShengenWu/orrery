@@ -153,7 +153,9 @@ struct LayoutOverflowTests {
         let content = try #require(controls["label-card-content"])
         let options = controls.filter { $0.key.hasPrefix("label-card-option-") }.map(\.value)
         #expect(card.width == 300)
-        #expect(card.height == 420)
+        let search = try #require(controls["label-card-search"])
+        #expect(card.height == 240 + 32 + 8 + search.height)
+        #expect((300...330).contains(card.height))
         #expect(content.width == 268)
         #expect(content.minX == card.minX + 16)
         #expect(Set(options.map(\.minY)).count > 1, "Options must wrap onto multiple rows")
@@ -162,12 +164,19 @@ struct LayoutOverflowTests {
         }
         let scroll = try #require(descendants(of: root).compactMap { $0 as? NSScrollView }.first)
         #expect(!scroll.hasVerticalScroller)
+        #expect(abs(scroll.contentView.bounds.height - 240) <= 1)
         #expect(content.height > scroll.contentView.bounds.height)
+        let clip = scroll.contentView
+        let document = try #require(scroll.documentView)
+        let end = document.bounds.maxY - clip.bounds.height
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: end))
+        scroll.reflectScrolledClipView(clip)
+        #expect(abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) <= 1)
 
         state.query = "Research tag 30"
         try await settleFilter(in: root, "Filtered card shrinks to fit") {
             controls["label-card-option-tag-Research tag 29"] == nil
-                && (controls["label-filter-card"]?.height ?? 420) < 100
+                && (controls["label-filter-card"]?.height ?? .infinity) < 100
         }
         #expect(controls["label-card-option-all"] != nil)
         #expect(controls["label-card-option-tag-Research tag 30"] != nil)

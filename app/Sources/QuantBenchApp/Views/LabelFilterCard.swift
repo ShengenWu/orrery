@@ -72,20 +72,18 @@ struct LabelFilterCard: View {
     let tags: [String]
     let counts: LabelFilterCounts
     @FocusState private var searchFocused: Bool
-    @State private var searchHeight: CGFloat = 0
     @State private var listHeight: CGFloat?
     private static let inset: CGFloat = 16
     private static let spacing: CGFloat = 8
+    private static let maxListHeight: CGFloat = 240
 
     var body: some View {
         let options = state.options(in: tags)
         let showsSearch = tags.count >= 6
-        let availableHeight = max(0, 420 - 2 * Self.inset - (showsSearch ? Self.spacing + searchHeight : 0))
 
         VStack(alignment: .leading, spacing: Self.spacing) {
             if showsSearch {
                 search
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { searchHeight = $0 }
                     #if DEBUG
                     .layoutProbe("label-card-search")
                     #endif
@@ -119,7 +117,7 @@ struct LabelFilterCard: View {
             }
             .scrollIndicators(.never)
             .scrollBounceBehavior(.basedOnSize)
-            .frame(height: min(listHeight ?? availableHeight, availableHeight))
+            .frame(height: min(listHeight ?? Self.maxListHeight, Self.maxListHeight))
         }
         .padding(Self.inset)
         .frame(width: 300)

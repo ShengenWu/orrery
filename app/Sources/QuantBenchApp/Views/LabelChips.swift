@@ -156,13 +156,19 @@ struct LabelFilterChip: View {
     var body: some View {
         Button(action: action) {
             TagChip(selected: selected) {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     (tag.map(Text.init(verbatim:)) ?? Text("全部"))
                         .lineLimit(1)
+                        #if DEBUG
+                        .layoutProbe("label-filter-chip-name")
+                        #endif
                     Text(count, format: .number)
-                        .font(.callout.monospaced())
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(selected ? Color.accentColor.opacity(0.65) : Color.secondary.opacity(0.65))
                         .fixedSize()
+                        #if DEBUG
+                        .layoutProbe("label-filter-chip-count")
+                        #endif
                 }
             }
         }

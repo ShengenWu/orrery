@@ -263,6 +263,24 @@ struct LabelsTests {
         #expect(SidebarFilter.tags(in: items, labels: labels).contains("Old"))
     }
 
+    @Test func cardChipSeparatesTagNameAndCountBySixPoints() async throws {
+        var frames: [String: CGRect] = [:]
+        let window = offscreenWindow(width: 240, height: 80) {
+            LabelFilterChip(tag: "Momentum", selection: nil, count: 12) {}
+                .modifier(LayoutProbeObserver { _, rectangles in frames = rectangles })
+        }
+        defer { close(window) }
+        let root = try #require(window.contentView)
+        try await waitUntil {
+            root.layoutSubtreeIfNeeded()
+            return frames["label-filter-chip-name"] != nil && frames["label-filter-chip-count"] != nil
+        }
+        let name = try #require(frames["label-filter-chip-name"])
+        let count = try #require(frames["label-filter-chip-count"])
+        #expect(name.width > 0 && count.width > 0)
+        #expect(abs(count.minX - name.maxX - 6) < 0.01)
+    }
+
     @Test(arguments: [5, 6])
     func cardSearchAppearsAtSixTags(_ quantity: Int) async throws {
         let item = LabelItem(id: "item", name: "Fixture")
@@ -281,6 +299,11 @@ struct LabelsTests {
             return frames["label-card-option-all"] != nil
         }
         #expect((frames["label-card-search"] != nil) == (quantity == 6))
+        if quantity == 5 {
+            let card = try #require(frames["label-filter-card"])
+            let content = try #require(frames["label-card-content"])
+            #expect(abs(card.height - content.height - 32) < 0.01)
+        }
     }
 
     @Test func cardLabelsUseTheTagGlossaryInAllLanguages() throws {
