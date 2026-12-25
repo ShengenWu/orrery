@@ -14075,24 +14075,24 @@
         }
       }
     },
-    "移除标签 %@": {
+    "删除标签": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "移除标签 %@"
+            "value": "删除标签"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "移除標籤 %@"
+            "value": "刪除標籤"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Remove Tag %@"
+            "value": "Delete Tag"
           }
         }
       }

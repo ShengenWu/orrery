@@ -189,6 +189,7 @@ struct LabelFilterChip: View {
 
 private struct TagChip<Content: View>: View {
     var selected = true
+    var unselectedFill = AnyShapeStyle(.fill.quaternary)
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -197,7 +198,7 @@ private struct TagChip<Content: View>: View {
             .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.primary))
             .padding(.horizontal, 8)
             .frame(minHeight: 24)
-            .background(selected ? AnyShapeStyle(Color.accentColor.opacity(0.14)) : AnyShapeStyle(.fill.quaternary),
+            .background(selected ? AnyShapeStyle(Color.accentColor.opacity(0.14)) : unselectedFill,
                         in: Capsule())
             .contentShape(Capsule())
     }
@@ -311,22 +312,15 @@ struct LabelEditor: View {
             }
             FlowLayout {
                 ForEach(Array((appState.labels[key]?.tags ?? []).enumerated()), id: \.offset) { _, tag in
-                    TagChip {
-                        HStack(spacing: 3) {
-                            Text(verbatim: tag)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Button {
-                                try? appState.editLabel(key, .remove(tag))
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .imageScale(.small)
-                                    .frame(width: 16, height: 16)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("移除标签 \(tag)")
-                        }
+                    let removal = TagRemoval(state: appState, key: key, tag: tag)
+                    TagChip(selected: false, unselectedFill: AnyShapeStyle(.fill.tertiary)) {
+                        Text(verbatim: tag)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .contextMenu {
+                        removal.menuItem
+                    }
+                    .accessibilityAction(named: TagRemoval.title) { removal.perform() }
                 }
                 if !editing {
                     Button {
@@ -355,6 +349,22 @@ struct LabelEditor: View {
                         .foregroundStyle(QB.statusError)
                 }
             }
+        }
+    }
+
+    @MainActor
+    struct TagRemoval {
+        static let title: LocalizedStringKey = "删除标签"
+        let state: AppState
+        let key: LabelKey
+        let tag: String
+
+        var menuItem: Button<Text> {
+            Button(Self.title, role: .destructive) { perform() }
+        }
+
+        func perform() {
+            try? state.editLabel(key, .remove(tag))
         }
     }
 

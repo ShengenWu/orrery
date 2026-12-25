@@ -7,6 +7,20 @@ struct NativeChartTests {
     private typealias Point = NativeChartModel.Point
     private typealias Math = NativeChartMath
 
+    @Test(arguments: [
+        (55.0, 40.0, 67.0),    // Left half, with a 12 pt gap.
+        (165.0, 40.0, 113.0),  // Right half, with a 12 pt gap.
+        (114.0, 110.0, 20.0),  // Right half, clamped to the left edge.
+        (106.0, 110.0, 90.0),  // Left half, clamped to the right edge.
+    ])
+    func hoverReadoutPosition(cursor: Double, width: Double, expectedX: Double) throws {
+        let plot = CGRect(x: 20, y: 14, width: 180, height: 100)
+        let x = try #require(NativeChartPlot.readoutX(cursorX: cursor, width: width, in: plot))
+        #expect(x == CGFloat(expectedX))
+        #expect(x >= plot.minX && x + width <= plot.maxX)
+        #expect(NativeChartPlot.readoutX(cursorX: cursor, width: 181, in: plot) == nil)
+    }
+
     @Test func multiLineReadoutIncludesNamesAndPreservesUnnamedValues() {
         let points = [Point(x: 0, y: 1.25)]
         let named = NativeChartModel.Line(points: points, color: .blue, width: 1, name: "Q1")
@@ -130,6 +144,69 @@ struct NativeChartTests {
 
 @MainActor
 struct ChartInteractionTests {
+    @Test(arguments: [
+        (CGSize(width: 320, height: 160), 156.0, 143.0, true), // 12 pt from the cursor
+        (CGSize(width: 180, height: 160), 70.0, 9.0, true),    // Clamped to the left edge
+        (CGSize(width: 110, height: 160), 34.0, 9.0, false),   // Too narrow for the date
+        (CGSize(width: 320, height: 64), 156.0, 143.0, false), // Too short for both rows
+    ])
+    func rasterizedReadoutUsesCursorInsteadOfSnapAndStaysInsideAxes(
+        size: CGSize, cursor: Double, sample: Double, showsReadout: Bool
+    ) async throws {
+        let model = NativeChartModel(lines: [.init(points: [
+            .init(x: 0, y: 1), .init(x: 45, y: 1.5), .init(x: 100, y: 2)
+        ], color: .blue, width: 1)], yAxis: .fixed2)
+        let plot = NativeChartPlot(size: size, model: model)
+        let cursorX = CGFloat(cursor)
+        let snapX = plot.x(45)
+        #expect(snapX < plot.rect.midX && cursorX > plot.rect.midX)
+        let value = try #require(plot.value(atX: cursorX))
+        #expect(NativeChartMath.nearestIndex(xs: [0, 45, 100], to: value) == 1)
+        let pointer = NativeChart.Pointer()
+        let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let host = NSHostingView(rootView: NativeChart(model: model, title: "Readout", pointer: pointer)
+            .frame(width: size.width, height: size.height)
+            .background(Color(red: 1, green: 0, blue: 1))
+            .environment(\.colorScheme, .light))
+        let frame = CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            #expect(!window.isVisible && !window.isKeyWindow)
+            #expect(NSWorkspace.shared.frontmostApplication?.processIdentifier == foregroundPID)
+            window.contentView = nil
+            window.close()
+        }
+        func rasterize() async throws -> NSBitmapImageRep {
+            try await Task.sleep(for: .milliseconds(80))
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return bitmap
+        }
+        let idle = try await rasterize()
+        pointer.update(.active(CGPoint(x: cursorX, y: plot.rect.midY)))
+        let hovered = try await rasterize()
+        let scale = CGFloat(hovered.pixelsWide) / size.width
+        let sampleColumn = Int(CGFloat(sample) * scale)
+        let row = Int((plot.rect.minY + 17) * scale)
+        let readoutChangedSample = hovered.colorAt(x: sampleColumn, y: row) != idle.colorAt(x: sampleColumn, y: row)
+        #expect(readoutChangedSample == showsReadout)
+        let rightOutside = Int((cursorX - 10) * scale)
+        if size.width == 320 {
+            #expect(hovered.colorAt(x: rightOutside, y: row) == idle.colorAt(x: rightOutside, y: row))
+        }
+        var changedOutsidePlot = 0
+        for y in 0..<hovered.pixelsHigh {
+            let start = CGFloat(y) / scale >= plot.rect.maxY ? 0 : Int(plot.rect.maxX * scale)
+            for x in start..<hovered.pixelsWide where hovered.colorAt(x: x, y: y) != idle.colorAt(x: x, y: y) {
+                changedOutsidePlot += 1
+            }
+        }
+        #expect(changedOutsidePlot == 0)
+    }
+
     private final class Counter {
         var evaluations = 0
     }

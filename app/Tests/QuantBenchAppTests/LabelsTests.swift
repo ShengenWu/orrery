@@ -89,6 +89,86 @@ struct LabelsTests {
         #expect(state.selectedFactorId == key.id)
     }
 
+    @Test func detailTagRendersInGrayWithoutCloseButton() async throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let state = try LayoutOverflowTests().fixture(tab: .factors, in: directory.url).0
+        let key = try #require(state.factors.first?.labelKey)
+        let tag = "Momentum"
+        state.labels[key] = ResearchLabel(kind: key.kind, id: key.id, tags: [tag, "Daily"], archived: false)
+        let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let window = offscreenWindow(width: 320, height: 100) {
+            LabelEditor(key: key)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(.white)
+                .accentColor(.blue)
+                .environment(\.colorScheme, .light)
+                .environmentObject(state)
+        }
+        defer { close(window) }
+        let root = try #require(window.contentView)
+        try await Task.sleep(for: .milliseconds(80))
+        root.layoutSubtreeIfNeeded()
+        let bitmap = try #require(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+        root.cacheDisplay(in: root.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / root.bounds.width
+        let y = Int(12 * scale)
+        let fill = try #require(bitmap.colorAt(x: Int(4 * scale), y: y)?.usingColorSpace(.sRGB))
+        #expect(fill.redComponent < 0.99 && fill.redComponent > 0.7)
+        #expect(abs(fill.redComponent - fill.blueComponent) < 0.03)
+
+        // At the capsule's midline, the first white pixel after the fill marks its trailing edge.
+        let trailing = try #require((Int(4 * scale)..<bitmap.pixelsWide).first { x in
+            guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+            return min(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) > 0.995
+        })
+        let text = NSHostingView(rootView: Text(verbatim: tag).font(.callout.weight(.medium)))
+        let expectedWidth = text.fittingSize.width + 16
+        #expect(abs(CGFloat(trailing) / scale - expectedWidth) <= 1,
+                "The capsule must fit the label text and its padding with no inline close control")
+        #expect(NSWorkspace.shared.frontmostApplication?.processIdentifier == foregroundPID)
+    }
+
+    @Test func detailTagMenuAndAccessibilityHandlerUsePersistedDeletion() async throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let state = try LayoutOverflowTests().fixture(tab: .factors, in: directory.url, client: makeClient()).0
+        let key = try #require(state.factors.first?.labelKey)
+        let confirmed = ResearchLabel(kind: key.kind, id: key.id, tags: ["Momentum", "Daily"], archived: false)
+        state.labels[key] = confirmed
+        let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+
+        // The hidden SwiftUI host exposes neither its AX children nor menu(for:).
+        // Materialize the production context-menu content without presenting it.
+        let removal = LabelEditor.TagRemoval(state: state, key: key, tag: "Momentum")
+        let menu = NSHostingMenu(rootView: removal.menuItem)
+        menu.update()
+        #expect(menu.items.map(\.title) == [String(localized: "删除标签")])
+        let item = try #require(menu.items.first)
+        #expect(item.isEnabled)
+        menu.performActionForItem(at: 0)
+        #expect(state.labels[key]?.tags == ["Daily"])
+        try await waitUntil { state.labels[key] == confirmed && state.statusBanner != nil }
+        #expect(state.statusBanner?.contains("Rejected") == true)
+
+        // Exercise the production handler wired to the named VoiceOver action.
+        LabelEditor.TagRemoval(state: state, key: key, tag: "Daily").perform()
+        #expect(state.labels[key]?.tags == ["Momentum"])
+        try await waitUntil { state.labels[key]?.updatedAt == "detail-confirmed" }
+        #expect(state.labels[key]?.tags == ["Momentum"])
+        #expect(NSWorkspace.shared.frontmostApplication?.processIdentifier == foregroundPID)
+    }
+
+    @Test func deleteTagUsesTheGlossaryInAllLanguages() throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let compiled = try CompiledCatalog(in: directory.url)
+        for (language, expected) in [("zh-Hans", "删除标签"), ("zh-Hant", "刪除標籤"), ("en", "Delete Tag")] {
+            let bundle = try compiled.bundle(for: language)
+            #expect(bundle.localizedString(forKey: "删除标签", value: nil, table: nil) == expected)
+        }
+    }
+
     @Test func quickEditsReplayOverTheLastAcknowledgedState() async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
@@ -508,7 +588,15 @@ private final class LabelFixtureProtocol: URLProtocol {
             try #require(patch["tags"] as? [String] == ["Base", "First"])
         } else {
             try #require(url.hasSuffix("/api/v1/labels/factor/factor-0"))
-            try #require(patch["archived"] as? Bool == true)
+            if patch.keys.contains("tags") {
+                if patch["tags"] as? [String] == ["Momentum"] {
+                    try #require(Set(patch.keys) == ["tags"])
+                    return (200, #"{"kind":"factor","id":"factor-0","tags":["Momentum"],"archived":false,"updated_at":"detail-confirmed"}"#)
+                }
+                try #require(Set(patch.keys) == ["tags"] && patch["tags"] as? [String] == ["Daily"])
+            } else {
+                try #require(patch["archived"] as? Bool == true)
+            }
         }
         return (409, #"{"error":"Rejected"}"#)
     }
