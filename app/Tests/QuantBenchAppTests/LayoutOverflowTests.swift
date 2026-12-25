@@ -52,7 +52,9 @@ struct LayoutOverflowTests {
 
         var frames: [LabelSidebarBounds.Part: CGRect] = [:]
         var controls: [String: CGRect] = [:]
+        let card = LabelFilterCardState()
         let controller = host(page(tab).background(.white).environment(\.colorScheme, .light)
+            .environment(\.offscreenLabelFilterCard, card)
             .overlayPreferenceValue(LabelSidebarBounds.self) { anchors in
             GeometryReader { _ in
                 Color.clear.onGeometryChange(for: [LabelSidebarBounds.Part: CGRect].self) { geometry in
@@ -73,10 +75,8 @@ struct LayoutOverflowTests {
             window.close()
         }
         let root = controller.view
-        func arrow(_ direction: String) -> CGRect? {
-            controls["labels-scroll-\(direction)"]
-        }
-        try await settleFilter(in: root, "Initial right paging button") { arrow("right") != nil }
+        let opener = "labels-filter-card-button"
+        try await settleFilter(in: root, "Initial card button") { controls[opener] != nil }
 
         let filter = try #require(frames[.filter])
         let list = try #require(frames[.list])
@@ -96,38 +96,79 @@ struct LayoutOverflowTests {
         let chipHeight = allChip.height
         #expect(chipHeight > 0)
         #expect(filter.height <= chipHeight + 2)
-        #expect(arrow("left") == nil)
+        #expect(controls["labels-scroll-left"] == nil)
+        let button = try #require(controls[opener])
+        #expect(button.maxX == filter.maxX)
+        #expect(button.height == chipHeight)
+        #expect(strip.frame.maxX <= button.minX)
 
         let initialOffset = strip.contentView.bounds.minX
         #expect(abs(initialOffset) <= 0.5)
         try expectInitialEdgeFade(in: filter, allChip: allChip, of: root)
-        print("Label filter [\(tab.rawValue)] initial: offset \(initialOffset), viewport \(filter.size), chip height \(chipHeight), document width \(strip.documentView?.bounds.width ?? 0), left false, right true")
-        let rightArrow = try #require(arrow("right"))
-        try clickFilterArrow(rightArrow, in: root)
-        let target = filter.width * 0.8
-        try await settleFilter(in: root, "One page to the right") {
-            abs(strip.contentView.bounds.minX - initialOffset - target) <= 1 && arrow("left") != nil
-        }
-        #expect(arrow("right") != nil)
-        print("Label filter [\(tab.rawValue)] after press: offset \(strip.contentView.bounds.minX), left true, right true")
+        try clickFilterControl(button, in: root)
+        try await settleFilter(in: root, "Opening the card") { card.isOpen }
+        #expect(abs(strip.contentView.bounds.minX - initialOffset) <= 0.5)
+        card.dismiss()
 
         let end = try #require(strip.documentView).bounds.width - strip.contentView.bounds.width
-        strip.contentView.scroll(to: CGPoint(x: end - 30, y: strip.contentView.bounds.minY))
+        strip.contentView.scroll(to: CGPoint(x: end, y: strip.contentView.bounds.minY))
         strip.reflectScrolledClipView(strip.contentView)
-        try await settleFilter(in: root, "Near right endpoint") {
-            abs(strip.contentView.bounds.minX - (end - 30)) <= 1 && arrow("right") != nil
+        try await settleFilter(in: root, "Right endpoint keeps the card button") {
+            abs(strip.contentView.bounds.minX - end) <= 1 && controls[opener] != nil
         }
-        try clickFilterArrow(try #require(arrow("right")), in: root)
-        try await settleFilter(in: root, "Right endpoint") {
-            abs(strip.contentView.bounds.minX - end) <= 1 && arrow("right") == nil
-        }
-        #expect(arrow("left") != nil)
-        print("Label filter [\(tab.rawValue)] end: offset \(strip.contentView.bounds.minX), max \(end), left true, right false")
+        try clickFilterControl(try #require(controls[opener]), in: root)
+        try await settleFilter(in: root, "Card can reopen at the right endpoint") { card.isOpen }
+        #expect(controls["labels-scroll-left"] == nil)
 
         state.labels.removeValue(forKey: key)
-        try await settleFilter(in: root, "No paging buttons after labels are removed") {
-            abs(strip.contentView.bounds.minX) <= 0.5 && arrow("left") == nil && arrow("right") == nil
+        try await settleFilter(in: root, "Card dismisses when labels fit") {
+            abs(strip.contentView.bounds.minX) <= 0.5 && controls[opener] == nil && !card.isOpen
         }
+    }
+
+    @Test func cardWrapsThirtyLabelsWithinItsPaddedWidth() async throws {
+        let tags = [String(repeating: "W", count: 32)] + (2...30).map { "Research tag \($0)" }
+        let state = LabelFilterCardState()
+        var controls: [String: CGRect] = [:]
+        let controller = NSHostingController(rootView:
+            LabelFilterCard(state: state, selection: .constant(nil), tags: tags)
+                .modifier(LayoutProbeObserver { _, frames in controls = frames }))
+        let frame = CGRect(x: -10_000, y: -10_000, width: 300, height: 450)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.setFrame(frame, display: false)
+        defer {
+            #expect(!window.isVisible && !window.isKeyWindow && NSApp?.isActive != true)
+            window.contentViewController = nil
+            window.close()
+        }
+        let root = controller.view
+        try await settleFilter(in: root, "All 31 option frames") {
+            controls.keys.filter { $0.hasPrefix("label-card-option-") }.count == 31
+        }
+        let card = try #require(controls["label-filter-card"])
+        let content = try #require(controls["label-card-content"])
+        let options = controls.filter { $0.key.hasPrefix("label-card-option-") }.map(\.value)
+        #expect(card.width == 300)
+        #expect(card.height == 420)
+        #expect(content.width == 276)
+        #expect(content.minX == card.minX + 12)
+        #expect(Set(options.map(\.minY)).count > 1, "Options must wrap onto multiple rows")
+        for option in options {
+            expectHorizontalContainment(option, in: content, label: "card option")
+        }
+        let scroll = try #require(descendants(of: root).compactMap { $0 as? NSScrollView }.first)
+        #expect(!scroll.hasVerticalScroller)
+        #expect(content.height > scroll.contentView.bounds.height)
+
+        state.query = "Research tag 30"
+        try await settleFilter(in: root, "Filtered card shrinks to fit") {
+            controls["label-card-option-tag-Research tag 29"] == nil
+                && (controls["label-filter-card"]?.height ?? 420) < 100
+        }
+        #expect(controls["label-card-option-all"] != nil)
+        #expect(controls["label-card-option-tag-Research tag 30"] != nil)
     }
 
     private func expectInitialEdgeFade(in filter: CGRect, allChip: CGRect, of root: NSView) throws {
@@ -146,8 +187,8 @@ struct LayoutOverflowTests {
                        abs(chip.blueComponent - background.blueComponent))
         }
         // The long chip spans both samples. Sample its fill above the text and arrow glyph.
-        let interior = try contrast(at: filter.maxX - 30)
-        let edge = try contrast(at: filter.maxX - 4)
+        let interior = try contrast(at: filter.maxX - 48)
+        let edge = try contrast(at: filter.maxX - 18)
         print("Overflow filter right fade: interior contrast \(interior), edge contrast \(edge)")
         #expect(interior > 0.005)
         #expect(edge < interior * 0.6)
@@ -167,7 +208,7 @@ struct LayoutOverflowTests {
         try #require(condition(), Comment(rawValue: milestone))
     }
 
-    private func clickFilterArrow(_ rect: CGRect, in root: NSView) throws {
+    private func clickFilterControl(_ rect: CGRect, in root: NSView) throws {
         let point = CGPoint(x: rect.midX, y: root.isFlipped ? rect.midY : root.bounds.height - rect.midY)
         let hit = try #require(root.hitTest(root.convert(point, to: root.superview)))
         // Use the native button under the pointer without dispatching a system mouse event.
