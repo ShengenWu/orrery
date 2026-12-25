@@ -71,7 +71,7 @@ struct FactorsView: View {
         ResizableSidebar(.factors) {
             VStack(spacing: 0) {
                 LabelSidebarFilter(query: $sidebarQuery, selection: $sidebarTag,
-                                   tags: SidebarFilter.tags(in: appState.factors, labels: appState.labels))
+                                   items: appState.factors, labels: appState.labels)
                 List(selection: Binding(
                     get: { listSelection },
                     set: { select($0) }

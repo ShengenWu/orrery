@@ -329,6 +329,12 @@ struct NativeChartPlot {
         let fraction = min(1, max(0, (position - rect.minX) / rect.width))
         return (1 - fraction) * domain.lowerBound + fraction * domain.upperBound
     }
+
+    static func readoutX(cursorX: CGFloat, width: CGFloat, in rect: CGRect) -> CGFloat? {
+        guard width <= rect.width else { return nil }
+        let preferred = cursorX < rect.midX ? cursorX + 12 : cursorX - 12 - width
+        return min(rect.maxX - width, max(rect.minX, preferred))
+    }
 }
 
 struct NativeChart: View, Equatable {
@@ -385,14 +391,14 @@ struct NativeChart: View, Equatable {
                 guard let location else { return }
                 let plot = NativeChartPlot(size: size, model: chart.model)
                 guard plot.rect.contains(location), let value = plot.value(atX: location.x) else { return }
-                chart.drawReadout(context, plot: plot, value: value)
+                chart.drawReadout(context, plot: plot, value: value, cursorX: location.x)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
     }
 
-    private func drawReadout(_ context: GraphicsContext, plot: NativeChartPlot, value: Double) {
+    private func drawReadout(_ context: GraphicsContext, plot: NativeChartPlot, value: Double, cursorX: CGFloat) {
         typealias Point = NativeChartModel.Point
         var marks: [(point: Point, color: Color, name: String?)] = []
         if let index = NativeChartMath.nearestIndex(xs: model.bars.lazy.map { $0.point.x }, to: value) {
@@ -432,9 +438,12 @@ struct NativeChart: View, Equatable {
             rows.append(Text(row))
         }
         let labels = rows.map { context.resolve($0.font(.caption.monospacedDigit())) }
-        let width = labels.map { $0.measure(in: plot.rect.size).width }.max() ?? 0
-        let box = CGRect(x: plot.rect.maxX - width - 16, y: plot.rect.minY + 2,
-                         width: width + 12, height: CGFloat(labels.count * 16 + 8))
+        let unconstrained = CGSize(width: CGFloat.infinity, height: CGFloat.infinity)
+        let width = (labels.map { $0.measure(in: unconstrained).width }.max() ?? 0) + 12
+        let height = CGFloat(labels.count * 16 + 8)
+        guard height + 2 <= plot.rect.height,
+              let boxX = NativeChartPlot.readoutX(cursorX: cursorX, width: width, in: plot.rect) else { return }
+        let box = CGRect(x: boxX, y: plot.rect.minY + 2, width: width, height: height)
         context.fill(Path(roundedRect: box, cornerRadius: 6), with: .color(Color(nsColor: .windowBackgroundColor).opacity(0.95)))
         for (index, label) in labels.enumerated() {
             context.draw(label, at: CGPoint(x: box.maxX - 6, y: box.minY + 12 + CGFloat(index * 16)), anchor: .trailing)
