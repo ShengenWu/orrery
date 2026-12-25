@@ -14,22 +14,30 @@ struct LabelSidebarFilter: View {
     @Binding var query: String
     @Binding var selection: String?
     let tags: [String]
-    @State private var position = ScrollPosition(x: 0)
-    @State private var viewport = Viewport()
+    @State private var cardState = LabelFilterCardState()
+    @State private var contentWidth: CGFloat = 0
+    @State private var availableWidth: CGFloat = 0
+    @State private var fadesTrailingEdge = false
     @State private var chipHeight: CGFloat?
-    private static let arrowWidth: CGFloat = 14
+    @State private var searchHeight: CGFloat = 0
+    @State private var cardHeight: CGFloat = 0
+    #if DEBUG
+    @Environment(\.offscreenLabelFilterCard) private var offscreenCard
+    #endif
+    private static let arrowWidth: CGFloat = 16
+    private static let spacing: CGFloat = 8
 
-    private struct Viewport: Equatable {
-        var width: CGFloat = 0
-        var end: CGFloat = 0
-        var offset: CGFloat = 0
-
-        var canScrollLeft: Bool { offset > 0.5 }
-        var canScrollRight: Bool { end - offset > 0.5 }
+    private var card: LabelFilterCardState {
+        #if DEBUG
+        if let offscreenCard { return offscreenCard }
+        #endif
+        return cardState
     }
 
+    private var hasOverflow: Bool { availableWidth > 0 && contentWidth > availableWidth + 0.5 }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Self.spacing) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
@@ -50,40 +58,9 @@ struct LabelSidebarFilter: View {
             .padding(6)
             .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 5))
             .padding(.horizontal, 14)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { searchHeight = $0 }
 
-            ScrollView(.horizontal) {
-                HStack(spacing: 6) {
-                    filterChip(Text("全部"), tag: nil)
-                        #if DEBUG
-                        .layoutProbe("labels-filter-all")
-                        #endif
-                    ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
-                        filterChip(Text(verbatim: tag), tag: tag)
-                    }
-                }
-                .fixedSize()
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chipHeight = $0 }
-                .padding(.horizontal, 14)
-            }
-            .scrollIndicators(.never)
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .scrollPosition($position)
-            .onScrollGeometryChange(for: Viewport.self) { geometry in
-                let width = geometry.containerSize.width
-                let end = max(0, geometry.contentSize.width - width)
-                return Viewport(width: width, end: end, offset: min(end, max(0, geometry.contentOffset.x)))
-            } action: { _, geometry in
-                viewport = geometry
-            }
-            .frame(height: chipHeight)
-            .mask { edgeMask }
-            .overlay(alignment: .leading) {
-                if viewport.canScrollLeft { pageButton(towardLeft: true) }
-            }
-            .overlay(alignment: .trailing) {
-                if viewport.canScrollRight { pageButton(towardLeft: false) }
-            }
-            .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.filter: $0] }
+            strip
         }
         .padding(.vertical, 8)
         .onChange(of: tags) { _, tags in
@@ -93,58 +70,119 @@ struct LabelSidebarFilter: View {
         }
     }
 
-    private var edgeMask: some View {
-        let width = max(1, viewport.width)
-        let fade = min(0.5, 24 / width)
-        // Keep clipped letters clear of the arrow glyphs within each masked edge.
-        let arrow = min(fade, Self.arrowWidth / width)
-        let left: Color = viewport.canScrollLeft ? .clear : .black
-        let right: Color = viewport.canScrollRight ? .clear : .black
-        return LinearGradient(stops: [
-            .init(color: left, location: 0),
-            .init(color: left, location: arrow),
-            .init(color: .black, location: fade),
-            .init(color: .black, location: 1 - fade),
-            .init(color: right, location: 1 - arrow),
-            .init(color: right, location: 1),
-        ], startPoint: .leading, endPoint: .trailing)
+    private var strip: some View {
+        ScrollViewReader { proxy in
+            HStack(spacing: 0) {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        LabelFilterChip(tag: nil, selection: selection) { selection = nil }
+                            .id(nil as String?)
+                            #if DEBUG
+                            .layoutProbe("labels-filter-all")
+                            #endif
+                        ForEach(tags, id: \.self) { tag in
+                            LabelFilterChip(tag: tag, selection: selection) { selection = tag }
+                                .id(Optional(tag))
+                                #if DEBUG
+                                .layoutProbe("labels-filter-tag-\(tag)")
+                                #endif
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chipHeight = $0 }
+                    .padding(.horizontal, 14)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
+                }
+                .scrollIndicators(.never)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentSize.width - geometry.containerSize.width - geometry.contentOffset.x > 0.5
+                } action: { _, fades in
+                    fadesTrailingEdge = fades
+                }
+                .frame(height: chipHeight)
+                .mask {
+                    if hasOverflow && fadesTrailingEdge {
+                        HStack(spacing: 0) {
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 24)
+                        }
+                    } else {
+                        Color.black
+                    }
+                }
+                if hasOverflow { cardButton }
+            }
+            .onChange(of: card.revealCount) { _, _ in
+                proxy.scrollTo(selection, anchor: .center)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+            .onChange(of: hasOverflow) { _, overflows in
+                if !overflows { card.dismiss() }
+            }
+            .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.filter: $0] }
+        }
     }
 
-    private func pageButton(towardLeft: Bool) -> some View {
-        Button {
-            let step = viewport.width * 0.8
-            let target = viewport.offset + (towardLeft ? -step : step)
-            withAnimation(.easeInOut(duration: 0.2)) {
-                position.scrollTo(x: min(viewport.end, max(0, target)))
-            }
+    private var cardButton: some View {
+        let isPresented = Binding {
+            card.isOpen
+        } set: { presented in
+            if !presented { card.dismiss() }
+        }
+        let button = Button {
+            card.open()
         } label: {
-            Image(systemName: towardLeft ? "chevron.left" : "chevron.right")
+            Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(card.isOpen ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                 .frame(width: Self.arrowWidth, height: chipHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .accessibilityLabel(towardLeft ? Text("向左滚动标签") : Text("向右滚动标签"))
+        .accessibilityLabel("打开标签筛选")
+        .accessibilityAddTraits(card.isOpen ? .isSelected : [])
         #if DEBUG
-        .layoutProbe(towardLeft ? "labels-scroll-left" : "labels-scroll-right")
+        .layoutProbe("labels-filter-card-button", selected: card.isOpen ? "open" : nil)
         #endif
+        // Center the popover beside the strip with its top near the sidebar search field.
+        let anchor = CGRect(x: Self.arrowWidth, y: cardHeight / 2 - searchHeight - Self.spacing,
+                            width: 0, height: 1)
+        return button
+            .popover(isPresented: presentsNativeCard(isPresented), attachmentAnchor: .rect(.rect(anchor)),
+                     arrowEdge: .leading) {
+                LabelFilterCard(state: card, selection: $selection, tags: tags)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
+            }
     }
 
-    private func filterChip(_ title: Text, tag: String?) -> some View {
-        let selected = if let selection, let tag {
-            LabelTagValidation.matches(tag, selection)
-        } else {
-            selection == nil && tag == nil
-        }
-        return Button {
-            selection = tag
-        } label: {
+    private func presentsNativeCard(_ binding: Binding<Bool>) -> Binding<Bool> {
+        #if DEBUG
+        if offscreenCard != nil { return .constant(false) }
+        #endif
+        return binding
+    }
+}
+
+struct LabelFilterChip: View {
+    let tag: String?
+    let selection: String?
+    let action: () -> Void
+
+    private var selected: Bool {
+        if let selection, let tag { return LabelTagValidation.matches(tag, selection) }
+        return selection == nil && tag == nil
+    }
+
+    var body: some View {
+        Button(action: action) {
             TagChip(selected: selected) {
-                title.fixedSize()
+                (tag.map(Text.init(verbatim:)) ?? Text("全部"))
+                    .lineLimit(1)
             }
         }
-        .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

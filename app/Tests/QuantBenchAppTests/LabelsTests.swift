@@ -164,7 +164,7 @@ struct LabelsTests {
         }
     }
 
-    @Test func fittingFilterKeepsItsChipOpaqueAndOffersNoPaging() async throws {
+    @Test func fittingFilterKeepsItsChipOpaqueAndOffersNoCard() async throws {
         var controls: [String: CGRect] = [:]
         let window = offscreenWindow(width: 220, height: 100) {
             LabelSidebarFilter(query: .constant(""), selection: .constant(nil), tags: ["Daily"])
@@ -180,7 +180,7 @@ struct LabelsTests {
             return controls["labels-filter-all"] != nil
         }
         #expect(controls["labels-scroll-left"] == nil)
-        #expect(controls["labels-scroll-right"] == nil)
+        #expect(controls["labels-filter-card-button"] == nil)
         var rect = try #require(controls["labels-filter-all"])
         if !root.isFlipped { rect.origin.y = root.bounds.height - rect.maxY }
         #expect(rect.width > 24 && rect.height >= 24)
@@ -205,18 +205,118 @@ struct LabelsTests {
         #expect(abs(left - right) < 0.012)
     }
 
-    @Test func pagingLabelsUseTheTagGlossaryInAllLanguages() throws {
+    @Test func cardLabelsUseTheTagGlossaryInAllLanguages() throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let compiled = try CompiledCatalog(in: directory.url)
-        for (language, left, right) in [
-            ("zh-Hans", "向左滚动标签", "向右滚动标签"),
-            ("zh-Hant", "向左捲動標籤", "向右捲動標籤"),
-            ("en", "Scroll tags left", "Scroll tags right"),
+        for (language, open, search, noMatches) in [
+            ("zh-Hans", "打开标签筛选", "搜索标签", "没有匹配的标签"),
+            ("zh-Hant", "開啟標籤篩選", "搜尋標籤", "沒有相符的標籤"),
+            ("en", "Open tag filter", "Search tags", "No matching tags"),
         ] {
             let bundle = try compiled.bundle(for: language)
-            #expect(bundle.localizedString(forKey: "向左滚动标签", value: nil, table: nil) == left)
-            #expect(bundle.localizedString(forKey: "向右滚动标签", value: nil, table: nil) == right)
+            #expect(bundle.localizedString(forKey: "打开标签筛选", value: nil, table: nil) == open)
+            #expect(bundle.localizedString(forKey: "搜索标签", value: nil, table: nil) == search)
+            #expect(bundle.localizedString(forKey: "没有匹配的标签", value: nil, table: nil) == noMatches)
+        }
+    }
+
+    @Test func cardSearchAlwaysKeepsAllFirstAndReturnChoosesTheFirstMatch() {
+        let card = LabelFilterCardState()
+        let tags = ["Liquid Equity", "Daily", "ILLIQUID", "Weekly"]
+        var selection: String? = "Daily"
+        let binding = Binding(get: { selection }, set: { selection = $0 })
+        card.open()
+        #expect(card.options(in: tags) == [nil, "Liquid Equity", "Daily", "ILLIQUID", "Weekly"])
+        card.query = " LiQuId "
+        #expect(card.options(in: tags) == [nil, "Liquid Equity", "ILLIQUID"])
+        card.submit(in: tags, selection: binding)
+        #expect(selection == "Liquid Equity")
+        #expect(!card.isOpen)
+        #expect(card.query.isEmpty)
+
+        card.open()
+        card.query = "missing"
+        #expect(card.options(in: tags) == [nil])
+        card.submit(in: tags, selection: binding)
+        #expect(selection == "Liquid Equity")
+        #expect(card.isOpen)
+        #expect(card.query == "missing")
+        card.dismiss() // Esc and the popover dismissal binding both use this action.
+        #expect(selection == "Liquid Equity")
+        #expect(!card.isOpen)
+        #expect(card.query.isEmpty)
+        card.open()
+        card.query = "weekly"
+        card.open()
+        #expect(card.query.isEmpty)
+        card.submit(in: tags, selection: binding)
+        #expect(selection == nil)
+        #expect(!card.isOpen)
+    }
+
+    @Test func clickingCardTagClosesItAndRevealsTheChipEvenWhenReselecting() async throws {
+        let card = LabelFilterCardState()
+        let tags = (1...30).map { "Tag \($0)" }
+        let target = tags[25]
+        var selection: String?
+        var sidebarQuery = "sidebar query"
+        let selectionBinding = Binding(get: { selection }, set: { selection = $0 })
+        var frames: [String: CGRect] = [:]
+        let window = offscreenWindow(width: 540, height: 450) {
+            HStack(alignment: .top, spacing: 0) {
+                LabelSidebarFilter(query: Binding(get: { sidebarQuery }, set: { sidebarQuery = $0 }),
+                                   selection: selectionBinding, tags: tags)
+                    .frame(width: 220)
+                    .environment(\.offscreenLabelFilterCard, card)
+                LabelFilterCard(state: card, selection: selectionBinding, tags: tags)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .modifier(LayoutProbeObserver { _, rectangles in frames = rectangles })
+        }
+        defer { close(window) }
+        let root = try #require(window.contentView)
+        func click(_ key: String) throws {
+            let rect = try #require(frames[key])
+            let point = CGPoint(x: rect.midX, y: root.isFlipped ? rect.midY : root.bounds.height - rect.midY)
+            let hit = try #require(root.hitTest(root.convert(point, to: root.superview)))
+            try #require(hit as? NSButton).performClick(nil)
+        }
+        let button = "labels-filter-card-button"
+        let option = "label-card-option-tag-\(target)"
+        let stripTag = "labels-filter-tag-\(target)"
+        let strip = try #require(descendants(root).compactMap { $0 as? NSScrollView }.first {
+            ($0.documentView?.bounds.width ?? 0) > 300
+        })
+        try await waitUntil {
+            root.layoutSubtreeIfNeeded()
+            return frames[button] != nil
+        }
+
+        for _ in 0..<2 {
+            strip.contentView.scroll(to: .zero)
+            strip.reflectScrolledClipView(strip.contentView)
+            try await waitUntil {
+                root.layoutSubtreeIfNeeded()
+                return (frames[stripTag]?.minX ?? 0) > 220
+            }
+            try click(button)
+            try await waitUntil { card.isOpen }
+            card.query = "tAg 26"
+            try await waitUntil {
+                root.layoutSubtreeIfNeeded()
+                return frames[option] != nil && frames["label-card-option-tag-Tag 25"] == nil
+            }
+            try click(option)
+            try await waitUntil { selection == target }
+            #expect(!card.isOpen, "Clicking a tag must close the card")
+            #expect(card.query.isEmpty)
+            #expect(sidebarQuery == "sidebar query")
+            try await waitUntil {
+                root.layoutSubtreeIfNeeded()
+                guard let chip = frames[stripTag], let opener = frames[button] else { return false }
+                return chip.minX >= 0 && chip.maxX <= opener.minX
+            }
         }
     }
 

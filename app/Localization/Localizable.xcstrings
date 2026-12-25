@@ -13583,46 +13583,68 @@
         }
       }
     },
-    "向左滚动标签": {
+    "打开标签筛选": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "向左滚动标签"
+            "value": "打开标签筛选"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "向左捲動標籤"
+            "value": "開啟標籤篩選"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scroll tags left"
+            "value": "Open tag filter"
           }
         }
       }
     },
-    "向右滚动标签": {
+    "搜索标签": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "向右滚动标签"
+            "value": "搜索标签"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "向右捲動標籤"
+            "value": "搜尋標籤"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scroll tags right"
+            "value": "Search tags"
+          }
+        }
+      }
+    },
+    "没有匹配的标签": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有匹配的标签"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有相符的標籤"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching tags"
           }
         }
       }
