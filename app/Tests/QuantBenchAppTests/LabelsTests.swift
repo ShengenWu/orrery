@@ -164,6 +164,62 @@ struct LabelsTests {
         }
     }
 
+    @Test func fittingFilterKeepsItsChipOpaqueAndOffersNoPaging() async throws {
+        var controls: [String: CGRect] = [:]
+        let window = offscreenWindow(width: 220, height: 100) {
+            LabelSidebarFilter(query: .constant(""), selection: .constant(nil), tags: ["Daily"])
+                .frame(width: 220, height: 100, alignment: .topLeading)
+                .background(.white)
+                .environment(\.colorScheme, .light)
+                .modifier(LayoutProbeObserver { _, frames in controls = frames })
+        }
+        defer { close(window) }
+        let root = try #require(window.contentView)
+        try await waitUntil {
+            root.layoutSubtreeIfNeeded()
+            return controls["labels-filter-all"] != nil
+        }
+        #expect(controls["labels-scroll-left"] == nil)
+        #expect(controls["labels-scroll-right"] == nil)
+        var rect = try #require(controls["labels-filter-all"])
+        if !root.isFlipped { rect.origin.y = root.bounds.height - rect.maxY }
+        #expect(rect.width > 24 && rect.height >= 24)
+        root.displayIfNeeded()
+        let bitmap = try #require(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+        root.cacheDisplay(in: root.bounds, to: bitmap)
+
+        // Compare mirrored portions of the same selected capsule, clear of its title.
+        // A leading-edge fade washes out the left sample against the white background.
+        let scale = CGFloat(bitmap.pixelsWide) / root.bounds.width
+        let inset = Int(5 * scale)
+        let y = Int((root.isFlipped ? rect.midY : root.bounds.height - rect.midY) * scale)
+        func contrast(at x: Int) throws -> CGFloat {
+            let color = try #require(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
+            #expect(color.alphaComponent > 0.99)
+            return 1 - min(color.redComponent, color.greenComponent, color.blueComponent)
+        }
+        let left = try contrast(at: Int(rect.minX * scale) + inset)
+        let right = try contrast(at: Int(rect.maxX * scale) - 1 - inset)
+        print("Fitting filter capsule edge contrast: left \(left), right \(right)")
+        #expect(right > 0.025)
+        #expect(abs(left - right) < 0.012)
+    }
+
+    @Test func pagingLabelsUseTheTagGlossaryInAllLanguages() throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let compiled = try CompiledCatalog(in: directory.url)
+        for (language, left, right) in [
+            ("zh-Hans", "向左滚动标签", "向右滚动标签"),
+            ("zh-Hant", "向左捲動標籤", "向右捲動標籤"),
+            ("en", "Scroll tags left", "Scroll tags right"),
+        ] {
+            let bundle = try compiled.bundle(for: language)
+            #expect(bundle.localizedString(forKey: "向左滚动标签", value: nil, table: nil) == left)
+            #expect(bundle.localizedString(forKey: "向右滚动标签", value: nil, table: nil) == right)
+        }
+    }
+
     @Test func onlyLabelChipsAndPreservedUsesHaveCapsules() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/QuantBenchApp")
@@ -252,8 +308,9 @@ struct LabelsTests {
         if tab == .factors { FactorsView() } else { StrategiesView() }
     }
 
-    private func offscreenWindow(@ViewBuilder content: () -> some View) -> NSWindow {
-        let frame = CGRect(x: -10_000, y: -10_000, width: 1180, height: 740)
+    private func offscreenWindow(width: CGFloat = 1180, height: CGFloat = 740,
+                                 @ViewBuilder content: () -> some View) -> NSWindow {
+        let frame = CGRect(x: -10_000, y: -10_000, width: width, height: height)
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentViewController = NSHostingController(rootView: content())

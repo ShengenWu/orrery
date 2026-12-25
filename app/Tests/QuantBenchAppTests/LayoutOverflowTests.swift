@@ -47,29 +47,36 @@ struct LayoutOverflowTests {
         preferences.set(width, forKey: sidebar.widthKey)
         let key = try #require(tab == .factors ? state.factors.first?.labelKey : state.runs.first?.labelKey)
         state.labels[key] = ResearchLabel(kind: key.kind, id: key.id,
-                                          tags: (1...30).map { "Tag \($0) with a long label" }, archived: false)
+                                          tags: ["A" + String(repeating: "W", count: 27)]
+                                            + (2...30).map { "Tag \($0) with a long label" }, archived: false)
 
         var frames: [LabelSidebarBounds.Part: CGRect] = [:]
-        let controller = host(page(tab).overlayPreferenceValue(LabelSidebarBounds.self) { anchors in
+        var controls: [String: CGRect] = [:]
+        let controller = host(page(tab).background(.white).environment(\.colorScheme, .light)
+            .overlayPreferenceValue(LabelSidebarBounds.self) { anchors in
             GeometryReader { _ in
                 Color.clear.onGeometryChange(for: [LabelSidebarBounds.Part: CGRect].self) { geometry in
                     anchors.mapValues { geometry[$0] }
                 } action: { frames = $0 }
             }
             .allowsHitTesting(false)
-        }, state: state, preferences: preferences)
+        }.modifier(LayoutProbeObserver { _, frames in controls = frames }), state: state, preferences: preferences)
         let frame = CGRect(x: -10_000, y: -10_000, width: Self.windowWidth, height: Self.height)
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentViewController = controller
         window.setFrame(frame, display: false)
         defer {
+            #expect(NSScreen.screens.allSatisfy { !$0.frame.intersects(window.frame) })
+            #expect(!window.isVisible && !window.isKeyWindow && NSApp?.isActive != true)
             window.contentViewController = nil
             window.close()
         }
-        controller.view.layoutSubtreeIfNeeded()
-        await Task.yield()
-        controller.view.layoutSubtreeIfNeeded()
+        let root = controller.view
+        func arrow(_ direction: String) -> CGRect? {
+            controls["labels-scroll-\(direction)"]
+        }
+        try await settleFilter(in: root, "Initial right paging button") { arrow("right") != nil }
 
         let filter = try #require(frames[.filter])
         let list = try #require(frames[.list])
@@ -84,7 +91,88 @@ struct LayoutOverflowTests {
         #expect((strip.documentView?.bounds.width ?? 0) > width * 10)
         #expect(filter.maxY <= list.minY)
         #expect(list.maxY <= archive.minY)
-        #expect(!window.isVisible && !window.isKeyWindow)
+        #expect(!strip.hasHorizontalScroller)
+        let allChip = try #require(controls["labels-filter-all"])
+        let chipHeight = allChip.height
+        #expect(chipHeight > 0)
+        #expect(filter.height <= chipHeight + 2)
+        #expect(arrow("left") == nil)
+
+        let initialOffset = strip.contentView.bounds.minX
+        #expect(abs(initialOffset) <= 0.5)
+        try expectInitialEdgeFade(in: filter, allChip: allChip, of: root)
+        print("Label filter [\(tab.rawValue)] initial: offset \(initialOffset), viewport \(filter.size), chip height \(chipHeight), document width \(strip.documentView?.bounds.width ?? 0), left false, right true")
+        let rightArrow = try #require(arrow("right"))
+        try clickFilterArrow(rightArrow, in: root)
+        let target = filter.width * 0.8
+        try await settleFilter(in: root, "One page to the right") {
+            abs(strip.contentView.bounds.minX - initialOffset - target) <= 1 && arrow("left") != nil
+        }
+        #expect(arrow("right") != nil)
+        print("Label filter [\(tab.rawValue)] after press: offset \(strip.contentView.bounds.minX), left true, right true")
+
+        let end = try #require(strip.documentView).bounds.width - strip.contentView.bounds.width
+        strip.contentView.scroll(to: CGPoint(x: end - 30, y: strip.contentView.bounds.minY))
+        strip.reflectScrolledClipView(strip.contentView)
+        try await settleFilter(in: root, "Near right endpoint") {
+            abs(strip.contentView.bounds.minX - (end - 30)) <= 1 && arrow("right") != nil
+        }
+        try clickFilterArrow(try #require(arrow("right")), in: root)
+        try await settleFilter(in: root, "Right endpoint") {
+            abs(strip.contentView.bounds.minX - end) <= 1 && arrow("right") == nil
+        }
+        #expect(arrow("left") != nil)
+        print("Label filter [\(tab.rawValue)] end: offset \(strip.contentView.bounds.minX), max \(end), left true, right false")
+
+        state.labels.removeValue(forKey: key)
+        try await settleFilter(in: root, "No paging buttons after labels are removed") {
+            abs(strip.contentView.bounds.minX) <= 0.5 && arrow("left") == nil && arrow("right") == nil
+        }
+    }
+
+    private func expectInitialEdgeFade(in filter: CGRect, allChip: CGRect, of root: NSView) throws {
+        let bitmap = try #require(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+        root.cacheDisplay(in: root.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / root.bounds.width
+        func sample(_ x: CGFloat, _ y: CGFloat) throws -> NSColor {
+            try #require(bitmap.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.deviceRGB))
+        }
+        func contrast(at x: CGFloat) throws -> CGFloat {
+            let chip = try sample(x, filter.minY + 4)
+            let background = try sample(x, filter.minY - 1)
+            #expect(chip.alphaComponent > 0.99 && background.alphaComponent > 0.99)
+            return max(abs(chip.redComponent - background.redComponent),
+                       abs(chip.greenComponent - background.greenComponent),
+                       abs(chip.blueComponent - background.blueComponent))
+        }
+        // The long chip spans both samples. Sample its fill above the text and arrow glyph.
+        let interior = try contrast(at: filter.maxX - 30)
+        let edge = try contrast(at: filter.maxX - 4)
+        print("Overflow filter right fade: interior contrast \(interior), edge contrast \(edge)")
+        #expect(interior > 0.005)
+        #expect(edge < interior * 0.6)
+        let leading = try contrast(at: allChip.minX + 5)
+        let trailing = try contrast(at: allChip.maxX - 5)
+        #expect(trailing > 0.025)
+        #expect(abs(leading - trailing) < 0.012)
+    }
+
+    private func settleFilter(in root: NSView, _ milestone: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        repeat {
+            root.layoutSubtreeIfNeeded()
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(15))
+        } while ContinuousClock.now < deadline
+        try #require(condition(), Comment(rawValue: milestone))
+    }
+
+    private func clickFilterArrow(_ rect: CGRect, in root: NSView) throws {
+        let point = CGPoint(x: rect.midX, y: root.isFlipped ? rect.midY : root.bounds.height - rect.midY)
+        let hit = try #require(root.hitTest(root.convert(point, to: root.superview)))
+        // Use the native button under the pointer without dispatching a system mouse event.
+        let button = try #require(hit as? NSButton)
+        button.performClick(nil)
     }
 
     @Test(arguments: SidebarTab.allCases)
