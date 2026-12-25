@@ -3,6 +3,7 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onWillTerminate: (() -> Void)?
+    var onReopenMainWindow: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
@@ -14,7 +15,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag, let onReopenMainWindow else { return true }
+        onReopenMainWindow()
+        return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -25,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct QuantBenchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var appState = AppState()
     @AppStorage("appearanceMode") private var appearanceRaw: String = AppearanceMode.dark.rawValue
 
@@ -37,15 +45,22 @@ struct QuantBenchApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Orrery") {
+        Window("Orrery", id: "main") {
             OrreryRootView(appState: appState)
                 .preferredColorScheme(currentAppearance.preferredColorScheme)
-                .onAppear { appDelegate.onWillTerminate = { appState.shutdownEngine() } }
-                .task { await appState.bootstrap() }
+                .onAppear {
+                    appDelegate.onWillTerminate = { appState.shutdownEngine() }
+                    appDelegate.onReopenMainWindow = { openWindow(id: "main") }
+                    // Startup belongs to the app and can outlast a closed window.
+                    Task { await appState.bootstrap() }
+                }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
         .commands {
+            CommandGroup(after: .windowArrangement) {
+                Button("Orrery") { openWindow(id: "main") }
+            }
             CommandGroup(after: .newItem) {
                 Button("打开工作区…") { appState.openWorkspacePanel() }
                     .keyboardShortcut("o", modifiers: .command)

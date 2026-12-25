@@ -50,7 +50,7 @@ struct StrategiesView: View {
         return ResizableSidebar(.strategies) {
             VStack(alignment: .leading, spacing: 0) {
                 LabelSidebarFilter(query: $sidebarQuery, selection: $sidebarTag,
-                                   tags: SidebarFilter.tags(in: runs, labels: appState.labels))
+                                   items: runs, labels: appState.labels)
                 if appState.runs.contains(where: { $0.sweepId != nil }) {
                     Toggle("显示扫描子运行", isOn: $showSweepRuns)
                         .controlSize(.small)

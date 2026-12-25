@@ -38,7 +38,7 @@ struct LayoutOverflowTests {
     }
 
     @Test(arguments: [SidebarTab.factors, .strategies])
-    func thirtyFilterChipsStayInNarrowSidebar(_ tab: SidebarTab) async throws {
+    func filterUsesOneRowInNarrowSidebar(_ tab: SidebarTab) async throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: tab, in: directory.url)
@@ -47,91 +47,93 @@ struct LayoutOverflowTests {
         preferences.set(width, forKey: sidebar.widthKey)
         let key = try #require(tab == .factors ? state.factors.first?.labelKey : state.runs.first?.labelKey)
         state.labels[key] = ResearchLabel(kind: key.kind, id: key.id,
-                                          tags: ["A" + String(repeating: "W", count: 27)]
-                                            + (2...30).map { "Tag \($0) with a long label" }, archived: false)
+                                          tags: (1...30).map { "Tag \($0) with a long label" }, archived: false)
 
         var frames: [LabelSidebarBounds.Part: CGRect] = [:]
         var controls: [String: CGRect] = [:]
         let card = LabelFilterCardState()
-        let controller = host(page(tab).background(.white).environment(\.colorScheme, .light)
+        let controller = host(page(tab)
             .environment(\.offscreenLabelFilterCard, card)
             .overlayPreferenceValue(LabelSidebarBounds.self) { anchors in
-            GeometryReader { _ in
-                Color.clear.onGeometryChange(for: [LabelSidebarBounds.Part: CGRect].self) { geometry in
-                    anchors.mapValues { geometry[$0] }
-                } action: { frames = $0 }
-            }
-            .allowsHitTesting(false)
-        }.modifier(LayoutProbeObserver { _, frames in controls = frames }), state: state, preferences: preferences)
-        let frame = CGRect(x: -10_000, y: -10_000, width: Self.windowWidth, height: Self.height)
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentViewController = controller
-        window.setFrame(frame, display: false)
-        defer {
-            #expect(NSScreen.screens.allSatisfy { !$0.frame.intersects(window.frame) })
-            #expect(!window.isVisible && !window.isKeyWindow && NSApp?.isActive != true)
-            window.contentViewController = nil
-            window.close()
-        }
+                GeometryReader { _ in
+                    Color.clear.onGeometryChange(for: [LabelSidebarBounds.Part: CGRect].self) { geometry in
+                        anchors.mapValues { geometry[$0] }
+                    } action: { frames = $0 }
+                }
+                .allowsHitTesting(false)
+            }.modifier(LayoutProbeObserver { _, frames in controls = frames }), state: state, preferences: preferences)
+        let window = filterWindow(controller)
+        defer { closeFilterWindow(window) }
         let root = controller.view
         let opener = "labels-filter-card-button"
-        try await settleFilter(in: root, "Initial card button") { controls[opener] != nil }
+        try await settleFilter(in: root, "Initial filter geometry") {
+            controls[opener] != nil && frames[.archive] != nil
+        }
 
         let filter = try #require(frames[.filter])
         let list = try #require(frames[.list])
         let archive = try #require(frames[.archive])
         let sidebarBounds = CGRect(x: 0, y: 0, width: width, height: Self.height)
-        expectHorizontalContainment(filter, in: sidebarBounds, label: "tag filter viewport")
+        expectHorizontalContainment(filter, in: sidebarBounds, label: "tag filter")
         expectHorizontalContainment(list, in: sidebarBounds, label: "filtered list")
         expectHorizontalContainment(archive, in: sidebarBounds, label: "archive disclosure")
-        let strip = try #require(descendants(of: controller.view).compactMap { $0 as? NSScrollView }.first {
-            $0.bounds.width <= width && ($0.documentView?.bounds.width ?? 0) > width
-        })
-        #expect((strip.documentView?.bounds.width ?? 0) > width * 10)
         #expect(filter.maxY <= list.minY)
         #expect(list.maxY <= archive.minY)
-        #expect(!strip.hasHorizontalScroller)
-        let allChip = try #require(controls["labels-filter-all"])
-        let chipHeight = allChip.height
-        #expect(chipHeight > 0)
-        #expect(filter.height <= chipHeight + 2)
-        #expect(controls["labels-scroll-left"] == nil)
+        #expect(controls["labels-filter-selection"] == nil)
         let button = try #require(controls[opener])
-        #expect(button.maxX == filter.maxX)
-        #expect(button.height == chipHeight)
-        #expect(strip.frame.maxX <= button.minX)
-
-        let initialOffset = strip.contentView.bounds.minX
-        #expect(abs(initialOffset) <= 0.5)
-        try expectInitialEdgeFade(in: filter, allChip: allChip, of: root)
+        let search = try #require(controls["labels-sidebar-search"])
+        #expect(search.maxX <= button.minX && button.maxX <= filter.maxX)
+        #expect(abs(button.midY - search.midY) <= 1)
+        #expect(filter.height <= max(button.height, search.height) + 16.5)
+        #expect(!descendants(of: root).compactMap { $0 as? NSScrollView }.contains {
+            $0.bounds.width <= width && ($0.documentView?.bounds.width ?? 0) > width + 1
+        })
         try clickFilterControl(button, in: root)
         try await settleFilter(in: root, "Opening the card") { card.isOpen }
-        #expect(abs(strip.contentView.bounds.minX - initialOffset) <= 0.5)
         card.dismiss()
+    }
 
-        let end = try #require(strip.documentView).bounds.width - strip.contentView.bounds.width
-        strip.contentView.scroll(to: CGPoint(x: end, y: strip.contentView.bounds.minY))
-        strip.reflectScrolledClipView(strip.contentView)
-        try await settleFilter(in: root, "Right endpoint keeps the card button") {
-            abs(strip.contentView.bounds.minX - end) <= 1 && controls[opener] != nil
+    @Test func strategyCardCountsFollowTheSweepToggle() async throws {
+        let directory = try TemporaryTestDirectory()
+        defer { directory.remove() }
+        let (state, preferences) = try fixture(tab: .strategies, in: directory.url)
+        let source = try #require(state.sources.first)
+        let universe = try #require(state.workspace?.universes.first)
+        let sweep = try fixtureRun(source: source, universe: universe, factors: state.factors,
+                                   id: "scan-child", sweepID: "test-sweep")
+        state.runs.append(sweep)
+        state.labels[sweep.labelKey] = ResearchLabel(kind: .run, id: sweep.runId, tags: ["Scan"],
+                                                    archived: false)
+        var counts: [String] = []
+        var sweepToggle: Binding<Double>?
+        let controller = host(StrategiesView()
+            .toggleStyle(OffscreenSweepToggleStyle())
+            .overlayPreferenceValue(LayoutProbeKey.self) { probes in
+                Color.clear.onChange(of: probes["labels-filter-card-button"]?.titles ?? [], initial: true) { _, titles in
+                    counts = titles
+                    sweepToggle = probes["test-sweep-toggle"]?.value
+                }.allowsHitTesting(false)
+            }, state: state, preferences: preferences)
+        let window = filterWindow(controller)
+        defer { closeFilterWindow(window) }
+        let root = controller.view
+        try await settleFilter(in: root, "Counts with scan children hidden") {
+            counts == ["3"] && sweepToggle != nil
         }
-        try clickFilterControl(try #require(controls[opener]), in: root)
-        try await settleFilter(in: root, "Card can reopen at the right endpoint") { card.isOpen }
-        #expect(controls["labels-scroll-left"] == nil)
-
-        state.labels.removeValue(forKey: key)
-        try await settleFilter(in: root, "Card dismisses when labels fit") {
-            abs(strip.contentView.bounds.minX) <= 0.5 && controls[opener] == nil && !card.isOpen
-        }
+        let toggle = try #require(sweepToggle)
+        toggle.wrappedValue = 1
+        try await settleFilter(in: root, "Counts with scan children shown") { counts == ["4", "Scan 1"] }
+        toggle.wrappedValue = 0
+        try await settleFilter(in: root, "Counts after hiding scan children again") { counts == ["3"] }
     }
 
     @Test func cardWrapsThirtyLabelsWithinItsPaddedWidth() async throws {
         let tags = [String(repeating: "W", count: 32)] + (2...30).map { "Research tag \($0)" }
         let state = LabelFilterCardState()
+        let counts = LabelFilterCounts(items: [FactorSpec](), labels: [:])
         var controls: [String: CGRect] = [:]
         let controller = NSHostingController(rootView:
-            LabelFilterCard(state: state, selection: .constant(nil), tags: tags)
+            LabelFilterCard(state: state, selection: .constant(nil), tags: tags, counts: counts)
                 .modifier(LayoutProbeObserver { _, frames in controls = frames }))
         let frame = CGRect(x: -10_000, y: -10_000, width: 300, height: 450)
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -152,8 +154,8 @@ struct LayoutOverflowTests {
         let options = controls.filter { $0.key.hasPrefix("label-card-option-") }.map(\.value)
         #expect(card.width == 300)
         #expect(card.height == 420)
-        #expect(content.width == 276)
-        #expect(content.minX == card.minX + 12)
+        #expect(content.width == 268)
+        #expect(content.minX == card.minX + 16)
         #expect(Set(options.map(\.minY)).count > 1, "Options must wrap onto multiple rows")
         for option in options {
             expectHorizontalContainment(option, in: content, label: "card option")
@@ -171,31 +173,20 @@ struct LayoutOverflowTests {
         #expect(controls["label-card-option-tag-Research tag 30"] != nil)
     }
 
-    private func expectInitialEdgeFade(in filter: CGRect, allChip: CGRect, of root: NSView) throws {
-        let bitmap = try #require(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-        root.cacheDisplay(in: root.bounds, to: bitmap)
-        let scale = CGFloat(bitmap.pixelsWide) / root.bounds.width
-        func sample(_ x: CGFloat, _ y: CGFloat) throws -> NSColor {
-            try #require(bitmap.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.deviceRGB))
-        }
-        func contrast(at x: CGFloat) throws -> CGFloat {
-            let chip = try sample(x, filter.minY + 4)
-            let background = try sample(x, filter.minY - 1)
-            #expect(chip.alphaComponent > 0.99 && background.alphaComponent > 0.99)
-            return max(abs(chip.redComponent - background.redComponent),
-                       abs(chip.greenComponent - background.greenComponent),
-                       abs(chip.blueComponent - background.blueComponent))
-        }
-        // The long chip spans both samples. Sample its fill above the text and arrow glyph.
-        let interior = try contrast(at: filter.maxX - 48)
-        let edge = try contrast(at: filter.maxX - 18)
-        print("Overflow filter right fade: interior contrast \(interior), edge contrast \(edge)")
-        #expect(interior > 0.005)
-        #expect(edge < interior * 0.6)
-        let leading = try contrast(at: allChip.minX + 5)
-        let trailing = try contrast(at: allChip.maxX - 5)
-        #expect(trailing > 0.025)
-        #expect(abs(leading - trailing) < 0.012)
+    private func filterWindow(_ controller: NSViewController) -> NSWindow {
+        let frame = CGRect(x: -10_000, y: -10_000, width: Self.windowWidth, height: Self.height)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.setFrame(frame, display: false)
+        return window
+    }
+
+    private func closeFilterWindow(_ window: NSWindow) {
+        #expect(NSScreen.screens.allSatisfy { !$0.frame.intersects(window.frame) })
+        #expect(!window.isVisible && !window.isKeyWindow && NSApp?.isActive != true)
+        window.contentViewController = nil
+        window.close()
     }
 
     private func settleFilter(in root: NSView, _ milestone: String, until condition: () -> Bool) async throws {
@@ -214,6 +205,16 @@ struct LayoutOverflowTests {
         // Use the native button under the pointer without dispatching a system mouse event.
         let button = try #require(hit as? NSButton)
         button.performClick(nil)
+    }
+
+    private struct OffscreenSweepToggleStyle: ToggleStyle {
+        // Expose the actual toggle binding without dispatching events into a hidden window.
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.layoutProbe("test-sweep-toggle", value: Binding(
+                get: { configuration.isOn ? 1 : 0 },
+                set: { configuration.isOn = $0 == 1 }
+            ))
+        }
     }
 
     @Test(arguments: SidebarTab.allCases)
@@ -430,7 +431,8 @@ struct LayoutOverflowTests {
     }
 
     private func fixtureRun(source: SourceInfo, universe: UniverseInfo, factors: [FactorSpec],
-                            id: String = "layout-run", parent: String? = "parent") throws -> BacktestRunSummary {
+                            id: String = "layout-run", parent: String? = "parent",
+                            sweepID: String? = nil) throws -> BacktestRunSummary {
         let signals = factors.enumerated().map { index, factor in
             "{\"factor_id\":\"\(factor.id)\",\"weight\":\(Double(index + 1) / 36)}"
         }.joined(separator: ",")
@@ -443,7 +445,7 @@ struct LayoutOverflowTests {
         return BacktestRunSummary(
             runId: id, strategyId: spec.id, strategyName: spec.name,
             universeId: universe.id, sourceId: source.id, timeframe: "1d", window: nil, benchmark: nil,
-            execution: nil, parentRunId: parent, sweepId: nil, purpose: nil, hypothesisId: nil,
+            execution: nil, parentRunId: parent, sweepId: sweepID, purpose: nil, hypothesisId: nil,
             changeNote: "", createdAt: "2026-01-01", createdBy: "Claude", verdict: "unreviewed", verdictReason: "",
             snoopingGuard: SnoopingGuard(oosWindow: [], oosAccessCount: 0, isTrulyUnseen: true, complianceWarnings: []),
             metrics: RunMetricsBundle(full: metrics, inSample: metrics, outOfSample: metrics,

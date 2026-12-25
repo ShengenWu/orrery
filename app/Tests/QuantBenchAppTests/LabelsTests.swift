@@ -244,58 +244,57 @@ struct LabelsTests {
         }
     }
 
-    @Test func fittingFilterKeepsItsChipOpaqueAndOffersNoCard() async throws {
-        var controls: [String: CGRect] = [:]
-        let window = offscreenWindow(width: 220, height: 100) {
-            LabelSidebarFilter(query: .constant(""), selection: .constant(nil), tags: ["Daily"])
-                .frame(width: 220, height: 100, alignment: .topLeading)
-                .background(.white)
-                .environment(\.colorScheme, .light)
-                .modifier(LayoutProbeObserver { _, frames in controls = frames })
+    @Test func countsExcludeArchivesAndDeduplicateTagsPerItem() {
+        let first = LabelItem(id: "first", name: "First")
+        let second = LabelItem(id: "second", name: "Second")
+        let untagged = LabelItem(id: "untagged", name: "Untagged")
+        let archived = LabelItem(id: "archived", name: "Archived")
+        let labels = [
+            first.labelKey: first.label("Momentum", "MOMENTUM", "Daily"),
+            second.labelKey: second.label("momentum"),
+            archived.labelKey: archived.label("Momentum", "Old", archived: true),
+        ]
+        let items = [first, second, untagged, archived]
+        let counts = LabelFilterCounts(items: items, labels: labels)
+        #expect(counts.count(for: nil) == 3)
+        #expect(counts.count(for: "momentum") == 2)
+        #expect(counts.count(for: "DAILY") == 1)
+        #expect(counts.count(for: "Old") == 0)
+        #expect(SidebarFilter.tags(in: items, labels: labels).contains("Old"))
+    }
+
+    @Test(arguments: [5, 6])
+    func cardSearchAppearsAtSixTags(_ quantity: Int) async throws {
+        let item = LabelItem(id: "item", name: "Fixture")
+        let tags = (1...quantity).map { "Tag \($0)" }
+        let label = ResearchLabel(kind: item.labelKey.kind, id: item.id, tags: tags, archived: false)
+        let counts = LabelFilterCounts(items: [item], labels: [item.labelKey: label])
+        var frames: [String: CGRect] = [:]
+        let window = offscreenWindow(width: 300, height: 450) {
+            LabelFilterCard(state: LabelFilterCardState(), selection: .constant(nil), tags: tags, counts: counts)
+                .modifier(LayoutProbeObserver { _, rectangles in frames = rectangles })
         }
         defer { close(window) }
         let root = try #require(window.contentView)
         try await waitUntil {
             root.layoutSubtreeIfNeeded()
-            return controls["labels-filter-all"] != nil
+            return frames["label-card-option-all"] != nil
         }
-        #expect(controls["labels-scroll-left"] == nil)
-        #expect(controls["labels-filter-card-button"] == nil)
-        var rect = try #require(controls["labels-filter-all"])
-        if !root.isFlipped { rect.origin.y = root.bounds.height - rect.maxY }
-        #expect(rect.width > 24 && rect.height >= 24)
-        root.displayIfNeeded()
-        let bitmap = try #require(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-        root.cacheDisplay(in: root.bounds, to: bitmap)
-
-        // Compare mirrored portions of the same selected capsule, clear of its title.
-        // A leading-edge fade washes out the left sample against the white background.
-        let scale = CGFloat(bitmap.pixelsWide) / root.bounds.width
-        let inset = Int(5 * scale)
-        let y = Int((root.isFlipped ? rect.midY : root.bounds.height - rect.midY) * scale)
-        func contrast(at x: Int) throws -> CGFloat {
-            let color = try #require(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
-            #expect(color.alphaComponent > 0.99)
-            return 1 - min(color.redComponent, color.greenComponent, color.blueComponent)
-        }
-        let left = try contrast(at: Int(rect.minX * scale) + inset)
-        let right = try contrast(at: Int(rect.maxX * scale) - 1 - inset)
-        print("Fitting filter capsule edge contrast: left \(left), right \(right)")
-        #expect(right > 0.025)
-        #expect(abs(left - right) < 0.012)
+        #expect((frames["label-card-search"] != nil) == (quantity == 6))
     }
 
     @Test func cardLabelsUseTheTagGlossaryInAllLanguages() throws {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let compiled = try CompiledCatalog(in: directory.url)
-        for (language, open, search, noMatches) in [
-            ("zh-Hans", "打开标签筛选", "搜索标签", "没有匹配的标签"),
-            ("zh-Hant", "開啟標籤篩選", "搜尋標籤", "沒有相符的標籤"),
-            ("en", "Open tag filter", "Search tags", "No matching tags"),
+        for (language, open, clear, search, noMatches) in [
+            ("zh-Hans", "按标签筛选", "清除标签筛选", "搜索标签", "没有匹配的标签"),
+            ("zh-Hant", "依標籤篩選", "清除標籤篩選", "搜尋標籤", "沒有相符的標籤"),
+            ("en", "Filter by tag", "Clear tag filter", "Search tags", "No matching tags"),
         ] {
             let bundle = try compiled.bundle(for: language)
-            #expect(bundle.localizedString(forKey: "打开标签筛选", value: nil, table: nil) == open)
+            #expect(bundle.localizedString(forKey: "按标签筛选", value: nil, table: nil) == open)
+            #expect(bundle.localizedString(forKey: "清除标签筛选", value: nil, table: nil) == clear)
             #expect(bundle.localizedString(forKey: "搜索标签", value: nil, table: nil) == search)
             #expect(bundle.localizedString(forKey: "没有匹配的标签", value: nil, table: nil) == noMatches)
         }
@@ -335,24 +334,30 @@ struct LabelsTests {
         #expect(!card.isOpen)
     }
 
-    @Test func clickingCardTagClosesItAndRevealsTheChipEvenWhenReselecting() async throws {
+    @Test func clickingCardTagClosesItAndChangesSelection() async throws {
         let card = LabelFilterCardState()
+        let item = LabelItem(id: "item", name: "Fixture")
         let tags = (1...30).map { "Tag \($0)" }
-        let target = tags[25]
-        var selection: String?
-        var sidebarQuery = "sidebar query"
-        let selectionBinding = Binding(get: { selection }, set: { selection = $0 })
+        let labels = [item.labelKey: ResearchLabel(kind: item.labelKey.kind, id: item.id,
+                                                   tags: tags, archived: false)]
+        let counts = LabelFilterCounts(items: [item], labels: labels)
+        let ordered = SidebarFilter.tags(in: [item], labels: labels)
+        let target = "Tag 26"
+        let input = SidebarFilterInput()
         var frames: [String: CGRect] = [:]
+        var probes: [String: LayoutProbe] = [:]
         let window = offscreenWindow(width: 540, height: 450) {
-            HStack(alignment: .top, spacing: 0) {
-                LabelSidebarFilter(query: Binding(get: { sidebarQuery }, set: { sidebarQuery = $0 }),
-                                   selection: selectionBinding, tags: tags)
-                    .frame(width: 220)
-                    .environment(\.offscreenLabelFilterCard, card)
-                LabelFilterCard(state: card, selection: selectionBinding, tags: tags)
+            SidebarSelectionHarness(selection: nil) { selection in
+                HStack(alignment: .top, spacing: 0) {
+                    LabelSidebarFilter(query: .constant(input.query), selection: selection, items: [item], labels: labels)
+                        .frame(width: 220)
+                        .environment(\.offscreenLabelFilterCard, card)
+                    LabelFilterCard(state: card, selection: selection, tags: ordered, counts: counts)
+                }
+                .onChange(of: selection.wrappedValue) { _, tag in input.selection = tag }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .modifier(LayoutProbeObserver { probes = $0; frames = $1 })
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .modifier(LayoutProbeObserver { _, rectangles in frames = rectangles })
         }
         defer { close(window) }
         let root = try #require(window.contentView)
@@ -364,40 +369,93 @@ struct LabelsTests {
         }
         let button = "labels-filter-card-button"
         let option = "label-card-option-tag-\(target)"
-        let stripTag = "labels-filter-tag-\(target)"
-        let strip = try #require(descendants(root).compactMap { $0 as? NSScrollView }.first {
-            ($0.documentView?.bounds.width ?? 0) > 300
-        })
-        try await waitUntil {
+        let active = "labels-filter-selection"
+        try await waitUntil("Sidebar filter button") {
             root.layoutSubtreeIfNeeded()
             return frames[button] != nil
         }
+        #expect(frames[active] == nil)
+        try click(button)
+        try await waitUntil("Card opens") { card.isOpen }
+        card.query = "tAg 26"
+        try await waitUntil("Card filters its options") {
+            root.layoutSubtreeIfNeeded()
+            return frames[option] != nil && frames["label-card-option-tag-Tag 25"] == nil
+        }
+        #expect(probes[option]?.titles == ["1"])
+        #expect(probes["label-card-option-all"]?.titles == ["1"])
+        try click(option)
+        try await waitUntil("Card click updates selection") { input.selection == target }
+        #expect(!card.isOpen)
+        #expect(card.query.isEmpty)
+        #expect(input.query == "sidebar query")
+    }
 
-        for _ in 0..<2 {
-            strip.contentView.scroll(to: .zero)
-            strip.reflectScrolledClipView(strip.contentView)
-            try await waitUntil {
-                root.layoutSubtreeIfNeeded()
-                return (frames[stripTag]?.minX ?? 0) > 220
-            }
-            try click(button)
-            try await waitUntil { card.isOpen }
-            card.query = "tAg 26"
-            try await waitUntil {
-                root.layoutSubtreeIfNeeded()
-                return frames[option] != nil && frames["label-card-option-tag-Tag 25"] == nil
-            }
-            try click(option)
-            try await waitUntil { selection == target }
-            #expect(!card.isOpen, "Clicking a tag must close the card")
-            #expect(card.query.isEmpty)
-            #expect(sidebarQuery == "sidebar query")
-            try await waitUntil {
-                root.layoutSubtreeIfNeeded()
-                guard let chip = frames[stripTag], let opener = frames[button] else { return false }
-                return chip.minX >= 0 && chip.maxX <= opener.minX
+    @Test func clearFilterButtonRestoresAll() async throws {
+        let item = LabelItem(id: "item", name: "Fixture")
+        var selection: String? = "Daily"
+        var frames: [String: CGRect] = [:]
+        let window = offscreenWindow(width: 250, height: 120) {
+            SidebarSelectionHarness(selection: "Daily") { selectionBinding in
+                LabelSidebarFilter(query: .constant(""), selection: selectionBinding,
+                                   items: [item], labels: [item.labelKey: item.label("Daily")])
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .onChange(of: selectionBinding.wrappedValue) { _, tag in selection = tag }
+                    .modifier(LayoutProbeObserver { _, rectangles in frames = rectangles })
             }
         }
+        defer { close(window) }
+        let root = try #require(window.contentView)
+        try await waitUntil("Selected tag and its clear button") {
+            root.layoutSubtreeIfNeeded()
+            return frames["labels-filter-clear"] != nil
+        }
+        let chip = try #require(frames["labels-filter-selection"])
+        let search = try #require(frames["labels-sidebar-search"])
+        #expect(chip.minY > search.maxY)
+        let rect = try #require(frames["labels-filter-clear"])
+        let point = CGPoint(x: rect.midX, y: root.isFlipped ? rect.midY : root.bounds.height - rect.midY)
+        let hit = root.hitTest(root.convert(point, to: root.superview)) as? NSButton
+        try #require(hit).performClick(nil)
+        try await waitUntil("Clearing restores the unfiltered selection") {
+            root.layoutSubtreeIfNeeded()
+            return selection == nil && frames["labels-filter-selection"] == nil
+        }
+    }
+
+    @Test func sidebarSearchDoesNotChangeFilterCounts() async throws {
+        let momentum = LabelItem(id: "momentum", name: "Momentum")
+        let reversal = LabelItem(id: "reversal", name: "Reversal")
+        let items = [momentum, reversal]
+        let labels = [momentum.labelKey: momentum.label("Daily"),
+                      reversal.labelKey: reversal.label("Weekly")]
+        @Bindable var input = SidebarFilterInput()
+        input.query = ""
+        var queryAtReadout: String?
+        var counts: [String] = []
+        let window = offscreenWindow(width: 300, height: 120) {
+            LabelSidebarFilter(query: $input.query, selection: $input.selection, items: items, labels: labels)
+                .overlayPreferenceValue(LayoutProbeKey.self) { probes in
+                    Color.clear.onChange(of: input.query, initial: true) { _, query in
+                        queryAtReadout = query
+                        counts = probes["labels-filter-card-button"]?.titles ?? []
+                    }.allowsHitTesting(false)
+                }
+        }
+        defer { close(window) }
+        let root = try #require(window.contentView)
+        try await waitUntil {
+            root.layoutSubtreeIfNeeded()
+            return queryAtReadout == ""
+        }
+        #expect(counts == ["2", "Daily 1", "Weekly 1"])
+        input.query = "Reversal"
+        try await waitUntil {
+            root.layoutSubtreeIfNeeded()
+            return queryAtReadout == "Reversal"
+        }
+        #expect(SidebarFilter.apply(items, labels, query: input.query, tag: nil).visible == [reversal])
+        #expect(counts == ["2", "Daily 1", "Weekly 1"])
     }
 
     @Test func onlyLabelChipsAndPreservedUsesHaveCapsules() throws {
@@ -476,12 +534,12 @@ struct LabelsTests {
         return client
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
+    private func waitUntil(_ milestone: String = "", _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(15)
         while !condition(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        try #require(condition())
+        try #require(condition(), Comment(rawValue: milestone))
     }
 
     @ViewBuilder private func page(_ tab: SidebarTab) -> some View {
@@ -510,6 +568,24 @@ struct LabelsTests {
     private func descendants(_ view: NSView) -> [NSView] {
         view.subviews.flatMap { [$0] + descendants($0) }
     }
+}
+
+@Observable
+private final class SidebarFilterInput {
+    var query = "sidebar query"
+    var selection: String?
+}
+
+private struct SidebarSelectionHarness<Content: View>: View {
+    @State private var selection: String?
+    @ViewBuilder var content: (Binding<String?>) -> Content
+
+    init(selection: String?, @ViewBuilder content: @escaping (Binding<String?>) -> Content) {
+        _selection = State(initialValue: selection)
+        self.content = content
+    }
+
+    var body: some View { content($selection) }
 }
 
 private struct LabelItem: SidebarItem, Equatable {

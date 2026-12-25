@@ -1,10 +1,33 @@
 import SwiftUI
 
+struct LabelFilterCounts {
+    private let total: Int
+    private let byTag: [[UInt8]: Int]
+
+    init<Item: SidebarItem>(items: [Item], labels: [LabelKey: ResearchLabel]) {
+        var total = 0
+        var byTag: [[UInt8]: Int] = [:]
+        for item in items {
+            let label = labels[item.labelKey]
+            guard label?.archived != true else { continue }
+            total += 1
+            let tags = Set((label?.tags ?? []).map { Array($0.lowercased().utf8) })
+            for tag in tags { byTag[tag, default: 0] += 1 }
+        }
+        self.total = total
+        self.byTag = byTag
+    }
+
+    func count(for tag: String?) -> Int {
+        guard let tag else { return total }
+        return byTag[Array(tag.lowercased().utf8), default: 0]
+    }
+}
+
 @Observable
 final class LabelFilterCardState {
     var query = ""
     private(set) var isOpen = false
-    private(set) var revealCount = 0
 
     private var searchTerm: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -32,7 +55,6 @@ final class LabelFilterCardState {
     func choose(_ tag: String?, selection: Binding<String?>) {
         selection.wrappedValue = tag
         dismiss()
-        revealCount += 1
     }
 
     func submit(in tags: [String], selection: Binding<String?>) {
@@ -48,28 +70,36 @@ struct LabelFilterCard: View {
     @Bindable var state: LabelFilterCardState
     @Binding var selection: String?
     let tags: [String]
+    let counts: LabelFilterCounts
     @FocusState private var searchFocused: Bool
     @State private var searchHeight: CGFloat = 0
     @State private var listHeight: CGFloat?
-    private static let inset: CGFloat = 12
+    private static let inset: CGFloat = 16
     private static let spacing: CGFloat = 8
 
     var body: some View {
         let options = state.options(in: tags)
-        let availableHeight = max(0, 420 - 2 * Self.inset - Self.spacing - searchHeight)
+        let showsSearch = tags.count >= 6
+        let availableHeight = max(0, 420 - 2 * Self.inset - (showsSearch ? Self.spacing + searchHeight : 0))
 
         VStack(alignment: .leading, spacing: Self.spacing) {
-            search
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { searchHeight = $0 }
+            if showsSearch {
+                search
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { searchHeight = $0 }
+                    #if DEBUG
+                    .layoutProbe("label-card-search")
+                    #endif
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    FlowLayout(spacing: 6) {
+                    FlowLayout(spacing: 8) {
                         ForEach(options, id: \.self) { tag in
-                            LabelFilterChip(tag: tag, selection: selection) {
+                            LabelFilterChip(tag: tag, selection: selection, count: counts.count(for: tag)) {
                                 state.choose(tag, selection: $selection)
                             }
                             #if DEBUG
-                            .layoutProbe("label-card-option-\(tag.map { "tag-\($0)" } ?? "all")")
+                            .layoutProbe("label-card-option-\(tag.map { "tag-\($0)" } ?? "all")",
+                                         titles: [String(counts.count(for: tag))])
                             #endif
                         }
                     }
@@ -93,7 +123,12 @@ struct LabelFilterCard: View {
         }
         .padding(Self.inset)
         .frame(width: 300)
-        .onAppear { searchFocused = true }
+        .onAppear { searchFocused = showsSearch }
+        .onChange(of: showsSearch) { _, showsSearch in
+            searchFocused = showsSearch
+            if !showsSearch { state.query = "" }
+        }
+        .onExitCommand { state.dismiss() }
         #if DEBUG
         .transformAnchorPreference(key: LayoutProbeKey.self, value: .bounds) { probes, bounds in
             probes["label-filter-card"] = LayoutProbe(anchor: bounds)
@@ -110,7 +145,6 @@ struct LabelFilterCard: View {
                 .textFieldStyle(.plain)
                 .focused($searchFocused)
                 .onSubmit { state.submit(in: tags, selection: $selection) }
-                .onExitCommand { state.dismiss() }
             if !state.query.isEmpty {
                 Button {
                     state.query = ""

@@ -13,19 +13,20 @@ struct LabelSidebarBounds: PreferenceKey {
 struct LabelSidebarFilter: View {
     @Binding var query: String
     @Binding var selection: String?
-    let tags: [String]
+    private let tags: [String]
+    private let counts: LabelFilterCounts
     @State private var cardState = LabelFilterCardState()
-    @State private var contentWidth: CGFloat = 0
-    @State private var availableWidth: CGFloat = 0
-    @State private var fadesTrailingEdge = false
-    @State private var chipHeight: CGFloat?
-    @State private var searchHeight: CGFloat = 0
-    @State private var cardHeight: CGFloat = 0
     #if DEBUG
     @Environment(\.offscreenLabelFilterCard) private var offscreenCard
     #endif
-    private static let arrowWidth: CGFloat = 16
-    private static let spacing: CGFloat = 8
+
+    init<Item: SidebarItem>(query: Binding<String>, selection: Binding<String?>,
+                            items: [Item], labels: [LabelKey: ResearchLabel]) {
+        _query = query
+        _selection = selection
+        tags = SidebarFilter.tags(in: items, labels: labels)
+        counts = LabelFilterCounts(items: items, labels: labels)
+    }
 
     private var card: LabelFilterCardState {
         #if DEBUG
@@ -34,35 +35,44 @@ struct LabelSidebarFilter: View {
         return cardState
     }
 
-    private var hasOverflow: Bool { availableWidth > 0 && contentWidth > availableWidth + 0.5 }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: Self.spacing) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                TextField("搜索", text: $query)
-                    .textFieldStyle(.plain)
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除搜索")
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 4) {
+                search
+                cardButton
             }
-            .padding(6)
-            .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 5))
-            .padding(.horizontal, 14)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { searchHeight = $0 }
+            .padding(.leading, 14)
+            .padding(.trailing, 5)
 
-            strip
+            if let selection {
+                TagChip {
+                    HStack(spacing: 4) {
+                        Text(verbatim: selection).lineLimit(1)
+                        Button {
+                            self.selection = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .imageScale(.small)
+                                .frame(width: 16, height: 16)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("清除标签筛选")
+                        #if DEBUG
+                        .layoutProbe("labels-filter-clear")
+                        #endif
+                    }
+                }
+                #if DEBUG
+                .transformAnchorPreference(key: LayoutProbeKey.self, value: .bounds) {
+                    $0["labels-filter-selection"] = LayoutProbe(anchor: $1, selected: selection)
+                }
+                #endif
+                .padding(.horizontal, 14)
+            }
         }
         .padding(.vertical, 8)
+        .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.filter: $0] }
         .onChange(of: tags) { _, tags in
             if let selection, !tags.contains(where: { LabelTagValidation.matches($0, selection) }) {
                 self.selection = nil
@@ -70,60 +80,29 @@ struct LabelSidebarFilter: View {
         }
     }
 
-    private var strip: some View {
-        ScrollViewReader { proxy in
-            HStack(spacing: 0) {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        LabelFilterChip(tag: nil, selection: selection) { selection = nil }
-                            .id(nil as String?)
-                            #if DEBUG
-                            .layoutProbe("labels-filter-all")
-                            #endif
-                        ForEach(tags, id: \.self) { tag in
-                            LabelFilterChip(tag: tag, selection: selection) { selection = tag }
-                                .id(Optional(tag))
-                                #if DEBUG
-                                .layoutProbe("labels-filter-tag-\(tag)")
-                                #endif
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chipHeight = $0 }
-                    .padding(.horizontal, 14)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
+    private var search: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("搜索", text: $query)
+                .textFieldStyle(.plain)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
                 }
-                .scrollIndicators(.never)
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                .onScrollGeometryChange(for: Bool.self) { geometry in
-                    geometry.contentSize.width - geometry.containerSize.width - geometry.contentOffset.x > 0.5
-                } action: { _, fades in
-                    fadesTrailingEdge = fades
-                }
-                .frame(height: chipHeight)
-                .mask {
-                    if hasOverflow && fadesTrailingEdge {
-                        HStack(spacing: 0) {
-                            Color.black
-                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                                .frame(width: 24)
-                        }
-                    } else {
-                        Color.black
-                    }
-                }
-                if hasOverflow { cardButton }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
             }
-            .onChange(of: card.revealCount) { _, _ in
-                proxy.scrollTo(selection, anchor: .center)
-            }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
-            .onChange(of: hasOverflow) { _, overflows in
-                if !overflows { card.dismiss() }
-            }
-            .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.filter: $0] }
         }
+        .padding(6)
+        .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 5))
+        #if DEBUG
+        .layoutProbe("labels-sidebar-search")
+        #endif
     }
 
     private var cardButton: some View {
@@ -132,30 +111,27 @@ struct LabelSidebarFilter: View {
         } set: { presented in
             if !presented { card.dismiss() }
         }
-        let button = Button {
+        return Button {
             card.open()
         } label: {
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(card.isOpen ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                .frame(width: Self.arrowWidth, height: chipHeight)
+            Image(systemName: "line.3.horizontal.decrease")
+                .foregroundStyle(selection == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.accentColor))
+                .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .accessibilityLabel("打开标签筛选")
-        .accessibilityAddTraits(card.isOpen ? .isSelected : [])
+        .accessibilityLabel("按标签筛选")
+        .accessibilityAddTraits(selection == nil ? [] : .isSelected)
         #if DEBUG
-        .layoutProbe("labels-filter-card-button", selected: card.isOpen ? "open" : nil)
+        .layoutProbe("labels-filter-card-button",
+                     titles: [String(counts.count(for: nil))] + tags.map { "\($0) \(counts.count(for: $0))" },
+                     selected: card.isOpen ? "open" : nil)
         #endif
-        // Center the popover beside the strip with its top near the sidebar search field.
-        let anchor = CGRect(x: Self.arrowWidth, y: cardHeight / 2 - searchHeight - Self.spacing,
-                            width: 0, height: 1)
-        return button
-            .popover(isPresented: presentsNativeCard(isPresented), attachmentAnchor: .rect(.rect(anchor)),
-                     arrowEdge: .leading) {
-                LabelFilterCard(state: card, selection: $selection, tags: tags)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
-            }
+        // On macOS the trailing edge places the popover to the right of this anchor.
+        .popover(isPresented: presentsNativeCard(isPresented), attachmentAnchor: .point(.trailing),
+                 arrowEdge: .trailing) {
+            LabelFilterCard(state: card, selection: $selection, tags: tags, counts: counts)
+        }
     }
 
     private func presentsNativeCard(_ binding: Binding<Bool>) -> Binding<Bool> {
@@ -169,6 +145,7 @@ struct LabelSidebarFilter: View {
 struct LabelFilterChip: View {
     let tag: String?
     let selection: String?
+    let count: Int
     let action: () -> Void
 
     private var selected: Bool {
@@ -179,8 +156,14 @@ struct LabelFilterChip: View {
     var body: some View {
         Button(action: action) {
             TagChip(selected: selected) {
-                (tag.map(Text.init(verbatim:)) ?? Text("全部"))
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    (tag.map(Text.init(verbatim:)) ?? Text("全部"))
+                        .lineLimit(1)
+                    Text(count, format: .number)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .fixedSize()
+                }
             }
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
