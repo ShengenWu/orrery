@@ -14,6 +14,19 @@ struct LabelSidebarFilter: View {
     @Binding var query: String
     @Binding var selection: String?
     let tags: [String]
+    @State private var position = ScrollPosition(x: 0)
+    @State private var viewport = Viewport()
+    @State private var chipHeight: CGFloat?
+    private static let arrowWidth: CGFloat = 14
+
+    private struct Viewport: Equatable {
+        var width: CGFloat = 0
+        var end: CGFloat = 0
+        var offset: CGFloat = 0
+
+        var canScrollLeft: Bool { offset > 0.5 }
+        var canScrollRight: Bool { end - offset > 0.5 }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -41,14 +54,35 @@ struct LabelSidebarFilter: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     filterChip(Text("全部"), tag: nil)
+                        #if DEBUG
+                        .layoutProbe("labels-filter-all")
+                        #endif
                     ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
                         filterChip(Text(verbatim: tag), tag: tag)
                     }
                 }
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize()
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chipHeight = $0 }
                 .padding(.horizontal, 14)
             }
+            .scrollIndicators(.never)
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: Viewport.self) { geometry in
+                let width = geometry.containerSize.width
+                let end = max(0, geometry.contentSize.width - width)
+                return Viewport(width: width, end: end, offset: min(end, max(0, geometry.contentOffset.x)))
+            } action: { _, geometry in
+                viewport = geometry
+            }
+            .frame(height: chipHeight)
+            .mask { edgeMask }
+            .overlay(alignment: .leading) {
+                if viewport.canScrollLeft { pageButton(towardLeft: true) }
+            }
+            .overlay(alignment: .trailing) {
+                if viewport.canScrollRight { pageButton(towardLeft: false) }
+            }
             .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.filter: $0] }
         }
         .padding(.vertical, 8)
@@ -57,6 +91,44 @@ struct LabelSidebarFilter: View {
                 self.selection = nil
             }
         }
+    }
+
+    private var edgeMask: some View {
+        let width = max(1, viewport.width)
+        let fade = min(0.5, 24 / width)
+        // Keep clipped letters clear of the arrow glyphs within each masked edge.
+        let arrow = min(fade, Self.arrowWidth / width)
+        let left: Color = viewport.canScrollLeft ? .clear : .black
+        let right: Color = viewport.canScrollRight ? .clear : .black
+        return LinearGradient(stops: [
+            .init(color: left, location: 0),
+            .init(color: left, location: arrow),
+            .init(color: .black, location: fade),
+            .init(color: .black, location: 1 - fade),
+            .init(color: right, location: 1 - arrow),
+            .init(color: right, location: 1),
+        ], startPoint: .leading, endPoint: .trailing)
+    }
+
+    private func pageButton(towardLeft: Bool) -> some View {
+        Button {
+            let step = viewport.width * 0.8
+            let target = viewport.offset + (towardLeft ? -step : step)
+            withAnimation(.easeInOut(duration: 0.2)) {
+                position.scrollTo(x: min(viewport.end, max(0, target)))
+            }
+        } label: {
+            Image(systemName: towardLeft ? "chevron.left" : "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: Self.arrowWidth, height: chipHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(towardLeft ? Text("向左滚动标签") : Text("向右滚动标签"))
+        #if DEBUG
+        .layoutProbe(towardLeft ? "labels-scroll-left" : "labels-scroll-right")
+        #endif
     }
 
     private func filterChip(_ title: Text, tag: String?) -> some View {
