@@ -1577,7 +1577,7 @@ fn record_fill(
             segment: panel.segment_fill(t, s, fee),
             id: format!("tr_{:05}", out.trades.len() + 1),
             run_id: run_id.into(),
-            date: panel.bar_label(t),
+            date: panel.fill_label(t,s),
             symbol: panel.display_at(t, s).into(),
             side: if quantity > 0.0 {
                 TradeSide::Buy

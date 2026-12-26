@@ -2181,7 +2181,7 @@ impl DataManager {
             idx.items.extend(one.items);
             idx.gaps.extend(one.gaps);
         }
-        idx.apply_renames(&entries, None)?;
+        idx.apply_renames(id,&entries, None)?;
         idx.snapshot = qb_schema::sha256_hex(&serde_json::to_vec(&(hashes, coverage))?);
         idx.incarnation=incarnation.clone();
         idx.input_digest=idx.snapshot.clone();
@@ -3231,6 +3231,21 @@ impl DataManager {
                         ensure!(daily!=source_id && self.source_entry(daily)?.frequency=="1d","invalid daily reference");
                     }
                     let reference=self.segment_index(daily)?;
+                    if daily!=source_id {
+                        let linked=self.source_entry(daily)?;
+                        ensure!(linked.market==entry.market && linked.currency==entry.currency,"segment_clock_mismatch");
+                        for (symbol,rows) in &builder.rows {
+                            for (ms,row) in rows {
+                                let day=crate::segments::date(*ms);
+                                if !row.close.is_finite() || !crate::segments::session(day) ||
+                                    !(crate::sessions::Exchange::Us.sessions(day).next().unwrap().start..crate::segments::us_close(day)).contains(ms) {continue}
+                                ensure!(reference.coverage.contains(&day) && reference.items.values().filter(|seg|
+                                    seg.aliases.iter().any(|a|a.symbol==*symbol && a.start<=day && day<=a.end)).count()==1
+                                    && !reference.conflicts.get(symbol).is_some_and(|days|days.contains(&day)),
+                                    "segment_clock_mismatch {symbol} {day}");
+                            }
+                        }
+                    }
                     for &day in &reference.coverage {
                         let close=crate::segments::us_close(day);
                         if !crate::segments::session(day) || end_exclusive.is_some_and(|end|close>end) {continue}

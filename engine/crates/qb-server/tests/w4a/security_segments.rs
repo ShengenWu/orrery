@@ -135,6 +135,11 @@ done
             &[old.segment_id.clone()],
         )
         .unwrap();
+    let mut scoped=(*ext).clone();
+    scoped.price_adjusted=true;
+    scoped.check_adjustment().unwrap();
+    assert!(scoped.check_adjustment_for(&[old.segment_id.clone()],0..3).is_err());
+    scoped.check_adjustment_for(&["US:ANT".into()],67..89).unwrap();
     let values = qb_dsl::eval(&ext, &format!("ref_segment('{}',close)", old.segment_id)).unwrap();
     assert_eq!(values[0], 100.);
     assert!(values[67 * ext.n_symbols()].is_nan());

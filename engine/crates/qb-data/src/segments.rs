@@ -116,15 +116,16 @@ impl MarketPanel {
     }
 
     pub fn check_adjustment(&self) -> Result<()> {
+        self.check_adjustment_for(&[],0..self.n_dates())
+    }
+    pub fn check_adjustment_for(&self,refs:&[String],range:std::ops::Range<usize>)->Result<()> {
         if self.price_adjusted && !self.segments.segment_adjusted {
             for (column, seg) in &self.segments.items {
                 if seg.adjustment_risk
                     && self.symbol_to_idx.get(column).is_some_and(|&s| {
-                        self.close
-                            .iter()
-                            .skip(s)
-                            .step_by(self.n_symbols())
-                            .any(|v| v.is_finite())
+                        range.clone().any(|t| self.close[self.idx(t,s)].is_finite() &&
+                            (self.is_member(t,s) || refs.iter().any(|r|r==&seg.segment_id ||
+                                r==self.display_at(t,s) || self.display_at(t,s).split_once(':').is_some_and(|(_,sym)|r==sym))))
                     })
                 {
                     anyhow::bail!(
@@ -138,6 +139,13 @@ impl MarketPanel {
             }
         }
         Ok(())
+    }
+    pub fn fill_label(&self,t:usize,s:usize)->String{
+        if self.timeframe==qb_schema::Timeframe::W1 && let Some(exit)=self.segment(s).and_then(|seg|seg.exit.as_ref())
+            && self.bars[t]<=us_close(exit.day) && us_close(exit.day)<=self.bar_ends[t] {
+            return exit.day.to_string();
+        }
+        self.bar_label(t)
     }
     pub fn segment_fill(&self, t: usize, s: usize, fee: f64) -> Option<qb_schema::SegmentFill> {
         let seg = self.segment(s)?;
@@ -432,13 +440,13 @@ impl Index {
     /// Only a dated, already disclosed rename may bridge different literal tickers.
     pub(crate) fn apply_renames(
         &mut self,
-        entries: &[qb_adapter_sdk::InstrumentEntry],
+        source:&str, entries: &[qb_adapter_sdk::InstrumentEntry],
         mut panel: Option<&mut PanelBuilder>,
     ) -> Result<()> {
         let mut links = Vec::new();
         for row in entries {
             for v in &row.identity_evidence {
-                if v["event"] != "rename" {
+                if v["event"] != "rename" || v.get("source").is_some_and(|s|s!=source) || v.get("symbol").is_some_and(|s|s!=row.symbol.as_str()) {
                     continue;
                 }
                 let (Some(previous), Some(start)) =
@@ -558,11 +566,23 @@ impl Index {
         let (Some(&first), Some(&last)) = (prices.first(), coverage.last()) else {
             return Ok(index);
         };
-        let points:Vec<_>=evidence.iter().filter(|v|v["source"]==source && v["symbol"]==symbol
+        let mut points:Vec<_>=evidence.iter().filter(|v|v["source"]==source && v["symbol"]==symbol
             && v["valid_from"].is_null() && v["valid_to"].is_null() && asset(v).is_some()
             && v["observed_at"].as_str().and_then(moment).zip(v["known_at"].as_str().and_then(moment)).is_some_and(|(a,b)|a<=b))
             .map(|v|json!({"alpaca_asset_id":v["alpaca_asset_id"],"observed_at":v["observed_at"],"known_at":v["known_at"]})).collect();
         if !points.is_empty() {
+            points.sort_by_key(|v|v["observed_at"].as_str().and_then(moment));
+            points.dedup();
+            for pair in points.windows(2) {
+                if pair[0]["alpaca_asset_id"]==pair[1]["alpaca_asset_id"] {continue}
+                let left=pair[0]["observed_at"].as_str().and_then(moment).unwrap();
+                let right=pair[1]["observed_at"].as_str().and_then(moment).unwrap();
+                let uncertain:Vec<_>=prices.iter().filter(|&&d|left<us_close(d)&&us_close(d)<right).collect();
+                if let (Some(start),Some(end))=(uncertain.first(),uncertain.last()){
+                    index.gaps.push(json!({"symbol":symbol,"reason":"boundary_unknown","hint":"boundary_unknown",
+                        "confidence":"unverified","start":start,"end":end,"known_at":pair[1]["known_at"]}));
+                }
+            }
             index.observations.insert(symbol.into(), points);
         }
         let mut items: Vec<Segment> = vec![];
@@ -662,6 +682,7 @@ impl Index {
                 continue;
             }
             let new = items.last().is_none_or(|s| s.exit.is_some());
+            let changed=items.last().and_then(|s|s.exit.as_ref()).map_or(changed,|e|e.confirmed);
             let gap_before = !items.is_empty() && (stale > 1 || new);
             if let Some(seg) = items.last().filter(|_| gap_before) {
                 let start = seg.end.succ_opt().unwrap();
@@ -1009,7 +1030,7 @@ mod tests {
             .unwrap()
             .items,
         );
-        index.apply_renames(&[entry], None).unwrap();
+        index.apply_renames("daily",&[entry], None).unwrap();
         assert_eq!(index.items.len(), 1);
         let next = &index.items["US:META"];
         assert_eq!(next.segment_id, old);
@@ -1027,6 +1048,25 @@ mod tests {
         let idx = Index::catalog("daily", "US:ANT", &c, &c, &[a, b, revoke], 63).unwrap();
         assert_eq!(idx.conflicts["US:ANT"], BTreeSet::from([days[2]]));
         assert_eq!(idx.items["US:ANT"].start, days[3]);
+    }
+    #[test]
+    fn sparse_points_mark_unknown_without_backdating() {
+        let d=sample();
+        let c=d[..5].iter().copied().collect();
+        let point=|i:usize,asset:&str|json!({"symbol":"US:ANT","source":"daily","alpaca_asset_id":asset,
+            "observed_at":format!("{}T22:00:00Z",d[i]),"known_at":format!("{}T22:00:00Z",d[i])});
+        let idx=Index::catalog("daily","US:ANT",&c,&c,&[point(0,"12345678-1234-4123-8123-123456789abc"),point(3,"12345678-1234-4123-8123-123456789abd")],63).unwrap();
+        assert!(idx.gaps.iter().any(|g|g["reason"]=="boundary_unknown"));
+        assert!(idx.items["US:ANT"].security_id.is_none());
+    }
+    #[test]
+    fn missing_day_change_keeps_reason() {
+        let d=sample();
+        let c=d[..5].iter().copied().collect();
+        let change=json!({"event":"security_change","valid_from":d[1],"known_at":"2023-12-31"});
+        let idx=Index::scan("daily","US:ANT",&c,&[d[0],d[4]].into(),&[change],63).unwrap();
+        assert_eq!(idx.items["US:ANT"].reason,"security_change");
+        assert_eq!(idx.gaps[0]["confidence"],"confirmed");
     }
     #[test]
     fn ant_calendar_reproduces_historical_gap() {

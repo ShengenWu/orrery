@@ -2046,7 +2046,7 @@ fn simulate_with_cost(
                     segment: panel.segment_fill(t, s, equity * dw.abs() * cost_rate),
                     id: format!("tr_{:05}", trade_seq),
                     run_id: run_id.to_string(),
-                    date: panel.bar_label(t),
+                    date: panel.fill_label(t,s),
                     symbol: panel.display_at(t, s).into(),
                     side,
                     price: px,

@@ -760,7 +760,7 @@ impl EngineState {
                 Some(&inputs), None, analysis.coarse_refs.clone(),
             )?;
         }
-        panel.check_adjustment()?;
+        panel.check_adjustment_for(analysis.as_ref().map_or(&[],|a|a.extra_symbols.as_slice()),0..panel.n_dates())?;
         for (_,input) in &coarse {input.check_adjustment()?;}
         let coarse_refs: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
         let intraday_matrix = analysis.as_ref()
@@ -942,6 +942,7 @@ impl EngineState {
             return qb_factor::compute_factor_cached(cache, panel, factor, &self.workspace_root);
         };
         let analysis = qb_dsl::analyze(expression)?;
+        panel.check_adjustment_for(&analysis.extra_symbols,0..panel.n_dates())?;
         Self::validate_factor_analysis(data, &panel.source_id, panel.timeframe, &analysis)?;
         let coarse = Self::factor_coarse_panels(
             data, panel, universe, window, coarse_extra_symbols, dividend_warning,
@@ -1600,7 +1601,7 @@ impl EngineState {
             panels.observe(&panel, None);
             panel
         };
-        panel.check_adjustment()?;
+        panel.check_adjustment_for(&extra_symbols,0..panel.n_dates())?;
         strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
         for field in strategy.categorical_fields() {
             ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
