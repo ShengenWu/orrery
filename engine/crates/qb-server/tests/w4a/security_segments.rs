@@ -442,6 +442,13 @@ done
         let point = |i: usize, uuid: &str| json!({"symbol":"US:ANT","source":id,"alpaca_asset_id":uuid,"observed_at":format!("{}T22:00:00Z",days[i]),"known_at":format!("{}T22:00:00Z",days[i])});
         let a = point(2, "12345678-1234-4123-8123-123456789abc");
         let facts = match kind {
+            "midpoint" => {
+                let mut b = point(7, "12345678-1234-4123-8123-123456789abd");
+                for k in ["known_at", "observed_at"] {
+                    b[k] = json!(format!("{}T17:30:00Z", days[7]));
+                }
+                json!([a, b])
+            }
             "late_confirm" => json!([a, point(7, "12345678-1234-4123-8123-123456789abd"),
                 {"event":"security_change","valid_from":days[6],"known_at":format!("{}T17:00:00Z",days[37])}]),
             "points" | "peer" => json!([a, point(7, "12345678-1234-4123-8123-123456789abd")]),
@@ -949,4 +956,251 @@ fn r5_classic_reference_matches_independent_prefix() {
             );
         }
     }
+}
+
+fn point_source(
+    first: &str,
+    second: &str,
+    stop: usize,
+    extra: Option<&str>,
+) -> (TestWorkspace, Arc<EngineState>) {
+    let (root, st) = TestWorkspace::open();
+    let path = root.0.join("bars");
+    fs::create_dir(&path).unwrap();
+    let dates = NaiveDate::from_ymd_opt(
+        2024,
+        if first.starts_with("2024-07") { 7 } else { 1 },
+        if first.starts_with("2024-07") { 1 } else { 2 },
+    )
+    .unwrap()
+    .iter_days()
+    .filter(|d| qb_data::segments::session(*d))
+    .take(82);
+    let mut csv = "symbol,ts,open,high,low,close,volume\n".to_owned();
+    for (i, d) in dates.enumerate() {
+        if (stop == 9 && (i < 8 || i >= 74)) || (stop != 9 && i < stop) {
+            let p = match i {
+                0 | 1 => 100,
+                2 => 120,
+                3..=7 => 170,
+                _ => 5,
+            };
+            csv += &format!("US:ANT,{d},{p},{p},{p},{p},1000\n");
+        }
+        csv += &format!("US:SAFE,{d},41,41,41,41,1000\n");
+    }
+    fs::write(path.join("bars.csv"), csv).unwrap();
+    let mut facts = String::new();
+    for (at, id) in extra
+        .into_iter()
+        .chain([first, second])
+        .map(|at| (at, if at == second { "abd" } else { "abc" }))
+    {
+        let row = json!({"symbol":"US:ANT","source":"daily","origin":"alpaca:/v2/assets","observed_at":at,"known_at":at,"alpaca_asset_id":format!("12345678-1234-4123-8123-123456789{id}")});
+        facts += &format!("{row}\n");
+    }
+    fs::write(path.join("identity_observations.v1.jsonl"), facts).unwrap();
+    st.data.update_registry(|r|{
+        r.sources.insert("daily".into(),serde_json::from_value(json!({"name":"daily","market":"US","frequency":"1d","timezone":"America/New_York","currency":"USD","adjustment":"raw","path":path,"adapter":"standard","layout":"long","gap_threshold_sessions":63}))?);Ok(())
+    }).unwrap();
+    (root, st)
+}
+
+#[tokio::test]
+async fn r6_point_times() {
+    for (a, b, anchor, exit, freeze) in [
+        (13, 22, 1, 71, 8),
+        (16, 22, 1, 71, 8),
+        (13, 13, 1, 70, 7),
+        (16, 16, 1, 71, 7),
+        (22, 16, 2, 71, 7),
+        (22, 22, 2, 71, 8),
+    ] {
+        let (_root, st) = point_source(
+            &format!("2024-01-04T{a}:00:00Z"),
+            &format!("2024-01-11T{b}:00:00Z"),
+            82,
+            Some("2024-01-04T12:00:00Z"),
+        );
+        let Json(api) = segments::search(
+            State(st.clone()),
+            AxPath("daily".into()),
+            Query(serde_json::from_value(json!({"q":"SAFE"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(api["items"].as_array().unwrap().len(), 1);
+        let p = st
+            .data
+            .panel(
+                "daily",
+                &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let old = p.resolve_symbol_at("US:ANT", 0).unwrap();
+        assert!(
+            !p.segments
+                .gaps
+                .iter()
+                .any(|g| g["hint"] == "security_change")
+        );
+        let seg = p.segment(old).unwrap();
+        assert_eq!(seg.dispute.as_ref().unwrap().day, p.bar_date(freeze));
+        for account in [false, true] {
+            let out = scheduled(&p, old, account, 0);
+            assert_eq!(out.trades.len(), 2);
+            let trade = &out.trades[1];
+            assert_eq!(trade.date, p.bar_label(exit));
+            assert_eq!(trade.price, if anchor == 1 { 100. } else { 120. });
+            assert_eq!(trade.reason, "segment_gap_liquidation");
+            let audit = trade.segment.as_ref().unwrap();
+            assert_eq!(audit.price_date, p.bar_label(anchor));
+            assert_eq!(audit.missing_streak, 64);
+            assert!(audit.fee > 0.);
+            assert!(
+                (out.equity_curve[freeze].equity - out.equity_curve[freeze + 1].equity).abs()
+                    < 1e-12
+            );
+            // Next-open weights drift on gross returns, while the account books a fixed entry fee.
+            let expected = if anchor == 2 {
+                1.0995
+            } else if account {
+                0.9995
+            } else {
+                1.0995 / 1.1
+            };
+            assert!(
+                (out.equity_curve[freeze].equity - expected).abs() < 1e-12,
+                "{a} {b} {account} {:?}",
+                out.equity_curve[freeze]
+            );
+            assert!(scheduled(&p, old, account, freeze - 1).trades.is_empty());
+        }
+    }
+}
+
+#[test]
+fn r6_tail_without_recovery() {
+    for account in [false, true] {
+        let mut previous = None;
+        for count in [8, 9, 82] {
+            let (_root, st) =
+                point_source("2024-01-04T22:00:00Z", "2024-01-11T22:00:00Z", count, None);
+            let p = st
+                .data
+                .panel(
+                    "daily",
+                    &UniverseSel::Symbols(vec!["US:ANT".into(), "US:SAFE".into()]),
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            assert!(p.resolve_symbol_at("US:SAFE", 71).is_some());
+            let s = p.resolve_symbol_at("US:ANT", 0).unwrap();
+            let out = scheduled(&p, s, account, 0);
+            assert_eq!(out.trades.len(), 2);
+            let t = &out.trades[1];
+            assert_eq!(t.price, 120.);
+            assert_eq!(t.date, p.bar_label(71));
+            assert_eq!(t.segment.as_ref().unwrap().stale_sessions, 69);
+            assert!(t.segment.as_ref().unwrap().fee > 0.);
+            let ledger = serde_json::to_vec(&(
+                &out.trades,
+                out.equity_curve
+                    .iter()
+                    .map(|p| p.equity)
+                    .collect::<Vec<_>>(),
+            ))
+            .unwrap();
+            if let Some(old) = previous {
+                assert_eq!(old, ledger);
+            }
+            previous = Some(ledger);
+        }
+    }
+}
+
+#[test]
+fn r6_intraday_freeze() {
+    let (_root, st) = dated_history("midpoint", 120., 78);
+    let (_prefix_root, before) = dated_history("prefix", 120., 8);
+    for id in ["fine", "linked"] {
+        let p = st
+            .data
+            .panel(
+                id,
+                &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let old = p.resolve_symbol_at("US:ANT", 0).unwrap();
+        assert_eq!(p.resolve_symbol_at("US:ANT", 14), Some(old));
+        assert_ne!(p.resolve_symbol_at("US:ANT", 15), Some(old));
+        for account in [false, true] {
+            let out = scheduled(&p, old, account, 0);
+            let prefix = before
+                .data
+                .panel(
+                    id,
+                    &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            let original = scheduled(&prefix, 0, account, 0);
+            assert_eq!(
+                serde_json::to_vec(&original.trades[..1]).unwrap(),
+                serde_json::to_vec(&out.trades[..1]).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_vec(&original.equity_curve[..15]).unwrap(),
+                serde_json::to_vec(&out.equity_curve[..15]).unwrap()
+            );
+            assert!(out.equity_curve[14].equity > 1.05);
+            assert!((out.equity_curve[15].equity - 0.9995).abs() < 1e-10);
+            assert_eq!(out.trades[1].date, p.bar_label(143));
+            assert_eq!(out.trades[1].price, 100.);
+            assert!(scheduled(&p, old, account, 14).trades.is_empty());
+        }
+    }
+}
+
+#[test]
+fn r6_half_day_and_missing_anchor() {
+    for (hour, price) in [(16, 100.), (17, 120.)] {
+        let (_root, st) = point_source(
+            &format!("2024-07-03T{hour}:00:00Z"),
+            "2024-07-11T22:00:00Z",
+            82,
+            None,
+        );
+        let idx = st.data.segment_index("daily").unwrap();
+        let d = idx.items.values().find_map(|s| s.dispute.as_ref()).unwrap();
+        assert_eq!(d.price, Some(price));
+    }
+    let (_root, st) = point_source("2024-01-02T13:00:00Z", "2024-01-11T16:00:00Z", 82, None);
+    let load = |sym: &str| {
+        st.data.panel(
+            "daily",
+            &UniverseSel::Symbols(vec![sym.to_string()]),
+            None,
+            None,
+            &[],
+        )
+    };
+    assert_eq!(load("US:SAFE").unwrap().close[0], 41.);
+    assert!(
+        load("US:ANT")
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("identity_conflict")
+    );
 }

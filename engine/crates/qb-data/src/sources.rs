@@ -2145,12 +2145,15 @@ impl DataManager {
         let mut slots=BTreeMap::<chrono::NaiveDate,BTreeSet<i64>>::new();
         let mut prices=qb_schema::Sha256::new();
         let cutoff=frozen.filter(|i|!i.dependencies.is_empty()).and_then(|i|i.coverage.last().copied());
-        let mut anchors=BTreeMap::<String,BTreeMap<chrono::NaiveDate,(i64,f64)>>::new();
+        // Each close belongs to the first observation at or after that close.
+        // Key by instant so two observations on opposite sides of a half-day
+        // close can retain different price anchors.
+        let mut anchors=BTreeMap::<String,BTreeMap<i64,(i64,f64)>>::new();
         for entry in entries.iter(){
             for v in &entry.identity_evidence{
                 if let Some(t)=v["observed_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok())
                     && !v["alpaca_asset_id"].is_null(){
-                    anchors.entry(entry.symbol.clone()).or_default().insert(t.date_naive(),(i64::MIN,0.));
+                    anchors.entry(entry.symbol.clone()).or_default().insert(t.timestamp_millis(),(i64::MIN,0.));
                 }
             }
         }
@@ -2173,7 +2176,7 @@ impl DataManager {
                             if !crate::segments::session(d)||ms>=crate::segments::us_close(d)||!r.contains(&ms)||(ms-r.start)%step!=0 {continue}
                             slots.entry(d).or_default().insert(ms);
                         }else if h.entry.frequency!="1w"{coverage.insert(d);}
-                        if let Some(slot)=observed.as_deref_mut().and_then(|m|m.range_mut(d..).next().map(|(_,slot)|slot)) && ms>slot.0 {
+                        if let Some(slot)=observed.as_deref_mut().and_then(|m|m.range_mut(crate::segments::us_close(d)..).next().map(|(_,slot)|slot)) && ms>slot.0 {
                             *slot=(ms,row.close);
                         }
                         digest.update(&ms.to_le_bytes());
@@ -2202,7 +2205,6 @@ impl DataManager {
             if let Some(m)=anchors.get(&entry.symbol){
                 for d in one.items.values_mut().filter_map(|s|s.dispute.as_mut()){
                     d.price=m.values().find(|&&(ms,_)|ms!=i64::MIN && date(ms)==d.price_day).map(|x|x.1);
-                    ensure!(d.price.is_some(),"identity_conflict missing dispute price {}",entry.symbol);
                 }
             }
             if incarnation.is_some(){one.rekey(&domain);}
@@ -3263,7 +3265,7 @@ impl DataManager {
                                 .filter(|ms|input_start.is_none_or(|a|*ms>=a)&&end_exclusive.is_none_or(|b|*ms<b)));
                         }
                         segments.bind_dependencies(idx);
-                        builder.partition_segments(&segments)?;
+                        builder.partition_segments(&segments,end_exclusive)?;
                     }
                 }
                 if !self.legacy_segments && entry.market=="US" && !matches!(entry.frequency.as_str(),"1d"|"1w")
@@ -3303,6 +3305,13 @@ impl DataManager {
                     for (key, original) in &reference.items {
                         let mut seg=original.clone();
                         // A publication during the session leaves completed bars on the old side.
+                        if let Some(d)=&seg.dispute && let Some(at)=d.known_ms
+                            && let Some(alias)=seg.aliases.last_mut()
+                            && builder.rows.get(&alias.symbol).is_some_and(|rows|rows.iter().any(|(ms,r)|
+                                crate::segments::date(*ms)==d.day && *ms<at && r.close.is_finite())) {
+                            seg.end=d.day;
+                            alias.end=d.day;
+                        }
                         if seg.dispute.is_none() && let Some(exit)=seg.exit.as_mut()
                             && let Some(at)=exit.known_ms
                             && let Some(alias)=seg.aliases.last_mut()
@@ -3327,7 +3336,7 @@ impl DataManager {
                     segments.incarnation=reference.incarnation.clone();
                     segments.threshold=reference.threshold;
                     segments.segment_adjusted=entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false);
-                    builder.partition_segments(&segments)?;
+                    builder.partition_segments(&segments,end_exclusive)?;
                 }
                 let observations = if track_splits { builder.split_events() } else { Vec::new() };
                 let mut incomplete = Vec::new();

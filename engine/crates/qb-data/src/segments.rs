@@ -35,6 +35,8 @@ pub const SEGMENTATION_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Dispute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_ms: Option<i64>,
     pub day: Date,
     pub price_day: Date,
     pub price: Option<f64>,
@@ -99,6 +101,19 @@ impl Exit {
             "data_end_liquidation"
         } else {
             "segment_gap_liquidation"
+        }
+    }
+}
+impl Dispute {
+    pub fn freeze_bar(&self, panel: &MarketPanel) -> usize {
+        if panel.timeframe == qb_schema::Timeframe::H4
+            && let Some(at) = self.known_ms
+        {
+            panel.bars.partition_point(|&start| start < at)
+        } else {
+            panel
+                .bar_ends
+                .partition_point(|&end| end < us_close(self.day))
         }
     }
 }
@@ -725,6 +740,8 @@ impl Index {
                     v.get("symbol").is_none_or(|s| s == symbol)
                         && v.get("source").is_none_or(|s| s == source)
                         && !v["id"].as_str().is_some_and(|id| revoked.contains(id))
+                        // A point records an observation, not an ownership interval.
+                        && !(v["valid_from"].is_null() && v["valid_to"].is_null() && asset(v).is_some())
                         && active(v, day)
                 })
                 .collect();
@@ -939,6 +956,17 @@ impl Index {
                 "hint":"missing_data","confidence":"unverified"}),
             );
         }
+        // The last announcement can arrive after the last quote. Preserve the
+        // retrospective range even when there is no successor bar yet.
+        for gap in &mut index.gaps {
+            if gap["reason"] == "boundary_unknown"
+                && gap["left_id"].is_null()
+                && let Some(end) = gap["end"].as_str().and_then(|s| s.parse::<Date>().ok())
+                && let Some(left) = items.iter().find(|s| s.start <= end && end <= s.end)
+            {
+                gap["left_id"] = json!(left.segment_id);
+            }
+        }
         // A continuous stream under the reused ticker never certifies a price for
         // the frozen owner. Its own coverage clock starts after publication.
         for gap in &index.gaps {
@@ -960,6 +988,11 @@ impl Index {
             if old.exit.as_ref().is_some_and(|e| e.trigger() <= known) {
                 continue;
             }
+            // Replace a provisional tail timeout with the disputed owner's own
+            // clock, even when this window ends before its 64th eligible day.
+            if old.exit.as_ref().is_some_and(|e| !e.confirmed) {
+                old.exit = None;
+            }
             let mut count = 0;
             let mut age = 0;
             for d in price_day
@@ -974,10 +1007,11 @@ impl Index {
                     .next()
                     .unwrap()
                     .start;
-                if open < known {
+                if us_close(d) < known {
                     continue;
                 }
                 old.dispute.get_or_insert(Dispute {
+                    known_ms: Some(known.max(open)),
                     day: d,
                     price_day,
                     price: None,
@@ -999,6 +1033,9 @@ impl Index {
                             |ts| ts >= known,
                         )
                 });
+                if open < known && confirmed.is_none() {
+                    continue;
+                }
                 if coverage.contains(&d)
                     && !index
                         .conflicts
@@ -1029,17 +1066,6 @@ impl Index {
                 }
             }
         }
-        // The last announcement can arrive after the last quote. Preserve the
-        // retrospective range even when there is no successor bar yet.
-        for gap in &mut index.gaps {
-            if gap["reason"] == "boundary_unknown"
-                && gap["left_id"].is_null()
-                && let Some(end) = gap["end"].as_str().and_then(|s| s.parse::<Date>().ok())
-                && let Some(left) = items.iter().find(|s| s.start <= end && end <= s.end)
-            {
-                gap["left_id"] = json!(left.segment_id);
-            }
-        }
         for (i, mut seg) in items.into_iter().rev().enumerate() {
             seg.adjustment_risk = i > 0;
             seg.aliases.push(Alias {
@@ -1063,7 +1089,12 @@ impl PanelBuilder {
         // Native bars spanning a release have no unique attribution. Remove aligned
         // auxiliary values as well, leaving the market's coverage clock untouched.
         for seg in index.items.values() {
-            let Some(at) = seg.exit.as_ref().and_then(|e| e.known_ms) else {
+            let Some(at) = seg
+                .dispute
+                .as_ref()
+                .and_then(|d| d.known_ms)
+                .or_else(|| seg.exit.as_ref().and_then(|e| e.known_ms))
+            else {
                 continue;
             };
             let sym = &seg.display_symbol;
@@ -1083,7 +1114,32 @@ impl PanelBuilder {
             }
         }
     }
-    pub(crate) fn partition_segments(&mut self, index: &Index) -> Result<()> {
+    pub(crate) fn partition_segments(
+        &mut self,
+        index: &Index,
+        end_exclusive: Option<i64>,
+    ) -> Result<()> {
+        // A missing anchor blocks only a request reaching the disputed owner
+        // after publication. The catalog and independent listings remain readable.
+        for gap in &index.gaps {
+            if gap["reason"] == "boundary_unknown"
+                && gap["known_at"]
+                    .as_str()
+                    .and_then(moment)
+                    .is_some_and(|at| end_exclusive.is_none_or(|end| at < end))
+                && let Some(old) = index
+                    .items
+                    .values()
+                    .find(|seg| gap["left_id"] == seg.segment_id)
+            {
+                ensure!(
+                    !gap["price_day"].is_null()
+                        && old.dispute.as_ref().is_none_or(|d| d.price.is_some()),
+                    "identity_conflict missing dispute price {}",
+                    old.display_symbol
+                );
+            }
+        }
         for (symbol, rows) in &self.rows {
             ensure!(
                 rows.windows(2).all(|w| w[0].0 < w[1].0),
@@ -1118,7 +1174,12 @@ impl PanelBuilder {
                 let end = rows.partition_point(|(bar, _)| {
                     date(*bar) <= alias.end
                         && (self.timeframe != qb_schema::Timeframe::H4
-                            || seg.exit.as_ref().is_none_or(|e| *bar < e.trigger()))
+                            || (seg.exit.as_ref().is_none_or(|e| *bar < e.trigger())
+                                && seg
+                                    .dispute
+                                    .as_ref()
+                                    .and_then(|d| d.known_ms)
+                                    .is_none_or(|at| *bar < at)))
                 });
                 if cut == end {
                     continue;

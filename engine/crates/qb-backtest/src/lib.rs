@@ -791,7 +791,7 @@ fn simulate_targets(
         for (s,symbol) in panel.symbols.iter().enumerate(){
             let Some(seg)=panel.segment(s) else {continue};
             let Some(d)=&seg.dispute else {continue};
-            let t=panel.bar_ends.partition_point(|&end|end<qb_data::segments::us_close(d.day));
+            let t=d.freeze_bar(panel);
             if t>range.0 && t<=range.1 && sim.realized_weights.get(panel.idx(t-1,s)).is_some_and(|w|*w!=0.){
                 execution_limitations.push(format!("segment_identity_disputed {} {} {} price_date={} price={}",symbol,seg.segment_id,d.day,d.price_day,d.price.unwrap_or_default()));
             }
@@ -2024,8 +2024,7 @@ fn simulate_with_cost(
             for (s,w) in cur_w.iter_mut().enumerate() {
                 if *w==0. {continue}
                 let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref()) else {continue};
-                let clock=qb_data::segments::us_close(d.day);
-                if t==0 || panel.bar_ends[t]<clock || panel.bar_ends[t-1]>=clock {continue}
+                if t==0 || t!=d.freeze_bar(panel) {continue}
                 let Some(price)=d.price else {continue};
                 let i=panel.idx(t-1,s);
                 let previous=match fill_price {
