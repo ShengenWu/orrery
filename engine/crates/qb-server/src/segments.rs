@@ -139,6 +139,7 @@ pub(super) async fn chart(
     Query(q): Query<QueryArgs>,
 ) -> Result<Json<Value>, ApiError> {
     // Authenticate the historical binding before accessing any live source.
+    let requested_factor = q.factor_id.clone();
     let frozen = if let Some(run) = q.run_id.clone() {
         let src = id.clone();
         let wanted = key.clone();
@@ -154,6 +155,17 @@ pub(super) async fn chart(
                         .is_some_and(|items| items.values().any(|v| v["segment_id"] == wanted)),
                     "snapshot_mismatch"
                 );
+                if let Some(fid) = requested_factor {
+                    let stored = evidence::frozen_signal_factors(&st.store, &run)?;
+                    let original = stored
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .context("replay_unavailable")?;
+                    ensure!(
+                        json!(st.factor(&fid).context("replay_unavailable")?) == json!(original),
+                        "replay_unavailable"
+                    );
+                }
                 Ok(binding)
             })
             .await?,
@@ -194,6 +206,20 @@ pub(super) async fn chart(
         .iter()
         .find(|(_, i)| i.segment_id == key)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_segment"))?;
+    let disputed: Vec<_> = idx
+        .gaps
+        .iter()
+        .filter(|g| {
+            g["reason"] == "boundary_unknown"
+                && item.aliases.iter().any(|a| g["symbol"] == a.symbol)
+        })
+        .filter_map(|g| {
+            Some((
+                g["start"].as_str()?.parse::<NaiveDate>().ok()?,
+                g["end"].as_str()?.parse::<NaiveDate>().ok()?,
+            ))
+        })
+        .collect();
     let symbol = item.display_symbol.clone();
     let column = column.clone();
     let (start, end) = (item.start, item.end);
@@ -232,7 +258,7 @@ pub(super) async fn chart(
                 })
                 .or_else(|| time.get(..10)?.parse().ok())
                 .is_some_and(|day| {
-                    day >= start
+                    !disputed.iter().any(|(a,b)|*a<=day && day<=*b) && day >= start
                         && day <= end
                         && q.start.is_none_or(|d| d <= day)
                         && q.end.is_none_or(|d| day <= d)
@@ -274,7 +300,7 @@ pub(super) async fn chart(
             "source":id,"snapshot":snapshot,"segment_id":key,"timeframe":frequency,
             "adjustment":st.data.registry().source(&id)?.adjustment,
             "isolation":if risk{"adjustment_scope_unknown"}else{"verified"},
-            "candles":candles,"annotations":annotations,"sub_series":series
+            "disputed_ranges":disputed,"candles":candles,"annotations":annotations,"sub_series":series
         }))
     })
     .await?;

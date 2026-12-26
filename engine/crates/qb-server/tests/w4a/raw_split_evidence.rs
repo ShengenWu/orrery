@@ -206,6 +206,33 @@ done
             let latest=state.execute_backtest(request.clone()).unwrap();
             let replay=crate::evidence::replay(&state,&latest.run_id,Default::default(),qb_schema::Actor::Human).unwrap();
             assert!(replay.reproduced && replay.evidence_verified);
+            let mut summary=latest.clone();
+            summary.run_id="http-history".into();
+            let mut proof=evidence::verified_evidence(&state.store,&latest.run_id).unwrap();
+            proof.run_id=summary.run_id.clone();
+            let key=&rotated.items[SYMBOL].segment_id;
+            let mut rows=rows;
+            for row in &mut rows {
+                row.run_id=summary.run_id.clone();
+                row.segment.as_mut().unwrap().segment_id=key.clone();
+            }
+            let raw:Value=serde_json::from_str(&state.store.get_run_replay_json(&latest.run_id).unwrap().unwrap()).unwrap();
+            state.store.save_run_with_evidence(&mut summary,&[],&rows,None,&serde_json::to_vec(&proof).unwrap(),&raw["replay_inputs"]).unwrap();
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                async fn get(mut service:impl axum::ServiceExt<axum::extract::Request,Response=Response,Error=std::convert::Infallible>,uri:String)->Response {
+                    std::future::poll_fn(|cx|service.poll_ready(cx)).await.unwrap();
+                    service.call(axum::extract::Request::get(uri).body(axum::body::Body::empty()).unwrap()).await.unwrap()
+                }
+                let uri=format!("/api/v2/sources/daily/segments/{key}/chart?run_id=http-history");
+                let response=get(build_router(state.clone()),uri.clone()).await;
+                let status=response.status();
+                let body=body_json(response).await;
+                assert_eq!(status,StatusCode::OK,"{body}");
+                assert_eq!(body["annotations"].as_array().unwrap().len(),5001);
+                let empty=body_json(get(build_router(state.clone()),format!("{uri}&start=2025-01-01")).await).await;
+                assert_eq!(empty["annotations"],json!([]));
+                assert_eq!(empty["candles"],json!([]));
+            });
             return;
         }
         let message = "原始价格未复权：区间内有 1 次拆股，持仓股数与价格未做调整，收益可能失真";

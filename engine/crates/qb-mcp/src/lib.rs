@@ -2217,6 +2217,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let fixtures = [
+            ("list_instruments","GET /api/v2/sources/demo/instruments?q=OLD&limit=50",json!({"source_id":"demo","segments":true,"query":"OLD"}),None),
+            ("list_instruments","GET /api/v2/sources/demo/gaps?symbol=US%3AOLD&limit=50",json!({"source_id":"demo","gap_symbol":"US:OLD"}),None),
+            ("list_instruments","GET /api/v2/sources/demo/segments/seg_old/chart?snapshot=S&run_id=R&limit=50",json!({"source_id":"demo","segment_id":"seg_old","snapshot":"S","run_id":"R"}),None),
             ("list_hypotheses", "GET /api/v1/hypotheses?status=draft&family=two+words", json!({"status":"draft","family":"two words"}), None),
             ("create_hypothesis", "POST /api/v1/hypotheses", json!({"title":"Test","statement":"A claim"}), Some(json!({"title":"Test","statement":"A claim"}))),
             ("get_hypothesis", "GET /api/v1/hypotheses/study%2F2024", json!({"hypothesis_id":"study/2024"}), None),
