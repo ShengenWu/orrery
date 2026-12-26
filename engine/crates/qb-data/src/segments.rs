@@ -136,7 +136,10 @@ impl MarketPanel {
     }
     pub fn segment_fill(&self, t: usize, s: usize, fee: f64) -> Option<qb_schema::SegmentFill> {
         let seg = self.segment(s)?;
-        let e = seg.exit.as_ref().filter(|e| e.day == self.bar_date(t));
+        let e = seg.exit.as_ref().filter(|e| {
+            let clock = us_close(e.day);
+            self.bar_ends[t] >= clock && (t == 0 || self.bar_ends[t - 1] < clock)
+        });
         Some(qb_schema::SegmentFill {
             source: self.source_id.clone(),
             segment_id: seg.segment_id.clone(),
@@ -363,6 +366,17 @@ impl Index {
             }
             mapping.insert(raw, next.segment_id.clone());
         }
+        self.items = std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|(key, seg)| {
+                let key = if key == seg.display_symbol {
+                    key
+                } else {
+                    format!("{}@{}", seg.display_symbol, seg.segment_id)
+                };
+                (key, seg)
+            })
+            .collect();
         self.retired = previous.retired.clone();
         for old in previous.items.values() {
             let targets: Vec<_> = links
@@ -430,15 +444,25 @@ impl Index {
             };
             let prior = &self.items[&old_key];
             let next = &self.items[&new_key];
-            if prior.exit.as_ref().is_some_and(|e| e.day < day) {
+            if self
+                .items
+                .values()
+                .any(|s| s.display_symbol == previous && s.start <= day && day <= s.end)
+                || prior.exit.as_ref().is_some_and(|e| e.day < day)
+            {
                 continue;
             }
-            ensure!(
-                prior.security_id.is_none()
-                    || next.security_id.is_none()
-                    || prior.security_id == next.security_id,
-                "identity_conflict {previous} {symbol} {day}"
-            );
+            if ["composite_figi", "alpaca_asset_id"].iter().any(|&ns| {
+                !prior.identity[ns].is_null()
+                    && !next.identity[ns].is_null()
+                    && prior.identity[ns] != next.identity[ns]
+            }) {
+                self.conflicts
+                    .entry(symbol.clone())
+                    .or_default()
+                    .insert(day);
+                continue;
+            }
             let old = self.items.remove(&old_key).unwrap();
             let next = self.items.get_mut(&new_key).unwrap();
             let replaced = std::mem::replace(&mut next.segment_id, old.segment_id);
@@ -632,12 +656,23 @@ impl Index {
                 };
                 let anchor = items.last().and_then(|s| s.exit.as_ref()).map(|e| e.day);
                 let id = sha256_hex(format!("{source}\0{symbol}\0{anchor:?}").as_bytes());
-                let identity = facts.iter().find(|v|security(v).is_some()).map_or(Value::Null, |v| {
-                    let cik = v["cik"].as_str().filter(|s| s.len()<=10 && s.bytes().all(|b|b.is_ascii_digit()))
-                        .and_then(|s|s.parse::<u64>().ok()).filter(|&n|n>0).map(|n|format!("{n:010}"));
-                    json!({"composite_figi":v["composite_figi"],"alpaca_asset_id":v["alpaca_asset_id"],
-                        "cik":cik,"share_class_figi":v["share_class_figi"]})
-                });
+                let share = facts
+                    .iter()
+                    .filter_map(|v| v["share_class_figi"].as_str())
+                    .find(|id| {
+                        id.len() == 12
+                            && id.starts_with("BBG")
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                    });
+                let identity = if current.is_none() && cik.is_none() && share.is_none() {
+                    Value::Null
+                } else {
+                    json!({"composite_figi":ids.get("figi").and_then(|s|s.strip_prefix("figi:")),
+                        "alpaca_asset_id":ids.get("alpaca").and_then(|s|s.strip_prefix("alpaca:")),
+                        "cik":cik,"share_class_figi":share})
+                };
                 items.push(Segment {
                     adjustment_risk: false,
                     segment_id: format!("seg_{id}"),
@@ -666,6 +701,12 @@ impl Index {
             }
             let seg = items.last_mut().unwrap();
             seg.end = day;
+            for fact in &facts {
+                let hash = sha256_hex(fact.to_string().as_bytes());
+                if !seg.evidence_ids.contains(&hash) {
+                    seg.evidence_ids.push(hash);
+                }
+            }
             if current.is_none() {
                 seg.confidence = "unverified".into()
             }
@@ -862,6 +903,12 @@ mod tests {
         );
         let obs = json!({"alpaca_asset_id":"12345678-1234-4123-8123-123456789abc","known_at":"2024-01-02T21:35:00Z","observed_at":"2024-01-02T21:35:00Z","valid_from":null,"valid_to":null});
         assert!(!active(&obs, days[0]) && !active(&obs, days[1]));
+        let mut point = obs;
+        point["source"] = json!("daily");
+        point["symbol"] = json!("US:ANT");
+        let idx = Index::catalog("daily", "US:ANT", &coverage, &coverage, &[point], 63).unwrap();
+        assert_eq!(idx.observations["US:ANT"].len(), 1);
+        assert!(idx.items["US:ANT"].security_id.is_none());
         assert!(security(&json!({"cik":"0000000001","alpaca_asset_id":"invalid"})).is_none());
     }
     #[test]
@@ -937,6 +984,18 @@ mod tests {
         assert_eq!(next.segment_id, old);
         assert_eq!(next.aliases.len(), 2);
         assert_eq!(next.reason, "rename");
+    }
+    #[test]
+    fn superseded_observation_and_conflicting_days_are_scoped() {
+        let days = sample();
+        let c = days[..5].iter().copied().collect();
+        let a = json!({"id":"a","valid_from":days[0],"known_at":"2023-12-01","composite_figi":"BBG000000001"});
+        let b = json!({"id":"b","valid_from":days[2],"known_at":"2023-12-01","composite_figi":"BBG000000002"});
+        let revoke =
+            json!({"event":"revoke","supersedes":"a","known_at":format!("{}T14:00:00Z",days[3])});
+        let idx = Index::catalog("daily", "US:ANT", &c, &c, &[a, b, revoke], 63).unwrap();
+        assert_eq!(idx.conflicts["US:ANT"], BTreeSet::from([days[2]]));
+        assert_eq!(idx.items["US:ANT"].start, days[3]);
     }
     #[test]
     fn ant_calendar_reproduces_historical_gap() {

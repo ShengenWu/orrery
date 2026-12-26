@@ -2095,7 +2095,9 @@ impl DataManager {
             .transpose()?.unwrap_or(63);
         let entries = h.instruments(id)?;
         let request = ReadRequest { symbols: None, fields: vec!["close".into()], start: None, end: None };
-        let (batches, _) = self.read_cached(id, &h, &request, &generation)?;
+        // The catalog is already cached by generation. A disk read keyed only
+        // by range metadata would conceal same-day bar corrections after reload.
+        let (batches, _) = h.read(id,&request)?;
         let mut coverage = BTreeSet::new();
         let mut slots=BTreeMap::<chrono::NaiveDate,BTreeSet<i64>>::new();
         let mut prices=qb_schema::Sha256::new();
@@ -2130,7 +2132,7 @@ impl DataManager {
         let mut idx = Index { threshold, coverage:coverage.clone(),
             segment_adjusted:h.entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false),
             ..Default::default() };
-        let mut hashes = vec![prices.finalize_hex()];
+        let mut hashes = vec![prices.finalize_hex(),qb_schema::sha256_hex(&serde_json::to_vec(&(id,&h.entry.market,&h.entry.frequency,&h.entry.adjustment,idx.segment_adjusted,threshold))?)];
         for entry in entries.iter() {
             let Some(days) = dates.remove(&entry.symbol) else { continue };
             let one = Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
@@ -2157,7 +2159,9 @@ impl DataManager {
             }
             let body = serde_json::to_vec(&idx)?;
             let digest = qb_schema::sha256_hex(&body);
-            let temp = directory.join(format!(".{}-{digest}",std::process::id()));
+            static NONCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+            let nonce=NONCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            let temp = directory.join(format!(".{}-{nonce}-{digest}",std::process::id()));
             std::fs::write(&temp,body)?;
             std::fs::rename(&temp,directory.join(&digest))?;
             std::fs::write(&temp,&digest)?;
@@ -2374,7 +2378,13 @@ impl DataManager {
             let (batches, warnings) = handle.read(id, req)?;
             return Ok((batches, warnings.len()));
         }
-        let key = SourceVersion::read(id, handle).and_then(|version| version.read_key(id, req));
+        let key = SourceVersion::read(id, handle).and_then(|version| version.read_key(id, req)).map(|key|{
+            if !self.legacy_segments && let Some((g,idx))=handle.segment_index.lock().unwrap().as_ref()
+                && Arc::ptr_eq(g,generation) {
+                return ReadCache::key(&[b"segment-read-v1",key.as_bytes(),idx.snapshot.as_bytes()]);
+            }
+            key
+        });
         let key = match key {
             Ok(k) => Some(k),
             Err(e) => {
@@ -2925,6 +2935,10 @@ impl DataManager {
         let event_projections = resolved.project(&source_fields);
         source_fields.retain(|field| !resolved.contains_field(field));
         key.event_sources = event_projections.keys().map(|&id| (id.to_owned(), resolved.sources[id].1.clone())).collect();
+        if !self.legacy_segments && let Some((version,idx))=handle.segment_index.lock().unwrap().as_ref()
+            && Arc::ptr_eq(version,&generation) {
+            key.event_sources.push(("__segment_snapshot".into(),idx.snapshot.clone()));
+        }
         let check_events = |layers: &RegistryLayers| resolved.check_sources(layers, event_projections.keys().copied());
         let id = (Arc::as_ptr(&generation) as usize, key.clone());
         let flight = {
@@ -3091,6 +3105,17 @@ impl DataManager {
                 }
                 let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
                 check_grants()?;
+                // Ensure cold and warm projections use the same catalog digest.
+                if !self.legacy_segments && entry.market=="US" && entry.frequency=="1d"
+                    && let Ok(roster)=handle.instruments(source_id)
+                    && (entry.adapter_args.contains_key("gap_threshold_sessions") ||
+                        roster.iter().any(|r|!r.identity_evidence.is_empty()) ||
+                        (req.start.is_none() || req.end.is_none() || entry.adjustment!="raw"
+                            || roster.windows(2).any(|r|r[0].start!=r[1].start||r[0].end!=r[1].end))
+                            && roster.iter().any(|r|r.start.parse::<chrono::NaiveDate>().ok()
+                                .zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|(b-a).num_days()>63))) {
+                    self.segment_index(source_id)?;
+                }
                 let (batches, warning_count) = self.read_cached(source_id, &handle, &req, &generation)?;
 
                 // Fine intraday sources share the H4 Arrow layout, preserving the original UTC millis.
@@ -3106,7 +3131,9 @@ impl DataManager {
                 // Bounded, dense legacy projections need no second adapter read unless
                 // a catalog has already been established or a discontinuity is possible.
                 let indexed=handle.segment_index.lock().unwrap().is_some();
-                let inspect_history=indexed || req.end.is_none() || req.start.is_none() ||
+                let heterogeneous=entry.market=="US" && !self.legacy_segments && handle.instruments(source_id).is_ok_and(|rows|
+                    rows.windows(2).any(|r|r[0].start!=r[1].start || r[0].end!=r[1].end));
+                let inspect_history=indexed || heterogeneous || req.end.is_none() || req.start.is_none() ||
                     entry.adjustment!="raw" || builder.rows.values().any(|rows|{
                         let mut previous=None;
                         for (ms,row) in rows {
@@ -3127,7 +3154,7 @@ impl DataManager {
                         !r.identity_evidence.is_empty() || inspect_history && r.start.parse::<chrono::NaiveDate>().ok()
                             .zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|(b-a).num_days()>63)))
                         || entry.adapter_args.contains_key("gap_threshold_sessions");
-                    if needs_index {
+                    if needs_index || indexed {
                         let idx=self.segment_index(source_id)?;
                         for (symbol,days) in &idx.conflicts {
                             ensure!(!builder.rows.get(symbol).is_some_and(|rows|rows.iter().any(|(ms,_)|days.contains(&crate::segments::date(*ms)))),"identity_conflict {symbol}");

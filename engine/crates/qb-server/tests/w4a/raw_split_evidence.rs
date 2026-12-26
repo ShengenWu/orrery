@@ -180,6 +180,22 @@ done
         let run = state.execute_backtest(request.clone()).unwrap();
         if fresh {
             assert_eq!(run.execution.boundary_rules,Some(2));
+            let ev=evidence::verified_evidence(&state.store,&run.run_id).unwrap();
+            let seg=ev.segmentation.unwrap();
+            assert_eq!(seg["panel_digest"],ev.data_hash.total_sha256);
+            assert_eq!(seg["gap_threshold_sessions"],63);
+            let mut saved=run.clone();
+            saved.run_id="long-trade-history".into();
+            let trades:Vec<qb_schema::TradeRecord>=(0..5001).map(|i|serde_json::from_value(json!({
+                "id":format!("t{i:05}"),"run_id":saved.run_id,"date":"2024-01-03","symbol":SYMBOL,
+                "side":"buy","price":1.0,"weight_before":0.0,"weight_after":1.0,"weight_delta":1.0,
+                "reason":"entry","segment":{"segment_id":"seg_test","price_date":"2024-01-03","source":run.source_id,
+                "stale_sessions":0,"missing_streak":0,"fee":0.1}
+            })).unwrap()).collect();
+            state.store.save_run(&saved,&[],&trades).unwrap();
+            let rows=state.store.read_trades(&saved.run_id).unwrap().unwrap();
+            assert_eq!(rows.len(),5001);
+            assert_eq!(rows[5000].segment.as_ref().unwrap().segment_id,"seg_test");
             return;
         }
         let message = "原始价格未复权：区间内有 1 次拆股，持仓股数与价格未做调整，收益可能失真";

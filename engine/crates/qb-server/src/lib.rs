@@ -945,6 +945,7 @@ impl EngineState {
             data, panel, universe, window, coarse_extra_symbols, dividend_warning,
             panels.as_deref(), warmup, analysis.coarse_refs,
         )?;
+        for (_,coarse_panel) in &coarse {coarse_panel.check_adjustment()?;}
         if let Some(panels) = panels.as_mut() {
             for (timeframe, panel) in &coarse {
                 panels.observe(panel, Some(*timeframe));

@@ -239,6 +239,13 @@ pub(super) async fn chart(
                 })
         };
         candles.retain(|c| keep(&c.time));
+        for bar in &mut candles {
+            if let Ok(ts) = bar.time.parse::<i64>()
+                && let Some(t) = chrono::DateTime::from_timestamp(ts, 0)
+            {
+                bar.time = t.to_rfc3339();
+            }
+        }
 
         let mut annotations = vec![];
         if let Some(run) = q.run_id {

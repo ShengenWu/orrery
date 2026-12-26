@@ -148,6 +148,16 @@ done
         adjusted.price_adjusted = true;
         assert_eq!(adjusted.check_adjustment().is_err(), start.is_none());
     }
+    let same = state.data.segment_index("daily").unwrap();
+    assert!(Arc::ptr_eq(&same, &idx));
+    state.data.clear_read_cache().unwrap();
+    let refreshed = state.data.segment_index("daily").unwrap();
+    assert!(!Arc::ptr_eq(&idx, &refreshed));
+    assert_eq!(idx.snapshot, refreshed.snapshot);
+    assert_eq!(
+        idx.items["US:ANT"].segment_id,
+        refreshed.items["US:ANT"].segment_id
+    );
     let q = segments::QueryArgs::default();
     let Json(search) = segments::search(
         State(state.clone()),
