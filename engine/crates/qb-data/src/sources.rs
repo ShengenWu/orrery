@@ -2139,6 +2139,15 @@ impl DataManager {
         let mut slots=BTreeMap::<chrono::NaiveDate,BTreeSet<i64>>::new();
         let mut prices=qb_schema::Sha256::new();
         let cutoff=frozen.filter(|i|!i.dependencies.is_empty()).and_then(|i|i.coverage.last().copied());
+        let mut anchors=BTreeMap::<String,BTreeMap<chrono::NaiveDate,(i64,f64)>>::new();
+        for entry in entries.iter(){
+            for v in &entry.identity_evidence{
+                if let Some(t)=v["observed_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok())
+                    && !v["alpaca_asset_id"].is_null(){
+                    anchors.entry(entry.symbol.clone()).or_default().insert(t.date_naive(),(i64::MIN,0.));
+                }
+            }
+        }
         let mut dependencies=BTreeMap::<String,qb_schema::Sha256>::new();
         let mut dates = BTreeMap::<String, Vec<_>>::new();
         for batch in batches {
@@ -2146,6 +2155,7 @@ impl DataManager {
             daily.add_batch(&batch)?;
             for (symbol, rows) in daily.rows {
                 prices.update(symbol.as_bytes());
+                let mut observed=anchors.get_mut(&symbol);
                 let digest=dependencies.entry(symbol.clone()).or_insert_with(qb_schema::Sha256::new);
                 let days = dates.entry(symbol).or_default();
                 for (ms,row) in rows {
@@ -2157,6 +2167,9 @@ impl DataManager {
                             if !crate::segments::session(d)||ms>=crate::segments::us_close(d)||!r.contains(&ms)||(ms-r.start)%step!=0 {continue}
                             slots.entry(d).or_default().insert(ms);
                         }else if h.entry.frequency!="1w"{coverage.insert(d);}
+                        if let Some(slot)=observed.as_deref_mut().and_then(|m|m.range_mut(d..).next().map(|(_,slot)|slot)) && ms>slot.0 {
+                            *slot=(ms,row.close);
+                        }
                         digest.update(&ms.to_le_bytes());
                         digest.update(&row.close.to_bits().to_le_bytes());
                         prices.update(&ms.to_le_bytes());
@@ -2180,6 +2193,12 @@ impl DataManager {
             let Some(days) = dates.remove(&entry.symbol) else { continue };
             let mut one = Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
                 &entry.identity_evidence, threshold)?;
+            if let Some(m)=anchors.get(&entry.symbol){
+                for d in one.items.values_mut().filter_map(|s|s.dispute.as_mut()){
+                    d.price=m.values().find(|&&(ms,_)|ms!=i64::MIN && date(ms)==d.price_day).map(|x|x.1);
+                    ensure!(d.price.is_some(),"identity_conflict missing dispute price {}",entry.symbol);
+                }
+            }
             if incarnation.is_some(){one.rekey(&domain);}
             let mut digest=dependencies.remove(&entry.symbol).unwrap();
             digest.update(hashes[2].as_bytes());
@@ -2196,6 +2215,7 @@ impl DataManager {
         idx.snapshot = qb_schema::sha256_hex(&serde_json::to_vec(&(hashes, coverage))?);
         idx.incarnation=incarnation.clone();
         idx.input_digest=idx.snapshot.clone();
+        idx.snapshot=qb_schema::sha256_hex(&serde_json::to_vec(&(crate::segments::SEGMENTATION_VERSION,&idx.input_digest))?);
         if let Some(saved)=frozen {
             ensure!(idx.threshold==saved.threshold && idx.incarnation==saved.incarnation,"replay_unavailable");
             if saved.dependencies.is_empty(){
@@ -3276,7 +3296,7 @@ impl DataManager {
                     for (key, original) in &reference.items {
                         let mut seg=original.clone();
                         // A publication during the session leaves completed bars on the old side.
-                        if let Some(exit)=seg.exit.as_mut()
+                        if seg.dispute.is_none() && let Some(exit)=seg.exit.as_mut()
                             && let Some(at)=exit.known_ms
                             && let Some(alias)=seg.aliases.last_mut()
                             && builder.rows.get(&alias.symbol).is_some_and(|rows|rows.iter().any(|(ms,r)|

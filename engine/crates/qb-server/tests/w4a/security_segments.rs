@@ -341,6 +341,10 @@ fn fixed_reference_survives_rename_and_reuse() {
 }
 
 fn dated_fixture(kind: &str, shock: f64) -> (TestWorkspace, Arc<EngineState>) {
+    dated_history(kind, shock, 20)
+}
+
+fn dated_history(kind: &str, shock: f64, length: usize) -> (TestWorkspace, Arc<EngineState>) {
     let (root, state) = TestWorkspace::open();
     let adapter = root.0.join("clock");
     fs::write(
@@ -363,7 +367,7 @@ done
         .unwrap()
         .iter_days()
         .filter(|d| qb_data::segments::session(*d))
-        .take(20)
+        .take(length)
         .collect();
     for (id, freq) in [("daily", "1d"), ("fine", "4h"), ("linked", "4h")] {
         let dir = root.0.join(id);
@@ -438,6 +442,8 @@ done
         let point = |i: usize, uuid: &str| json!({"symbol":"US:ANT","source":id,"alpaca_asset_id":uuid,"observed_at":format!("{}T22:00:00Z",days[i]),"known_at":format!("{}T22:00:00Z",days[i])});
         let a = point(2, "12345678-1234-4123-8123-123456789abc");
         let facts = match kind {
+            "late_confirm" => json!([a, point(7, "12345678-1234-4123-8123-123456789abd"),
+                {"event":"security_change","valid_from":days[6],"known_at":format!("{}T17:00:00Z",days[37])}]),
             "points" | "peer" => json!([a, point(7, "12345678-1234-4123-8123-123456789abd")]),
             "prefix" => json!([a]),
             "straddle" => {
@@ -455,7 +461,7 @@ done
         let listing = if matches!(kind, "rename" | "reuse") {
             json!([{"symbol":"US:OLD","start":days[0],"end":if kind=="reuse"{days[19]}else{days[4]},"identity_evidence":if kind=="reuse"{facts}else{json!([])}},{"symbol":"US:NEW","start":days[5],"end":days[9],"identity_evidence":[{"event":"rename","valid_from":days[5],"known_at":"2024-03-01","previous_symbol":"US:OLD"}]},{"symbol":"US:NEXT","start":days[10],"end":days[19],"identity_evidence":[{"event":"rename","valid_from":days[10],"known_at":"2024-03-01","previous_symbol":"US:NEW"}]}])
         } else {
-            let mut listing = json!([{"symbol":"US:ANT","start":days[0],"end":days[19],"identity_evidence":facts}]);
+            let mut listing = json!([{"symbol":"US:ANT","start":days[0],"end":days[length-1],"identity_evidence":facts}]);
             if kind == "peer" {
                 listing
                     .as_array_mut()
@@ -497,6 +503,16 @@ fn scheduled(
     account: bool,
     signal: usize,
 ) -> qb_backtest::BacktestOutput {
+    scheduled_weight(p, s, account, signal, 0.5)
+}
+
+fn scheduled_weight(
+    p: &MarketPanel,
+    s: usize,
+    account: bool,
+    signal: usize,
+    weight: f64,
+) -> qb_backtest::BacktestOutput {
     let mut execution = ExecutionConfig::preset("US");
     execution.boundary_rules = Some(2);
     execution.commission_bps = 10.;
@@ -521,7 +537,7 @@ fn scheduled(
     let mut schedule = vec![false; p.n_dates()];
     schedule[signal] = true;
     let mut weights = vec![0.; p.close.len()];
-    weights[p.idx(signal, s)] = 0.5;
+    weights[p.idx(signal, s)] = weight;
     qb_backtest::run_from_weights_scheduled(
         p,
         &weights,
@@ -789,6 +805,98 @@ fn r4_straddling_bar_is_ambiguous() {
             let out = scheduled(&p, old, account, 0);
             assert_eq!(out.trades[1].price, 125.);
             assert_eq!(out.trades[1].date, p.bar_label(25));
+        }
+    }
+}
+
+#[test]
+fn r5_continuous_dispute_clock() {
+    let run = |kind: &str, count: usize| {
+        let (_root, st) = dated_history(kind, 120., count);
+        st.data
+            .panel(
+                "daily",
+                &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap()
+    };
+    let prefix = run("prefix", 8);
+    let freeze = run("points", 71);
+    let full = run("points", 78);
+    let confirmed = run("late_confirm", 78);
+    for account in [false, true] {
+        for weight in [0.5, -0.5] {
+            let simulate = |p: &MarketPanel| {
+                scheduled_weight(
+                    p,
+                    p.resolve_symbol_at("US:ANT", 0).unwrap(),
+                    account,
+                    0,
+                    weight,
+                )
+            };
+            let original = simulate(&prefix);
+            let pending = simulate(&freeze);
+            assert_eq!(pending.trades.len(), 1);
+            let audit = pending
+                .execution_limitations
+                .iter()
+                .find(|m| m.contains("segment_identity_disputed"))
+                .expect("freeze reason");
+            assert!(audit.contains(&full.bar_label(2)) && audit.contains("100"));
+            assert!(
+                pending.equity_curve[8..]
+                    .iter()
+                    .all(|p| p.gross_exposure > 0.)
+            );
+            assert!(
+                (pending.equity_curve[8].equity - pending.equity_curve[1].equity).abs() < 1e-12,
+                "{account} {weight} {:?} {:?}",
+                pending.equity_curve[8],
+                pending.equity_curve[1]
+            );
+            for (p, day, reason) in [
+                (&full, 71, "segment_gap_liquidation"),
+                (&confirmed, 37, "data_end_liquidation"),
+            ] {
+                let out = simulate(p);
+                assert_eq!(out.trades.len(), 2);
+                assert_eq!(
+                    serde_json::to_vec(&original.trades).unwrap(),
+                    serde_json::to_vec(&out.trades[..1]).unwrap()
+                );
+                assert_eq!(
+                    serde_json::to_vec(&original.equity_curve).unwrap(),
+                    serde_json::to_vec(&out.equity_curve[..8]).unwrap()
+                );
+                let exit = &out.trades[1];
+                assert_eq!(exit.price, 100.);
+                assert_eq!(exit.reason, reason);
+                assert_eq!(exit.date, p.bar_label(day));
+                assert_eq!(exit.weight_after, 0.);
+                let m = exit.segment.as_ref().unwrap();
+                assert_eq!(m.price_date, p.bar_label(2));
+                assert_eq!(m.stale_sessions, day - 2);
+                assert!(m.fee > 0.);
+                assert_eq!(json!(exit.side), if weight > 0. { "sell" } else { "buy" });
+                if day == 71 {
+                    assert_eq!(m.missing_streak, 64);
+                }
+                assert!(out.equity_curve[day].equity < out.equity_curve[day - 1].equity);
+                assert!(
+                    out.equity_curve[day..]
+                        .iter()
+                        .all(|pt| pt.gross_exposure == 0.)
+                );
+                assert!(
+                    out.equity_curve[day..]
+                        .iter()
+                        .all(|pt| pt.equity == out.equity_curve[day].equity)
+                );
+            }
         }
     }
 }

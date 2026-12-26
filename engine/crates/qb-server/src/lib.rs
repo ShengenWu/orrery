@@ -58,7 +58,7 @@ const PREVIEW_SESSION_LIMIT: usize = 256;
 const PREVIEW_SESSION_HEADER: &str = "x-qb-preview-session";
 const PREVIEW_GEN_HEADER: &str = "x-qb-preview-gen";
 const TOTAL_COUNT_HEADER: &str = "x-total-count";
-const FACTOR_EVAL_SCOPE_VERSION: u32 = 2;
+const FACTOR_EVAL_SCOPE_VERSION: u32 = 3;
 
 #[derive(Default)]
 struct PreviewSessions {
@@ -806,6 +806,7 @@ impl EngineState {
         });
         let mut scope = serde_json::json!({
             "version": FACTOR_EVAL_SCOPE_VERSION,
+            "segmentation_version":qb_data::segments::SEGMENTATION_VERSION,
             "factor_id": factor_id,
             "expr_hash": expr_hash,
             "definition": definition,
@@ -1725,7 +1726,7 @@ impl EngineState {
                 .filter(|id| *id != b.source_id && universe.kind != qb_data::UniverseKind::Static)
                 .and_then(|id| reg.sources.get(id));
             Some(evidence::RunCapture::new(
-                req, &output.summary, &panel, reg.source(&b.source_id)?,
+                req, replay.and_then(|p|p.inputs.segmentation.as_ref()), &output.summary, &panel, reg.source(&b.source_id)?,
                 universe.clone(), universe_source, signal_factors, &filter_specs, &expressions,
                 panels, artifacts, artifact_drifts, shared.as_deref(), cut,
                 if shared.is_none() { warmup.frozen() } else { None }, snapshot, authorization,

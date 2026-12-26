@@ -691,6 +691,15 @@ pub(super) fn simulate(
             ensure!(!is_cancelled(), BacktestCancelled);
         }
         let completed_trades = out.trades.len();
+        if boundaries.is_some(){
+            for (s,pos) in book.positions.iter_mut().enumerate(){
+                if let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref())
+                    && panel.bar_ends[t]>=qb_data::segments::us_close(d.day) && let Some(price)=d.price{
+                    pos.last_close=Some(price);
+                    pos.last_fill=Some(price);
+                }
+            }
+        }
         if let Some(life) = &mut lifecycle {
             life.start_bar();
         }

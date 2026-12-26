@@ -420,6 +420,7 @@ impl RunCapture {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         req: &BacktestRequest,
+        prior_segmentation: Option<&Value>,
         summary: &BacktestRunSummary,
         panel: &FactorPanel,
         source: &SourceEntry,
@@ -495,8 +496,11 @@ impl RunCapture {
             BTreeMap::new()
         };
         let inputs = ReplayInputs {
-            segmentation: (summary.execution.boundary_rules == Some(2)).then(|| json!({
-                "version":1,"calendar_version":"us-v1","gap_threshold_sessions":panel.segments.threshold,
+            segmentation: if let Some(old)=prior_segmentation.filter(|s|s["version"]==1) {
+                // Historical replay retains the signed v1 binding verbatim.
+                Some(old.clone())
+            }else{(summary.execution.boundary_rules == Some(2)).then(|| json!({
+                "version":qb_data::segments::SEGMENTATION_VERSION,"calendar_version":"us-v1","gap_threshold_sessions":panel.segments.threshold,
                 "knowledge_policy":"published_or_first_seen","selection":"point_in_time_symbol",
                 "adjustment_policy":"segment_as_of","snapshot":panel.segments.snapshot,
                 "panel_digest":panel.snapshot_hash().total_sha256,
@@ -505,7 +509,7 @@ impl RunCapture {
                 "fields":panel.extra.keys().chain(panel.categorical.keys()).collect::<Vec<_>>(),
                 "binding":panel.segments,
                 "items":panel.segments.items,"gaps":panel.segments.gaps,
-            })),
+            }))},
             universe,
             signal_factors,
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
@@ -834,6 +838,10 @@ pub(super) fn replay(
         event_sources,
     )?;
     if let Some(binding)=&inputs.segmentation {
+        ensure!(binding["version"]==1 || binding["version"]==qb_data::segments::SEGMENTATION_VERSION,"replay_unavailable");
+        // No v1 rule can validate a disputed position under the v2 clock.
+        ensure!(binding["version"]!=1 || !binding["gaps"].as_array().is_some_and(|gaps|
+            gaps.iter().any(|g|g["reason"]=="boundary_unknown")),"replay_unavailable");
         if !binding["snapshot"].as_str().unwrap_or_default().is_empty(){
             let index=serde_json::from_value(binding["binding"].clone()).map_err(|_|anyhow::anyhow!("replay_unavailable"))?;
             data.freeze_segments(&evidence.source_id,index)?;

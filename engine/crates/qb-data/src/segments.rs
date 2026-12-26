@@ -31,8 +31,18 @@ pub struct Index {
     #[serde(default)]
     pub segment_adjusted: bool,
 }
+pub const SEGMENTATION_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Dispute {
+    pub day: Date,
+    pub price_day: Date,
+    pub price: Option<f64>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Segment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute: Option<Dispute>,
     pub segment_id: String,
     pub display_symbol: String,
     pub aliases: Vec<Alias>,
@@ -186,7 +196,9 @@ impl MarketPanel {
         Some(qb_schema::SegmentFill {
             source: self.source_id.clone(),
             segment_id: seg.segment_id.clone(),
-            price_date: if self.timeframe == qb_schema::Timeframe::H4
+            price_date: if forced && let Some(d) = &seg.dispute {
+                d.price_day.to_string()
+            } else if self.timeframe == qb_schema::Timeframe::H4
                 && e.is_some_and(|e| e.known_ms.is_some())
                 && t > 0
             {
@@ -614,7 +626,9 @@ impl Index {
             threshold,
             ..Default::default()
         };
-        let (Some(&first), Some(&last)) = (prices.first(), coverage.last().or_else(||prices.last())) else {
+        let (Some(&first), Some(&last)) =
+            (prices.first(), coverage.last().or_else(|| prices.last()))
+        else {
             return Ok(index);
         };
         let mut boundaries = BTreeMap::<Date, Vec<usize>>::new();
@@ -656,6 +670,11 @@ impl Index {
                 }
                 let left = pair[0]["observed_at"].as_str().and_then(moment).unwrap();
                 let right = pair[1]["observed_at"].as_str().and_then(moment).unwrap();
+                let trusted = prices
+                    .range(..=date(left))
+                    .rev()
+                    .find(|&&d| us_close(d) <= left)
+                    .copied();
                 let uncertain: Vec<_> = prices
                     .iter()
                     .filter(|&&d| left < us_close(d) && us_close(d) < right)
@@ -667,7 +686,7 @@ impl Index {
                         boundaries.entry(day).or_default().push(index.gaps.len());
                     }
                     index.gaps.push(json!({"symbol":symbol,"reason":"boundary_unknown","hint":"boundary_unknown",
-                        "confidence":"unverified","start":start,"end":end,"known_at":chrono::DateTime::from_timestamp_millis(known).unwrap().to_rfc3339()}));
+                        "confidence":"unverified","price_day":trusted,"start":start,"end":end,"known_at":chrono::DateTime::from_timestamp_millis(known).unwrap().to_rfc3339()}));
                 }
             }
             index.observations.insert(symbol.into(), points);
@@ -850,6 +869,7 @@ impl Index {
                         "cik":cik,"share_class_figi":share})
                 };
                 items.push(Segment {
+                    dispute: None,
                     adjustment_risk: false,
                     segment_id: format!("seg_{id}"),
                     display_symbol: symbol.into(),
@@ -918,6 +938,96 @@ impl Index {
                 "eligible_streak":streak,"threshold":threshold,"whole_months":null,
                 "hint":"missing_data","confidence":"unverified"}),
             );
+        }
+        // A continuous stream under the reused ticker never certifies a price for
+        // the frozen owner. Its own coverage clock starts after publication.
+        for gap in &index.gaps {
+            if gap["reason"] != "boundary_unknown" {
+                continue;
+            }
+            let Some(known) = gap["known_at"].as_str().and_then(moment) else {
+                continue;
+            };
+            let Some(price_day) = gap["price_day"]
+                .as_str()
+                .and_then(|d| d.parse::<Date>().ok())
+            else {
+                continue;
+            };
+            let Some(old) = items.iter_mut().find(|s| gap["left_id"] == s.segment_id) else {
+                continue;
+            };
+            if old.exit.as_ref().is_some_and(|e| e.trigger() <= known) {
+                continue;
+            }
+            let mut count = 0;
+            let mut age = 0;
+            for d in price_day
+                .iter_days()
+                .skip(1)
+                .take_while(|d| *d <= last)
+                .filter(|d| session(*d))
+            {
+                age += 1;
+                let open = crate::sessions::Exchange::Us
+                    .sessions(d)
+                    .next()
+                    .unwrap()
+                    .start;
+                if open < known {
+                    continue;
+                }
+                old.dispute.get_or_insert(Dispute {
+                    day: d,
+                    price_day,
+                    price: None,
+                });
+                let facts = evidence.iter().filter(|v| {
+                    v.get("symbol").is_none_or(|s| s == symbol)
+                        && v.get("source").is_none_or(|s| s == source)
+                        && active(v, d)
+                });
+                let confirmed = facts.clone().find(|v| {
+                    v["event"] == "security_change"
+                        && v["known_at"].as_str().and_then(moment).map_or_else(
+                            || {
+                                v["known_at"]
+                                    .as_str()
+                                    .and_then(|d| d.parse::<Date>().ok())
+                                    .is_some_and(|day| day >= date(known))
+                            },
+                            |ts| ts >= known,
+                        )
+                });
+                if coverage.contains(&d)
+                    && !index
+                        .conflicts
+                        .get(symbol)
+                        .is_some_and(|days| days.contains(&d))
+                    && !facts.into_iter().any(|v| {
+                        matches!(
+                            v["status"].as_str(),
+                            Some("halted" | "incomplete" | "out_of_scope")
+                        )
+                    })
+                {
+                    count += 1;
+                } else {
+                    count = 0
+                }
+                if confirmed.is_some() || count > threshold {
+                    old.exit = Some(Exit {
+                        day: d,
+                        stale: age,
+                        streak: count,
+                        confirmed: confirmed.is_some(),
+                        known_ms: confirmed
+                            .and_then(|v| v["known_at"].as_str().and_then(moment))
+                            .filter(|&t| date(t) == d),
+                    });
+                    break;
+                }
+            }
         }
         // The last announcement can arrive after the last quote. Preserve the
         // retrospective range even when there is no successor bar yet.

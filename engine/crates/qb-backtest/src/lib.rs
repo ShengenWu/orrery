@@ -787,6 +787,16 @@ fn simulate_targets(
     let sim = simulate(total_bps, true)?;
     warnings.extend(sim.warnings);
     let mut execution_limitations = Vec::new();
+    if boundaries.is_some() {
+        for (s,symbol) in panel.symbols.iter().enumerate(){
+            let Some(seg)=panel.segment(s) else {continue};
+            let Some(d)=&seg.dispute else {continue};
+            let t=panel.bar_ends.partition_point(|&end|end<qb_data::segments::us_close(d.day));
+            if t>range.0 && t<=range.1 && sim.realized_weights.get(panel.idx(t-1,s)).is_some_and(|w|*w!=0.){
+                execution_limitations.push(format!("segment_identity_disputed {} {} {} price_date={} price={}",symbol,seg.segment_id,d.day,d.price_day,d.price.unwrap_or_default()));
+            }
+        }
+    }
     if let Some(rules) = &boundaries {
         if rules.invalid > 0 {
             execution_limitations.push(format!("invalid split_ratio {} 处", rules.invalid));
@@ -1107,6 +1117,10 @@ struct Boundaries {
 
 impl Boundaries {
     fn exit_price(panel: &MarketPanel, t: usize, s: usize) -> (usize, f64, &'static str) {
+        if let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref()) && let Some(price)=d.price{
+            let price_t=panel.bar_ends.partition_point(|&end|end<qb_data::segments::us_close(d.price_day)).min(t.saturating_sub(1));
+            return (price_t,price,panel.segment(s).unwrap().exit.as_ref().unwrap().reason());
+        }
         // Aggregation can retain a final old-owner close inside the exit week.
         let include = panel.timeframe==qb_schema::Timeframe::W1 && panel.segment(s).is_some_and(|seg|seg.exit.is_some());
         let price_t = (0..t+usize::from(include)).rev().find(|&i| {
@@ -2003,6 +2017,31 @@ fn simulate_with_cost(
             last.copy_from_slice(target);
         }
 
+        // Revalue only on the first observable dispute bar. Posting the return to
+        // the prior interval would rewrite a decision made before publication.
+        let mut repricing=0.;
+        if rules.is_some(){
+            for (s,w) in cur_w.iter_mut().enumerate() {
+                if *w==0. {continue}
+                let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref()) else {continue};
+                let clock=qb_data::segments::us_close(d.day);
+                if t==0 || panel.bar_ends[t]<clock || panel.bar_ends[t-1]>=clock {continue}
+                let Some(price)=d.price else {continue};
+                let i=panel.idx(t-1,s);
+                let previous=match fill_price {
+                    FillPrice::NextOpen=>panel.open[i],FillPrice::NextClose=>panel.close[i],
+                    FillPrice::VwapNext=>vwap_price(panel,i).unwrap_or(f64::NAN)
+                };
+                if previous>0. {
+                    let delta=*w*(price/previous-1.);
+                    repricing+=delta;*w+=delta;
+                }
+            }
+            if repricing!=0. && repricing> -1. {
+                for w in &mut cur_w{*w/=1.+repricing;}
+                equity*=1.+repricing;
+            }
+        }
         let scale = target.map_or(1.0, |row| available_scale(panel,t,&cur_w,row,rules));
         for s in 0..n_len {
             let w_old = cur_w[s];
@@ -2181,7 +2220,7 @@ fn simulate_with_cost(
             drawdown: dd,
             benchmark_equity: bench_eq,
             benchmark_drawdown: bench_dd,
-            daily_return: net_ret,
+            daily_return: if repricing==0.{net_ret}else{repricing+(1.+repricing)*net_ret},
             gross_exposure: gross,
             cash: None,
             margin_used: None,

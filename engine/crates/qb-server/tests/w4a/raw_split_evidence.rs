@@ -183,7 +183,11 @@ done
         if fresh {
             assert_eq!(run.execution.boundary_rules,Some(2));
             let ev=evidence::verified_evidence(&state.store,&run.run_id).unwrap();
+            assert_eq!(ev.schema_version,2);
             let seg=ev.segmentation.unwrap();
+            assert_eq!(seg["version"],2);
+            let raw:Value=serde_json::from_str(&state.store.get_run_replay_json(&run.run_id).unwrap().unwrap()).unwrap();
+            assert_eq!(raw["replay_inputs"]["segmentation"],seg);
             assert_eq!(seg["panel_digest"],ev.data_hash.total_sha256);
             assert_eq!(seg["gap_threshold_sessions"],63);
             let mut saved=run.clone();
