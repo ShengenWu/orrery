@@ -12,6 +12,10 @@ pub struct Index {
     pub snapshot: String,
     #[serde(default)]
     pub coverage: BTreeSet<Date>,
+    #[serde(default)]
+    pub conflicts: BTreeMap<String, BTreeSet<Date>>,
+    #[serde(default)]
+    pub observations: BTreeMap<String, Vec<Value>>,
     pub threshold: usize,
     pub items: BTreeMap<String, Segment>,
     pub gaps: Vec<Value>,
@@ -53,6 +57,8 @@ impl Default for Index {
     fn default() -> Self {
         Self {
             coverage: BTreeSet::new(),
+            conflicts: BTreeMap::new(),
+            observations: BTreeMap::new(),
             threshold: 63,
             items: BTreeMap::new(),
             gaps: vec![],
@@ -107,8 +113,15 @@ impl MarketPanel {
     pub fn check_adjustment(&self) -> Result<()> {
         if self.price_adjusted && !self.segments.segment_adjusted {
             for (column, seg) in &self.segments.items {
-                if seg.adjustment_risk && self.symbol_to_idx.get(column).is_some_and(|&s|
-                    self.close.iter().skip(s).step_by(self.n_symbols()).any(|v|v.is_finite())) {
+                if seg.adjustment_risk
+                    && self.symbol_to_idx.get(column).is_some_and(|&s| {
+                        self.close
+                            .iter()
+                            .skip(s)
+                            .step_by(self.n_symbols())
+                            .any(|v| v.is_finite())
+                    })
+                {
                     anyhow::bail!(
                         "adjustment_unverifiable {} {} {}..{}",
                         seg.display_symbol,
@@ -140,10 +153,12 @@ impl MarketPanel {
 }
 
 // US exchange closures. Early closes still count as one session.
+pub fn early_close(d: Date) -> bool {
+    matches!((d.month(), d.day()), (7, 3) | (12, 24))
+        || d.month() == 11 && (23..=29).contains(&d.day()) && d.weekday() == Weekday::Fri
+}
 pub fn us_close(d: Date) -> i64 {
-    let early = matches!((d.month(),d.day()), (7,3)|(12,24))
-        || d.month()==11 && (23..=29).contains(&d.day()) && d.weekday()==Weekday::Fri;
-    crate::sessions::Exchange::Us.close(d) - if early { 3*3600000 } else {0}
+    crate::sessions::Exchange::Us.close(d) - if early_close(d) { 10_800_000 } else { 0 }
 }
 pub fn session(d: Date) -> bool {
     use Weekday::*;
@@ -191,7 +206,36 @@ pub(crate) fn date(ms: i64) -> Date {
         .unwrap()
         .date_naive()
 }
+fn moment(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|x| x.timestamp_millis())
+}
 fn active(v: &Value, d: Date) -> bool {
+    if v["revoked"] == true
+        || v["status"] == "revoked"
+        || v["event"] == "revoke"
+        || v["revoked_at"]
+            .as_str()
+            .and_then(moment)
+            .is_some_and(|ts| ts <= us_close(d))
+    {
+        return false;
+    }
+    if v["origin"] == "alpaca:bars" {
+        // Incomplete downloads cannot certify absences, including historical backfills.
+        return v["valid_from"]
+            .as_str()
+            .and_then(moment)
+            .is_some_and(|ts| ts <= us_close(d))
+            && v["valid_to"].as_str().and_then(moment).is_some_and(|ts| {
+                ts >= crate::sessions::Exchange::Us
+                    .sessions(d)
+                    .next()
+                    .unwrap()
+                    .start
+            });
+    }
     let Some(known) = v["known_at"].as_str() else {
         return false;
     };
@@ -202,28 +246,28 @@ fn active(v: &Value, d: Date) -> bool {
             && v["observed_at"]
                 .as_str()
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-                .is_some_and(|ts| {
-                    ts.date_naive() == d
-                        && ts.timestamp_millis() <= us_close(d)
-                })
+                .is_some_and(|ts| ts.date_naive() == d && ts.timestamp_millis() <= us_close(d))
             && chrono::DateTime::parse_from_rfc3339(known)
                 .is_ok_and(|ts| ts.timestamp_millis() <= us_close(d));
     };
-    let Ok(start) = start.parse::<Date>() else {
-        return false;
-    };
+    let begun = start.parse::<Date>().map_or_else(
+        |_| moment(start).is_some_and(|x| x <= us_close(d)),
+        |day| day <= d,
+    );
     let visible = if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(known) {
         ts.timestamp_millis() <= us_close(d)
     } else {
         known.parse::<Date>().is_ok_and(|x| x < d)
     };
     visible
-        && start <= d
+        && begun
         && (v["valid_to"].is_null()
-            || v["valid_to"]
-                .as_str()
-                .and_then(|x| x.parse::<Date>().ok())
-                .is_some_and(|x| x > d))
+            || v["valid_to"].as_str().is_some_and(|x| {
+                x.parse::<Date>().map_or_else(
+                    |_| moment(x).is_some_and(|ts| ts > us_close(d)),
+                    |day| day > d,
+                )
+            }))
 }
 fn security(v: &Value) -> Option<String> {
     if let Some(id) = v["composite_figi"].as_str().filter(|x| {
@@ -234,6 +278,9 @@ fn security(v: &Value) -> Option<String> {
     }) {
         return Some(format!("figi:{id}"));
     }
+    asset(v)
+}
+fn asset(v: &Value) -> Option<String> {
     let id = v["alpaca_asset_id"].as_str()?;
     (id.len() == 36
         && id.bytes().enumerate().all(|(i, c)| {
@@ -245,6 +292,28 @@ fn security(v: &Value) -> Option<String> {
         })
         && id.bytes().any(|b| b != b'0' && b != b'-'))
     .then(|| format!("alpaca:{}", id.to_ascii_lowercase()))
+}
+fn issuer(v: &Value) -> Option<String> {
+    v["cik"]
+        .as_str()
+        .filter(|s| s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| format!("{n:010}"))
+}
+fn identities(facts: &[&Value]) -> Result<BTreeMap<String, String>> {
+    let mut ids = BTreeMap::new();
+    for fact in facts {
+        for id in [security(fact), asset(fact)].into_iter().flatten() {
+            let namespace = id.split_once(':').unwrap().0.to_owned();
+            ensure!(
+                ids.insert(namespace, id.clone())
+                    .is_none_or(|prev| prev == id),
+                "identity_conflict"
+            );
+        }
+    }
+    Ok(ids)
 }
 impl Index {
     // Reconcile by interval overlap within a literal listing. Keep one-to-one
@@ -415,6 +484,18 @@ impl Index {
         evidence: &[Value],
         threshold: usize,
     ) -> Result<Self> {
+        let idx = Self::catalog(source, symbol, coverage, prices, evidence, threshold)?;
+        ensure!(idx.conflicts.is_empty(), "identity_conflict {symbol}");
+        Ok(idx)
+    }
+    pub(crate) fn catalog(
+        source: &str,
+        symbol: &str,
+        coverage: &BTreeSet<Date>,
+        prices: &BTreeSet<Date>,
+        evidence: &[Value],
+        threshold: usize,
+    ) -> Result<Self> {
         let mut index = Self {
             threshold,
             ..Default::default()
@@ -422,8 +503,18 @@ impl Index {
         let (Some(&first), Some(&last)) = (prices.first(), coverage.last()) else {
             return Ok(index);
         };
+        let points:Vec<_>=evidence.iter().filter(|v|v["source"]==source && v["symbol"]==symbol
+            && v["valid_from"].is_null() && v["valid_to"].is_null() && asset(v).is_some()
+            && v["observed_at"].as_str().and_then(moment).zip(v["known_at"].as_str().and_then(moment)).is_some_and(|(a,b)|a<=b))
+            .map(|v|json!({"alpaca_asset_id":v["alpaca_asset_id"],"observed_at":v["observed_at"],"known_at":v["known_at"]})).collect();
+        if !points.is_empty() {
+            index.observations.insert(symbol.into(), points);
+        }
         let mut items: Vec<Segment> = vec![];
-        let mut owner: Option<String> = None;
+        let mut owner = BTreeMap::<String, String>::new();
+        let mut prior_issuer = None;
+        let mut cause = "coverage_unknown";
+        let mut revoked = BTreeSet::new();
         let mut streak = 0;
         let mut stale = 0;
         let mut exempt = false;
@@ -432,18 +523,54 @@ impl Index {
             if !session(day) && !quoted {
                 continue;
             }
+            for event in evidence.iter().filter(|v| {
+                v.get("symbol").is_none_or(|s| s == symbol)
+                    && v.get("source").is_none_or(|s| s == source)
+                    && v["known_at"].as_str().is_some_and(|k| {
+                        moment(k).map_or_else(
+                            || k.parse::<Date>().is_ok_and(|x| x < day),
+                            |t| t <= us_close(day),
+                        )
+                    })
+            }) {
+                if let Some(id) = event["supersedes"].as_str() {
+                    revoked.insert(id);
+                }
+            }
             let facts: Vec<_> = evidence
                 .iter()
                 .filter(|v| {
                     v.get("symbol").is_none_or(|s| s == symbol)
                         && v.get("source").is_none_or(|s| s == source)
+                        && !v["id"].as_str().is_some_and(|id| revoked.contains(id))
                         && active(v, day)
                 })
                 .collect();
-            let ids: BTreeSet<_> = facts.iter().filter_map(|v| security(v)).collect();
-            ensure!(ids.len() <= 1, "identity_conflict {symbol} {day}");
-            let current = ids.first().cloned();
-            let changed = matches!((&owner,&current),(Some(a),Some(b)) if a!=b && a.split_once(':').map(|x|x.0) == b.split_once(':').map(|x|x.0));
+            let Ok(ids) = identities(&facts) else {
+                index
+                    .conflicts
+                    .entry(symbol.into())
+                    .or_default()
+                    .insert(day);
+                streak = 0;
+                exempt = true;
+                continue;
+            };
+            let current = ids.get("figi").or_else(|| ids.get("alpaca")).cloned();
+            let cik = facts.iter().find_map(|v| issuer(v));
+            let changed = ids
+                .iter()
+                .any(|(ns, id)| owner.get(ns).is_some_and(|old| old != id))
+                || facts
+                    .iter()
+                    .any(|v| v["event"] == "security_change" && v["valid_from"] == day.to_string());
+            let continuous = ids.iter().any(|(ns, id)| {
+                owner.get(ns) == Some(id)
+                    && facts.iter().any(|v| {
+                        !v["valid_from"].is_null()
+                            && (security(v).as_ref() == Some(id) || asset(v).as_ref() == Some(id))
+                    })
+            });
             let halt = facts.iter().any(|v| {
                 matches!(
                     v["status"].as_str(),
@@ -453,7 +580,14 @@ impl Index {
             if let Some(seg) = items.last_mut() {
                 stale += usize::from(session(day));
                 if !quoted {
-                    if halt || !coverage.contains(&day) || current.is_some() && current == owner {
+                    if halt || !coverage.contains(&day) || continuous {
+                        cause = if facts.iter().any(|v| v["status"] == "halted") {
+                            "halted"
+                        } else if continuous {
+                            "continuity"
+                        } else {
+                            "coverage_unknown"
+                        };
                         streak = 0;
                         exempt = true
                     } else {
@@ -484,7 +618,7 @@ impl Index {
                 {
                     months -= 1
                 }
-                index.gaps.push(json!({"symbol":symbol,"left_id":seg.segment_id,"last_session":seg.end,"next_session":day,"missing_calendar_days":(day-start).num_days(),"missing_sessions":stale.saturating_sub(1),"eligible_streak":streak,"threshold":threshold,"whole_months":months,"hint":if changed{"security_change"}else if exempt{"coverage_unknown"}else if new{"possible_reuse"}else{"short_gap"}}));
+                index.gaps.push(json!({"symbol":symbol,"left_id":seg.segment_id,"last_session":seg.end,"next_session":day,"missing_calendar_days":(day-start).num_days(),"missing_sessions":stale.saturating_sub(1),"eligible_streak":streak,"threshold":threshold,"whole_months":months,"hint":if changed{"security_change"}else if new{"possible_reuse"}else if exempt{cause}else{"short_gap"}}));
             }
             if new {
                 let reason = if changed {
@@ -505,7 +639,7 @@ impl Index {
                         "cik":cik,"share_class_figi":v["share_class_figi"]})
                 });
                 items.push(Segment {
-                    adjustment_risk:false,
+                    adjustment_risk: false,
                     segment_id: format!("seg_{id}"),
                     display_symbol: symbol.into(),
                     start: day,
@@ -528,7 +662,7 @@ impl Index {
                     reason: reason.into(),
                     exit: None,
                 });
-                owner = None;
+                owner.clear();
             }
             let seg = items.last_mut().unwrap();
             seg.end = day;
@@ -539,11 +673,16 @@ impl Index {
                 gap["right_id"] = json!(seg.segment_id);
                 gap["confidence"] = json!(if changed { "confirmed" } else { "unverified" });
                 gap["reason"] = json!(seg.reason);
-                gap["issuer_relation"] = json!("unknown");
+                gap["issuer_relation"] = json!(match (&prior_issuer, &cik) {
+                    (Some(a), Some(b)) if a == b => "same",
+                    (Some(_), Some(_)) => "different",
+                    _ => "unknown",
+                });
             }
-            if current.is_some() {
-                owner = current
+            if new || cik.is_some() {
+                prior_issuer = cik;
             }
+            owner.extend(ids);
             streak = 0;
             stale = 0;
             exempt = false;
@@ -586,27 +725,41 @@ impl PanelBuilder {
         }
         // Move each raw listing interval exactly once. Prepend older aliases in
         // reverse date order, keeping every auxiliary column aligned with prices.
-        fn move_range<T>(map:&mut BTreeMap<String,Vec<T>>, sym:&str,key:&str,cut:usize,end:usize) {
-            if let Some(values)=map.get_mut(sym) {
-                let mut moved:Vec<_>=values.drain(cut..end).collect();
+        fn move_range<T>(
+            map: &mut BTreeMap<String, Vec<T>>,
+            sym: &str,
+            key: &str,
+            cut: usize,
+            end: usize,
+        ) {
+            if let Some(values) = map.get_mut(sym) {
+                let mut moved: Vec<_> = values.drain(cut..end).collect();
                 moved.extend(map.remove(key).unwrap_or_default());
-                map.insert(key.into(),moved);
+                map.insert(key.into(), moved);
             }
         }
-        for (key,seg) in &index.items {
+        for (key, seg) in &index.items {
             for alias in seg.aliases.iter().rev() {
-                let sym=&alias.symbol;
-                if sym==key { continue; }
-                let Some(rows)=self.rows.get(sym) else {continue};
-                let cut=rows.partition_point(|(bar,_)| date(*bar)<alias.start);
-                let end=rows.partition_point(|(bar,_)| date(*bar)<=alias.end);
-                if cut==end {continue}
-                move_range(&mut self.rows,sym,key,cut,end);
-                move_range(&mut self.extra_rows,sym,key,cut,end);
-                for cat in self.categorical.values_mut(){move_range(&mut cat.rows,sym,key,cut,end);}
+                let sym = &alias.symbol;
+                if sym == key {
+                    continue;
+                }
+                let Some(rows) = self.rows.get(sym) else {
+                    continue;
+                };
+                let cut = rows.partition_point(|(bar, _)| date(*bar) < alias.start);
+                let end = rows.partition_point(|(bar, _)| date(*bar) <= alias.end);
+                if cut == end {
+                    continue;
+                }
+                move_range(&mut self.rows, sym, key, cut, end);
+                move_range(&mut self.extra_rows, sym, key, cut, end);
+                for cat in self.categorical.values_mut() {
+                    move_range(&mut cat.rows, sym, key, cut, end);
+                }
             }
         }
-        self.rows.retain(|_,rows|!rows.is_empty());
+        self.rows.retain(|_, rows| !rows.is_empty());
         Ok(())
     }
 }
@@ -653,6 +806,26 @@ mod tests {
                 .items
                 .len(),
             1
+        );
+    }
+    #[test]
+    fn independent_namespaces_and_issuer_change() {
+        let days = sample();
+        let c = days[..4].iter().copied().collect();
+        let a = json!({"valid_from":days[0],"valid_to":days[2],"known_at":"2023-12-01","composite_figi":"BBG000000001","cik":"121"});
+        let b = json!({"valid_from":days[0],"valid_to":days[2],"known_at":"2023-12-01","alpaca_asset_id":"12345678-1234-4123-8123-123456789abc"});
+        let d = json!({"valid_from":days[2],"known_at":"2023-12-01","composite_figi":"BBG000000002","cik":"567"});
+        let idx = Index::scan("daily", "US:ANT", &c, &c, &[a, b, d], 63).unwrap();
+        assert_eq!(idx.items.len(), 2);
+        assert_eq!(idx.gaps[0]["issuer_relation"], "different");
+        let early = Date::from_ymd_opt(2024, 11, 29).unwrap();
+        assert_eq!(
+            us_close(early),
+            early
+                .and_hms_opt(18, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis()
         );
     }
     #[test]

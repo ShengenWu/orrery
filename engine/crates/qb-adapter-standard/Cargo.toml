@@ -13,3 +13,4 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 parquet.workspace = true
 qb-adapter-sdk.workspace = true
+serde_json.workspace = true

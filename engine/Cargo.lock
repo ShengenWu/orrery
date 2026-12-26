@@ -1351,6 +1351,7 @@ dependencies = [
  "csv",
  "parquet",
  "qb-adapter-sdk",
+ "serde_json",
 ]
 
 [[package]]

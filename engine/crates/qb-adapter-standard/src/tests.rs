@@ -1218,3 +1218,24 @@ fn parquet_precision_warning_checks_integer_values_before_casting() {
             .1
     );
 }
+
+#[test]
+fn typed_observations_and_incomplete_coverage(){
+    use serde_json::json;
+    let dir=TempDir::new();
+    let event=json!({"symbol":"US:ANT","source":"daily","origin":"alpaca:/v2/assets",
+        "alpaca_asset_id":"12345678-1234-4123-8123-123456789abc","known_at":"2024-01-02T22:01:00Z",
+        "observed_at":"2024-01-02T22:01:00Z","valid_from":null,"valid_to":null,"extra":"ignore"});
+    fs::write(dir.0.join("identity_observations.v1.jsonl"),format!("{event}\n{event}\n")).unwrap();
+    let coverage=json!({"source":"daily","requested":{"US:ANT":"2024-01-02T00:00:00Z"},
+        "failed":[{"symbol":"US:ANT"}],"adjustment":"raw","asof":"-","complete":true,
+        "end":"2024-01-04T00:00:00Z","finished_at":"2024-01-05T00:00:00Z"});
+    fs::write(dir.0.join("download_coverage.v1.jsonl"),coverage.to_string()).unwrap();
+    let mut rows:Vec<InstrumentEntry>=serde_json::from_value(json!([{"symbol":"US:ANT","start":"2024-01-02","end":"2024-01-04"}])).unwrap();
+    super::attach_observations(&dir.0,&mut rows).unwrap();
+    let facts=&rows[0].identity_evidence;
+    assert_eq!(facts.len(),2);
+    assert!(facts.iter().all(|v|v.get("extra").is_none()));
+    assert!(facts.iter().any(|v|v["status"]=="incomplete"));
+    assert!(facts.iter().any(|v|v["alpaca_asset_id"]==event["alpaca_asset_id"] && v["valid_from"].is_null()));
+}

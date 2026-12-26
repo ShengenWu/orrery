@@ -872,7 +872,7 @@ pub(super) fn replay(
         })?;
     let capture = capture.expect("replay simulation captures evidence");
     if let Some(frozen)=&evidence.segmentation {
-        let current=capture.evidence.segmentation.as_ref().context("replay_unavailable")?;
+        let current=capture.evidence.segmentation.as_ref().ok_or_else(|| anyhow::anyhow!("replay_unavailable"))?;
         ensure!(frozen["snapshot"]==current["snapshot"] && frozen["items"]==current["items"]
             && frozen["gap_threshold_sessions"]==current["gap_threshold_sessions"],"replay_unavailable");
     }

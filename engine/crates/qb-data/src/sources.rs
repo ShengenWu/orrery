@@ -2080,7 +2080,10 @@ impl DataManager {
         use crate::segments::{Index, date};
         let h = self.handle(id)?;
         h.execution.authorize(id, &h.entry)?;
-        ensure!(h.entry.frequency == "1d" && h.entry.market == "US", "frequency_unavailable");
+        ensure!(h.entry.market == "US", "frequency_unavailable");
+        let interval=match NativeFrequency::parse(&h.entry.frequency)? {
+            NativeFrequency::D1=>None, NativeFrequency::H4=>Some(14400000), NativeFrequency::Intraday(ms)=>Some(ms)
+        };
         let generation = self.factors.generation();
         let mut saved = h.segment_index.lock().unwrap();
         if let Some((version, idx)) = saved.as_ref() && Arc::ptr_eq(version, &generation) {
@@ -2094,29 +2097,47 @@ impl DataManager {
         let request = ReadRequest { symbols: None, fields: vec!["close".into()], start: None, end: None };
         let (batches, _) = self.read_cached(id, &h, &request, &generation)?;
         let mut coverage = BTreeSet::new();
+        let mut slots=BTreeMap::<chrono::NaiveDate,BTreeSet<i64>>::new();
+        let mut prices=qb_schema::Sha256::new();
         let mut dates = BTreeMap::<String, Vec<_>>::new();
         for batch in batches {
             let mut daily = PanelBuilder::new();
             daily.add_batch(&batch)?;
             for (symbol, rows) in daily.rows {
+                prices.update(symbol.as_bytes());
                 let days = dates.entry(symbol).or_default();
                 for (ms,row) in rows {
                     if row.close.is_finite() && row.close > 0.0 {
-                        coverage.insert(date(ms));
-                        days.push(date(ms));
+                        let d=date(ms);
+                        if let Some(step)=interval {
+                            let r=crate::sessions::Exchange::Us.sessions(d).next().unwrap();
+                            if !crate::segments::session(d)||ms>=crate::segments::us_close(d)||!r.contains(&ms)||(ms-r.start)%step!=0 {continue}
+                            slots.entry(d).or_default().insert(ms);
+                        }else{coverage.insert(d);}
+                        prices.update(&ms.to_le_bytes());
+                        prices.update(&row.close.to_bits().to_le_bytes());
+                        days.push(d);
                     }
                 }
+            }
+        }
+        if let Some(step)=interval {
+            for (day,bars) in slots {
+                let r=crate::sessions::Exchange::Us.sessions(day).next().unwrap();
+                if (r.start..crate::segments::us_close(day)).step_by(step as usize).all(|ms|bars.contains(&ms)){coverage.insert(day);}
             }
         }
         let mut idx = Index { threshold, coverage:coverage.clone(),
             segment_adjusted:h.entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false),
             ..Default::default() };
-        let mut hashes = Vec::new();
+        let mut hashes = vec![prices.finalize_hex()];
         for entry in entries.iter() {
             let Some(days) = dates.remove(&entry.symbol) else { continue };
-            let one = Index::scan(id, &entry.symbol, &coverage, &days.into_iter().collect(),
+            let one = Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
                 &entry.identity_evidence, threshold)?;
             hashes.push(one.snapshot);
+            idx.conflicts.extend(one.conflicts);
+            idx.observations.extend(one.observations);
             idx.items.extend(one.items);
             idx.gaps.extend(one.gaps);
         }
@@ -2407,9 +2428,6 @@ impl DataManager {
     /// The latest bars of one instrument from an intraday source, as chart candles (`time` = UTC epoch
     /// seconds of the bar open): 1m covers the last 30 days, 5m 120, 1h a year.
     pub fn intraday_candles(&self, source_id: &str, symbol: &str) -> Result<Vec<qb_schema::OhlcvBar>> {
-        use arrow_array::Array;
-        use arrow_array::cast::AsArray;
-        use arrow_array::types::{Float64Type, TimestampMillisecondType};
         let handle = self.handle(source_id)?;
         let entry = &handle.entry;
         check_market(symbol, &entry.market)?;
@@ -2426,7 +2444,17 @@ impl DataManager {
             .end
             .clone();
         let end = chrono::NaiveDate::parse_from_str(&last, "%Y-%m-%d")?;
-        let start = (end - chrono::Duration::days(span_days)).format("%Y-%m-%d").to_string();
+        self.intraday_range(source_id,symbol,end-chrono::Duration::days(span_days),end)
+    }
+
+    pub fn intraday_range(&self,source_id:&str,symbol:&str,first:chrono::NaiveDate,end:chrono::NaiveDate)->Result<Vec<qb_schema::OhlcvBar>>{
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Float64Type, TimestampMillisecondType};
+        let handle=self.handle(source_id)?;
+        check_market(symbol,&handle.entry.market)?;
+        let start=first.to_string();
+        let last=end.to_string();
         let fields = ["open", "high", "low", "close", "volume"].iter().map(|s| s.to_string()).collect();
         let req = ReadRequest { symbols: Some(vec![symbol.to_string()]), start: Some(start), end: Some(last), fields };
         let (batches, _) = handle.read(source_id, &req)?;
@@ -2437,7 +2465,7 @@ impl DataManager {
             let (o, h, l, c, v) = (col("open"), col("high"), col("low"), col("close"), col("volume"));
             let (Some(o), Some(h), Some(l), Some(c)) = (o, h, l, c) else { bail!("intraday batch lacks OHLC") };
             for i in 0..b.num_rows() {
-                if c.is_null(i) || !c.value(i).is_finite() {
+                if ts.is_null(i) || !(first..=end).contains(&crate::segments::date(ts.value(i))) || c.is_null(i) || !c.value(i).is_finite() {
                     continue;
                 }
                 out.push(qb_schema::OhlcvBar {
@@ -3075,6 +3103,19 @@ impl DataManager {
                     },
                 )?;
                 let mut segments = crate::segments::Index::default();
+                // Bounded, dense legacy projections need no second adapter read unless
+                // a catalog has already been established or a discontinuity is possible.
+                let indexed=handle.segment_index.lock().unwrap().is_some();
+                let inspect_history=indexed || req.end.is_none() || req.start.is_none() ||
+                    entry.adjustment!="raw" || builder.rows.values().any(|rows|{
+                        let mut previous=None;
+                        for (ms,row) in rows {
+                            if !row.close.is_finite() || row.close<=0.0 {continue}
+                            if previous.is_some_and(|p|*ms-p>64*86400000_i64){return true;}
+                            previous=Some(*ms);
+                        }
+                        previous.zip(end_exclusive).is_some_and(|(a,b)|b-a>64*86400000_i64)
+                    });
                 if !self.legacy_segments && entry.market == "US" && entry.frequency == "1d" && !builder.rows.is_empty() {
                     for rows in builder.rows.values_mut() {
                         for (_, row) in rows {
@@ -3083,11 +3124,14 @@ impl DataManager {
                     }
                     let entries=handle.instruments(source_id).ok();
                     let needs_index=entries.as_ref().is_some_and(|rows| rows.iter().any(|r|
-                        !r.identity_evidence.is_empty() || r.start.parse::<chrono::NaiveDate>().ok()
+                        !r.identity_evidence.is_empty() || inspect_history && r.start.parse::<chrono::NaiveDate>().ok()
                             .zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|(b-a).num_days()>63)))
                         || entry.adapter_args.contains_key("gap_threshold_sessions");
                     if needs_index {
                         let idx=self.segment_index(source_id)?;
+                        for (symbol,days) in &idx.conflicts {
+                            ensure!(!builder.rows.get(symbol).is_some_and(|rows|rows.iter().any(|(ms,_)|days.contains(&crate::segments::date(*ms)))),"identity_conflict {symbol}");
+                        }
                         segments.threshold=idx.threshold;
                         segments.snapshot=idx.snapshot.clone();
                         segments.segment_adjusted=idx.segment_adjusted;
@@ -3108,8 +3152,14 @@ impl DataManager {
                     }
                 }
                 if !self.legacy_segments && entry.market=="US" && entry.frequency!="1d"
-                    && let Some(daily) = entry.adapter_args.get("segment_daily_source").and_then(|v| v.as_str()) {
-                    ensure!(daily!=source_id,"cannot use the same source as a daily reference");
+                    && (entry.adapter_args.contains_key("segment_daily_source")
+                        || entry.adapter_args.contains_key("gap_threshold_sessions")
+                        || handle.instruments(source_id).is_ok_and(|rows|rows.iter().any(|r|!r.identity_evidence.is_empty()
+                            || inspect_history && r.start.parse::<chrono::NaiveDate>().ok().zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|(b-a).num_days()>63)))) {
+                    let daily=entry.adapter_args.get("segment_daily_source").and_then(|v|v.as_str()).unwrap_or(source_id);
+                    if entry.adapter_args.contains_key("segment_daily_source"){
+                        ensure!(daily!=source_id && self.source_entry(daily)?.frequency=="1d","invalid daily reference");
+                    }
                     let reference=self.segment_index(daily)?;
                     let mut keep=BTreeSet::new();
                     for (key, seg) in &reference.items {

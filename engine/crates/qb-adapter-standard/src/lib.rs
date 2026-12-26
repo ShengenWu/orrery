@@ -1559,13 +1559,59 @@ fn ts_date_string(ts: Ts) -> String {
     }
 }
 
+// Read only the two typed, co-published sidecars of this adapter's own data root.
+// Never follow a sidecar symlink, forward vendor errors or expose arbitrary JSON.
+fn attach_observations(root:&Path, entries:&mut [InstrumentEntry])->Result<()> {
+    use serde_json::{Value,json};
+    use std::io::BufRead;
+    if !root.is_dir(){return Ok(())}
+    let mut rows:BTreeMap<_,_>=entries.iter_mut().map(|e|(e.symbol.clone(),e)).collect();
+    for (file,coverage) in [("identity_observations.v1.jsonl",false),("download_coverage.v1.jsonl",true)] {
+        let path=root.join(file);
+        match path.symlink_metadata(){
+            Err(e) if e.kind()==ErrorKind::NotFound=>continue,
+            Ok(m) if m.is_file()=>{},
+            _=>bail!("invalid observation file {file}"),
+        }
+        for line in io::BufReader::new(fs::File::open(path)?).lines(){
+            let v:Value=serde_json::from_str(&line?)?;
+            if coverage {
+                let requested=v["requested"].as_object().context("invalid download coverage")?;
+                for (symbol,start) in requested {
+                    let Some(row)=rows.get_mut(symbol) else {continue};
+                    let failed=v["failed"].as_array().is_some_and(|a|a.iter().any(|f|f["symbol"]==*symbol));
+                    let bad=failed || v["complete"]!=true || v["asof"]!="-" || v["adjustment"]!="raw";
+                    row.identity_evidence.push(json!({"source":v["source"],"symbol":symbol,
+                        "origin":"alpaca:bars","valid_from":start,"valid_to":v["end"],
+                        "observed_at":v["observed_at"],"known_at":v["finished_at"],
+                        "feed":v["feed"],"asof":v["asof"],"adjustment":v["adjustment"],
+                        "status":if bad {"incomplete"}else{"covered"}}));
+                }
+            }else if let Some(row)=v["symbol"].as_str().and_then(|s|rows.get_mut(s)){
+                let mut event=json!({});
+                for k in ["source","symbol","alpaca_asset_id","observed_at","known_at","valid_from","valid_to"] {
+                    event[k]=v[k].clone();
+                }
+                if v["origin"]=="alpaca:/v2/assets" {event["origin"]=v["origin"].clone();row.identity_evidence.push(event);}
+            }
+        }
+    }
+    for row in rows.values_mut() {
+        row.identity_evidence.sort_by_cached_key(Value::to_string);
+        row.identity_evidence.dedup();
+    }
+    Ok(())
+}
+
 impl Adapter for StandardAdapter {
     fn describe(&self) -> Result<SourceDescription> {
         Ok(self.desc.clone())
     }
 
     fn instruments(&self) -> Result<Vec<InstrumentEntry>> {
-        Ok(self.directory_index()?.instruments.clone())
+        let mut rows=self.directory_index()?.instruments.clone();
+        attach_observations(&self.root,&mut rows)?;
+        Ok(rows)
     }
 
     fn read(&self, req: &ReadRequest, sink: &mut BarSink) -> Result<()> {
