@@ -1312,6 +1312,7 @@ impl AnalysisWalk {
                     Some(Function::Ref) => {
                         let (symbol, child) = ref_arguments(args)?;
                         if name == "ref_segment" {
+                            self.panels.entry(timeframe).or_default().extra_symbols.insert(symbol.into());
                             return self.visit(child, timeframe, refs);
                         }
                         self.panels

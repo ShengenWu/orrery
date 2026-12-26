@@ -1285,6 +1285,8 @@ impl DataManager {
     }
 
     /// A request-local adapter and panel cache, initialized entirely from frozen definitions.
+    pub fn uses_legacy_segments(&self) -> bool { self.legacy_segments }
+
     pub fn use_legacy_segments(&mut self) {
         self.legacy_segments = true;
     }
@@ -2106,7 +2108,9 @@ impl DataManager {
                 }
             }
         }
-        let mut idx = Index { threshold, ..Default::default() };
+        let mut idx = Index { threshold, coverage:coverage.clone(),
+            segment_adjusted:h.entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false),
+            ..Default::default() };
         let mut hashes = Vec::new();
         for entry in entries.iter() {
             let Some(days) = dates.remove(&entry.symbol) else { continue };
@@ -2808,7 +2812,14 @@ impl DataManager {
         let mut source_fields: Vec<String> = fields.iter().filter(|f| !crate::panel::is_bar_field(f)).cloned().collect();
         source_fields.sort();
         source_fields.dedup();
-        let mut extras: Vec<String> = extra_symbols.to_vec();
+        let mut extras = Vec::new();
+        for symbol in extra_symbols {
+            if symbol.starts_with("seg_") {
+                let idx=self.segment_index(source_id)?;
+                let seg=idx.items.values().find(|s|s.segment_id==*symbol).context("unknown_segment")?;
+                extras.extend(seg.aliases.iter().map(|a|a.symbol.clone()));
+            } else { extras.push(symbol.clone()); }
+        }
         extras.sort();
         extras.dedup();
         let (reg, handle, dependency, generation, mut key, native, needs_resample) = {
@@ -3070,66 +3081,30 @@ impl DataManager {
                             if row.close <= 0.0 {row.close = f64::NAN;}
                         }
                     }
-                    use crate::segments::{date, Index};
-                    let threshold = entry.adapter_args.get("gap_threshold_sessions")
-                        .map(|n| n.as_integer().and_then(|n| usize::try_from(n).ok())
-                            .context("gap_threshold_sessions must be a nonnegative integer"))
-                        .transpose()?.unwrap_or(63);
-                    let instruments = handle.instruments(source_id).ok();
-                    let facts: HashMap<_,_> = instruments.iter().flat_map(|rows| rows.iter())
-                        .filter(|row| !row.identity_evidence.is_empty())
-                        .map(|row| (row.symbol.as_str(), row.identity_evidence.as_slice())).collect();
-                    let horizon = end_exclusive.map(|e| date(e-1)).or_else(|| builder.rows.values()
-                        .filter_map(|r|r.last().map(|x|date(x.0))).max());
-                    let has_gap = builder.rows.values().any(|rows| {
-                        let mut prev = None;
-                        for (ms, row) in rows {
-                            if !row.close.is_finite() || row.close <= 0.0 { continue; }
-                            let day = date(*ms);
-                            if prev.is_some_and(|p| day.signed_duration_since(p).num_days() > (threshold as i64).saturating_add(1)) { return true; }
-                            prev = Some(day);
-                        }
-                        prev.is_some_and(|p| horizon.is_some_and(|d| d > p && crate::segments::session(d)))
-                    });
-                    if has_gap || !facts.is_empty() || entry.adapter_args.contains_key("gap_threshold_sessions") {
-                        // Ask the authorized adapter for the source clock, independent of the selected universe.
-                        let mut coverage = BTreeSet::new();
-                        if req.symbols.is_some() && instruments.is_none() {
-                            // Without the source roster the selection is not evidence of market coverage.
-                            // Individual quotes remain usable, but no missing session can be certified.
-                        } else if req.symbols.is_some() && instruments.as_ref().is_some_and(|all| all.iter().any(|row| !builder.rows.contains_key(&row.symbol))) {
-                            let clock = ReadRequest { symbols: None, fields: vec!["close".into()], ..req.clone() };
-                            let (market, _) = self.read_cached(source_id, &handle, &clock, &generation)?;
-                            for batch in &market {
-                                let mut daily = PanelBuilder::new();
-                                daily.add_batch_in_range(batch, input_start, end_exclusive)?;
-                                for rows in daily.rows.values() {
-                                    coverage.extend(rows.iter().filter(|(_,r)|r.close.is_finite() && r.close>0.0).map(|r|date(r.0)));
-                                }
-                            }
-                        } else {
-                            for rows in builder.rows.values() {
-                                coverage.extend(rows.iter().filter(|(_,r)|r.close.is_finite() && r.close>0.0).map(|r|date(r.0)));
+                    let entries=handle.instruments(source_id).ok();
+                    let needs_index=entries.as_ref().is_some_and(|rows| rows.iter().any(|r|
+                        !r.identity_evidence.is_empty() || r.start.parse::<chrono::NaiveDate>().ok()
+                            .zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|(b-a).num_days()>63)))
+                        || entry.adapter_args.contains_key("gap_threshold_sessions");
+                    if needs_index {
+                        let idx=self.segment_index(source_id)?;
+                        segments.threshold=idx.threshold;
+                        segments.snapshot=idx.snapshot.clone();
+                        segments.segment_adjusted=idx.segment_adjusted;
+                        let mut ids=BTreeSet::new();
+                        for (key,seg) in &idx.items {
+                            if seg.aliases.iter().any(|a|builder.rows.get(&a.symbol).is_some_and(|rows|
+                                rows.iter().any(|(ms,_)| (a.start..=a.end).contains(&crate::segments::date(*ms))))) {
+                                ids.insert(seg.segment_id.as_str());
+                                segments.items.insert(key.clone(),seg.clone());
                             }
                         }
-                        let mut snapshots = Vec::new();
-                        for (symbol, rows) in &builder.rows {
-                            let prices: BTreeSet<_> = rows.iter().filter(|(_,r)|r.close.is_finite() && r.close>0.0).map(|r|date(r.0)).collect();
-                            let local = if coverage.is_empty(){Some(prices.clone())}else{None};
-                            let one = Index::scan(source_id, symbol, local.as_ref().unwrap_or(&coverage), &prices,
-                                facts.get(symbol.as_str()).copied().unwrap_or_default(), threshold)?;
-                            snapshots.push(one.snapshot);
-                            segments.items.extend(one.items);
-                            segments.gaps.extend(one.gaps);
-                        }
-                        segments.snapshot = qb_schema::sha256_hex(&serde_json::to_vec(&(snapshots, &coverage))?);
-                        segments.threshold = threshold;
+                        segments.gaps=idx.gaps.iter().filter(|g|g["left_id"].as_str().is_some_and(|id|ids.contains(id))).cloned().collect();
                         if !needs_resample {
-                            builder.coverage_bars.extend(coverage.iter().map(|d|d.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis()));
+                            builder.coverage_bars.extend(idx.coverage.iter().map(|d|d.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis())
+                                .filter(|ms|input_start.is_none_or(|a|*ms>=a)&&end_exclusive.is_none_or(|b|*ms<b)));
                         }
-                        segments.segment_adjusted = entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false);
                         builder.partition_segments(&segments)?;
-                        if let Some(entries) = instruments { segments.apply_renames(&entries, Some(&mut builder))?; }
                     }
                 }
                 if !self.legacy_segments && entry.market=="US" && entry.frequency!="1d"

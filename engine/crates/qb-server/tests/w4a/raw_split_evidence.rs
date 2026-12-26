@@ -24,7 +24,8 @@ fn rework_short_run_is_causal() {
 }
 
 fn raw_split_fixture(legacy: bool,fresh:bool) {
-    let (workspace, state) = TestWorkspace::open();
+    let (workspace, mut state) = TestWorkspace::open();
+    if !fresh { Arc::get_mut(&mut state).unwrap().data.use_legacy_segments(); }
     let root = &workspace.0;
     let adapter = root.join("fixture-adapter");
     std::fs::write(&adapter, r#"#!/bin/sh

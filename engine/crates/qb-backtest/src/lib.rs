@@ -1109,7 +1109,7 @@ impl Boundaries {
             close.is_finite() && close > 0.0
         }).expect("open position requires a historical price");
         let reason = panel.segment(s).and_then(|seg| seg.exit.as_ref())
-            .filter(|exit| exit.day == panel.bar_date(t))
+            .filter(|exit| qb_data::segments::us_close(exit.day) <= panel.bar_ends[t])
             .map_or("data_end_liquidation", |exit| exit.reason());
         (price_t, panel.close[panel.idx(price_t, s)], reason)
     }
@@ -1118,9 +1118,7 @@ impl Boundaries {
         let ends = (0..panel.n_symbols()).map(|s| {
             if exec.boundary_rules >= Some(2) {
                 return panel.segment(s).and_then(|seg| seg.exit.as_ref())
-                    .map_or(usize::MAX, |exit| panel.bars.partition_point(|&bar| {
-                        chrono::DateTime::from_timestamp_millis(bar).unwrap().date_naive() < exit.day
-                    }));
+                    .map_or(usize::MAX, |exit| panel.bar_ends.partition_point(|&end| end < qb_data::segments::us_close(exit.day)));
             }
             (0..panel.n_dates()).rev().find(|&t| panel.close[panel.idx(t, s)].is_finite())
                 .map_or(usize::MAX, |t| t + 1)

@@ -48,7 +48,9 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Self { Self::with_legacy(false) }
+
+    fn with_legacy(legacy:bool) -> Self {
         let root = std::env::temp_dir().join(format!("qb-sweep-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         fs::write(
@@ -132,7 +134,8 @@ symbols = ["US:A", "US:B", "US:C", "US:SPY"]
             .unwrap();
         }
         write_bars(&root, None);
-        let state = EngineState::load_with_registry(&root, &registry).unwrap();
+        let mut state = EngineState::load_with_registry(&root, &registry).unwrap();
+        if legacy { std::sync::Arc::get_mut(&mut state).unwrap().data.use_legacy_segments(); }
         let app = build_router(state.clone());
         let fixture = Self { root, state, app };
         for field in ["close", "alpha", "beta"] {
@@ -1187,7 +1190,7 @@ async fn worker_failure_isolated_from_successful_siblings() {
 
 #[tokio::test]
 async fn ordinary_run_keeps_baseline_params_hash_and_dsr_reports_missing_frozen_inputs() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_legacy(true);
     let (status, value) = fixture
         .request(
             Method::POST,

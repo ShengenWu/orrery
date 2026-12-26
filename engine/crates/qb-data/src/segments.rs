@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Index {
     pub snapshot: String,
+    #[serde(default)]
+    pub coverage: BTreeSet<Date>,
     pub threshold: usize,
     pub items: BTreeMap<String, Segment>,
     pub gaps: Vec<Value>,
@@ -30,6 +32,8 @@ pub struct Segment {
     pub identity: Value,
     pub confidence: String,
     pub reason: String,
+    #[serde(default)]
+    pub adjustment_risk: bool,
     pub exit: Option<Exit>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,6 +52,7 @@ pub struct Exit {
 impl Default for Index {
     fn default() -> Self {
         Self {
+            coverage: BTreeSet::new(),
             threshold: 63,
             items: BTreeMap::new(),
             gaps: vec![],
@@ -102,7 +107,8 @@ impl MarketPanel {
     pub fn check_adjustment(&self) -> Result<()> {
         if self.price_adjusted && !self.segments.segment_adjusted {
             for (column, seg) in &self.segments.items {
-                if column != &seg.display_symbol && self.symbol_to_idx.contains_key(column) {
+                if seg.adjustment_risk && self.symbol_to_idx.get(column).is_some_and(|&s|
+                    self.close.iter().skip(s).step_by(self.n_symbols()).any(|v|v.is_finite())) {
                     anyhow::bail!(
                         "adjustment_unverifiable {} {} {}..{}",
                         seg.display_symbol,
@@ -134,6 +140,11 @@ impl MarketPanel {
 }
 
 // US exchange closures. Early closes still count as one session.
+pub fn us_close(d: Date) -> i64 {
+    let early = matches!((d.month(),d.day()), (7,3)|(12,24))
+        || d.month()==11 && (23..=29).contains(&d.day()) && d.weekday()==Weekday::Fri;
+    crate::sessions::Exchange::Us.close(d) - if early { 3*3600000 } else {0}
+}
 pub fn session(d: Date) -> bool {
     use Weekday::*;
     let (m, n, w, y) = (d.month(), d.day(), d.weekday(), d.year());
@@ -193,16 +204,16 @@ fn active(v: &Value, d: Date) -> bool {
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
                 .is_some_and(|ts| {
                     ts.date_naive() == d
-                        && ts.timestamp_millis() <= crate::sessions::Exchange::Us.close(d)
+                        && ts.timestamp_millis() <= us_close(d)
                 })
             && chrono::DateTime::parse_from_rfc3339(known)
-                .is_ok_and(|ts| ts.timestamp_millis() <= crate::sessions::Exchange::Us.close(d));
+                .is_ok_and(|ts| ts.timestamp_millis() <= us_close(d));
     };
     let Ok(start) = start.parse::<Date>() else {
         return false;
     };
     let visible = if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(known) {
-        ts.timestamp_millis() <= crate::sessions::Exchange::Us.close(d)
+        ts.timestamp_millis() <= us_close(d)
     } else {
         known.parse::<Date>().is_ok_and(|x| x < d)
     };
@@ -494,6 +505,7 @@ impl Index {
                         "cik":cik,"share_class_figi":v["share_class_figi"]})
                 });
                 items.push(Segment {
+                    adjustment_risk:false,
                     segment_id: format!("seg_{id}"),
                     display_symbol: symbol.into(),
                     start: day,
@@ -547,6 +559,7 @@ impl Index {
             );
         }
         for (i, mut seg) in items.into_iter().rev().enumerate() {
+            seg.adjustment_risk = i > 0;
             seg.aliases.push(Alias {
                 symbol: symbol.into(),
                 start: seg.start,
@@ -571,32 +584,29 @@ impl PanelBuilder {
                 "identity_conflict duplicate or out-of-order bars {symbol}"
             );
         }
-        for (key, seg) in &index.items {
-            let sym = &seg.display_symbol;
-            if key == sym {
-                continue;
-            }
-            let Some(rows) = self.rows.get_mut(sym) else {
-                continue;
-            };
-            let cut = rows.partition_point(|(bar, _)| date(*bar) < seg.start);
-            let end = rows.partition_point(|(bar, _)| date(*bar) <= seg.end);
-            if cut == end {
-                continue;
-            }
-            let moved = rows.drain(cut..end).collect();
-            self.rows.insert(key.clone(), moved);
-            if let Some(vals) = self.extra_rows.get_mut(sym) {
-                let moved = vals.drain(cut..end).collect();
-                self.extra_rows.insert(key.clone(), moved);
-            }
-            for cat in self.categorical.values_mut() {
-                if let Some(vals) = cat.rows.get_mut(sym) {
-                    let moved = vals.drain(cut..end).collect();
-                    cat.rows.insert(key.clone(), moved);
-                }
+        // Move each raw listing interval exactly once. Prepend older aliases in
+        // reverse date order, keeping every auxiliary column aligned with prices.
+        fn move_range<T>(map:&mut BTreeMap<String,Vec<T>>, sym:&str,key:&str,cut:usize,end:usize) {
+            if let Some(values)=map.get_mut(sym) {
+                let mut moved:Vec<_>=values.drain(cut..end).collect();
+                moved.extend(map.remove(key).unwrap_or_default());
+                map.insert(key.into(),moved);
             }
         }
+        for (key,seg) in &index.items {
+            for alias in seg.aliases.iter().rev() {
+                let sym=&alias.symbol;
+                if sym==key { continue; }
+                let Some(rows)=self.rows.get(sym) else {continue};
+                let cut=rows.partition_point(|(bar,_)| date(*bar)<alias.start);
+                let end=rows.partition_point(|(bar,_)| date(*bar)<=alias.end);
+                if cut==end {continue}
+                move_range(&mut self.rows,sym,key,cut,end);
+                move_range(&mut self.extra_rows,sym,key,cut,end);
+                for cat in self.categorical.values_mut(){move_range(&mut cat.rows,sym,key,cut,end);}
+            }
+        }
+        self.rows.retain(|_,rows|!rows.is_empty());
         Ok(())
     }
 }

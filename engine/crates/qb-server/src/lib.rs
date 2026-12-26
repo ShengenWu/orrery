@@ -1449,6 +1449,10 @@ impl EngineState {
             let instruments = data.instruments(&b.source_id)?;
             let end = bar_window_start_date(end)?.to_string();
             for raw in references {
+                if raw.starts_with("seg_") {
+                    ensure!(data.segment_index(&b.source_id)?.items.values().any(|s|s.segment_id==*raw), "unknown_segment");
+                    continue;
+                }
                 let symbol = if raw.contains(':') { raw.clone() } else { format!("{}:{}", b.market, raw.to_uppercase()) };
                 ensure!(
                     instruments.iter().any(|entry| entry.symbol == symbol && entry.start <= end && entry.end.as_str() >= start),
@@ -1681,7 +1685,7 @@ impl EngineState {
             (input.clone(), qb_backtest::StateExpression { expression: &state.compiled, slots })
         }).collect();
         let mut execution = execution.clone();
-        if !panel.segments.items.is_empty() && replay.is_none_or(|p| p.inputs.segmentation.is_some()) {
+        if !data.uses_legacy_segments() && replay.is_none_or(|p| p.inputs.segmentation.is_some()) {
             execution.boundary_rules = Some(2);
         }
         let ctx = qb_backtest::RunContext {
@@ -4641,7 +4645,8 @@ done
 
         #[test]
         fn saved_legacy_run_replays_byte_for_byte() {
-            let (_workspace, state, mut req) = fixture();
+            let (_workspace, mut state, mut req) = fixture();
+            Arc::get_mut(&mut state).unwrap().data.use_legacy_segments();
             let old: BacktestRunSummary = serde_json::from_str(LEGACY_SUMMARY).unwrap();
             let equity: Vec<qb_schema::EquityPoint> = serde_json::from_str(LEGACY_EQUITY).unwrap();
             let trades: Vec<qb_schema::TradeRecord> = serde_json::from_str(LEGACY_TRADES).unwrap();

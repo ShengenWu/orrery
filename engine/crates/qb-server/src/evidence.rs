@@ -499,6 +499,7 @@ impl RunCapture {
                 "version":1,"calendar_version":"us-v1","gap_threshold_sessions":panel.segments.threshold,
                 "knowledge_policy":"published_or_first_seen","selection":"point_in_time_symbol",
                 "adjustment_policy":"segment_as_of","snapshot":panel.segments.snapshot,
+                "panel_digest":panel.snapshot_hash().total_sha256,
                 "items":panel.segments.items,"gaps":panel.segments.gaps,
             })),
             universe,
@@ -870,6 +871,11 @@ pub(super) fn replay(
             }
         })?;
     let capture = capture.expect("replay simulation captures evidence");
+    if let Some(frozen)=&evidence.segmentation {
+        let current=capture.evidence.segmentation.as_ref().context("replay_unavailable")?;
+        ensure!(frozen["snapshot"]==current["snapshot"] && frozen["items"]==current["items"]
+            && frozen["gap_threshold_sessions"]==current["gap_threshold_sessions"],"replay_unavailable");
+    }
     let data_hash = &capture.evidence.data_hash;
     let coarse_hashes = &capture.evidence.dataset_coarse_hashes;
     let mut mismatched_symbols: BTreeSet<_> = mismatches(&evidence.data_hash, data_hash)
