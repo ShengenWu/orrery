@@ -900,3 +900,53 @@ fn r5_continuous_dispute_clock() {
         }
     }
 }
+
+#[test]
+fn r5_classic_reference_matches_independent_prefix() {
+    let (_root, st) = dated_fixture("peer", 5000.);
+    let p = st
+        .data
+        .panel(
+            "daily",
+            &UniverseSel::Symbols(vec!["US:ANT".into(), "US:SAFE".into()]),
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+    let peer = p.resolve_symbol_at("US:SAFE", 8).unwrap();
+    let fresh = MarketPanel::from_prices(
+        (8..11).map(|i| p.bar_label(i)).collect(),
+        vec!["US:ANT".into()],
+        vec![100., 90., 100.],
+        vec![100., 90., 100.],
+        vec![1.; 3],
+        vec![true; 3],
+    );
+    for expr in [
+        "ts_corr(close,close,3,'qlib')",
+        "ts_corr(close,close,3)",
+        "ts_mean(close,3,'qlib')",
+        "ts_mean(close,3)",
+        "ts_argmax(close,3,'qlib')",
+        "ts_argmin(close,3,'first')",
+        "ts_slope(close,3)",
+        "ts_slope(close,3,'full')",
+        "ts_resi(close,3)",
+        "ts_rsquare(close,3)",
+        "ts_quantile(close,3,0.25)",
+        "ts_rank(close,3,'qlib')",
+        "ts_std(close,3,'qlib')",
+        "ts_sum(close,3,'qlib')",
+    ] {
+        let actual = qb_dsl::eval(&p, &expr.replace("close", "ref('US:ANT',close)")).unwrap();
+        let expected = qb_dsl::eval(&fresh, expr).unwrap();
+        for (i, want) in expected.into_iter().enumerate() {
+            let got = actual[p.idx(i + 8, peer)];
+            assert!(
+                (got.is_nan() && want.is_nan()) || (got - want).abs() < 1e-9,
+                "{expr} {i} {got} vs {want}"
+            );
+        }
+    }
+}

@@ -77,19 +77,72 @@ pub(super) fn scale_args(name: &str, args: &[Expr]) -> Result<f64, DslError> {
     }
 }
 
+// Partial-window operators restart at the security boundary without forcing
+// a full window. A broadcast may change identity independently of its consumer.
+pub(super) struct Starts {
+    local: Vec<usize>,
+    refs: Vec<usize>,
+}
+
+impl Starts {
+    pub(super) fn new(panel: &super::MarketPanel, args: &[Expr]) -> Self {
+        let local = if panel.segments.items.is_empty() {
+            Vec::new()
+        } else {
+            (0..panel.n_symbols())
+                .map(|s| {
+                    panel.segment(s).map_or(0, |seg| {
+                        let day = seg
+                            .start
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap()
+                            .and_utc()
+                            .timestamp_millis();
+                        let mut t = panel.bar_ends.partition_point(|&end| end <= day);
+                        while t < panel.n_dates() && !panel.close[panel.idx(t, s)].is_finite() {
+                            t += 1;
+                        }
+                        t
+                    })
+                })
+                .collect()
+        };
+        Self {
+            local,
+            refs: super::reference_cuts(panel, args),
+        }
+    }
+
+    fn first(&self, date: usize, symbol: usize, window: usize) -> usize {
+        let n = self.refs.partition_point(|&cut| cut <= date);
+        let start = (date + 1)
+            .saturating_sub(window)
+            .max(self.local.get(symbol).copied().unwrap_or(0));
+        if n == 0 {
+            start
+        } else {
+            start.max(self.refs[n - 1])
+        }
+    }
+}
+
 pub(super) fn rolling(
     operation: Operation,
     input: &NumericValue<'_>,
     dates: usize,
     symbols: usize,
     window: usize,
+    starts: &Starts,
 ) -> Vec<f64> {
     (0..dates * symbols)
         .into_par_iter()
         .map_init(Vec::new, |scratch, index| {
             let date = index / symbols;
             let symbol = index % symbols;
-            let start = (date + 1).saturating_sub(window);
+            let start = starts.first(date, symbol, window);
+            if start > date {
+                return f64::NAN;
+            }
             let populated = date + 1 - start;
             let values = (start..=date).map(|t| input.at(t * symbols + symbol));
             let result = match operation {
@@ -206,13 +259,17 @@ pub(super) fn qlib_rolling(
     dates: usize,
     symbols: usize,
     window: usize,
+    starts: &Starts,
 ) -> Vec<f64> {
     (0..dates * symbols)
         .into_par_iter()
         .map_init(Vec::new, |samples, index| {
             let date = index / symbols;
             let symbol = index % symbols;
-            let start = (date + 1).saturating_sub(window);
+            let start = starts.first(date, symbol, window);
+            if start > date {
+                return f64::NAN;
+            }
             samples.clear();
             samples.extend(
                 (start..=date)
@@ -253,13 +310,17 @@ pub(super) fn qlib_corr(
     dates: usize,
     symbols: usize,
     window: usize,
+    starts: &Starts,
 ) -> Vec<f64> {
     (0..dates * symbols)
         .into_par_iter()
         .map(|index| {
             let date = index / symbols;
             let symbol = index % symbols;
-            let start = (date + 1).saturating_sub(window);
+            let start = starts.first(date, symbol, window);
+            if start > date {
+                return f64::NAN;
+            }
             let mut all_x = Moments::default();
             let mut all_y = Moments::default();
             let mut pair_x = Moments::default();

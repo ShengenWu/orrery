@@ -1592,10 +1592,10 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let result = self.call(name, args)?;
                 if self.panel.segments.items.is_empty() {
                     result
-                } else if let Some(op) = Function::from_name(name).filter(|op| op.window_arity().is_some())
+                } else if let Some(op) = Function::from_name(name).filter(|op| op.window_arity().is_some_and(|arity|!classic::uses_qlib_window(name,args,arity)))
                     && let Value::Numeric(ref values) = result
                 {
-                    let pos = if name=="ts_quantile" {1} else {args.len()-1};
+                    let pos = op.window_arity().unwrap()-1;
                     let w = extract_positive_window(name, &args[pos])?.in_bars(name, self.panel)?;
                     let distance = if matches!(op, Function::Lag) { w } else { w - 1 };
                     let n = self.panel.n_symbols();
@@ -1814,7 +1814,7 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let x = self.eval_numeric(&args[0], name)?;
                 let values = match operation {
                     classic::Operation::LegacyExtreme => rolling(name, &x, t_len, n_len, w),
-                    _ => classic::rolling(operation, &x, t_len, n_len, w),
+                    _ => classic::rolling(operation, &x, t_len, n_len, w, &classic::Starts::new(panel,args)),
                 };
                 Ok(values.into())
             }
@@ -1829,7 +1829,10 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 // Broadcast references may change their underlying security even
                 // when the destination column has no discontinuity. Restart kernels,
                 // including recursive EMA and compensated sums, at each such cut.
-                let kernel=if classic::uses_qlib_window(name,args,2) {classic::qlib_rolling} else if self.intraday {rolling_intraday} else {rolling};
+                if classic::uses_qlib_window(name,args,2) {
+                    return Ok(classic::qlib_rolling(name,&x,t_len,n_len,w,&classic::Starts::new(panel,args)).into());
+                }
+                let kernel=if self.intraday {rolling_intraday} else {rolling};
                 let cuts=reference_cuts(panel,args);
                 let values = if cuts.is_empty() {
                     kernel(name,&x,t_len,n_len,w)
@@ -1852,7 +1855,7 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
                 if classic::uses_qlib_window(name, args, 2) {
-                    return Ok(classic::qlib_rolling(name, &x, t_len, n_len, w).into());
+                    return Ok(classic::qlib_rolling(name, &x, t_len, n_len, w, &classic::Starts::new(panel,args)).into());
                 }
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
@@ -1897,7 +1900,7 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let x = self.eval_numeric(&args[0], name)?;
                 let y = self.eval_numeric(&args[1], name)?;
                 if classic::uses_qlib_window(name, args, 3) {
-                    return Ok(classic::qlib_corr(&x, &y, t_len, n_len, w).into());
+                    return Ok(classic::qlib_corr(&x, &y, t_len, n_len, w, &classic::Starts::new(panel,args)).into());
                 }
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
