@@ -629,7 +629,7 @@ impl Snapshot {
             let (symbols, times) = layout.keys(&batch)?;
             let labels = label_columns(&batch, indices.iter().copied());
             for row in 0..batch.num_rows() {
-                if let Some(&symbol) = panel.symbol_to_idx.get(symbols.value(row)) {
+                if let Some(symbol) = panel.attribute_at(symbols.value(row), times.millis(row)) {
                     histories[symbol].push((times.millis(row), labels_at(&labels, row)));
                 }
             }

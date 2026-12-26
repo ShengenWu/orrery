@@ -476,6 +476,7 @@ fn tool_definitions() -> Value {
                 "required": ["source_id"],
                 "properties": {
                     "source_id": { "type": "string" },
+                    "segments": { "type": "boolean", "description": "Return snapshot-bound daily security segments" },
                     "query": { "type": "string", "description": "Code prefix or part of the name; omit to list from the start" },
                     "limit": { "type": "integer", "default": 50 }
                 }
@@ -1234,7 +1235,8 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         "alpaca_curated" => get("/api/v1/alpaca/curated").send().await?,
         "list_universes" => get("/api/v1/universes").send().await?,
         "list_instruments" => {
-            let mut req = get(&format!("/api/v1/sources/{}/instruments", s("source_id")));
+            let version = if args["segments"] == true { "v2" } else { "v1" };
+            let mut req = get(&format!("/api/{version}/sources/{}/instruments", s("source_id")));
             if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
                 req = req.query(&[("q", q)]);
             }

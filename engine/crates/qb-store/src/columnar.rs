@@ -46,6 +46,7 @@ fn trades_schema() -> SchemaRef {
         Field::new("reason", DataType::Utf8, false),
         Field::new("quantity", DataType::Float64, true),
         Field::new("partial", DataType::Boolean, true),
+        Field::new("segment", DataType::Utf8, true),
     ]))
 }
 
@@ -84,10 +85,13 @@ pub(crate) fn write(
 
     let mut sorted: Vec<&TradeRecord> = trades.iter().collect();
     sorted.sort_unstable_by_key(|r| (&r.symbol, &r.date, &r.id));
+    let segmented = trades.iter().any(|trade| trade.segment.is_some());
+    let schema = trades_schema();
+    let schema = if segmented { schema } else { Arc::new(schema.project(&(0..13).collect::<Vec<_>>())?) };
     write_rows(
         &dir.join(TRADES),
         generation,
-        trades_schema(),
+        schema,
         &sorted,
         |rows| {
             let string = |field: fn(&TradeRecord) -> &str| -> ArrayRef {
@@ -98,7 +102,7 @@ pub(crate) fn write(
                     rows.iter().map(|r| field(r)),
                 ))
             };
-            vec![
+            let mut columns = vec![
                 string(|r| &r.id),
                 string(|r| &r.date),
                 string(|r| &r.symbol),
@@ -123,7 +127,12 @@ pub(crate) fn write(
                 string(|r| &r.reason),
                 Arc::new(rows.iter().map(|r| r.quantity).collect::<Float64Array>()),
                 Arc::new(rows.iter().map(|r| r.partial).collect::<BooleanArray>()),
-            ]
+            ];
+            if segmented {
+                columns.push(Arc::new(rows.iter().map(|r| r.segment.as_ref()
+                    .map(|v| serde_json::to_string(v).unwrap())).collect::<StringArray>()));
+            }
+            columns
         },
     )
 }
@@ -226,6 +235,8 @@ pub(crate) fn read_trades(file: File, run_id: &str) -> Result<(Vec<TradeRecord>,
         let partial = batch.column_by_name("partial").map(|col| col.as_boolean());
         for i in 0..batch.num_rows() {
             rows.push(TradeRecord {
+                segment: batch.column_by_name("segment").filter(|c| c.is_valid(i))
+                    .map(|c| serde_json::from_str(c.as_string::<i32>().value(i))).transpose()?,
                 id: string(0).value(i).into(),
                 run_id: run_id.into(),
                 date: string(1).value(i).into(),

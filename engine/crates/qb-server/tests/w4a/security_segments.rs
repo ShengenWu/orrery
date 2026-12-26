@@ -1,0 +1,132 @@
+use super::*;
+use arrow_array::{ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray};
+use arrow_ipc::writer::StreamWriter;
+use std::{fs, os::unix::fs::PermissionsExt};
+
+#[tokio::test]
+async fn daily_reuse_flows_from_adapter_to_dsl_and_chart() {
+    let (root, state) = TestWorkspace::open();
+    let adapter = root.0.join("segments");
+    fs::write(&adapter,r#"#!/bin/sh
+while IFS= read -r request; do
+ case "$request" in
+ *'"op":"describe"'*) echo '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"raw","natural_order":"by_time","fields":["open","high","low","close","volume"]}}' ;;
+ *'"op":"instruments"'*) echo '{"ok":true,"result":[{"symbol":"US:ANT","start":"2024-01-02","end":"2024-06-01"},{"symbol":"US:SPY","start":"2024-01-02","end":"2024-06-01"}]}' ;;
+ *'"op":"read"'*) echo '{"ok":true,"stream":true}'
+ case "$request" in
+ *'"symbols":["US:ANT"]'*) /bin/cat "$3/one" ;;
+ *) /bin/cat "$3/all" ;;
+ esac ;;
+ *) exit 1 ;;
+ esac
+done
+"#).unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    let dates: Vec<_> = NaiveDate::from_ymd_opt(2024, 1, 2)
+        .unwrap()
+        .iter_days()
+        .filter(|d| qb_data::segments::session(*d))
+        .take(89)
+        .collect();
+    for all in [false, true] {
+        let mut names = vec![];
+        let mut ts = vec![];
+        let mut values = vec![];
+        for (i, day) in dates.iter().enumerate() {
+            if !(3..67).contains(&i) {
+                names.push("US:ANT");
+                ts.push(day.to_epoch_days());
+                values.push(if i < 3 { 100.0 } else { 5.0 });
+            }
+            if all {
+                names.push("US:SPY");
+                ts.push(day.to_epoch_days());
+                values.push(50.0);
+            }
+        }
+        let nums = Arc::new(Float64Array::from(values)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter(vec![
+            ("symbol", Arc::new(StringArray::from(names)) as ArrayRef),
+            ("ts", Arc::new(Date32Array::from(ts)) as ArrayRef),
+            ("open", nums.clone()),
+            ("high", nums.clone()),
+            ("low", nums.clone()),
+            ("close", nums.clone()),
+            ("volume", nums),
+        ])
+        .unwrap();
+        let f = fs::File::create(root.0.join(if all { "all" } else { "one" })).unwrap();
+        let mut writer = StreamWriter::try_new(f, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+    state.data.update_registry(|reg|{
+ reg.sources.insert("daily".into(),serde_json::from_value(json!({"name":"Demo","market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"raw","path":root.0,"adapter":adapter}))?);
+ Ok(())}).unwrap();
+    let p = state
+        .data
+        .panel(
+            "daily",
+            &UniverseSel::Symbols(vec!["US:ANT".into()]),
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+    let mut adjusted = (*p).clone();
+    adjusted.price_adjusted = true;
+    assert!(
+        adjusted
+            .check_adjustment()
+            .unwrap_err()
+            .to_string()
+            .contains("adjustment_unverifiable")
+    );
+    adjusted.segments.segment_adjusted = true;
+    adjusted.check_adjustment().unwrap();
+    assert_eq!(p.n_symbols(), 2);
+    assert_eq!(p.n_dates(), 89);
+    assert_eq!(p.symbol_candles("US:ANT").unwrap().len(), 22);
+    let old = p
+        .segments
+        .items
+        .values()
+        .find(|s| s.start == dates[0])
+        .unwrap();
+    assert_eq!(old.exit.as_ref().unwrap().day, dates[66]);
+    let literal = qb_dsl::eval(&p, "ref('US:ANT',close)").unwrap();
+    assert_eq!((literal[0], literal[67 * 2]), (100., 5.));
+    let pinned = qb_dsl::eval(&p, &format!("ref_segment('{}',close)", old.segment_id)).unwrap();
+    assert_eq!(pinned[0], 100.);
+    assert!(pinned[67 * 2].is_nan());
+    let ma = qb_dsl::eval(&p, "ts_mean(ref('US:ANT',close),60)").unwrap();
+    assert!(ma[67 * 2..].iter().all(|v| v.is_nan()));
+    let idx = state.data.segment_index("daily").unwrap();
+    assert_eq!(idx.items.len(), 3);
+    let q = segments::QueryArgs::default();
+    let Json(search) = segments::search(
+        State(state.clone()),
+        AxPath("daily".into()),
+        Query(serde_json::from_value(json!({"q":"ANT"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(search["items"].as_array().unwrap().len(), 2);
+    assert_eq!(search["default_segment_id"], idx.items["US:ANT"].segment_id);
+    let Json(chart) = segments::chart(
+        State(state.clone()),
+        AxPath(("daily".into(), old.segment_id.clone())),
+        Query(q),
+    )
+    .await
+    .unwrap();
+    assert_eq!(chart["candles"].as_array().unwrap().len(), 3);
+    let Json(gaps) = segments::gaps(
+        State(state),
+        AxPath("daily".into()),
+        Query(serde_json::from_value(json!({"symbol":"US:ANT"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gaps["gaps"][0]["missing_sessions"], 64);
+}

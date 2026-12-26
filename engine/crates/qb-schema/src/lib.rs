@@ -1301,8 +1301,26 @@ pub enum TradeSide {
     Sell,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+// Keep the frozen v1 record representation for legacy result fingerprints.
+impl std::fmt::Debug for TradeRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut record = f.debug_struct("TradeRecord");
+        record.field("id", &self.id).field("run_id", &self.run_id)
+            .field("date", &self.date).field("symbol", &self.symbol)
+            .field("side", &self.side).field("price", &self.price)
+            .field("weight_before", &self.weight_before).field("weight_after", &self.weight_after)
+            .field("weight_delta", &self.weight_delta).field("realized_pnl_pct", &self.realized_pnl_pct)
+            .field("holding_days", &self.holding_days).field("reason", &self.reason)
+            .field("quantity", &self.quantity).field("partial", &self.partial);
+        if let Some(segment) = &self.segment { record.field("segment", segment); }
+        record.finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TradeRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<SegmentFill>,
     pub id: String,
     pub run_id: String,
     pub date: String,
@@ -1321,6 +1339,16 @@ pub struct TradeRecord {
     /// True if the fill leaves an executable remainder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SegmentFill {
+    pub source: String,
+    pub segment_id: String,
+    pub price_date: String,
+    pub stale_sessions: usize,
+    pub missing_streak: usize,
+    pub fee: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1859,6 +1887,8 @@ pub struct DatasetSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segmentation: Option<serde_json::Value>,
     pub schema_version: u32,
     pub run_id: String,
     pub engine_version: String,

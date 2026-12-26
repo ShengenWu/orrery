@@ -258,6 +258,8 @@ enum BenchRebalance {
 
 #[derive(Subcommand)]
 enum SourceCmd {
+    /// Inspect dated security segments and gaps for a US daily source.
+    Segments { id: String, #[arg(long)] symbol: Option<String> },
     /// List registered sources with fields, coverage and errors (starts their adapters).
     List {
         #[arg(long)]
@@ -692,7 +694,8 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
         has_vwap: false,
         vwap_filled: Vec::new(),
         quality_warnings: 0,
-        split_adjustments: Vec::new(),
+        segments: Default::default(),
+            split_adjustments: Vec::new(),
         bar_to_idx: bars
             .iter()
             .enumerate()
@@ -1275,6 +1278,16 @@ fn print_registry_warnings(warnings: &[String]) {
 fn source_cmd(cmd: SourceCmd) -> Result<()> {
     let reg_path = default_registry_path();
     match cmd {
+        SourceCmd::Segments { id, symbol } => {
+            let dm = DataManager::open(&reg_path)?;
+            let mut index = (*dm.segment_index(&id)?).clone();
+            if let Some(symbol) = symbol {
+                index.items.retain(|_, item| item.display_symbol == symbol);
+                index.gaps.retain(|gap| gap["symbol"] == symbol);
+            }
+            println!("{}", serde_json::to_string_pretty(&index)?);
+            Ok(())
+        }
         SourceCmd::List { json } => {
             let dm = DataManager::open(&reg_path)?;
             let reg = dm.registry();

@@ -10,6 +10,7 @@ pub mod panel;
 pub mod registry;
 pub mod resample;
 pub mod sessions;
+pub mod segments;
 pub mod sources;
 pub mod trust;
 

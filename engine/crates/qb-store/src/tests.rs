@@ -69,6 +69,7 @@ fn equity(value: f64) -> EquityPoint {
 
 fn trade(run_id: &str, id: &str, date: &str, symbol: &str, pnl: Option<f64>) -> TradeRecord {
     TradeRecord {
+        segment: None,
         id: id.into(),
         run_id: run_id.into(),
         date: date.into(),

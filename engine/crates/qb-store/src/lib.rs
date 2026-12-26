@@ -54,6 +54,7 @@ fn standalone_run_columns_round_trip_through_existing_readers() {
         net_exposure: Some(0.8),
     }];
     let trades = [TradeRecord {
+        segment: None,
         id: "trade-1".into(),
         run_id: "failed-1".into(),
         date,

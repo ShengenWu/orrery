@@ -82,6 +82,7 @@ impl Adapter for MyAdapter {
             let rows = self.parse(&path)?;
             if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
                 out.push(InstrumentEntry {
+                    identity_evidence: Vec::new(),
                     symbol,
                     start: first.0.format("%Y-%m-%d").to_string(),
                     end: last.0.format("%Y-%m-%d").to_string(),

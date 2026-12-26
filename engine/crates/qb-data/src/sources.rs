@@ -76,6 +76,7 @@ struct SourceHandle {
     process: Mutex<Option<AdapterProcess>>,
     desc: Mutex<Option<SourceDescription>>,
     instruments: Mutex<Option<Arc<Vec<InstrumentEntry>>>>,
+    segment_index: Mutex<Option<(Arc<()>, Arc<crate::segments::Index>)>>,
     memberships: Mutex<HashMap<String, Arc<Vec<MembershipRow>>>>,
     last_error: Mutex<Option<String>>,
 }
@@ -217,6 +218,7 @@ impl SourceHandle {
             process: Mutex::new(None),
             desc: Mutex::new(None),
             instruments: Mutex::new(None),
+            segment_index: Mutex::new(None),
             memberships: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
         }
@@ -630,6 +632,9 @@ impl SourceVersion {
             instruments.push(0);
             instruments.extend_from_slice(row.start.as_bytes());
             instruments.extend_from_slice(row.end.as_bytes());
+            if !row.identity_evidence.is_empty() {
+                instruments.extend_from_slice(&serde_json::to_vec(&row.identity_evidence)?);
+            }
             instruments.push(1);
         }
         let categorical_fields = serde_json::to_vec(&handle.describe(id)?.categorical_fields)?;
@@ -889,6 +894,7 @@ pub struct DataManager {
     factors: FactorCache,
     reads: ReadCache,
     fresh_reads: bool,
+    legacy_segments: bool,
     intraday_chunk_trading_days: AtomicUsize,
     intraday_chunk_max_bytes: AtomicUsize,
     #[cfg(test)]
@@ -1279,6 +1285,10 @@ impl DataManager {
     }
 
     /// A request-local adapter and panel cache, initialized entirely from frozen definitions.
+    pub fn use_legacy_segments(&mut self) {
+        self.legacy_segments = true;
+    }
+
     pub fn from_snapshot(
         &self, source_id: &str, source: SourceEntry, universe_id: &str, universe: UniverseEntry,
         auxiliary: Option<(String, SourceEntry)>,
@@ -1361,6 +1371,7 @@ impl DataManager {
             factors: FactorCache::from_env(),
             reads: ReadCache::open(),
             fresh_reads,
+            legacy_segments: false,
             intraday_chunk_trading_days: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_TRADING_DAYS),
             intraday_chunk_max_bytes: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_MAX_BYTES),
             #[cfg(test)]
@@ -2062,6 +2073,77 @@ impl DataManager {
         self.handle(id)?.instruments(id)
     }
 
+    /// Source-level daily catalog, built through the same authorization and generation as bars.
+    pub fn segment_index(&self, id: &str) -> Result<Arc<crate::segments::Index>> {
+        use crate::segments::{Index, date};
+        let h = self.handle(id)?;
+        h.execution.authorize(id, &h.entry)?;
+        ensure!(h.entry.frequency == "1d" && h.entry.market == "US", "frequency_unavailable");
+        let generation = self.factors.generation();
+        let mut saved = h.segment_index.lock().unwrap();
+        if let Some((version, idx)) = saved.as_ref() && Arc::ptr_eq(version, &generation) {
+            return Ok(idx.clone());
+        }
+        let threshold = h.entry.adapter_args.get("gap_threshold_sessions")
+            .map(|v| v.as_integer().and_then(|n| usize::try_from(n).ok())
+                .context("gap_threshold_sessions must be a nonnegative integer"))
+            .transpose()?.unwrap_or(63);
+        let entries = h.instruments(id)?;
+        let request = ReadRequest { symbols: None, fields: vec!["close".into()], start: None, end: None };
+        let (batches, _) = self.read_cached(id, &h, &request, &generation)?;
+        let mut coverage = BTreeSet::new();
+        let mut dates = BTreeMap::<String, Vec<_>>::new();
+        for batch in batches {
+            let mut daily = PanelBuilder::new();
+            daily.add_batch(&batch)?;
+            for (symbol, rows) in daily.rows {
+                let days = dates.entry(symbol).or_default();
+                for (ms,row) in rows {
+                    if row.close.is_finite() && row.close > 0.0 {
+                        coverage.insert(date(ms));
+                        days.push(date(ms));
+                    }
+                }
+            }
+        }
+        let mut idx = Index { threshold, ..Default::default() };
+        let mut hashes = Vec::new();
+        for entry in entries.iter() {
+            let Some(days) = dates.remove(&entry.symbol) else { continue };
+            let one = Index::scan(id, &entry.symbol, &coverage, &days.into_iter().collect(),
+                &entry.identity_evidence, threshold)?;
+            hashes.push(one.snapshot);
+            idx.items.extend(one.items);
+            idx.gaps.extend(one.gaps);
+        }
+        idx.apply_renames(&entries, None)?;
+        idx.snapshot = qb_schema::sha256_hex(&serde_json::to_vec(&(hashes, coverage))?);
+        ensure!(Arc::ptr_eq(&generation, &self.factors.generation()), "snapshot_mismatch");
+        if !self.registry_path.as_os_str().is_empty() && !self.fresh_reads {
+            let root = self.registry_path.with_extension("segments");
+            let namespace = qb_schema::sha256_hex(&serde_json::to_vec(&(id,&h.entry.market,&h.entry.path,&h.entry.adapter))?);
+            let directory = root.join(namespace);
+            std::fs::create_dir_all(&directory)?;
+            let pointer = directory.join("current");
+            if let Ok(prior) = std::fs::read_to_string(&pointer)
+                && prior.len()==64 && prior.bytes().all(|b|b.is_ascii_hexdigit()) {
+                let previous: Index = serde_json::from_slice(&std::fs::read(directory.join(prior))?)?;
+                idx.reconcile(&previous);
+            }
+            let body = serde_json::to_vec(&idx)?;
+            let digest = qb_schema::sha256_hex(&body);
+            let temp = directory.join(format!(".{}-{digest}",std::process::id()));
+            std::fs::write(&temp,body)?;
+            std::fs::rename(&temp,directory.join(&digest))?;
+            std::fs::write(&temp,&digest)?;
+            ensure!(Arc::ptr_eq(&generation, &self.factors.generation()), "snapshot_mismatch");
+            std::fs::rename(&temp,pointer)?;
+        }
+        let idx = Arc::new(idx);
+        *saved = Some((generation, idx.clone()));
+        Ok(idx)
+    }
+
     /// Fingerprint the source using the same metadata as the on-disk read cache.
     pub fn source_version(&self, id: &str) -> Option<String> {
         if self.fresh_reads {
@@ -2718,6 +2800,11 @@ impl DataManager {
             self.fresh_reads == matches!(universe, UniverseSel::Frozen { .. }),
             "frozen universe selection requires a snapshot data manager",
         );
+        // Validate a linked clock even on a warm panel hit.
+        if !self.legacy_segments && let Some(clock) = self.source_entry(source_id)?.adapter_args
+            .get("segment_daily_source").and_then(|v|v.as_str()) {
+            self.require_active_source(clock)?;
+        }
         let mut source_fields: Vec<String> = fields.iter().filter(|f| !crate::panel::is_bar_field(f)).cloned().collect();
         source_fields.sort();
         source_fields.dedup();
@@ -2915,6 +3002,18 @@ impl DataManager {
                 });
                 let read_symbols = read_symbols.map(|mut v| {
                     v.extend(extras.iter().cloned());
+                    if !self.legacy_segments && entry.market == "US" && entry.frequency == "1d"
+                        && let Ok(entries) = handle.instruments(source_id) {
+                        for row in entries.iter().filter(|r|!r.identity_evidence.is_empty()) {
+                            for e in &row.identity_evidence {
+                                if e["event"] == "rename" && let Some(old) = e["previous_symbol"].as_str()
+                                    && v.iter().any(|s|s==old || s==&row.symbol) {
+                                    if check_market(old,&entry.market).is_err() { continue; }
+                                    v.extend([old.to_owned(),row.symbol.clone()]);
+                                }
+                            }
+                        }
+                    }
                     v.sort();
                     v.dedup();
                     v
@@ -2964,6 +3063,96 @@ impl DataManager {
                         Ok(())
                     },
                 )?;
+                let mut segments = crate::segments::Index::default();
+                if !self.legacy_segments && entry.market == "US" && entry.frequency == "1d" && !builder.rows.is_empty() {
+                    for rows in builder.rows.values_mut() {
+                        for (_, row) in rows {
+                            if row.close <= 0.0 {row.close = f64::NAN;}
+                        }
+                    }
+                    use crate::segments::{date, Index};
+                    let threshold = entry.adapter_args.get("gap_threshold_sessions")
+                        .map(|n| n.as_integer().and_then(|n| usize::try_from(n).ok())
+                            .context("gap_threshold_sessions must be a nonnegative integer"))
+                        .transpose()?.unwrap_or(63);
+                    let instruments = handle.instruments(source_id).ok();
+                    let facts: HashMap<_,_> = instruments.iter().flat_map(|rows| rows.iter())
+                        .filter(|row| !row.identity_evidence.is_empty())
+                        .map(|row| (row.symbol.as_str(), row.identity_evidence.as_slice())).collect();
+                    let horizon = end_exclusive.map(|e| date(e-1)).or_else(|| builder.rows.values()
+                        .filter_map(|r|r.last().map(|x|date(x.0))).max());
+                    let has_gap = builder.rows.values().any(|rows| {
+                        let mut prev = None;
+                        for (ms, row) in rows {
+                            if !row.close.is_finite() || row.close <= 0.0 { continue; }
+                            let day = date(*ms);
+                            if prev.is_some_and(|p| day.signed_duration_since(p).num_days() > (threshold as i64).saturating_add(1)) { return true; }
+                            prev = Some(day);
+                        }
+                        prev.is_some_and(|p| horizon.is_some_and(|d| d > p && crate::segments::session(d)))
+                    });
+                    if has_gap || !facts.is_empty() || entry.adapter_args.contains_key("gap_threshold_sessions") {
+                        // Ask the authorized adapter for the source clock, independent of the selected universe.
+                        let mut coverage = BTreeSet::new();
+                        if req.symbols.is_some() && instruments.is_none() {
+                            // Without the source roster the selection is not evidence of market coverage.
+                            // Individual quotes remain usable, but no missing session can be certified.
+                        } else if req.symbols.is_some() && instruments.as_ref().is_some_and(|all| all.iter().any(|row| !builder.rows.contains_key(&row.symbol))) {
+                            let clock = ReadRequest { symbols: None, fields: vec!["close".into()], ..req.clone() };
+                            let (market, _) = self.read_cached(source_id, &handle, &clock, &generation)?;
+                            for batch in &market {
+                                let mut daily = PanelBuilder::new();
+                                daily.add_batch_in_range(batch, input_start, end_exclusive)?;
+                                for rows in daily.rows.values() {
+                                    coverage.extend(rows.iter().filter(|(_,r)|r.close.is_finite() && r.close>0.0).map(|r|date(r.0)));
+                                }
+                            }
+                        } else {
+                            for rows in builder.rows.values() {
+                                coverage.extend(rows.iter().filter(|(_,r)|r.close.is_finite() && r.close>0.0).map(|r|date(r.0)));
+                            }
+                        }
+                        let mut snapshots = Vec::new();
+                        for (symbol, rows) in &builder.rows {
+                            let prices: BTreeSet<_> = rows.iter().filter(|(_,r)|r.close.is_finite() && r.close>0.0).map(|r|date(r.0)).collect();
+                            let local = if coverage.is_empty(){Some(prices.clone())}else{None};
+                            let one = Index::scan(source_id, symbol, local.as_ref().unwrap_or(&coverage), &prices,
+                                facts.get(symbol.as_str()).copied().unwrap_or_default(), threshold)?;
+                            snapshots.push(one.snapshot);
+                            segments.items.extend(one.items);
+                            segments.gaps.extend(one.gaps);
+                        }
+                        segments.snapshot = qb_schema::sha256_hex(&serde_json::to_vec(&(snapshots, &coverage))?);
+                        segments.threshold = threshold;
+                        if !needs_resample {
+                            builder.coverage_bars.extend(coverage.iter().map(|d|d.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis()));
+                        }
+                        segments.segment_adjusted = entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false);
+                        builder.partition_segments(&segments)?;
+                        if let Some(entries) = instruments { segments.apply_renames(&entries, Some(&mut builder))?; }
+                    }
+                }
+                if !self.legacy_segments && entry.market=="US" && entry.frequency!="1d"
+                    && let Some(daily) = entry.adapter_args.get("segment_daily_source").and_then(|v| v.as_str()) {
+                    ensure!(daily!=source_id,"cannot use the same source as a daily reference");
+                    let reference=self.segment_index(daily)?;
+                    let mut keep=BTreeSet::new();
+                    for (key, seg) in &reference.items {
+                        if let Some(rows)=builder.rows.get(&seg.display_symbol)
+                            && rows.iter().any(|(ms,r)|{
+                                let d=crate::segments::date(*ms);
+                                seg.start<=d && d<=seg.end && r.close.is_finite() && r.close>0.0
+                            }) {
+                            keep.insert(seg.segment_id.clone());
+                            segments.items.insert(key.clone(),seg.clone());
+                        }
+                    }
+                    segments.gaps=reference.gaps.iter().filter(|gap|gap["left_id"].as_str()
+                        .is_some_and(|id|keep.contains(id))).cloned().collect();
+                    segments.snapshot=reference.snapshot.clone();
+                    segments.threshold=reference.threshold;
+                    builder.partition_segments(&segments)?;
+                }
                 let observations = if track_splits { builder.split_events() } else { Vec::new() };
                 let mut incomplete = Vec::new();
                 let resample_warnings = if needs_resample {
@@ -2981,15 +3170,29 @@ impl DataManager {
                     &entry.market,
                     entry.adjustment != "raw",
                     |sym, date| {
+                        let segment = segments.items.get(sym);
+                        let sym = segment.and_then(|item|item.aliases.iter().find(|a|
+                            a.start.to_string().as_str()<=date && date<=a.end.to_string().as_str()))
+                            .map_or(sym,|a|a.symbol.as_str());
+                        if segment.is_some_and(|item| date < item.start.to_string().as_str() || date > item.end.to_string().as_str()) {
+                            return false;
+                        }
                         if let Some(map) = &membership_by_symbol {
                             return map.get(sym).is_some_and(|ranges| {
-                                ranges.iter().any(|(start, end)| *start <= date && end.is_none_or(|end| date <= end))
+                                ranges.iter().any(|(start, end)| {
+                                    let newly_admitted = segment.is_none_or(|seg| {
+                                        !matches!(seg.reason.as_str(), "gap_gt_threshold" | "security_change")
+                                            || *start >= seg.start.to_string().as_str()
+                                    });
+                                    newly_admitted && *start <= date && end.is_none_or(|end| date <= end)
+                                })
                             });
                         }
                         members.as_ref().is_none_or(|members| members.contains(sym))
                     },
                     warning_count + dividend_warnings + resample_warnings,
                 )?;
+                panel.segments = segments;
                 // Preserve the native finite-event count used by frozen executions.
                 let split_events = observations.iter().filter(|e| e.2.is_finite()).map(|e| e.0).collect();
                 for (bar, s, ratio) in observations {

@@ -111,6 +111,9 @@ impl SourceDescription {
 /// One instrument available in the source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstrumentEntry {
+    /// Dated, source-scoped assertions. Older adapters omit this extension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_evidence: Vec<serde_json::Value>,
     /// Global id `MARKET:CODE`, e.g. `US:AAPL`.
     pub symbol: String,
     /// First available date, `YYYY-MM-DD`.

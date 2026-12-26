@@ -10,3 +10,6 @@ chrono.workspace = true
 qb-schema.workspace = true
 qb-data.workspace = true
 qb-dsl.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

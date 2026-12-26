@@ -362,6 +362,7 @@ enum Function {
 
 impl Function {
     fn from_name(name: &str) -> Option<Self> {
+        if name == "ref_segment" { return Some(Self::Ref); }
         OPERATORS.iter().find(|operator| operator.name == name).map(|operator| operator.function)
     }
 
@@ -1310,6 +1311,9 @@ impl AnalysisWalk {
                 match Function::from_name(name) {
                     Some(Function::Ref) => {
                         let (symbol, child) = ref_arguments(args)?;
+                        if name == "ref_segment" {
+                            return self.visit(child, timeframe, refs);
+                        }
                         self.panels
                             .entry(timeframe)
                             .or_default()
@@ -1583,7 +1587,33 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let b = self.eval_numeric(rhs, "binary operator")?;
                 binary(&a, &b, |x, y| op.eval(x, y)).into()
             }
-            Expr::Call { name, args } => self.call(name, args)?,
+            Expr::Call { name, args } => {
+                let result = self.call(name, args)?;
+                if self.panel.segments.items.is_empty() {
+                    result
+                } else if let Some(op) = Function::from_name(name).filter(|op| op.window_arity().is_some())
+                    && let Value::Numeric(ref values) = result
+                {
+                    let w = extract_positive_window(name, args.last().unwrap())?.in_bars(name, self.panel)?;
+                    let distance = if matches!(op, Function::Lag) { w } else { w - 1 };
+                    let mut refs = HashSet::new();
+                    collect_refs(expr, &mut refs);
+                    let n = self.panel.n_symbols();
+                    let starts: Vec<_> = (0..n).map(|s| self.panel.segment(s).map_or(0, |seg|
+                        self.panel.bars.partition_point(|&bar| bar < seg.start.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis()))).collect();
+                    let cuts: Vec<_> = (0..n).filter(|&s| refs.contains(self.panel.display(s)))
+                        .map(|s| starts[s]).filter(|&t| t > 0).collect();
+                    let mut out: Vec<_> = (0..n*self.panel.n_dates()).map(|i| {
+                        let t = i/n;
+                        if t < starts[i%n].saturating_add(distance) { f64::NAN } else { values.at(i) }
+                    }).collect();
+                    for t in cuts {
+                        let end = (t+distance).min(self.panel.n_dates());
+                        out[t*n..end*n].fill(f64::NAN);
+                    }
+                    out.into()
+                } else { result }
+            },
             Expr::Tf { target, child, bindings } => self.eval_tf(*target, child, bindings)?.into(),
             Expr::Intraday { fine, child, reducer, .. } => {
                 let key = intraday_key(fine, child, *reducer);
@@ -1656,7 +1686,13 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
         let coarse_symbols: Vec<_> = panel
             .symbols
             .iter()
-            .map(|symbol| coarse.resolve_symbol(symbol))
+            .enumerate()
+            .map(|(s,symbol)| {
+                if let Some(seg)=panel.segment(s) {
+                    (0..coarse.n_symbols()).find(|&k|coarse.segment(k)
+                        .is_some_and(|other|other.segment_id==seg.segment_id))
+                } else {coarse.resolve_symbol(symbol)}
+            })
             .collect();
         for (&end, row) in panel
             .bar_ends
@@ -1904,13 +1940,32 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
             Function::Ref => {
                 let (symbol, child) = ref_arguments(args)?;
                 let value = self.eval_numeric(child, name)?;
-                let s_idx = panel.resolve_symbol(symbol).ok_or_else(|| DslError::InvalidArgs {
-                    func: name.into(),
-                    msg: format!("reference symbol '{symbol}' is missing from the panel"),
-                })?;
-                let mut out = vec![0.0; total];
+                let fixed = name == "ref_segment";
+                let candidates: Vec<_> = (0..n_len).filter(|&s| {
+                    if fixed {
+                        panel.segment(s).is_some_and(|seg| seg.segment_id == symbol)
+                    } else {
+                        panel.resolve_symbol(symbol).is_some_and(|i| panel.display(i) == panel.display(s))
+                                || panel.segment(s).is_some_and(|seg|seg.aliases.iter().any(|a|a.symbol==symbol))
+                    }
+                }).collect();
+                if candidates.is_empty() {
+                    return Err(DslError::InvalidArgs {
+                        func: name.into(),
+                        msg: if fixed { format!("selection_not_known: {symbol}") }
+                            else { format!("reference symbol '{symbol}' is missing from the panel") },
+                    });
+                }
+                let mut out = vec![f64::NAN; total];
                 for (t, row) in out.chunks_exact_mut(n_len).enumerate() {
-                    row.fill(value.at(t * n_len + s_idx));
+                    for &s in &candidates {
+                        let i = t * n_len + s;
+                        if !fixed && symbol.contains(':') && panel.display_at(t,s)!=symbol {continue}
+                        if panel.segment(s).is_none() || panel.close[i].is_finite() {
+                            row.fill(value.at(i));
+                            break;
+                        }
+                    }
                 }
                 Ok(out.into())
             }
@@ -1946,6 +2001,18 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 Ok(neutralize::residuals(panel, &y, &regressors).into())
             }
         }
+    }
+}
+
+fn collect_refs<'a>(expr: &'a Expr, refs: &mut HashSet<&'a str>) {
+    match expr {
+        Expr::Call { name, args } => {
+            if name == "ref" && let Some(Expr::Str(symbol)) = args.first() { refs.insert(symbol); }
+            for arg in args { collect_refs(arg, refs); }
+        }
+        Expr::UnaryNeg(x) | Expr::UnaryNot(x) | Expr::Tf { child:x, .. } | Expr::Intraday { child:x, .. } => collect_refs(x, refs),
+        Expr::Binary { lhs, rhs, .. } => { collect_refs(lhs, refs); collect_refs(rhs, refs); }
+        _ => {}
     }
 }
 

@@ -1,0 +1,780 @@
+//! Causal daily security boundaries. No decision depends on the next observation.
+use crate::{MarketPanel, PanelBuilder};
+use anyhow::{Result, ensure};
+use chrono::{Datelike, Days, Months, NaiveDate as Date, Weekday};
+use qb_schema::sha256_hex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Index {
+    pub snapshot: String,
+    pub threshold: usize,
+    pub items: BTreeMap<String, Segment>,
+    pub gaps: Vec<Value>,
+    #[serde(default)]
+    pub retired: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub segment_adjusted: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Segment {
+    pub segment_id: String,
+    pub display_symbol: String,
+    pub aliases: Vec<Alias>,
+    pub security_id: Option<String>,
+    pub evidence_ids: Vec<String>,
+    pub start: Date,
+    pub end: Date,
+    pub identity: Value,
+    pub confidence: String,
+    pub reason: String,
+    pub exit: Option<Exit>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Alias {
+    pub symbol: String,
+    pub start: Date,
+    pub end: Date,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Exit {
+    pub day: Date,
+    pub stale: usize,
+    pub streak: usize,
+    pub confirmed: bool,
+}
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            threshold: 63,
+            items: BTreeMap::new(),
+            gaps: vec![],
+            retired: BTreeMap::new(),
+            segment_adjusted: false,
+            snapshot: String::new(),
+        }
+    }
+}
+impl Exit {
+    pub fn reason(&self) -> &'static str {
+        if self.confirmed {
+            "data_end_liquidation"
+        } else {
+            "segment_gap_liquidation"
+        }
+    }
+}
+impl MarketPanel {
+    pub fn segment(&self, s: usize) -> Option<&Segment> {
+        self.segments.items.get(&self.symbols[s])
+    }
+    pub fn display(&self, s: usize) -> &str {
+        self.segment(s)
+            .map_or(&self.symbols[s], |v| &v.display_symbol)
+    }
+    pub fn display_at(&self, t: usize, s: usize) -> &str {
+        self.segment(s)
+            .and_then(|seg| {
+                seg.aliases
+                    .iter()
+                    .find(|alias| alias.start <= self.bar_date(t) && self.bar_date(t) <= alias.end)
+            })
+            .map_or_else(|| self.display(s), |a| a.symbol.as_str())
+    }
+    /// Attribution uses the date when the record became available, including
+    /// non-trading dates inside the alias validity interval.
+    pub fn attribute_at(&self, symbol: &str, millis: i64) -> Option<usize> {
+        if self.segments.items.is_empty() {
+            return self.symbol_to_idx.get(symbol).copied();
+        }
+        let day = chrono::DateTime::from_timestamp_millis(millis)?.date_naive();
+        let mut candidates = self.segments.items.iter().filter(|(_, seg)| {
+            seg.aliases
+                .iter()
+                .any(|a| a.symbol == symbol && a.start <= day && day <= a.end)
+        });
+        let (key, _) = candidates.next()?;
+        candidates.next().is_none().then(|| self.symbol_to_idx[key])
+    }
+
+    pub fn check_adjustment(&self) -> Result<()> {
+        if self.price_adjusted && !self.segments.segment_adjusted {
+            for (column, seg) in &self.segments.items {
+                if column != &seg.display_symbol && self.symbol_to_idx.contains_key(column) {
+                    anyhow::bail!(
+                        "adjustment_unverifiable {} {} {}..{}",
+                        seg.display_symbol,
+                        seg.segment_id,
+                        seg.start,
+                        seg.end
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn segment_fill(&self, t: usize, s: usize, fee: f64) -> Option<qb_schema::SegmentFill> {
+        let seg = self.segment(s)?;
+        let e = seg.exit.as_ref().filter(|e| e.day == self.bar_date(t));
+        Some(qb_schema::SegmentFill {
+            source: self.source_id.clone(),
+            segment_id: seg.segment_id.clone(),
+            price_date: if e.is_some() {
+                seg.end.to_string()
+            } else {
+                self.bar_label(t)
+            },
+            stale_sessions: e.map_or(0, |x| x.stale),
+            missing_streak: e.map_or(0, |x| x.streak),
+            fee,
+        })
+    }
+}
+
+// US exchange closures. Early closes still count as one session.
+pub fn session(d: Date) -> bool {
+    use Weekday::*;
+    let (m, n, w, y) = (d.month(), d.day(), d.weekday(), d.year());
+    if matches!(w, Sat | Sun)
+        || matches!(
+            (y, m, n),
+            (2001, 9, 11..=14)
+                | (2004, 6, 11)
+                | (2007, 1, 2)
+                | (2012, 10, 29..=30)
+                | (2018, 12, 5)
+                | (2025, 1, 9)
+        )
+    {
+        return false;
+    }
+    if (m == 1 && (n == 1 || n == 2 && w == Mon))
+        || w == Mon && matches!((m, n), (1 | 2, 15..=21) | (5, 25..=31) | (9, 1..=7))
+        || m == 11 && w == Thu && (22..=28).contains(&n)
+    {
+        return false;
+    }
+    for (month, day) in [(6, 19), (7, 4), (12, 25)] {
+        if month == 6 && y < 2022 {
+            continue;
+        }
+        if m == month && (n == day || n + 1 == day && w == Fri || n == day + 1 && w == Mon) {
+            return false;
+        }
+    }
+    // Gregorian computus, Good Friday.
+    let a = y % 19;
+    let b = y / 100;
+    let c = y % 100;
+    let h = (19 * a + b - b / 4 - (b - (b + 8) / 25 + 1) / 3 + 15) % 30;
+    let l = (32 + 2 * (b % 4) + 2 * (c / 4) - h - c % 4) % 7;
+    let k = h + l - 7 * ((a + 11 * h + 22 * l) / 451) + 114;
+    Date::from_ymd_opt(y, (k / 31) as u32, (k % 31 + 1) as u32)
+        .and_then(|e| e.checked_sub_days(Days::new(2)))
+        != Some(d)
+}
+pub(crate) fn date(ms: i64) -> Date {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap()
+        .date_naive()
+}
+fn active(v: &Value, d: Date) -> bool {
+    let Some(known) = v["known_at"].as_str() else {
+        return false;
+    };
+    let Some(start) = v["valid_from"].as_str() else {
+        // A directory observation can annotate the close only if already visible
+        // then. Never extrapolate a current UUID into earlier bars.
+        return v["valid_to"].is_null()
+            && v["observed_at"]
+                .as_str()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .is_some_and(|ts| {
+                    ts.date_naive() == d
+                        && ts.timestamp_millis() <= crate::sessions::Exchange::Us.close(d)
+                })
+            && chrono::DateTime::parse_from_rfc3339(known)
+                .is_ok_and(|ts| ts.timestamp_millis() <= crate::sessions::Exchange::Us.close(d));
+    };
+    let Ok(start) = start.parse::<Date>() else {
+        return false;
+    };
+    let visible = if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(known) {
+        ts.timestamp_millis() <= crate::sessions::Exchange::Us.close(d)
+    } else {
+        known.parse::<Date>().is_ok_and(|x| x < d)
+    };
+    visible
+        && start <= d
+        && (v["valid_to"].is_null()
+            || v["valid_to"]
+                .as_str()
+                .and_then(|x| x.parse::<Date>().ok())
+                .is_some_and(|x| x > d))
+}
+fn security(v: &Value) -> Option<String> {
+    if let Some(id) = v["composite_figi"].as_str().filter(|x| {
+        x.len() == 12
+            && x.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && x.starts_with("BBG")
+    }) {
+        return Some(format!("figi:{id}"));
+    }
+    let id = v["alpaca_asset_id"].as_str()?;
+    (id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+        && id.bytes().any(|b| b != b'0' && b != b'-'))
+    .then(|| format!("alpaca:{}", id.to_ascii_lowercase()))
+}
+impl Index {
+    // Reconcile by interval overlap within a literal listing. Keep one-to-one
+    // extensions stable, but never redirect a split or merge silently.
+    pub(crate) fn reconcile(&mut self, previous: &Index) {
+        let mut candidates = BTreeMap::<&str, Vec<&Segment>>::new();
+        for old in previous.items.values() {
+            candidates.entry(&old.display_symbol).or_default().push(old);
+        }
+        let mut links = BTreeMap::<String, Vec<String>>::new();
+        let mut reverse = BTreeMap::<String, Vec<String>>::new();
+        for next in self.items.values() {
+            for old in candidates
+                .get(next.display_symbol.as_str())
+                .into_iter()
+                .flatten()
+            {
+                if next.start <= old.end && next.end >= old.start {
+                    links
+                        .entry(old.segment_id.clone())
+                        .or_default()
+                        .push(next.segment_id.clone());
+                    reverse
+                        .entry(next.segment_id.clone())
+                        .or_default()
+                        .push(old.segment_id.clone());
+                }
+            }
+        }
+        let mut mapping = BTreeMap::new();
+        for next in self.items.values_mut() {
+            let raw = next.segment_id.clone();
+            if let Some(old) = reverse.get(&raw) {
+                next.segment_id = if old.len() == 1 && links[&old[0]].len() == 1 {
+                    old[0].clone()
+                } else {
+                    format!(
+                        "seg_{}",
+                        sha256_hex(format!("{}:{raw}", self.snapshot).as_bytes())
+                    )
+                };
+            } else if previous.items.contains_key(&next.display_symbol) {
+                next.segment_id = format!(
+                    "seg_{}",
+                    sha256_hex(format!("{}:{raw}", self.snapshot).as_bytes())
+                );
+            }
+            mapping.insert(raw, next.segment_id.clone());
+        }
+        self.retired = previous.retired.clone();
+        for old in previous.items.values() {
+            let targets: Vec<_> = links
+                .get(&old.segment_id)
+                .into_iter()
+                .flatten()
+                .map(|k| mapping[k].clone())
+                .collect();
+            if targets.as_slice() != std::slice::from_ref(&old.segment_id) {
+                self.retired.insert(old.segment_id.clone(), targets);
+            }
+        }
+        for gap in &mut self.gaps {
+            for k in ["left_id", "right_id"] {
+                if let Some(id) = gap[k].as_str().and_then(|id| mapping.get(id)) {
+                    gap[k] = json!(id);
+                }
+            }
+        }
+    }
+
+    /// Only a dated, already disclosed rename may bridge different literal tickers.
+    pub(crate) fn apply_renames(
+        &mut self,
+        entries: &[qb_adapter_sdk::InstrumentEntry],
+        mut panel: Option<&mut PanelBuilder>,
+    ) -> Result<()> {
+        let mut links = Vec::new();
+        for row in entries {
+            for v in &row.identity_evidence {
+                if v["event"] != "rename" {
+                    continue;
+                }
+                let (Some(previous), Some(start)) =
+                    (v["previous_symbol"].as_str(), v["valid_from"].as_str())
+                else {
+                    continue;
+                };
+                let Ok(day) = start.parse::<Date>() else {
+                    continue;
+                };
+                if previous != row.symbol && active(v, day) {
+                    links.push((day, previous, &row.symbol));
+                }
+            }
+        }
+        links.sort_unstable();
+        for (day, previous, symbol) in links {
+            let Some(old_key) = self
+                .items
+                .iter()
+                .filter(|(_, s)| s.display_symbol == previous && s.end < day)
+                .max_by_key(|(_, s)| s.end)
+                .map(|(k, _)| k.clone())
+            else {
+                continue;
+            };
+            let Some(new_key) = self
+                .items
+                .iter()
+                .find(|(_, s)| &s.display_symbol == symbol && s.start == day)
+                .map(|(k, _)| k.clone())
+            else {
+                continue;
+            };
+            let prior = &self.items[&old_key];
+            let next = &self.items[&new_key];
+            if prior.exit.as_ref().is_some_and(|e| e.day < day) {
+                continue;
+            }
+            ensure!(
+                prior.security_id.is_none()
+                    || next.security_id.is_none()
+                    || prior.security_id == next.security_id,
+                "identity_conflict {previous} {symbol} {day}"
+            );
+            let old = self.items.remove(&old_key).unwrap();
+            let next = self.items.get_mut(&new_key).unwrap();
+            let replaced = std::mem::replace(&mut next.segment_id, old.segment_id);
+            next.start = old.start;
+            next.reason = "rename".into();
+            next.aliases.splice(0..0, old.aliases);
+            next.evidence_ids.extend(old.evidence_ids);
+            next.security_id = next.security_id.take().or(old.security_id);
+            if old.confidence == "unverified" {
+                next.confidence = old.confidence
+            }
+            self.gaps
+                .retain(|g| g["left_id"] != next.segment_id || !g["right_id"].is_null());
+            for gap in &mut self.gaps {
+                for k in ["left_id", "right_id"] {
+                    if gap[k] == replaced {
+                        gap[k] = json!(next.segment_id)
+                    }
+                }
+            }
+            if let Some(b) = panel.as_deref_mut() {
+                fn prepend<T>(map: &mut BTreeMap<String, Vec<T>>, old: &str, new: &str) {
+                    if let Some(mut prior) = map.remove(old) {
+                        prior.extend(map.remove(new).unwrap_or_default());
+                        map.insert(new.to_owned(), prior);
+                    }
+                }
+                prepend(&mut b.rows, &old_key, &new_key);
+                prepend(&mut b.extra_rows, &old_key, &new_key);
+                for cat in b.categorical.values_mut() {
+                    prepend(&mut cat.rows, &old_key, &new_key)
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scan(
+        source: &str,
+        symbol: &str,
+        coverage: &BTreeSet<Date>,
+        prices: &BTreeSet<Date>,
+        evidence: &[Value],
+        threshold: usize,
+    ) -> Result<Self> {
+        let mut index = Self {
+            threshold,
+            ..Default::default()
+        };
+        let (Some(&first), Some(&last)) = (prices.first(), coverage.last()) else {
+            return Ok(index);
+        };
+        let mut items: Vec<Segment> = vec![];
+        let mut owner: Option<String> = None;
+        let mut streak = 0;
+        let mut stale = 0;
+        let mut exempt = false;
+        for day in first.iter_days().take_while(|d| *d <= last) {
+            let quoted = prices.contains(&day);
+            if !session(day) && !quoted {
+                continue;
+            }
+            let facts: Vec<_> = evidence
+                .iter()
+                .filter(|v| {
+                    v.get("symbol").is_none_or(|s| s == symbol)
+                        && v.get("source").is_none_or(|s| s == source)
+                        && active(v, day)
+                })
+                .collect();
+            let ids: BTreeSet<_> = facts.iter().filter_map(|v| security(v)).collect();
+            ensure!(ids.len() <= 1, "identity_conflict {symbol} {day}");
+            let current = ids.first().cloned();
+            let changed = matches!((&owner,&current),(Some(a),Some(b)) if a!=b && a.split_once(':').map(|x|x.0) == b.split_once(':').map(|x|x.0));
+            let halt = facts.iter().any(|v| {
+                matches!(
+                    v["status"].as_str(),
+                    Some("halted" | "incomplete" | "out_of_scope")
+                )
+            });
+            if let Some(seg) = items.last_mut() {
+                stale += usize::from(session(day));
+                if !quoted {
+                    if halt || !coverage.contains(&day) || current.is_some() && current == owner {
+                        streak = 0;
+                        exempt = true
+                    } else {
+                        streak += 1
+                    }
+                }
+                if seg.exit.is_none() && (changed || streak > threshold) {
+                    seg.exit = Some(Exit {
+                        day,
+                        stale,
+                        streak,
+                        confirmed: changed,
+                    });
+                }
+            }
+            if !quoted {
+                continue;
+            }
+            let new = items.last().is_none_or(|s| s.exit.is_some());
+            let gap_before = !items.is_empty() && (stale > 1 || new);
+            if let Some(seg) = items.last().filter(|_| gap_before) {
+                let start = seg.end.succ_opt().unwrap();
+                let mut months =
+                    (day.year() - start.year()) * 12 + day.month() as i32 - start.month() as i32;
+                if start
+                    .checked_add_months(Months::new(months as u32))
+                    .is_some_and(|d| d > day)
+                {
+                    months -= 1
+                }
+                index.gaps.push(json!({"symbol":symbol,"left_id":seg.segment_id,"last_session":seg.end,"next_session":day,"missing_calendar_days":(day-start).num_days(),"missing_sessions":stale.saturating_sub(1),"eligible_streak":streak,"threshold":threshold,"whole_months":months,"hint":if changed{"security_change"}else if exempt{"coverage_unknown"}else if new{"possible_reuse"}else{"short_gap"}}));
+            }
+            if new {
+                let reason = if changed {
+                    "security_change"
+                } else if !items.is_empty() {
+                    "gap_gt_threshold"
+                } else if current.is_some() {
+                    "continuity"
+                } else {
+                    "insufficient_evidence"
+                };
+                let anchor = items.last().and_then(|s| s.exit.as_ref()).map(|e| e.day);
+                let id = sha256_hex(format!("{source}\0{symbol}\0{anchor:?}").as_bytes());
+                let identity = facts.iter().find(|v|security(v).is_some()).map_or(Value::Null, |v| {
+                    let cik = v["cik"].as_str().filter(|s| s.len()<=10 && s.bytes().all(|b|b.is_ascii_digit()))
+                        .and_then(|s|s.parse::<u64>().ok()).filter(|&n|n>0).map(|n|format!("{n:010}"));
+                    json!({"composite_figi":v["composite_figi"],"alpaca_asset_id":v["alpaca_asset_id"],
+                        "cik":cik,"share_class_figi":v["share_class_figi"]})
+                });
+                items.push(Segment {
+                    segment_id: format!("seg_{id}"),
+                    display_symbol: symbol.into(),
+                    start: day,
+                    end: day,
+                    identity,
+                    security_id: current
+                        .as_ref()
+                        .map(|id| sha256_hex(format!("{source}/{id}").as_bytes())),
+                    evidence_ids: facts
+                        .iter()
+                        .map(|v| sha256_hex(v.to_string().as_bytes()))
+                        .collect(),
+                    aliases: vec![],
+                    confidence: if current.is_some() {
+                        "confirmed"
+                    } else {
+                        "unverified"
+                    }
+                    .into(),
+                    reason: reason.into(),
+                    exit: None,
+                });
+                owner = None;
+            }
+            let seg = items.last_mut().unwrap();
+            seg.end = day;
+            if current.is_none() {
+                seg.confidence = "unverified".into()
+            }
+            if gap_before && let Some(gap) = index.gaps.last_mut() {
+                gap["right_id"] = json!(seg.segment_id);
+                gap["confidence"] = json!(if changed { "confirmed" } else { "unverified" });
+                gap["reason"] = json!(seg.reason);
+                gap["issuer_relation"] = json!("unknown");
+            }
+            if current.is_some() {
+                owner = current
+            }
+            streak = 0;
+            stale = 0;
+            exempt = false;
+        }
+        if stale > 0
+            && let Some(seg) = items.last()
+        {
+            index.gaps.push(
+                json!({"symbol":symbol,"left_id":seg.segment_id,"right_id":null,
+                "last_session":seg.end,"next_session":null,"as_of":last,"missing_sessions":stale,
+                "eligible_streak":streak,"threshold":threshold,"whole_months":null,
+                "hint":"missing_data","confidence":"unverified"}),
+            );
+        }
+        for (i, mut seg) in items.into_iter().rev().enumerate() {
+            seg.aliases.push(Alias {
+                symbol: symbol.into(),
+                start: seg.start,
+                end: seg.end,
+            });
+            let key = if i == 0 {
+                symbol.into()
+            } else {
+                format!("{symbol}@{}", seg.segment_id)
+            };
+            index.items.insert(key, seg);
+        }
+        index.snapshot = sha256_hex(&serde_json::to_vec(&(&index, evidence))?);
+        Ok(index)
+    }
+}
+impl PanelBuilder {
+    pub(crate) fn partition_segments(&mut self, index: &Index) -> Result<()> {
+        for (symbol, rows) in &self.rows {
+            ensure!(
+                rows.windows(2).all(|w| w[0].0 < w[1].0),
+                "identity_conflict duplicate or out-of-order bars {symbol}"
+            );
+        }
+        for (key, seg) in &index.items {
+            let sym = &seg.display_symbol;
+            if key == sym {
+                continue;
+            }
+            let Some(rows) = self.rows.get_mut(sym) else {
+                continue;
+            };
+            let cut = rows.partition_point(|(bar, _)| date(*bar) < seg.start);
+            let end = rows.partition_point(|(bar, _)| date(*bar) <= seg.end);
+            if cut == end {
+                continue;
+            }
+            let moved = rows.drain(cut..end).collect();
+            self.rows.insert(key.clone(), moved);
+            if let Some(vals) = self.extra_rows.get_mut(sym) {
+                let moved = vals.drain(cut..end).collect();
+                self.extra_rows.insert(key.clone(), moved);
+            }
+            for cat in self.categorical.values_mut() {
+                if let Some(vals) = cat.rows.get_mut(sym) {
+                    let moved = vals.drain(cut..end).collect();
+                    cat.rows.insert(key.clone(), moved);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Vec<Date> {
+        Date::from_ymd_opt(2024, 1, 2)
+            .unwrap()
+            .iter_days()
+            .filter(|d| session(*d))
+            .take(132)
+            .collect()
+    }
+    #[test]
+    fn exact_threshold_and_interrupted_coverage() {
+        let days = sample();
+        for (n, threshold, count) in [
+            (63, 63, 1),
+            (64, 63, 2),
+            (1, 0, 2),
+            (126, 126, 1),
+            (127, 126, 2),
+        ] {
+            let coverage = days[..n + 2].iter().copied().collect();
+            let prices = BTreeSet::from([days[0], days[n + 1]]);
+            let index =
+                Index::scan("daily", "US:META", &coverage, &prices, &[], threshold).unwrap();
+            assert_eq!(index.items.len(), count);
+            assert_eq!(index.gaps[0]["missing_sessions"], n);
+        }
+        let mut coverage: BTreeSet<_> = days[..83].iter().copied().collect();
+        let prices = BTreeSet::from([days[0], days[82]]);
+        coverage.remove(&days[41]);
+        let idx = Index::scan("daily", "US:NLST", &coverage, &prices, &[], 63).unwrap();
+        assert_eq!(idx.items.len(), 1);
+        assert_eq!(idx.gaps[0]["eligible_streak"], 40);
+        coverage.insert(days[41]);
+        let halt = json!({"status":"halted","valid_from":days[1],"valid_to":days[82],"known_at":"2023-12-31"});
+        assert_eq!(
+            Index::scan("daily", "US:RSX", &coverage, &prices, &[halt], 63)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn late_evidence_conflicts_and_point_observations() {
+        let days = sample();
+        let coverage = days[..6].iter().copied().collect();
+        let prior = json!({"composite_figi":"BBG000000001","valid_from":days[0],"valid_to":days[2],"known_at":"2023-12-31"});
+        let next = json!({"composite_figi":"BBG000000002","valid_from":days[2],"known_at":format!("{}T10:30:00Z",days[4])});
+        let index = Index::scan(
+            "daily",
+            "US:ANT",
+            &coverage,
+            &coverage,
+            &[prior.clone(), next.clone()],
+            63,
+        )
+        .unwrap();
+        assert_eq!(index.items.len(), 2);
+        let old = index.items.values().find(|i| i.start == days[0]).unwrap();
+        assert_eq!(old.exit.as_ref().unwrap().day, days[4]);
+        assert_eq!(old.exit.as_ref().unwrap().reason(), "data_end_liquidation");
+        let mut conflict = prior.clone();
+        conflict["valid_to"] = Value::Null;
+        assert!(
+            Index::scan(
+                "daily",
+                "US:ANT",
+                &coverage,
+                &coverage,
+                &[conflict, next],
+                63
+            )
+            .is_err()
+        );
+        let obs = json!({"alpaca_asset_id":"12345678-1234-4123-8123-123456789abc","known_at":"2024-01-02T21:35:00Z","observed_at":"2024-01-02T21:35:00Z","valid_from":null,"valid_to":null});
+        assert!(!active(&obs, days[0]) && !active(&obs, days[1]));
+        assert!(security(&json!({"cik":"0000000001","alpaca_asset_id":"invalid"})).is_none());
+    }
+    #[test]
+    fn backfill_extensions_and_corrections_preserve_or_retire_keys() {
+        let days = sample();
+        let coverage = days[..70].iter().copied().collect();
+        let base = Index::scan(
+            "daily",
+            "US:ANT",
+            &coverage,
+            &BTreeSet::from([days[1], days[69]]),
+            &[],
+            126,
+        )
+        .unwrap();
+        let mut extended = Index::scan(
+            "daily",
+            "US:ANT",
+            &coverage,
+            &BTreeSet::from([days[0], days[1], days[69]]),
+            &[],
+            126,
+        )
+        .unwrap();
+        extended.reconcile(&base);
+        let id = &base.items["US:ANT"].segment_id;
+        assert_eq!(&extended.items["US:ANT"].segment_id, id);
+        let mut split = Index::scan(
+            "daily",
+            "US:ANT",
+            &coverage,
+            &BTreeSet::from([days[0], days[1], days[69]]),
+            &[],
+            63,
+        )
+        .unwrap();
+        split.reconcile(&extended);
+        assert_eq!(split.retired[id].len(), 2);
+        assert!(split.items.values().all(|s| &s.segment_id != id));
+    }
+
+    #[test]
+    fn rename_follows_security_not_issuer() {
+        let days = sample();
+        let coverage = days[..6].iter().copied().collect();
+        let mut index = Index::scan(
+            "daily",
+            "US:FB",
+            &coverage,
+            &days[..3].iter().copied().collect(),
+            &[],
+            63,
+        )
+        .unwrap();
+        let old = index.items["US:FB"].segment_id.clone();
+        let entry:qb_adapter_sdk::InstrumentEntry=serde_json::from_value(json!({"symbol":"US:META","start":days[3],"end":days[5],
+ "identity_evidence":[{"event":"rename","previous_symbol":"US:FB","known_at":"2023-12-31","valid_from":days[3]}]})).unwrap();
+        index.items.extend(
+            Index::scan(
+                "daily",
+                "US:META",
+                &coverage,
+                &days[3..6].iter().copied().collect(),
+                &entry.identity_evidence,
+                63,
+            )
+            .unwrap()
+            .items,
+        );
+        index.apply_renames(&[entry], None).unwrap();
+        assert_eq!(index.items.len(), 1);
+        let next = &index.items["US:META"];
+        assert_eq!(next.segment_id, old);
+        assert_eq!(next.aliases.len(), 2);
+        assert_eq!(next.reason, "rename");
+    }
+    #[test]
+    fn ant_calendar_reproduces_historical_gap() {
+        let a = "2006-06-08".parse::<Date>().unwrap();
+        let b = "2026-11-19".parse::<Date>().unwrap();
+        let coverage = a
+            .iter_days()
+            .take_while(|d| *d <= b)
+            .filter(|d| session(*d))
+            .collect();
+        let idx = Index::scan(
+            "daily",
+            "US:ANT",
+            &coverage,
+            &BTreeSet::from([a, b]),
+            &[],
+            63,
+        )
+        .unwrap();
+        assert_eq!(idx.gaps[0]["missing_sessions"], 5144);
+        assert_eq!(idx.gaps[0]["whole_months"], 245);
+        assert_eq!(idx.gaps[0]["missing_calendar_days"], 7468);
+    }
+}

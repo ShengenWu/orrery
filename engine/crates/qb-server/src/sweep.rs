@@ -1081,6 +1081,7 @@ fn slice_panel(data: &DataManager, panel: &FactorPanel, rows: Range<usize>) -> F
         has_vwap: panel.has_vwap,
         vwap_filled: if panel.vwap_filled.is_empty() || !panel.vwap_filled[cells.clone()].iter().any(|&v| v) { Vec::new() } else { panel.vwap_filled[cells.clone()].to_vec() },
         quality_warnings: panel.quality_warnings,
+        segments: panel.segments.clone(),
         split_adjustments: panel.split_adjustments.iter()
             .filter(|(t, _, _)| rows.contains(t))
             .map(|&(t, s, ratio)| (t - rows.start, s, ratio)).collect(),
@@ -1954,6 +1955,7 @@ mod tests {
 
     fn trade(date: &str, symbol: &str, weight_after: f64) -> TradeRecord {
         TradeRecord {
+            segment: None,
             id: String::new(),
             run_id: String::new(),
             date: date.into(),

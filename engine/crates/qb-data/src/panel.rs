@@ -61,6 +61,7 @@ pub struct MarketPanel {
     /// Number of data-quality warnings the source produced while building this panel.
     pub quality_warnings: usize,
     /// Raw observations sorted by (bar index, symbol index), outside factor inputs and hashes.
+    pub segments: crate::segments::Index,
     pub split_adjustments: Vec<(usize, usize, f64)>,
     /// Bar start times in UTC milliseconds. Daily bars begin at UTC midnight.
     pub bars: Vec<i64>,
@@ -238,9 +239,9 @@ impl MarketPanel {
     }
 
     pub fn symbol_candles(&self, symbol: &str) -> Result<Vec<OhlcvBar>> {
-        let &s = self
-            .symbol_to_idx
-            .get(symbol)
+        let s = self.symbol_to_idx.get(symbol).copied()
+            .or_else(||self.segments.items.iter().filter(|(_,seg)|seg.aliases.iter().any(|a|a.symbol==symbol))
+                .max_by_key(|(_,seg)|seg.end).and_then(|(key,_)|self.symbol_to_idx.get(key).copied()))
             .ok_or_else(|| anyhow!("instrument '{}' has no data in source '{}'", symbol, self.source_id))?;
         let n = self.symbols.len();
         let mut out = Vec::with_capacity(self.n_dates());
@@ -274,6 +275,18 @@ impl MarketPanel {
         None
     }
 
+    /// Resolve literal aliases at the observation, never through today's ticker owner.
+    pub fn resolve_symbol_at(&self, raw:&str, t:usize) -> Option<usize> {
+        if self.segments.items.is_empty(){return self.resolve_symbol(raw)}
+        let full = if raw.contains(':'){raw.to_owned()}else{format!("{}:{}",self.market,raw.to_uppercase())};
+        let mut matches = (0..self.n_symbols()).filter(|&s| {
+            self.segment(s).is_some_and(|seg|seg.segment_id==raw || self.display_at(t,s)==full)
+                && self.close[self.idx(t,s)].is_finite()
+        });
+        let first=matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
     /// Load an external CSV or Parquet artifact (date, symbol, value) aligned to this panel.
     /// Returns the matrix and how many rows fell outside the panel.
     pub fn load_artifact(&self, path: &Path, date_col: &str, symbol_col: &str, value_col: &str) -> Result<(Vec<f64>, usize)> {
@@ -300,7 +313,7 @@ impl MarketPanel {
             let s = rec.get(s_idx).unwrap_or("").trim();
             let v: f64 = rec.get(v_idx).unwrap_or("").trim().parse().unwrap_or(f64::NAN);
             let bar = self.artifact_bar_index(artifact_text_bar_legacy_prefix(d, self.timeframe), path)?;
-            match (bar, self.resolve_symbol(s)) {
+            match (bar, bar.and_then(|t|self.resolve_symbol_at(s,t))) {
                 (Some(ti), Some(si)) => mat[ti * n + si] = v,
                 _ => outside += 1,
             }
@@ -329,7 +342,7 @@ impl MarketPanel {
             let vals = extract_f64_values(b.column_by_name(value_col).unwrap().as_ref(), value_col, path)?;
             for i in 0..b.num_rows() {
                 let bar = self.artifact_bar_index(bars[i], path)?;
-                match (bar, self.resolve_symbol(&syms[i])) {
+                match (bar, bar.and_then(|t|self.resolve_symbol_at(&syms[i],t))) {
                     (Some(ti), Some(si)) => mat[ti * n + si] = vals[i],
                     _ => outside += 1,
                 }
@@ -632,6 +645,7 @@ impl MarketPanel {
             has_vwap: false,
             vwap_filled: Vec::new(),
             quality_warnings: 0,
+            segments: Default::default(),
             split_adjustments: Vec::new(),
             bar_to_idx: bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect(),
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),
@@ -700,6 +714,7 @@ impl CategoricalBuilder {
 /// Accumulates standard bar batches into a panel.
 #[derive(Default)]
 pub struct PanelBuilder {
+    pub(crate) coverage_bars: BTreeSet<i64>,
     pub(crate) timeframe: Timeframe,
     pub(crate) rows: BTreeMap<String, Vec<(i64, Row)>>,
     /// Source fields beyond bars, in first-seen order; `extra_rows` holds their values per row.
@@ -871,7 +886,7 @@ impl PanelBuilder {
         let (bars, bar_ends): (Vec<_>, Vec<_>) = if let Some(timeline) = resampled {
             timeline.values().map(|bar| (bar.start, bar.end)).unzip()
         } else {
-            let mut all_bars = BTreeSet::new();
+            let mut all_bars = self.coverage_bars;
             for rows in self.rows.values() {
                 for (bar, r) in rows {
                     if r.close.is_finite() {
@@ -974,6 +989,7 @@ impl PanelBuilder {
             has_vwap: self.has_vwap,
             vwap_filled,
             quality_warnings,
+            segments: Default::default(),
             split_adjustments: Vec::new(),
             bar_to_idx,
             symbol_to_idx: symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect(),

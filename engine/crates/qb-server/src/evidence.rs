@@ -73,6 +73,8 @@ impl std::error::Error for StrategyDrift {}
 /// inputs without changing the public strategy or request representation.
 #[derive(Serialize, Deserialize)]
 pub(super) struct ReplayInputs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) segmentation: Option<Value>,
     pub(super) universe: UniverseEntry,
     pub(super) signal_factors: Vec<FactorSpec>,
     cost_sensitivity_bps: Vec<f64>,
@@ -493,6 +495,12 @@ impl RunCapture {
             BTreeMap::new()
         };
         let inputs = ReplayInputs {
+            segmentation: (summary.execution.boundary_rules == Some(2)).then(|| json!({
+                "version":1,"calendar_version":"us-v1","gap_threshold_sessions":panel.segments.threshold,
+                "knowledge_policy":"published_or_first_seen","selection":"point_in_time_symbol",
+                "adjustment_policy":"segment_as_of","snapshot":panel.segments.snapshot,
+                "items":panel.segments.items,"gaps":panel.segments.gaps,
+            })),
             universe,
             signal_factors,
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
@@ -508,7 +516,8 @@ impl RunCapture {
             subprocess_overrides: req.strategy.subprocess.as_ref().map(|spec| spec.params.clone()),
         };
         let evidence = RunEvidence {
-            schema_version: 1,
+            segmentation: inputs.segmentation.clone(),
+            schema_version: if inputs.segmentation.is_some() { 2 } else { 1 },
             run_id: summary.run_id.clone(),
             engine_version: env!("CARGO_PKG_VERSION").into(),
             created_at: summary.created_at.clone(),
@@ -614,7 +623,9 @@ fn execution_assumptions<'a>(
     {
         limitations.push(warning.into());
     }
-    if execution.boundary_rules >= Some(1) {
+    if execution.boundary_rules == Some(2) {
+        limitations.push(format!("连续缺失超过 {} 个完整交易日或已确认换主时，按旧段末次收盘价清仓并扣费。陈旧价格可能无法实现。", panel.segments.threshold));
+    } else if execution.boundary_rules >= Some(1) {
         limitations.push("标的数据结束后首根 bar 按末次收盘价强平，因缺少行情不受涨跌停、T+1、整手和成交量参与上限约束".into());
     } else if split_count > 0 {
         limitations.push(format!(
@@ -660,7 +671,7 @@ fn read_verified(store: &Store, id: &str) -> Result<(RunEvidence, String)> {
     let evidence: RunEvidence =
         serde_json::from_value(exact_json(raw)?).map_err(|_| InvalidRunEvidence)?;
     ensure!(
-        evidence.schema_version == 1 && evidence.run_id == id,
+        matches!(evidence.schema_version, 1 | 2) && evidence.run_id == id,
         InvalidRunEvidence
     );
     Ok((evidence, digest))
@@ -693,6 +704,7 @@ pub(super) fn replay(
     let raw = st.store.get_run_replay_json(id)?.ok_or(EvidenceNotFound)?;
     let mut stored = exact_json(&raw)?;
     let inputs = stored_replay_inputs(&mut stored)?;
+    ensure!(evidence.segmentation == inputs.segmentation, InvalidRunEvidence);
     let original: BacktestRunSummary =
         serde_json::from_value(stored).map_err(|_| InvalidRunEvidence)?;
     ensure!(
@@ -768,7 +780,7 @@ pub(super) fn replay(
     )?;
     strategy.validate_native_signals()?;
     ensure!(strategy.execution() == &full.execution, InvalidRunEvidence);
-    let data = st.data.from_snapshot_with_events(
+    let mut data = st.data.from_snapshot_with_events(
         &evidence.source_id,
         source,
         &universe.id,
@@ -776,6 +788,7 @@ pub(super) fn replay(
         auxiliary,
         event_sources,
     )?;
+    if inputs.segmentation.is_none() { data.use_legacy_segments(); }
     st.check_backtest_sources(&evidence.source_id, &universe.id, Some(&inputs.universe))?;
     for id in inputs.event_sources.keys() {
         st.data.require_active_source_if_registered(id)?;

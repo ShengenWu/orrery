@@ -196,6 +196,7 @@ impl StandardAdapter {
             instruments: ranges
                 .into_iter()
                 .map(|(symbol, (start, end))| InstrumentEntry {
+                    identity_evidence: Vec::new(),
                     symbol,
                     start,
                     end,
