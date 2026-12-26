@@ -51,11 +51,12 @@ impl OperatorDoc {
             }
             Function::Lag
             | Function::Rolling
+            | Function::ClassicRolling
             | Function::TimeRank
             | Function::TimeCorr
             | Function::Atr => OperatorKind::TimeSeries,
             Function::Ref => OperatorKind::Reference,
-            Function::CrossSection(_) | Function::Neutralize => OperatorKind::CrossSection,
+            Function::CrossSection(_) | Function::Neutralize | Function::Scale => OperatorKind::CrossSection,
             Function::Group(_) => OperatorKind::Group,
         };
         Self {
@@ -70,7 +71,7 @@ impl OperatorDoc {
 }
 
 use Function::{
-    Atr, BinaryMath, CrossSection, Group, Lag, Neutralize, Ref, Rolling, TernaryMath, TimeCorr,
+    Atr, BinaryMath, ClassicRolling, CrossSection, Group, Lag, Neutralize, Ref, Rolling, Scale, TernaryMath, TimeCorr,
     TimeRank, UnaryMath, UnaryPlus,
 };
 
@@ -82,8 +83,13 @@ pub const OPERATORS: &[OperatorDoc] = &[
     OperatorDoc::new("tanh", UnaryMath, "tanh(x)", "双曲正切。", "tanh(ret)"),
     OperatorDoc::new("pow", BinaryMath, "pow(x, y)", "幂函数，定义域错误或非有限结果返回 `NaN`。", "pow(close, 2)"),
     OperatorDoc::new("ts_decay_linear", Rolling, "ts_decay_linear(x, n)", "最近窗口线性加权均值，最近值权重最大；窗口含缺失值时返回 `NaN`。", "ts_decay_linear(close, 20)"),
-    OperatorDoc::new("ts_argmax", Rolling, "ts_argmax(x, n)", "最近窗口最大值距今的根数，并列时取最近值；有效值不足窗口一半时返回 `NaN`。", "ts_argmax(close, 20)"),
-    OperatorDoc::new("ts_argmin", Rolling, "ts_argmin(x, n)", "最近窗口最小值距今的根数，并列时取最近值；有效值不足窗口一半时返回 `NaN`。", "ts_argmin(close, 20)"),
+    OperatorDoc::new("ts_argmax", ClassicRolling, "ts_argmax(x, n[, mode])", "最大值距今的根数。双参数延续最近并列值，`'first'` 取最早并列值；两者满窗且有效值达到半窗才输出。`'qlib'` 返回可用窗口内从 1 起的最早下标，有有效值时优先返回首个缺失位置。", "ts_argmax(close, 20)"),
+    OperatorDoc::new("ts_argmin", ClassicRolling, "ts_argmin(x, n[, mode])", "最小值的位置，窗口、缺失值与并列规则同 `ts_argmax`。", "ts_argmin(close, 20)"),
+    OperatorDoc::new("ts_slope", ClassicRolling, "ts_slope(x, n[, 'full'])", "对窗口内 K 线序号做最小二乘回归，斜率单位为 x 每根 K 线。保留缺失位置，至少两点；`'full'` 要求满窗且全部有效。", "ts_slope(close, 20)"),
+    OperatorDoc::new("ts_rsquare", ClassicRolling, "ts_rsquare(x, n[, min_std])", "时间回归的决定系数，无量纲。至少两点，样本标准差须大于 min_std（默认 0）。", "ts_rsquare(close, 20, 2e-5)"),
+    OperatorDoc::new("ts_resi", ClassicRolling, "ts_resi(x, n)", "最近值减时间回归拟合值，单位与 x 相同。最新值须有效，至少两点。", "ts_resi(close, 20)"),
+    OperatorDoc::new("ts_quantile", ClassicRolling, "ts_quantile(x, n, q)", "窗口内有限值的线性插值分位数，q 在 0 到 1 之间，至少一个有效值即可输出，单位与 x 相同。", "ts_quantile(close, 20, 0.8)"),
+    OperatorDoc::new("cs_scale", Scale, "cs_scale(x[, a])", "池内有限值按绝对值和缩放至非负目标 a（默认 1），全零截面返回 NaN。", "cs_scale(ret)"),
     OperatorDoc::new("abs", UnaryMath, "abs(x)", "取绝对值。", "abs(ret)"),
     OperatorDoc::new(
         "log",
@@ -151,35 +157,35 @@ pub const OPERATORS: &[OperatorDoc] = &[
     OperatorDoc::new(
         "ts_mean",
         Rolling,
-        "ts_mean(x, n)",
+        "ts_mean(x, n[, 'qlib'])",
         "对最近 `n` 根 K 线的有效值取均值。",
         "ts_mean(close, 20)",
     ),
     OperatorDoc::new(
         "ts_sum",
         Rolling,
-        "ts_sum(x, n)",
+        "ts_sum(x, n[, 'qlib'])",
         "对最近 `n` 根 K 线的有效值求和。",
         "ts_sum(volume, 5)",
     ),
     OperatorDoc::new(
         "ts_std",
         Rolling,
-        "ts_std(x, n)",
+        "ts_std(x, n[, 'qlib'])",
         "对最近 `n` 根 K 线的有效值计算样本标准差，至少需要两个有效值。",
         "ts_std(ret, 20)",
     ),
     OperatorDoc::new(
         "ts_min",
         Rolling,
-        "ts_min(x, n)",
+        "ts_min(x, n[, 'qlib'])",
         "对最近 `n` 根 K 线的有效值取最小值。",
         "ts_min(low, 20)",
     ),
     OperatorDoc::new(
         "ts_max",
         Rolling,
-        "ts_max(x, n)",
+        "ts_max(x, n[, 'qlib'])",
         "对最近 `n` 根 K 线的有效值取最大值。",
         "ts_max(high, 20)",
     ),
@@ -193,14 +199,14 @@ pub const OPERATORS: &[OperatorDoc] = &[
     OperatorDoc::new(
         "ts_rank",
         TimeRank,
-        "ts_rank(x, n)",
+        "ts_rank(x, n[, 'qlib'])",
         "当前值在最近 `n` 根 K 线中的分位排名，按较小值个数加一半同值个数、再除以有效值个数计算，至少需要两个有效值。",
         "ts_rank(volume, 20)",
     ),
     OperatorDoc::new(
         "ts_corr",
         TimeCorr,
-        "ts_corr(x, y, n)",
+        "ts_corr(x, y, n[, 'qlib'])",
         "最近 `n` 根 K 线的 Pearson 相关系数，至少需要三对有效值。",
         "ts_corr(ret, volume, 20)",
     ),
@@ -320,6 +326,8 @@ pub fn factor_dsl_guide() -> String {
     }
 
     guide.push_str(r#"
+滚动均值、求和、标准差、最值、排名及相关系数的 `'qlib'` 参数启用 Alpha158 口径。该口径允许未满窗口并跳过缺失值，标准差使用样本口径，百分比排名使用平均名次除以有效样本数，相关至少需要两对且两个序列的样本标准差须大于 `2e-5`。缺省参数沿用各算子的原窗口规则。
+
 ## 4. 工作区字段与分类中性化
 
 - 在目标工作区调用 MCP 的 `list_sources` 查看数据源和事件源。检查每个源的 `fields`、`categorical_fields` 和状态，再按字段名写公式。事件字段按可用时间对齐到行情 K 线，也可通过 `<字段>_count` 读取每根 K 线内该字段的有效事件数。
@@ -358,6 +366,7 @@ mod tests {
             "ts_ema",
             "ts_rank",
             "ts_corr",
+            "ts_slope", "ts_rsquare", "ts_resi", "ts_quantile", "cs_scale",
             "atr",
             "ref",
             "cs_rank",

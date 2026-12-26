@@ -397,6 +397,12 @@ fn tool_definitions() -> Value {
     let source_frequencies = json!([
         qb_schema::Timeframe::D1, qb_schema::Timeframe::H4, "1h", "5m", "1m", "events"
     ]);
+    let mut classic_try_schema = eval_input_schema.clone();
+    classic_try_schema["required"] = json!(["library", "id", "hypothesis_id"]);
+    let classic_try_properties = classic_try_schema["properties"].as_object_mut().unwrap();
+    classic_try_properties.remove("factor_id");
+    classic_try_properties.insert("library".into(), json!({"type": "string"}));
+    classic_try_properties.insert("id".into(), json!({"type": "string"}));
     let factor_input_schema = mcp_input_schema(&exported, "FactorSpec", &["requires", "scope", "coverage"]);
     let mut backtest_input_schema = mcp_input_schema(&exported, "BacktestRequest", &[]);
     backtest_input_schema["properties"]["hypothesis_id"]["description"] = json!("ID of an open hypothesis. Use create_hypothesis before the first trial.");
@@ -769,6 +775,37 @@ fn tool_definitions() -> Value {
     ]);
     tools.as_array_mut().unwrap().extend([
         json!({
+            "name": "list_classic_factors",
+            "annotations": { "readOnlyHint": true },
+            "description": "Browse the built-in daily factor catalog without recording a trial. The default page size is 30. Optionally check source field availability.",
+            "inputSchema": {"type":"object","properties":{
+                "library":{"type":"string","enum":["alpha101","alpha158","alpha191"]},
+                "source_id":{"type":"string"},
+                "offset":{"type":"integer","minimum":0},
+                "limit":{"type":"integer","minimum":1,"maximum":100}
+            }}
+        }),
+        json!({
+            "name": "get_classic_factor",
+            "annotations": { "readOnlyHint": true },
+            "description": "Read one classic formula, citation, required fields and support status without recording a trial.",
+            "inputSchema": {"type":"object","required":["library","id"],"properties":{
+                "library":{"type":"string"},"id":{"type":"string"},"source_id":{"type":"string"}
+            }}
+        }),
+        json!({
+            "name": "try_classic_factor",
+            "description": "Evaluate a supported classic formula on daily bars, using the usual research trial and hypothesis rules.",
+            "inputSchema": classic_try_schema
+        }),
+        json!({
+            "name": "adopt_classic_factor",
+            "description": "Copy a supported classic formula into this workspace with its source citation and evaluation history.",
+            "inputSchema": {"type":"object","required":["library","id"],"properties":{
+                "library":{"type":"string"},"id":{"type":"string"}
+            }}
+        }),
+        json!({
             "name": "evaluate_factor_horizons",
             "description": "Evaluate up to four holding periods in a single request. Returns Pearson and Spearman IC, Newey-West t statistics, and staggered curves for periods above one bar. Only the primary holding period is recorded as a research trial. The hypothesis and OOS rules match evaluate_factor, and dated series are point counts unless include_series is true.",
             "inputSchema": horizons_input_schema
@@ -1122,7 +1159,7 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         let name = normalize_creator(spec.get("created_by"));
         spec.insert("created_by".into(), json!(name));
     }
-    let include_series = if matches!(name, "evaluate_factor" | "evaluate_factor_horizons" | "factor_correlation" | "get_chart_bundle") {
+    let include_series = if matches!(name, "evaluate_factor" | "try_classic_factor" | "evaluate_factor_horizons" | "factor_correlation" | "get_chart_bundle") {
         match args.as_object_mut().and_then(|args| args.remove("include_series")) {
             Some(Value::Bool(include)) => include,
             None => false,
@@ -1310,6 +1347,48 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
             let body: Map<_, _> = ["tags", "archived"].into_iter()
                 .filter_map(|key| args.get(key).map(|value| (key.into(), value.clone()))).collect();
             request(reqwest::Method::PATCH, target.into()).json(&body).send().await?
+        }
+        "list_classic_factors" => {
+            let mut req = get("/api/v1/classic-factors");
+            for key in ["library", "source_id"] {
+                if let Some(value) = args.get(key).and_then(Value::as_str) {
+                    req = req.query(&[(key, value)]);
+                }
+            }
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(30).clamp(1, 100);
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            req.query(&[("limit", limit), ("offset", offset)]).send().await?
+        }
+        "get_classic_factor" | "try_classic_factor" | "adopt_classic_factor" => {
+            let library = s("library");
+            let id = s("id");
+            ensure!(!library.is_empty() && !id.is_empty(), "library and id are required");
+            let mut target = reqwest::Url::parse(&url("/api/v1/classic-factors"))?;
+            {
+                let mut segments = target.path_segments_mut().map_err(|_| anyhow!("invalid engine URL"))?;
+                segments.extend([library.as_str(), id.as_str()]);
+                match name {
+                    "try_classic_factor" => { segments.push("try"); }
+                    "adopt_classic_factor" => { segments.push("adopt"); }
+                    _ => {}
+                }
+            }
+            match name {
+                "get_classic_factor" => {
+                    let mut req = request(reqwest::Method::GET, target.into());
+                    if let Some(source) = args.get("source_id").and_then(Value::as_str) {
+                        req = req.query(&[("source_id", source)]);
+                    }
+                    req.send().await?
+                }
+                "try_classic_factor" => {
+                    let body = args.as_object_mut().unwrap();
+                    body.remove("library");
+                    body.remove("id");
+                    request(reqwest::Method::POST, target.into()).json(&body).send().await?
+                }
+                _ => request(reqwest::Method::POST, target.into()).json(&json!({})).send().await?,
+            }
         }
         "validate_factor" => post("/api/v1/factors/validate").json(&args).send().await?,
         "register_factor" | "create_factor" => post("/api/v1/factors").json(&args).send().await?,
@@ -1535,7 +1614,7 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         .and_then(|value| value.parse::<u64>().ok());
     let mut body = engine_json(resp).await?;
     match name {
-        "evaluate_factor" | "factor_correlation" if !include_series => {
+        "evaluate_factor" | "try_classic_factor" | "factor_correlation" if !include_series => {
             summarize_array(&mut body, "ic_series");
             summarize_curve_points(&mut body, "quantile_curves");
             Ok(body)

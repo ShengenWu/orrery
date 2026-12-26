@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod classic;
 mod hypothesis;
 
 #[path = "scaffold.rs"]
@@ -148,6 +149,9 @@ enum LabelsCmd {
 
 #[derive(Subcommand)]
 enum FactorCmd {
+    /// Browse, try, and adopt built-in formulas.
+    #[command(subcommand)]
+    Classic(classic::ClassicCmd),
     /// Validate the DSL expression and optionally check a registered source's fields.
     Validate {
         #[arg(allow_negative_numbers = true)]
@@ -361,6 +365,9 @@ fn main() -> Result<()> {
         Commands::Workspace(command) => workspace_cmd(command),
         Commands::Hypothesis(command) => tokio::runtime::Runtime::new()?.block_on(hypothesis::run(command)),
         Commands::Labels(command) => tokio::runtime::Runtime::new()?.block_on(labels_cmd(command)),
+        Commands::Factor(FactorCmd::Classic(command)) => {
+            tokio::runtime::Runtime::new()?.block_on(classic::run(command))
+        }
         Commands::Factor(FactorCmd::Validate { expression, source, workspace }) => {
             tokio::runtime::Runtime::new()?.block_on(validate_factor(expression, source, &workspace))
         }

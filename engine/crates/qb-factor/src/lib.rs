@@ -1,3 +1,5 @@
+pub mod classic;
+
 use anyhow::{Result, anyhow, bail};
 use qb_data::{
     MarketPanel,
@@ -37,6 +39,7 @@ pub fn enrich_factor(spec: &mut FactorSpec, workspace_root: &Path) -> Result<()>
 
 /// Refuse to run a factor on a panel that lacks a field it needs (never silently produce NaN).
 pub fn check_requirements(panel: &MarketPanel, spec: &FactorSpec) -> Result<()> {
+    classic::check_panel(panel, spec)?;
     check_fields(panel, &spec.id, &spec.requires)
 }
 
@@ -71,6 +74,7 @@ pub fn compute_factor_with_context(
     workspace_root: &Path,
     ctx: &EvalContext<'_>,
 ) -> Result<Vec<f64>> {
+    classic::check_panel(panel, spec)?;
     match &spec.source {
         FactorSource::Dsl { expression } => {
             let a = qb_dsl::analyze(expression).map_err(|e| anyhow!("DSL error in '{}': {}", spec.id, e))?;
@@ -133,6 +137,7 @@ pub fn compute_factor_cached_with_context(
     workspace_root: &Path,
     load_intraday: impl FnOnce() -> Result<std::collections::BTreeMap<qb_dsl::IntradayKey, Vec<f64>>>,
 ) -> Result<Arc<Vec<f64>>> {
+    classic::check_panel(panel, spec)?;
     let artifact = match &spec.source {
         FactorSource::Dsl { .. } => None,
         FactorSource::Artifact { path, .. } => Some(artifact_path(path, workspace_root)),
