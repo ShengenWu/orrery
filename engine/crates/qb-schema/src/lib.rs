@@ -79,7 +79,7 @@ pub struct SourceInfo {
     pub name: String,
     /// `US` / `CN` / `HK` / `CRYPTO`.
     pub market: String,
-    /// `1d` / `1h` / `5m` / `1m`.
+    /// `1w` / `1d` / `4h` / `1h` / `15m` / `5m` / `1m`, or `events`.
     pub frequency: String,
     pub timezone: String,
     pub currency: String,
@@ -1384,7 +1384,7 @@ pub struct SubSeries {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ChartBundle {
     pub source_id: String,
-    /// `1d`, or `1m` / `5m` / `1h`: then candle `time` is the bar's open as UTC epoch seconds.
+    /// At `1m` / `5m` / `15m` / `1h`, candle `time` is the bar's open as UTC epoch seconds.
     #[serde(default = "default_frequency")]
     pub frequency: String,
     /// IANA timezone of the source (e.g. `America/New_York`, `Asia/Shanghai`, `UTC`).

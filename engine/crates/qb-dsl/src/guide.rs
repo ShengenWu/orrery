@@ -289,7 +289,7 @@ pub fn factor_dsl_guide() -> String {
 - 在公式开头依次写 `let 名称 = 表达式;`，最后写主体，例如 `let avg = ts_mean(close, 20); close / avg - 1`。绑定可以引用先前定义的名称，名称须避开内置函数和当前面板字段。
 - `x[0]` 直接取 `x`，`x[1]` 等同 `ts_delay(x, 1)`。滞后索引使用非负整数字面量，也可写 `close["5d"]`。时序函数的 `n` 使用正整数 K 线数，或带引号的正整数时长，例如 `ts_mean(close, "20d")`。时长支持 `d`、`w`，按面板周期和市场换算。周线面板支持周级时长。`atr` 也接受 `atr(14d)` 这样的无引号时长。
 - `tf(target, expr)` 是多周期语法，例如 `tf("1w", close)`。目标是严格更粗的 `"4h"`、`"1d"` 或 `"1w"`，逐根对齐到最近已完成的目标周期 K 线。
-- `intraday(fine, expr, reducer)` 是盘中聚合语法，例如 `intraday("5m", ts_std(ret, 12), "last")`。`fine` 必须是源的原生频率 `"1m"`、`"5m"` 或 `"1h"`，主面板选择更粗的周期。`reducer` 可用 `"sum"`、`"mean"`、`"std"`、`"last"`、`"first"`，在每根主 K 线内聚合有限值。盘中表达式只用整数窗口，禁止截面、分组和多周期语法。`tf` 内也禁止 `intraday`。
+- `intraday(fine, expr, reducer)` 是盘中聚合语法，例如 `intraday("5m", ts_std(ret, 12), "last")`。`fine` 必须是源的原生频率 `"1m"`、`"5m"`、`"15m"` 或 `"1h"`，主面板选择更粗的周期。`reducer` 可用 `"sum"`、`"mean"`、`"std"`、`"last"`、`"first"`，在每根主 K 线内聚合有限值。盘中表达式只用整数窗口，禁止截面、分组和多周期语法。`tf` 内也禁止 `intraday`。
 - `pos.*` 和 `portfolio.*` 状态变量只用于支持持仓或组合状态的策略表达式。
 
 ## 2. 算子

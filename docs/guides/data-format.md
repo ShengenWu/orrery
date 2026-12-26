@@ -18,18 +18,18 @@ Orrery 不复制数据。每个数据源注册时声明「原始数据在哪」�
 | `split_ratio` | f64 | | 当日拆股比例（2 表示 1 拆 2） |
 
 - 市场：`US`、`CN`、`HK`、`CRYPTO`。
-- 频率：`1d`、`1h`、`5m`、`1m`。目前因子评估和回测只在日线（`1d`）上运行。
+- 频率：`1w`、`1d`、`4h`、`1h`、`15m`、`5m`、`1m`。周线、日线和四小时线可直接用于研究；更细的源需要指定 `4h`、`1d` 或 `1w` 目标周期。
 - 复权口径（注册时声明）：`raw` 不复权，`split` 仅拆股调整，`total_return` 拆股和分红都已调整。
 
 ## 2. 用 `standard` 适配器时的文件要求
 
-- 文件格式：Parquet（推荐）或 CSV，放在注册的 `path` 目录下（只读一层，不递归）。
+- 文件格式：Parquet（推荐）或 CSV，`path` 可直接指向单文件，或指向只读一层的目录。单文件模式只读取指定文件。
 - 布局 `layout`：
   - `long`：一个或多个文件，每行一根 K 线，必须有 `symbol` 列。
   - `per_symbol`：一个标的一个文件，文件名就是代码（`AAPL.parquet` → `US:AAPL`），可以没有 `symbol` 列。
-- Parquet 列类型：`ts` 为 `date32`（日线）或 `timestamp`（日内，任意精度，按 UTC 解释）；价格量列为 `float64`；`symbol` 为 `utf8`。
+- Parquet 列类型：`ts` 为 `date32`（日线和周线）或 `timestamp`（日内，任意精度，按 UTC 解释）；价格量列为 `float64`；`symbol` 为 `utf8`。
 - Parquet 分类列：可用 `sector`、`industry` 等列记录每根 K 线的类别。适配器从首个文件识别类型为 `utf8`、`large_utf8` 或 `dictionary<_, utf8|large_utf8>` 的分类列。列名须避开 `symbol`、`ts`、标准 K 线列以及衍生列 `ret`、`adv20`。`categorical_fields` 声明分类列，`fields` 声明数值列，两者互斥。后续文件缺少已声明的分类列时，该列值为空（null）。
-- CSV：日线 `ts` 写 `YYYY-MM-DD`；日内写 RFC 3339（如 `2024-01-02T14:30:00Z`）。本轮 CSV 不支持分类列，除 `symbol`、`ts` 外只读取数值列。
+- CSV：日线和周线 `ts` 写 `YYYY-MM-DD`；日内写 RFC 3339（如 `2024-01-02T14:30:00Z`）。本轮 CSV 不支持分类列，除 `symbol`、`ts` 外只读取数值列。
 
 ### 扩展数值列
 

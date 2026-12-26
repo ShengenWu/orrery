@@ -393,10 +393,7 @@ fn tool_definitions() -> Value {
         "description": "Holding period in horizons to record as the research trial."
     }));
     let timeframes = &eval_input_schema["properties"]["timeframe"]["enum"];
-    // Native source frequencies and resampling targets only overlap at daily and four-hour bars.
-    let source_frequencies = json!([
-        qb_schema::Timeframe::D1, qb_schema::Timeframe::H4, "1h", "5m", "1m", "events"
-    ]);
+    let source_frequencies = json!(["1w", "1d", "4h", "1h", "15m", "5m", "1m", "events"]);
     let mut classic_try_schema = eval_input_schema.clone();
     classic_try_schema["required"] = json!(["library", "id", "hypothesis_id"]);
     let classic_try_properties = classic_try_schema["properties"].as_object_mut().unwrap();
@@ -447,7 +444,7 @@ fn tool_definitions() -> Value {
                 "timezone": { "type": "string", "description": "e.g. America/New_York, Asia/Shanghai, UTC" },
                 "currency": { "type": "string" },
                 "adjustment": { "type": "string", "enum": ["raw", "split", "total_return"] },
-                "path": { "type": "string", "description": "Absolute raw data directory" },
+                "path": { "type": "string", "description": "Absolute raw data directory or a single standard CSV/Parquet file" },
                 "adapter": { "type": "string", "description": "`standard`, an adapter executable, or an adapter cargo project directory" },
                 "adapter_args": { "type": "object", "description": "Extra --key value args, e.g. {\"layout\": \"long\"} for standard", "additionalProperties": { "type": "string" } },
                 "force": { "type": "boolean", "default": false }
@@ -804,6 +801,16 @@ fn tool_definitions() -> Value {
             "inputSchema": {"type":"object","required":["library","id"],"properties":{
                 "library":{"type":"string"},"id":{"type":"string"}
             }}
+        }),
+        json!({
+            "name": "alpaca_status",
+            "description": "Show runtime refresh state for workspace-managed Alpaca sources.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "alpaca_curated",
+            "description": "Show ordered Alpaca stock and ETF example lists and their coverage caveat.",
+            "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
             "name": "evaluate_factor_horizons",
@@ -1223,6 +1230,8 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         "list_datasets" => get("/api/v1/datasets").send().await?,
         "get_workspace" => get("/api/v1/workspace").send().await?,
         "list_sources" => get("/api/v1/sources").send().await?,
+        "alpaca_status" => get("/api/v1/alpaca/status").send().await?,
+        "alpaca_curated" => get("/api/v1/alpaca/curated").send().await?,
         "list_universes" => get("/api/v1/universes").send().await?,
         "list_instruments" => {
             let mut req = get(&format!("/api/v1/sources/{}/instruments", s("source_id")));

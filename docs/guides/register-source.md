@@ -20,6 +20,8 @@ qb source register vendor_daily \
   --path /Volumes/data/vendor/daily --adapter standard --arg layout=long
 ```
 
+标准 CSV 或 Parquet 也可直接把单个文件传给 `--path`。文件名为标的代码时选 `layout=per_symbol`，文件内有 `symbol` 列时选 `layout=long`。
+
 MCP：`register_source`，参数同上（`adapter_args` 里放 `layout` 等额外键）。注册时会自动抽样校验：启动适配器、列出标的、读几个标的和最近一周全市场，检查格式。不通过就不写入，并返回具体问题。
 
 注册后可以：

@@ -520,8 +520,8 @@ impl Parser<'_> {
         let Token::Str(fine) = self.bump() else {
             return Err(invalid_intraday("first argument must be a fine frequency string literal"));
         };
-        if !matches!(fine.as_str(), "1m" | "5m" | "1h") {
-            return Err(invalid_intraday("fine frequency must be '1m', '5m' or '1h'"));
+        if !matches!(fine.as_str(), "1m" | "5m" | "15m" | "1h") {
+            return Err(invalid_intraday("fine frequency must be '1m', '5m', '15m' or '1h'"));
         }
         if !matches!(self.bump(), Token::Comma) || matches!(self.peek(), Token::RParen) {
             return Err(invalid_intraday("expected 3 arguments"));

@@ -104,7 +104,7 @@ pub struct SourceDescription {
 
 impl SourceDescription {
     pub fn is_daily(&self) -> bool {
-        self.frequency == "1d"
+        matches!(self.frequency.as_str(), "1d" | "1w")
     }
 }
 

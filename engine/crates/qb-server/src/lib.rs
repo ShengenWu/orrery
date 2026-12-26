@@ -1,5 +1,6 @@
 mod classic;
 mod labels;
+mod alpaca;
 mod probe;
 mod factor_check;
 mod analytics;
@@ -111,6 +112,7 @@ impl PreviewSessions {
 }
 
 pub struct EngineState {
+    alpaca: alpaca::RefreshService,
     pub workspace_root: PathBuf,
     pub config: WorkspaceConfig,
     pub data: DataManager,
@@ -284,8 +286,9 @@ fn intraday_bars_per_day(market: &str, fine: &str) -> usize {
     let bar_minutes = match fine {
         "1m" => 1,
         "5m" => 5,
+        "15m" => 15,
         "1h" => 60,
-        _ => unreachable!("the DSL only accepts 1m, 5m and 1h"),
+        _ => unreachable!("unsupported intraday frequency"),
     };
     minutes.div_ceil(bar_minutes)
 }
@@ -444,6 +447,7 @@ impl EngineState {
         let state_dir = config.state_dir_path(workspace_root);
         let store = Store::open(&state_dir)?;
         let data = DataManager::open_for_workspace(registry_path, workspace_root, state_dir.join("datasets"))?;
+        let alpaca = alpaca::RefreshService::new(&state_dir, &data.registry())?;
         if let Some(u) = &config.workspace.default_universe {
             if data.registry().universes.get(u).is_none() {
                 tracing::warn!("default_universe '{}' is not registered in {}", u, registry_path.display());
@@ -452,6 +456,7 @@ impl EngineState {
         let (events_tx, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
+            alpaca,
             workspace_root: workspace_root.to_path_buf(),
             config,
             data,
@@ -472,6 +477,14 @@ impl EngineState {
 
     pub fn request_shutdown(&self) {
         self.shutdown_tx.send_replace(true);
+    }
+
+    pub fn start_alpaca_scheduler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        alpaca::start(self.clone())
+    }
+
+    pub fn start_alpaca_stdin_control(self: &Arc<Self>) -> tokio::sync::oneshot::Receiver<()> {
+        alpaca::stdin_control(self.clone())
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -1961,6 +1974,7 @@ fn operation_error(error: anyhow::Error) -> ApiError {
 pub fn build_router(state: Arc<EngineState>) -> Router {
     Router::new()
         .merge(datasets::router())
+        .merge(alpaca::router())
         .merge(research::router())
         .merge(labels::router())
         .merge(probe::router())

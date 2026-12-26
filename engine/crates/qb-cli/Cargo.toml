@@ -27,3 +27,7 @@ qb-factor.workspace = true
 qb-adapter-sdk.workspace = true
 qb-adapter-standard.workspace = true
 qb-store.workspace = true
+
+[dev-dependencies]
+arrow-ipc.workspace = true
+uuid.workspace = true
