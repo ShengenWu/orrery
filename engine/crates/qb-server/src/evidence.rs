@@ -500,6 +500,7 @@ impl RunCapture {
                 "knowledge_policy":"published_or_first_seen","selection":"point_in_time_symbol",
                 "adjustment_policy":"segment_as_of","snapshot":panel.segments.snapshot,
                 "panel_digest":panel.snapshot_hash().total_sha256,
+                "binding":panel.segments,
                 "items":panel.segments.items,"gaps":panel.segments.gaps,
             })),
             universe,
@@ -789,7 +790,12 @@ pub(super) fn replay(
         auxiliary,
         event_sources,
     )?;
-    if inputs.segmentation.is_none() { data.use_legacy_segments(); }
+    if let Some(binding)=&inputs.segmentation {
+        if !binding["snapshot"].as_str().unwrap_or_default().is_empty(){
+            let index=serde_json::from_value(binding["binding"].clone()).map_err(|_|anyhow::anyhow!("replay_unavailable"))?;
+            data.freeze_segments(&evidence.source_id,index)?;
+        }
+    }else{data.use_legacy_segments();}
     st.check_backtest_sources(&evidence.source_id, &universe.id, Some(&inputs.universe))?;
     for id in inputs.event_sources.keys() {
         st.data.require_active_source_if_registered(id)?;

@@ -895,6 +895,7 @@ pub struct DataManager {
     reads: ReadCache,
     fresh_reads: bool,
     legacy_segments: bool,
+    frozen_segments: Option<(String,crate::segments::Index)>,
     intraday_chunk_trading_days: AtomicUsize,
     intraday_chunk_max_bytes: AtomicUsize,
     #[cfg(test)]
@@ -1287,6 +1288,12 @@ impl DataManager {
     /// A request-local adapter and panel cache, initialized entirely from frozen definitions.
     pub fn uses_legacy_segments(&self) -> bool { self.legacy_segments }
 
+    pub fn freeze_segments(&mut self,id:&str,index:crate::segments::Index)->Result<()> {
+        ensure!(self.fresh_reads,"segment bindings require a frozen source");
+        self.frozen_segments=Some((id.into(),index));
+        Ok(())
+    }
+
     pub fn use_legacy_segments(&mut self) {
         self.legacy_segments = true;
     }
@@ -1373,7 +1380,7 @@ impl DataManager {
             factors: FactorCache::from_env(),
             reads: ReadCache::open(),
             fresh_reads,
-            legacy_segments: false,
+            legacy_segments: false, frozen_segments:None,
             intraday_chunk_trading_days: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_TRADING_DAYS),
             intraday_chunk_max_bytes: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_MAX_BYTES),
             #[cfg(test)]
@@ -2115,7 +2122,8 @@ impl DataManager {
             .transpose()?.unwrap_or(63);
         let entries = h.instruments(id)?;
         let directory=self.catalog_dir(id,&h.entry);
-        let incarnation=if self.fresh_reads || self.registry_path.as_os_str().is_empty(){None}else{
+        let frozen=self.frozen_segments.as_ref().filter(|(source,_)|source==id).map(|(_,idx)|idx);
+        let incarnation=if self.fresh_reads || self.registry_path.as_os_str().is_empty(){frozen.and_then(|i|i.incarnation.clone())}else{
             match std::fs::read_to_string(directory.join("incarnation")){
                 Ok(token)=>{ensure!(token.len()==64 && token.bytes().all(|b|b.is_ascii_hexdigit()),"invalid catalog incarnation");Some(token)}
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
@@ -2175,6 +2183,16 @@ impl DataManager {
         }
         idx.apply_renames(&entries, None)?;
         idx.snapshot = qb_schema::sha256_hex(&serde_json::to_vec(&(hashes, coverage))?);
+        idx.incarnation=incarnation.clone();
+        idx.input_digest=idx.snapshot.clone();
+        if let Some(saved)=frozen {
+            ensure!(idx.input_digest==saved.input_digest && idx.threshold==saved.threshold,"replay_unavailable");
+            // Restore only authenticated one-to-one keys after recomputing the
+            // source clock, quote digest, evidence, and aliases from fresh reads.
+            idx.reconcile(saved);
+            ensure!(saved.items.iter().all(|(key,s)|idx.items.get(key).is_some_and(|actual|
+                actual.segment_id==s.segment_id && actual.start==s.start && actual.end==s.end)),"replay_unavailable");
+        }
         ensure!(Arc::ptr_eq(&generation, &self.factors.generation()), "snapshot_mismatch");
         if !self.registry_path.as_os_str().is_empty() && !self.fresh_reads {
             std::fs::create_dir_all(&directory)?;
@@ -2962,8 +2980,21 @@ impl DataManager {
         let event_projections = resolved.project(&source_fields);
         source_fields.retain(|field| !resolved.contains_field(field));
         key.event_sources = event_projections.keys().map(|&id| (id.to_owned(), resolved.sources[id].1.clone())).collect();
-        if !self.legacy_segments && let Some((version,idx))=handle.segment_index.lock().unwrap().as_ref()
-            && Arc::ptr_eq(version,&generation) {
+        // Bound the longest possible absence by the entire roster, never by
+        // the requested window. Short sources cannot exceed 63 missing sessions.
+        let indexed = !self.legacy_segments && entry.market=="US" &&
+            (entry.adapter_args.contains_key("gap_threshold_sessions") ||
+             self.frozen_segments.as_ref().is_some_and(|(id,_)|id==source_id) ||
+             handle.instruments(source_id).is_ok_and(|rows|{
+                 let first=rows.iter().filter_map(|r|r.start.parse::<chrono::NaiveDate>().ok()).min();
+                 let last=rows.iter().filter_map(|r|r.end.parse::<chrono::NaiveDate>().ok()).max();
+                 rows.iter().any(|r|!r.identity_evidence.is_empty()) ||
+                    first.zip(last).is_some_and(|(a,b)|a.iter_days().take_while(|d|*d<=b)
+                        .filter(|d|crate::segments::session(*d)).nth(64).is_some())
+             }));
+        if indexed {
+            let idx=self.segment_index(source_id)?;
+            ensure!(Arc::ptr_eq(&generation,&self.factors.generation()),"snapshot_mismatch");
             key.event_sources.push(("__segment_snapshot".into(),idx.snapshot.clone()));
         }
         let check_events = |layers: &RegistryLayers| resolved.check_sources(layers, event_projections.keys().copied());
@@ -3132,22 +3163,6 @@ impl DataManager {
                 }
                 let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
                 check_grants()?;
-                let long_history=|r:&InstrumentEntry|r.start.parse::<chrono::NaiveDate>().ok()
-                    .zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|{
-                        (b-a).num_days()>63 && a.iter_days().take_while(|d|*d<=b)
-                            .filter(|d|crate::segments::session(*d)).nth(64).is_some()
-                    });
-                // Ensure cold and warm projections use the same catalog digest.
-                if !self.legacy_segments && entry.market=="US" && entry.frequency=="1d"
-                    && let Ok(roster)=handle.instruments(source_id)
-                    && (entry.adapter_args.contains_key("gap_threshold_sessions") ||
-                        roster.iter().any(|r|!r.identity_evidence.is_empty()) ||
-                        (entry.adapter=="standard" || (!self.fresh_reads && !self.registry_path.as_os_str().is_empty()
-                                && self.catalog_dir(source_id,entry).is_dir()) || req.start.is_none() || req.end.is_none() || entry.adjustment!="raw"
-                            || roster.windows(2).any(|r|r[0].start!=r[1].start||r[0].end!=r[1].end))
-                            && roster.iter().any(|r|long_history(r))) {
-                    self.segment_index(source_id)?;
-                }
                 let (batches, warning_count) = self.read_cached(source_id, &handle, &req, &generation)?;
 
                 // Fine intraday sources share the H4 Arrow layout, preserving the original UTC millis.
@@ -3160,38 +3175,21 @@ impl DataManager {
                     },
                 )?;
                 let mut segments = crate::segments::Index::default();
-                // Bounded, dense legacy projections need no second adapter read unless
-                // a catalog has already been established or a discontinuity is possible.
-                let indexed=handle.segment_index.lock().unwrap().is_some();
-                let heterogeneous=entry.market=="US" && !self.legacy_segments && handle.instruments(source_id).is_ok_and(|rows|
-                    rows.windows(2).any(|r|r[0].start!=r[1].start || r[0].end!=r[1].end));
-                let inspect_history=entry.adapter=="standard" || indexed || heterogeneous || req.end.is_none() || req.start.is_none() ||
-                    entry.adjustment!="raw" || builder.rows.values().any(|rows|{
-                        let mut previous=None;
-                        for (ms,row) in rows {
-                            if !row.close.is_finite() || row.close<=0.0 {continue}
-                            if previous.is_some_and(|p|*ms-p>64*86400000_i64){return true;}
-                            previous=Some(*ms);
-                        }
-                        previous.zip(end_exclusive).is_some_and(|(a,b)|b-a>64*86400000_i64)
-                    });
                 if !self.legacy_segments && entry.market == "US" && entry.frequency == "1d" && !builder.rows.is_empty() {
                     for rows in builder.rows.values_mut() {
                         for (_, row) in rows {
                             if row.close <= 0.0 {row.close = f64::NAN;}
                         }
                     }
-                    let entries=handle.instruments(source_id).ok();
-                    let needs_index=entries.as_ref().is_some_and(|rows| rows.iter().any(|r|
-                        !r.identity_evidence.is_empty() || inspect_history && long_history(r)))
-                        || entry.adapter_args.contains_key("gap_threshold_sessions");
-                    if needs_index || indexed {
+                    if indexed {
                         let idx=self.segment_index(source_id)?;
                         for (symbol,days) in &idx.conflicts {
                             ensure!(!builder.rows.get(symbol).is_some_and(|rows|rows.iter().any(|(ms,_)|days.contains(&crate::segments::date(*ms)))),"identity_conflict {symbol}");
                         }
                         segments.threshold=idx.threshold;
                         segments.snapshot=idx.snapshot.clone();
+                        segments.input_digest=idx.input_digest.clone();
+                        segments.incarnation=idx.incarnation.clone();
                         segments.segment_adjusted=idx.segment_adjusted;
                         let mut ids=BTreeSet::new();
                         for (key,seg) in &idx.items {
@@ -3210,10 +3208,7 @@ impl DataManager {
                     }
                 }
                 if !self.legacy_segments && entry.market=="US" && entry.frequency!="1d"
-                    && (entry.adapter_args.contains_key("segment_daily_source")
-                        || entry.adapter_args.contains_key("gap_threshold_sessions")
-                        || handle.instruments(source_id).is_ok_and(|rows|rows.iter().any(|r|!r.identity_evidence.is_empty()
-                            || inspect_history && long_history(r)))) {
+                    && (indexed || entry.adapter_args.contains_key("segment_daily_source")) {
                     let daily=entry.adapter_args.get("segment_daily_source").and_then(|v|v.as_str()).unwrap_or(source_id);
                     if entry.adapter_args.contains_key("segment_daily_source"){
                         ensure!(daily!=source_id && self.source_entry(daily)?.frequency=="1d","invalid daily reference");
@@ -3240,6 +3235,8 @@ impl DataManager {
                     segments.gaps=reference.gaps.iter().filter(|gap|gap["left_id"].as_str()
                         .is_some_and(|id|keep.contains(id))).cloned().collect();
                     segments.snapshot=reference.snapshot.clone();
+                    segments.input_digest=reference.input_digest.clone();
+                    segments.incarnation=reference.incarnation.clone();
                     segments.threshold=reference.threshold;
                     segments.segment_adjusted=entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false);
                     builder.partition_segments(&segments)?;

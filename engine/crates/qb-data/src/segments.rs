@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Index {
     pub snapshot: String,
     #[serde(default)]
+    pub input_digest: String,
+    #[serde(default)]
+    pub incarnation: Option<String>,
+    #[serde(default)]
     pub coverage: BTreeSet<Date>,
     #[serde(default)]
     pub conflicts: BTreeMap<String, BTreeSet<Date>>,
@@ -59,6 +63,7 @@ impl Default for Index {
             coverage: BTreeSet::new(),
             conflicts: BTreeMap::new(),
             observations: BTreeMap::new(),
+            input_digest:String::new(),incarnation:None,
             threshold: 63,
             items: BTreeMap::new(),
             gaps: vec![],

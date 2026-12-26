@@ -2023,7 +2023,7 @@ fn reference_cuts(panel:&MarketPanel,args:&[Expr])->Vec<usize>{
     let mut cuts=Vec::new();
     for seg in panel.segments.items.values(){
         for a in &seg.aliases {
-            if refs.contains(a.symbol.as_str()) || refs.contains(seg.segment_id.as_str())
+            if refs.contains(a.symbol.as_str()) || (a.start==seg.start && refs.contains(seg.segment_id.as_str()))
                 || a.symbol.split_once(':').is_some_and(|(_,raw)|refs.contains(raw)) {
                 let start=a.start.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis();
                 let t=panel.bars.partition_point(|&bar|bar<start);
