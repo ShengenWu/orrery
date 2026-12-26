@@ -350,6 +350,7 @@ while IFS= read -r request; do
  case "$request" in
  *'"op":"describe"'*) cat "$3/desc" ;;
  *'"op":"instruments"'*) cat "$3/list" ;;
+ *'"op":"membership"'*) echo '{"ok":true,"result":[{"symbol":"US:OLD","start":"2024-04-01"}]}' ;;
  *'"op":"read"'*) echo '{"ok":true,"stream":true}'; cat "$3/bars" ;;
  *) exit 1 ;;
  esac
@@ -372,7 +373,7 @@ done
         let mut times = vec![];
         for (i, d) in days.iter().enumerate() {
             for h in if freq == "1d" { vec![0] } else { vec![13, 17] } {
-                names.push(if kind == "rename" {
+                names.push(if matches!(kind, "rename" | "reuse") {
                     match i {
                         0..=4 => "US:OLD",
                         5..=9 => "US:NEW",
@@ -395,12 +396,17 @@ done
                     3..=7 => shock,
                     _ => 100.,
                 });
+                if kind == "reuse" && i >= 12 {
+                    names.push("US:OLD");
+                    values.push(999.);
+                    times.push(*times.last().unwrap());
+                }
             }
         }
         let nums = Arc::new(Float64Array::from(values)) as ArrayRef;
         let ts = if freq == "1d" {
             Arc::new(Date32Array::from_iter_values(
-                days.iter().map(|d| d.to_epoch_days()),
+                times.iter().map(|ms| (*ms / 86_400_000) as i32),
             )) as ArrayRef
         } else {
             Arc::new(arrow_array::TimestampMillisecondArray::from(times).with_timezone("UTC"))
@@ -438,8 +444,8 @@ done
                 json!([{"event":"security_change","valid_from":days[12],"known_at":"2024-04-17T17:30:00Z"}])
             }
         };
-        let listing = if kind == "rename" {
-            json!([{"symbol":"US:OLD","start":days[0],"end":days[4]},{"symbol":"US:NEW","start":days[5],"end":days[9],"identity_evidence":[{"event":"rename","valid_from":days[5],"known_at":"2024-03-01","previous_symbol":"US:OLD"}]},{"symbol":"US:NEXT","start":days[10],"end":days[19],"identity_evidence":[{"event":"rename","valid_from":days[10],"known_at":"2024-03-01","previous_symbol":"US:NEW"}]}])
+        let listing = if matches!(kind, "rename" | "reuse") {
+            json!([{"symbol":"US:OLD","start":days[0],"end":if kind=="reuse"{days[19]}else{days[4]},"identity_evidence":if kind=="reuse"{facts}else{json!([])}},{"symbol":"US:NEW","start":days[5],"end":days[9],"identity_evidence":[{"event":"rename","valid_from":days[5],"known_at":"2024-03-01","previous_symbol":"US:OLD"}]},{"symbol":"US:NEXT","start":days[10],"end":days[19],"identity_evidence":[{"event":"rename","valid_from":days[10],"known_at":"2024-03-01","previous_symbol":"US:NEW"}]}])
         } else {
             json!([{"symbol":"US:ANT","start":days[0],"end":days[19],"identity_evidence":facts}])
         };
@@ -452,6 +458,20 @@ done
         state.data.update_registry(|r|{let mut entry=json!({"name":"Fixture","market":"US","frequency":freq,"timezone":"UTC","currency":"USD","adjustment":"raw","path":dir,"adapter":adapter});
  if id=="linked"{entry["segment_daily_source"]=json!("daily");}
  r.sources.insert(id.into(),serde_json::from_value(entry)?);Ok(())}).unwrap();
+    }
+    if kind == "reuse" {
+        state
+            .data
+            .update_registry(|r| {
+                r.universes.insert(
+                    "pit".into(),
+                    serde_json::from_value(
+                        json!({"type":"membership","market":"US","source":"daily"}),
+                    )?,
+                );
+                Ok(())
+            })
+            .unwrap();
     }
     (root, state)
 }
@@ -651,6 +671,38 @@ fn r4_rename_pending() {
         for account in [false, true] {
             let out = scheduled(&p, 0, account, 4);
             assert_eq!(out.trades[0].symbol, "US:NEW");
+        }
+    }
+}
+
+#[test]
+fn r4_chain_reuse_member() {
+    let (_root, st) = dated_fixture("reuse", 100.);
+    let p = st
+        .data
+        .panel(
+            "daily",
+            &UniverseSel::Registered("pit".into()),
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+    let s = p.resolve_symbol_at("US:OLD", 0).unwrap();
+    let other = p.resolve_symbol_at("US:OLD", 12).unwrap();
+    assert_ne!(s, other);
+    assert!(p.is_member(12, s));
+    assert!(!p.is_member(12, other));
+    let key = &p.segment(s).unwrap().segment_id;
+    let fixed = qb_dsl::eval(&p, &format!("ref_segment('{key}',close)")).unwrap();
+    let literal = qb_dsl::eval(&p, "ref('US:OLD',close)").unwrap();
+    assert_eq!(fixed[p.idx(12, s)], 5.);
+    assert_eq!(literal[p.idx(12, s)], 999.);
+    for account in [false, true] {
+        for (signal, alias) in [(4, "US:NEW"), (9, "US:NEXT")] {
+            let out = scheduled(&p, s, account, signal);
+            assert_eq!(out.trades[0].symbol, alias);
+            assert_eq!(&out.trades[0].segment.as_ref().unwrap().segment_id, key);
         }
     }
 }
