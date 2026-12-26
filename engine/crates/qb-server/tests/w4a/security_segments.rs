@@ -339,3 +339,303 @@ fn fixed_reference_survives_rename_and_reuse() {
         assert_eq!(fixed[6], local[6], "{op}");
     }
 }
+
+fn dated_fixture(kind: &str, shock: f64) -> (TestWorkspace, Arc<EngineState>) {
+    let (root, state) = TestWorkspace::open();
+    let adapter = root.0.join("clock");
+    fs::write(
+        &adapter,
+        r#"#!/bin/sh
+while IFS= read -r request; do
+ case "$request" in
+ *'"op":"describe"'*) cat "$3/desc" ;;
+ *'"op":"instruments"'*) cat "$3/list" ;;
+ *'"op":"read"'*) echo '{"ok":true,"stream":true}'; cat "$3/bars" ;;
+ *) exit 1 ;;
+ esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    let days: Vec<_> = NaiveDate::from_ymd_opt(2024, 4, 1)
+        .unwrap()
+        .iter_days()
+        .filter(|d| qb_data::segments::session(*d))
+        .take(20)
+        .collect();
+    for (id, freq) in [("daily", "1d"), ("fine", "4h"), ("linked", "4h")] {
+        let dir = root.0.join(id);
+        fs::create_dir(&dir).unwrap();
+        let mut names = vec![];
+        let mut values = vec![];
+        let mut times = vec![];
+        for (i, d) in days.iter().enumerate() {
+            for h in if freq == "1d" { vec![0] } else { vec![13, 17] } {
+                names.push(if kind == "rename" {
+                    match i {
+                        0..=4 => "US:OLD",
+                        5..=9 => "US:NEW",
+                        _ => "US:NEXT",
+                    }
+                } else {
+                    "US:ANT"
+                });
+                times.push(
+                    d.and_hms_opt(h, if h == 0 { 0 } else { 30 }, 0)
+                        .unwrap()
+                        .and_utc()
+                        .timestamp_millis(),
+                );
+                values.push(match i {
+                    9 => 90.,
+                    11 => 125.,
+                    12 if h == 13 => 131.,
+                    12.. => 5.,
+                    3..=7 => shock,
+                    _ => 100.,
+                });
+            }
+        }
+        let nums = Arc::new(Float64Array::from(values)) as ArrayRef;
+        let ts = if freq == "1d" {
+            Arc::new(Date32Array::from_iter_values(
+                days.iter().map(|d| d.to_epoch_days()),
+            )) as ArrayRef
+        } else {
+            Arc::new(arrow_array::TimestampMillisecondArray::from(times).with_timezone("UTC"))
+                as ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter(vec![
+            ("symbol", Arc::new(StringArray::from(names)) as ArrayRef),
+            ("ts", ts),
+            ("open", nums.clone()),
+            ("high", nums.clone()),
+            ("low", nums.clone()),
+            ("close", nums.clone()),
+            (
+                "volume",
+                Arc::new(Float64Array::from_value(1000., nums.len())) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut writer =
+            StreamWriter::try_new(fs::File::create(dir.join("bars")).unwrap(), &batch.schema())
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let point = |i: usize, uuid: &str| json!({"symbol":"US:ANT","source":id,"alpaca_asset_id":uuid,"observed_at":format!("{}T22:00:00Z",days[i]),"known_at":format!("{}T22:00:00Z",days[i])});
+        let a = point(2, "12345678-1234-4123-8123-123456789abc");
+        let facts = match kind {
+            "points" => json!([a, point(7, "12345678-1234-4123-8123-123456789abd")]),
+            "prefix" => json!([a]),
+            "revoked" => {
+                let mut b = point(7, "12345678-1234-4123-8123-123456789abd");
+                b["revoked"] = json!(true);
+                json!([a, b])
+            }
+            _ => {
+                json!([{"event":"security_change","valid_from":days[12],"known_at":"2024-04-17T17:30:00Z"}])
+            }
+        };
+        let listing = if kind == "rename" {
+            json!([{"symbol":"US:OLD","start":days[0],"end":days[4]},{"symbol":"US:NEW","start":days[5],"end":days[9],"identity_evidence":[{"event":"rename","valid_from":days[5],"known_at":"2024-03-01","previous_symbol":"US:OLD"}]},{"symbol":"US:NEXT","start":days[10],"end":days[19],"identity_evidence":[{"event":"rename","valid_from":days[10],"known_at":"2024-03-01","previous_symbol":"US:NEW"}]}])
+        } else {
+            json!([{"symbol":"US:ANT","start":days[0],"end":days[19],"identity_evidence":facts}])
+        };
+        fs::write(
+            dir.join("list"),
+            format!("{}\n", json!({"ok":true,"result":listing})),
+        )
+        .unwrap();
+        fs::write(dir.join("desc"),format!("{}\n",json!({"ok":true,"result":{"market":"US","frequency":freq,"timezone":"UTC","currency":"USD","adjustment":"raw","natural_order":"by_time","fields":["open","high","low","close","volume"]}}))).unwrap();
+        state.data.update_registry(|r|{let mut entry=json!({"name":"Fixture","market":"US","frequency":freq,"timezone":"UTC","currency":"USD","adjustment":"raw","path":dir,"adapter":adapter});
+ if id=="linked"{entry["segment_daily_source"]=json!("daily");}
+ r.sources.insert(id.into(),serde_json::from_value(entry)?);Ok(())}).unwrap();
+    }
+    (root, state)
+}
+
+fn scheduled(
+    p: &MarketPanel,
+    s: usize,
+    account: bool,
+    signal: usize,
+) -> qb_backtest::BacktestOutput {
+    let mut execution = ExecutionConfig::preset("US");
+    execution.boundary_rules = Some(2);
+    execution.commission_bps = 10.;
+    execution.slippage_bps = 0.;
+    execution.spread_bps = 0.;
+    if account {
+        execution.account = Some(qb_schema::AccountConfig {
+            initial_capital: 10000.,
+            initial_margin_rate: None,
+            maintenance_margin_rate: None,
+        });
+    }
+    let ctx = qb_backtest::RunContext {
+        window: qb_schema::RunWindow {
+            in_sample: [p.bar_label(0), p.bar_label(p.n_dates() - 1)],
+            ..Default::default()
+        },
+        benchmark: p.symbols[s].clone(),
+        execution,
+        cost_sensitivity_bps: vec![],
+    };
+    let mut schedule = vec![false; p.n_dates()];
+    schedule[signal] = true;
+    let mut weights = vec![0.; p.close.len()];
+    weights[p.idx(signal, s)] = 0.5;
+    qb_backtest::run_from_weights_scheduled(
+        p,
+        &weights,
+        Some(&schedule),
+        &[],
+        &preview_fixture(&panel()).summary.spec,
+        &ctx,
+        "fixture",
+        0,
+        vec![],
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn r4_weekly_native_exit() {
+    let (_root, st) = dated_fixture("change", 100.);
+    let p = st
+        .data
+        .factor_panel_at(
+            "daily",
+            &UniverseSel::Symbols(vec!["US:ANT".into()]),
+            None,
+            None,
+            &[],
+            &[],
+            Some(Timeframe::W1),
+        )
+        .unwrap();
+    let old = (0..p.n_symbols())
+        .find(|&s| p.segment(s).unwrap().exit.is_some())
+        .unwrap();
+    assert_eq!(p.close[p.idx(2, old)], 125.);
+    for account in [false, true] {
+        let out = scheduled(&p, old, account, 0);
+        assert_eq!(out.trades.len(), 2);
+        let exit = &out.trades[1];
+        assert_eq!(exit.price, 125.);
+        assert_eq!(exit.date, "2024-04-17");
+        let m = exit.segment.as_ref().unwrap();
+        assert_eq!(m.price_date, "2024-04-16");
+        assert_eq!(m.stale_sessions, 1);
+        assert!(m.fee > 0.);
+        assert!(out.equity_curve.last().unwrap().equity > 1.05);
+    }
+}
+
+#[test]
+fn r4_intraday_publication() {
+    let (_root, st) = dated_fixture("change", 100.);
+    for id in ["fine", "linked"] {
+        let p = st
+            .data
+            .panel(
+                id,
+                &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let old = (0..p.n_symbols())
+            .find(|&s| p.segment(s).unwrap().exit.is_some())
+            .unwrap();
+        assert_eq!(p.close[p.idx(24, old)], 131., "{id}");
+        assert!(p.close[p.idx(25, old)].is_nan());
+        assert!(p.is_member(24, old));
+        for account in [false, true] {
+            let out = scheduled(&p, old, account, 0);
+            assert_eq!(out.trades[1].price, 131.);
+            assert_eq!(out.trades[1].date, p.bar_label(25));
+        }
+    }
+}
+
+#[tokio::test]
+async fn r4_points_reset_at_knowledge() {
+    for kind in ["prefix", "revoked", "points"] {
+        for shock in [100., 5000.] {
+            let (_root, st) = dated_fixture(kind, shock);
+            let p = st
+                .data
+                .panel(
+                    "daily",
+                    &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            let values = qb_dsl::eval(&p, "ts_mean(ref('US:ANT', close),3)").unwrap();
+            assert_eq!(
+                values[p.idx(7, p.resolve_symbol_at("US:ANT", 7).unwrap())],
+                shock
+            );
+            if kind != "points" {
+                assert_eq!(p.n_symbols(), 1);
+            } else {
+                assert!(
+                    p.segments
+                        .gaps
+                        .iter()
+                        .any(|g| g["reason"] == "boundary_unknown")
+                );
+                assert!(values[8 * p.n_symbols()].is_nan());
+                assert_eq!(values[10 * p.n_symbols()], (100. + 90. + 100.) / 3.);
+                let old = p.resolve_symbol_at("US:ANT", 7).unwrap();
+                let Json(chart) = segments::chart(
+                    State(st.clone()),
+                    AxPath(("daily".into(), p.segment(old).unwrap().segment_id.clone())),
+                    Query(serde_json::from_value(json!({})).unwrap()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(chart["candles"].as_array().unwrap().len(), 3);
+                assert!(p.segment(old).unwrap().exit.is_none());
+                assert_ne!(old, p.resolve_symbol_at("US:ANT", 8).unwrap());
+                for account in [false, true] {
+                    assert!(scheduled(&p, old, account, 7).trades.is_empty());
+                }
+            }
+        }
+    }
+}
+#[test]
+fn r4_rename_pending() {
+    let (_root, st) = dated_fixture("rename", 100.);
+    for sym in ["US:OLD", "US:NEXT"] {
+        let p = st
+            .data
+            .panel(
+                "daily",
+                &UniverseSel::Symbols(vec![sym.into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(p.n_symbols(), 1);
+        assert_eq!(p.symbol_candles(sym).unwrap().len(), 20);
+        let key = &p.segment(0).unwrap().segment_id;
+        assert_eq!(
+            qb_dsl::eval(&p, &format!("ts_mean(ref_segment('{key}',close),3)")).unwrap()[5],
+            100.
+        );
+        for account in [false, true] {
+            let out = scheduled(&p, 0, account, 4);
+            assert_eq!(out.trades[0].symbol, "US:NEW");
+        }
+    }
+}

@@ -587,15 +587,41 @@ impl Index {
         let (Some(&first), Some(&last)) = (prices.first(), coverage.last()) else {
             return Ok(index);
         };
+        let mut boundaries = BTreeMap::<Date, Vec<usize>>::new();
         let mut points:Vec<_>=evidence.iter().filter(|v|v["source"]==source && v["symbol"]==symbol
             && v["valid_from"].is_null() && v["valid_to"].is_null() && asset(v).is_some()
+            && v["revoked"] != true && v["status"] != "revoked" && v["event"] != "revoke"
             && v["observed_at"].as_str().and_then(moment).zip(v["known_at"].as_str().and_then(moment)).is_some_and(|(a,b)|a<=b))
-            .map(|v|json!({"alpaca_asset_id":v["alpaca_asset_id"],"observed_at":v["observed_at"],"known_at":v["known_at"]})).collect();
+            .map(|v|json!({"id":v["id"],"revoked_at":v["revoked_at"],"alpaca_asset_id":v["alpaca_asset_id"],"observed_at":v["observed_at"],"known_at":v["known_at"]})).collect();
         if !points.is_empty() {
             points.sort_by_key(|v| v["observed_at"].as_str().and_then(moment));
             points.dedup();
             for pair in points.windows(2) {
                 if pair[0]["alpaca_asset_id"] == pair[1]["alpaca_asset_id"] {
+                    continue;
+                }
+                let known = pair
+                    .iter()
+                    .filter_map(|v| v["known_at"].as_str().and_then(moment))
+                    .max()
+                    .unwrap();
+                if pair.iter().any(|point| {
+                    point["revoked_at"]
+                        .as_str()
+                        .and_then(moment)
+                        .is_some_and(|t| t <= known)
+                        || point["id"].as_str().is_some_and(|id| {
+                            evidence.iter().any(|v| {
+                                v["supersedes"] == id
+                                    && v.get("symbol").is_none_or(|s| s == symbol)
+                                    && v.get("source").is_none_or(|s| s == source)
+                                    && v["known_at"]
+                                        .as_str()
+                                        .and_then(moment)
+                                        .is_some_and(|t| t <= known)
+                            })
+                        })
+                }) {
                     continue;
                 }
                 let left = pair[0]["observed_at"].as_str().and_then(moment).unwrap();
@@ -605,8 +631,13 @@ impl Index {
                     .filter(|&&d| left < us_close(d) && us_close(d) < right)
                     .collect();
                 if let (Some(start), Some(end)) = (uncertain.first(), uncertain.last()) {
+                    // This is a knowledge barrier, never a reconstructed transfer date.
+                    if let Some(&day) = prices.range(date(known)..).find(|&&d| us_close(d) >= known)
+                    {
+                        boundaries.entry(day).or_default().push(index.gaps.len());
+                    }
                     index.gaps.push(json!({"symbol":symbol,"reason":"boundary_unknown","hint":"boundary_unknown",
-                        "confidence":"unverified","start":start,"end":end,"known_at":pair[1]["known_at"]}));
+                        "confidence":"unverified","start":start,"end":end,"known_at":chrono::DateTime::from_timestamp_millis(known).unwrap().to_rfc3339()}));
                 }
             }
             index.observations.insert(symbol.into(), points);
@@ -707,12 +738,19 @@ impl Index {
             if !quoted {
                 continue;
             }
-            let new = items.last().is_none_or(|s| s.exit.is_some());
+            let cuts = boundaries.get(&day);
+            let isolate = cuts.is_some() && items.last().is_some_and(|s| s.exit.is_none());
+            if let (Some(indices), Some(old)) = (cuts, items.last()) {
+                for &i in indices {
+                    index.gaps[i]["left_id"] = json!(old.segment_id);
+                }
+            }
+            let new = isolate || items.last().is_none_or(|s| s.exit.is_some());
             let changed = items
                 .last()
                 .and_then(|s| s.exit.as_ref())
                 .map_or(changed, |e| e.confirmed);
-            let gap_before = !items.is_empty() && (stale > 1 || new);
+            let gap_before = !isolate && !items.is_empty() && (stale > 1 || new);
             if let Some(seg) = items.last().filter(|_| gap_before) {
                 let start = seg.end.succ_opt().unwrap();
                 let mut months =
@@ -726,7 +764,9 @@ impl Index {
                 index.gaps.push(json!({"symbol":symbol,"left_id":seg.segment_id,"last_session":seg.end,"next_session":day,"missing_calendar_days":(day-start).num_days(),"missing_sessions":stale.saturating_sub(1),"eligible_streak":streak,"threshold":threshold,"whole_months":months,"hint":if changed{"security_change"}else if new{"possible_reuse"}else if exempt{cause}else{"short_gap"}}));
             }
             if new {
-                let reason = if changed {
+                let reason = if isolate {
+                    "boundary_unknown"
+                } else if changed {
                     "security_change"
                 } else if !items.is_empty() {
                     "gap_gt_threshold"
@@ -735,7 +775,11 @@ impl Index {
                 } else {
                     "insufficient_evidence"
                 };
-                let anchor = items.last().and_then(|s| s.exit.as_ref()).map(|e| e.day);
+                let anchor = items
+                    .last()
+                    .and_then(|s| s.exit.as_ref())
+                    .map(|e| e.day)
+                    .or(isolate.then_some(day));
                 let id = sha256_hex(format!("{source}\0{symbol}\0{anchor:?}").as_bytes());
                 let share = facts
                     .iter()
@@ -782,6 +826,11 @@ impl Index {
             }
             let seg = items.last_mut().unwrap();
             seg.end = day;
+            if let Some(indices) = cuts {
+                for &i in indices {
+                    index.gaps[i]["right_id"] = json!(seg.segment_id);
+                }
+            }
             for fact in &facts {
                 let hash = sha256_hex(fact.to_string().as_bytes());
                 if !seg.evidence_ids.contains(&hash) {

@@ -3209,7 +3209,7 @@ impl DataManager {
                                 segments.items.insert(key.clone(),seg.clone());
                             }
                         }
-                        segments.gaps=idx.gaps.iter().filter(|g|g["left_id"].as_str().is_some_and(|id|ids.contains(id))).cloned().collect();
+                        segments.gaps=idx.gaps.iter().filter(|g|["left_id","right_id"].iter().any(|k|g[*k].as_str().is_some_and(|id|ids.contains(id)))).cloned().collect();
                         {
                             builder.coverage_bars.extend(idx.coverage.iter().map(|d|d.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis())
                                 .filter(|ms|input_start.is_none_or(|a|*ms>=a)&&end_exclusive.is_none_or(|b|*ms<b)));
@@ -3257,8 +3257,7 @@ impl DataManager {
                             segments.items.insert(key.clone(),seg.clone());
                         }
                     }
-                    segments.gaps=reference.gaps.iter().filter(|gap|gap["left_id"].as_str()
-                        .is_some_and(|id|keep.contains(id))).cloned().collect();
+                    segments.gaps=reference.gaps.iter().filter(|gap|["left_id","right_id"].iter().any(|k|gap[*k].as_str().is_some_and(|id|keep.contains(id)))).cloned().collect();
                     segments.snapshot=reference.snapshot.clone();
                     segments.input_digest=reference.input_digest.clone();
                     segments.incarnation=reference.incarnation.clone();
@@ -3299,7 +3298,7 @@ impl DataManager {
                             return map.get(sym).is_some_and(|ranges| {
                                 ranges.iter().any(|(start, end)| {
                                     let newly_admitted = segment.is_none_or(|seg| {
-                                        !matches!(seg.reason.as_str(), "gap_gt_threshold" | "security_change")
+                                        !matches!(seg.reason.as_str(), "gap_gt_threshold" | "security_change" | "boundary_unknown")
                                             || *start >= seg.start.to_string().as_str()
                                     });
                                     newly_admitted && *start <= date && end.is_none_or(|end| date <= end)
