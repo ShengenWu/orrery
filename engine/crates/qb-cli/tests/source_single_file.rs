@@ -257,6 +257,11 @@ async fn single_file_research_runs_and_replays_native_weekly_and_resampled_minut
         let report = json_response(post("/api/v1/sources").json(&entry), 201).await;
         assert_eq!(report["description"]["frequency"], native);
         assert_eq!(report["instruments"], 1);
+        let catalog=json_response(client.get(url(&format!("/api/v2/sources/{source}/instruments?q=BRK.B"))),200).await;
+        assert_eq!(catalog["items"].as_array().unwrap().len(),1,"{catalog}");
+        let item=&catalog["items"][0];
+        if native=="1w" {assert_eq!(item["frequencies"],json!(["1w"]));}
+        assert!(item["exit"].is_null());
 
         let response = post("/api/v1/panel")
             .json(&json!({
@@ -337,6 +342,7 @@ async fn single_file_research_runs_and_replays_native_weekly_and_resampled_minut
         let trades = json_response(client.get(url(&format!("{run_path}/trades"))), 200).await;
         let first = &trades[0];
         assert_eq!(first["symbol"], "US:BRK.B");
+        assert_eq!(first["segment"]["segment_id"],item["segment_id"]);
         assert_eq!(first["side"], "buy");
         assert_eq!(first["date"], dates[1]);
         assert_eq!(first["price"], opens[1]);

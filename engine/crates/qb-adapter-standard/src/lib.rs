@@ -1580,7 +1580,11 @@ fn attach_observations(root:&Path, entries:&mut [InstrumentEntry])->Result<()> {
                 for (symbol,start) in requested {
                     let Some(row)=rows.get_mut(symbol) else {continue};
                     let failed=v["failed"].as_array().is_some_and(|a|a.iter().any(|f|f["symbol"]==*symbol));
-                    let bad=failed || v["complete"]!=true || v["asof"]!="-" || v["adjustment"]!="raw";
+                    // Partial batches name each failed symbol. A successful sibling
+                    // retains its own coverage only with a per-symbol response count.
+                    let reported=v["rows_returned"][symbol].as_u64().is_some()
+                        && v["failed"].as_array().is_some_and(|a|!a.is_empty());
+                    let bad=failed || (v["complete"]!=true && !reported) || v["asof"]!="-" || v["adjustment"]!="raw";
                     row.identity_evidence.push(json!({"source":v["source"],"symbol":symbol,
                         "origin":"alpaca:bars","valid_from":start,"valid_to":v["end"],
                         "observed_at":v["observed_at"],"known_at":v["finished_at"],

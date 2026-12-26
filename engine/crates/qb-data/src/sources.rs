@@ -714,6 +714,7 @@ struct FactorEntry {
 }
 
 struct FactorCacheState {
+    revision:u64,
     flights: Flights<(Vec<usize>, FactorKey), Vec<f64>>,
     generation: Arc<()>,
     tick: u64,
@@ -749,6 +750,7 @@ impl FactorCache {
         Self {
             capacity_bytes,
             state: Mutex::new(FactorCacheState {
+                revision:0,
                 flights: HashMap::new(),
                 generation: Arc::new(()),
                 tick: 0,
@@ -766,12 +768,16 @@ impl FactorCache {
         }
     }
 
+    /// Monotonic within one cache lifetime, for auditing publication counts.
+    pub fn revision(&self)->u64 {self.state.lock().unwrap().revision}
+
     pub fn generation(&self) -> Arc<()> {
         self.state.lock().unwrap().generation.clone()
     }
 
     fn clear(&self) {
         let mut state = self.state.lock().unwrap();
+        state.revision=state.revision.wrapping_add(1);
         state.generation = Arc::new(());
         state.entries.clear();
         state.bytes = 0;
@@ -3024,7 +3030,8 @@ impl DataManager {
         // Bound the longest possible absence by the entire roster, never by
         // the requested window. Short sources cannot exceed 63 missing sessions.
         let indexed = !self.legacy_segments && entry.market=="US" &&
-            (extra_symbols.iter().any(|s|s.starts_with("seg_")) || entry.adapter_args.contains_key("gap_threshold_sessions") ||
+            (matches!(entry.frequency.as_str(),"1w"|"15m") ||
+             extra_symbols.iter().any(|s|s.starts_with("seg_")) || entry.adapter_args.contains_key("gap_threshold_sessions") ||
              self.frozen_segments.as_ref().is_some_and(|(id,_)|id==source_id) ||
              handle.instruments(source_id).is_ok_and(|rows|{
                  let first=rows.iter().filter_map(|r|r.start.parse::<chrono::NaiveDate>().ok()).min();
