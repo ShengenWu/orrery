@@ -196,6 +196,16 @@ done
             let rows=state.store.read_trades(&saved.run_id).unwrap().unwrap();
             assert_eq!(rows.len(),5001);
             assert_eq!(rows[5000].segment.as_ref().unwrap().segment_id,"seg_test");
+            let previous=state.data.segment_index("daily").unwrap();
+            let mut entry=state.data.source_entry("daily").unwrap();
+            entry.adapter_args.insert("gap_threshold_sessions".into(),63_i64.into());
+            state.data.update_registry(|reg|{reg.sources.remove("daily");Ok(())}).unwrap();
+            state.data.update_registry(|reg|{reg.sources.insert("daily".into(),entry);Ok(())}).unwrap();
+            let rotated=state.data.segment_index("daily").unwrap();
+            assert_ne!(previous.items[SYMBOL].segment_id,rotated.items[SYMBOL].segment_id);
+            let latest=state.execute_backtest(request.clone()).unwrap();
+            let replay=crate::evidence::replay(&state,&latest.run_id,Default::default(),qb_schema::Actor::Human).unwrap();
+            assert!(replay.reproduced && replay.evidence_verified);
             return;
         }
         let message = "原始价格未复权：区间内有 1 次拆股，持仓股数与价格未做调整，收益可能失真";

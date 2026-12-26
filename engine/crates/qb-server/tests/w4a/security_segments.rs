@@ -14,6 +14,7 @@ while IFS= read -r request; do
  *'"op":"instruments"'*) echo '{"ok":true,"result":[{"symbol":"US:ANT","start":"2024-01-02","end":"2024-06-01"},{"symbol":"US:SPY","start":"2024-01-02","end":"2024-06-01"}]}' ;;
  *'"op":"read"'*) echo '{"ok":true,"stream":true}'
  case "$request" in
+ *'"start":"2024-04-12"'*) /bin/cat "$3/crop" ;;
  *'"start":"2024-04-'*) /bin/cat "$3/new" ;;
  *'"end":"2024-01-04"'*) /bin/cat "$3/old" ;;
  *'"symbols":["US:ANT"]'*) /bin/cat "$3/one" ;;
@@ -33,7 +34,7 @@ done
     for (all, first, last, file) in [
         (false, 0, 89, "one"),
         (true, 0, 89, "all"),
-        (false, 67, 89, "new"),
+        (false, 67, 89, "new"), (false,70,79,"crop"),
         (false, 0, 3, "old"),
     ] {
         let mut names = vec![];
@@ -70,6 +71,20 @@ done
     state.data.update_registry(|reg|{
  reg.sources.insert("daily".into(),serde_json::from_value(json!({"name":"Demo","market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"raw","path":root.0,"adapter":adapter}))?);
  Ok(())}).unwrap();
+    let crop=|data:&DataManager|data.panel("daily",&UniverseSel::Symbols(vec!["US:ANT".into()]),Some(&dates[70].to_string()),Some(&dates[78].to_string()),&[]).unwrap();
+    let cold=crop(&state.data);
+    assert_eq!(cold.n_dates(),9);
+    let key=cold.segment(0).expect("cold projection lost identity").segment_id.clone();
+    assert!(Arc::ptr_eq(&cold,&crop(&state.data)));
+    let catalog=state.data.segment_index("daily").unwrap();
+    assert_eq!(key,catalog.items["US:ANT"].segment_id);
+    let restarted=DataManager::open(state.data.registry_path()).unwrap();
+    for view in [crop(&state.data),crop(&restarted)]{
+        assert_eq!(view.segment(0).unwrap().segment_id,key);
+        assert_eq!(view.close,vec![5.;9]);
+        assert!(view.member.iter().all(|&v|v));
+        assert_eq!(qb_dsl::eval(&view,&format!("ref_segment('{key}',close)")).unwrap(),view.close);
+    }
     let p = state
         .data
         .panel(
@@ -225,4 +240,27 @@ done
         idx.items["US:ANT"].segment_id
     );
     assert_ne!(registered.snapshot, idx.snapshot);
+}
+
+#[test]
+fn fixed_reference_survives_rename_and_reuse(){
+    use qb_data::segments::{Alias,Index};
+    let days:Vec<_>=NaiveDate::from_ymd_opt(2024,1,2).unwrap().iter_days().filter(|d|qb_data::segments::session(*d)).take(6).collect();
+    let all=days.iter().copied().collect();
+    let mut idx=Index::scan("daily","US:NEW",&all,&all,&[],63).unwrap();
+    let seg=idx.items.get_mut("US:NEW").unwrap();
+    let key=seg.segment_id.clone();
+    seg.aliases=vec![Alias{symbol:"US:OLD".into(),start:days[0],end:days[2]},Alias{symbol:"US:NEW".into(),start:days[3],end:days[5]}];
+    idx.items.extend(Index::scan("daily","US:OLD",&all,&days[4..].iter().copied().collect(),&[],63).unwrap().items);
+    let v=vec![1.,f64::NAN,2.,f64::NAN,3.,f64::NAN,4.,f64::NAN,5.,99.,6.,100.];
+    let mut p=qb_data::MarketPanel::from_prices(days.iter().map(ToString::to_string).collect(),vec!["US:NEW".into(),"US:OLD".into()],v.clone(),v,vec![1.;12],vec![true;12]);
+    p.segments=idx;
+    let old=qb_dsl::eval(&p,"ref('US:OLD',close)").unwrap();
+    assert!(old[6].is_nan());
+    assert_eq!(old[8],99.);
+    for op in ["ts_mean","ts_ema"]{
+        let fixed=qb_dsl::eval(&p,&format!("{op}(ref_segment('{key}',close),3)")).unwrap();
+        let local=qb_dsl::eval(&p,&format!("{op}(close,3)")).unwrap();
+        assert_eq!(fixed[6],local[6],"{op}");
+    }
 }
