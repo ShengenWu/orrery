@@ -31,7 +31,8 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Self {Self::with_legacy(false)}
+    fn with_legacy(legacy:bool) -> Self {
         let root = std::env::temp_dir().join(format!("qb-evidence-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("members")).unwrap();
         fs::write(
@@ -128,7 +129,8 @@ membership = "custom-pit"
             )
             .unwrap();
         }
-        let state = EngineState::load_with_registry(&root, &registry).unwrap();
+        let mut state = EngineState::load_with_registry(&root, &registry).unwrap();
+        if legacy {std::sync::Arc::get_mut(&mut state).unwrap().data.use_legacy_segments();}
         let app = build_router(state.clone());
         let fixture = Self { root, state, app };
         fixture.write_bars(0.0);
@@ -308,7 +310,7 @@ async fn frozen_registry_execution_and_factor_definition_replay_and_symbol_drift
         assert!(status.success(), "{status}");
         return;
     }
-    let f = Fixture::new();
+    let f = Fixture::with_legacy(true);
     let old_key = uuid::Uuid::new_v4().to_string();
     let new_key = uuid::Uuid::new_v4().to_string();
     let registry = f.root.join("registry.toml");

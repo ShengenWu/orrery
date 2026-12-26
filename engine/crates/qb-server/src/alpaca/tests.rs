@@ -391,6 +391,8 @@ async fn two_refreshes_append_identity_coverage_and_bars_without_rewriting_saved
     assert_eq!(first_status[0]["next_run"], "2024-01-16T21:30:00Z");
     let old = fixture.path(id);
     let old_bytes = fs::read(old.join("BRK.B.csv")).unwrap();
+    let first_index=state.data.segment_index(id).unwrap();
+    assert_eq!(first_index.observations["US:BRK.B"][0]["alpaca_asset_id"],FIRST);
     assert_eq!(String::from_utf8_lossy(&old_bytes).lines().count(), 6);
 
     let items = fixture
@@ -427,12 +429,14 @@ async fn two_refreshes_append_identity_coverage_and_bars_without_rewriting_saved
     let equity = fixture.call(&equity_path, None, StatusCode::OK).await;
 
     fixture.remote.mode.store(1, Ordering::Relaxed);
+    let revision=state.data.factor_cache().revision();
     let before = state.data.factor_cache().generation();
     fixture.run_at(second).await;
     assert!(!Arc::ptr_eq(
         &before,
         &state.data.factor_cache().generation()
     ));
+    assert_eq!(state.data.factor_cache().revision(),revision+1);
     let fresh = fixture.path(id);
     assert_ne!(fresh, old);
     let rows = fs::read_to_string(fresh.join("BRK.B.csv")).unwrap();
@@ -456,6 +460,18 @@ async fn two_refreshes_append_identity_coverage_and_bars_without_rewriting_saved
     assert_eq!(replay["reproduced"], true, "{replay}");
     assert_eq!(replay["evidence_verified"], true, "{replay}");
 
+    let updated=state.data.segment_index(id).unwrap();
+    assert_ne!(updated.snapshot,first_index.snapshot);
+    assert_eq!(updated.observations["US:BRK.B"].len(),2);
+    assert_eq!(updated.observations["US:BRK.B"][1]["alpaca_asset_id"],SECOND);
+    // The stub schedules 2024 bars but records real receipt times. Neither
+    // present-day observation may be projected back onto those historical bars.
+    assert!(updated.observations["US:BRK.B"].iter().all(|p|timestamp(p["known_at"].as_str().unwrap())>second));
+    assert!(updated.items["US:BRK.B"].security_id.is_none());
+    assert!(!updated.gaps.iter().any(|gap|gap["reason"]=="boundary_unknown"));
+    let instruments=state.data.instruments(id).unwrap();
+    let brk=instruments.iter().find(|entry|entry.symbol=="US:BRK.B").unwrap();
+    assert_eq!(brk.identity_evidence.iter().filter(|v|v["origin"]=="alpaca:bars" && v["status"]=="covered").count(),2);
     let observations = json_lines(&fresh.join(snapshot::IDENTITY_FILE));
     assert_eq!(observations.len(), 2);
     for (index, uuid) in [FIRST, SECOND].into_iter().enumerate() {
@@ -487,6 +503,7 @@ async fn two_refreshes_append_identity_coverage_and_bars_without_rewriting_saved
     let before = state.data.factor_cache().generation();
     fixture.run_at(second).await;
     assert_eq!(fixture.path(id), fresh);
+    assert_eq!(state.data.factor_cache().revision(),revision+1);
     assert!(Arc::ptr_eq(
         &before,
         &state.data.factor_cache().generation()

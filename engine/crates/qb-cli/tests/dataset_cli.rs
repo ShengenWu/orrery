@@ -115,9 +115,11 @@ print(f'{sys.executable} Python {sys.version.split()[0]} PyArrow {pa.__version__
         qb_server::EngineState::load_with_registry(&workspace.0, &workspace.registry()).unwrap();
     assert!(engine.data.list_datasets().unwrap().is_empty());
     let output = workspace.register(&arrow, &["--workspace", workspace.0.to_str().unwrap()]);
-    assert!(String::from_utf8_lossy(&output.stderr).lines().any(|line|
-        line == "没有发现运行中的引擎，App 下次刷新时会读到改动"
-    ));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line == "没有发现运行中的引擎，App 下次刷新时会读到改动")
+    );
     let first = registered(output);
     assert_eq!(first.source, "cli");
     assert_eq!(first.row_count, 3);
@@ -137,22 +139,36 @@ print(f'{sys.executable} Python {sys.version.split()[0]} PyArrow {pa.__version__
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (reloaded, observed) = std::sync::mpsc::channel();
     let root = workspace.0.clone();
-    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
-    fs::write(workspace.0.join("custom state/daemon.json"), serde_json::json!({"port":port}).to_string()).unwrap();
+    fs::write(
+        workspace.0.join("custom state/daemon.json"),
+        serde_json::json!({"port":port}).to_string(),
+    )
+    .unwrap();
     let server = runtime.spawn(async move {
         let app = axum::Router::new()
-            .route("/api/v1/workspace", axum::routing::get(move || async move {
-                axum::Json(serde_json::json!({"root_dir": root}))
-            }))
-            .route("/api/v1/registry/reload", axum::routing::post(move || async move {
-                reloaded.send(()).unwrap();
-            }));
+            .route(
+                "/api/v1/workspace",
+                axum::routing::get(move || async move {
+                    axum::Json(serde_json::json!({"root_dir": root}))
+                }),
+            )
+            .route(
+                "/api/v1/registry/reload",
+                axum::routing::post(move || async move {
+                    reloaded.send(()).unwrap();
+                }),
+            );
         axum::serve(listener, app).await.unwrap();
     });
     let second =
         registered(workspace.register(&parquet, &["--source", "vendor", "--name", "My groups"]));
-    observed.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    observed
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
     server.abort();
     assert_eq!(second.source, "vendor");
     assert_eq!(second.name.as_deref(), Some("My groups"));
@@ -183,4 +199,39 @@ assert labels['my_sector'] == ['Group One', None, 'Group Two'], labels
         "{}",
         String::from_utf8_lossy(&read_back.stderr)
     );
+}
+
+#[test]
+fn pinned_segment_cli_uses_snapshot_and_old_prices() {
+    let workspace = Workspace::new();
+    let dir = workspace.0.join("bars");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("bars.csv"),"symbol,ts,open,high,low,close,volume\nUS:ANT,2024-01-02,100,100,100,100,1000\nUS:SPY,2024-01-03,50,50,50,50,1000\nUS:ANT,2024-01-04,5,5,5,5,1000\n").unwrap();
+    fs::write(workspace.registry(),format!("[sources.daily]\nname='daily'\nmarket='US'\nfrequency='1d'\ntimezone='America/New_York'\ncurrency='USD'\nadjustment='raw'\npath='{}'\nadapter='standard'\nlayout='long'\ngap_threshold_sessions=0\n",dir.display())).unwrap();
+    let call = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_qb"))
+            .current_dir(&workspace.0)
+            .env("QB_REGISTRY", workspace.registry())
+            .env("QB_BIN", env!("CARGO_BIN_EXE_qb"))
+            .args(["source", "segments", "daily", "--symbol", "US:ANT"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let result = call(&[]);
+    let old = result["gaps"][0]["left_id"].as_str().unwrap();
+    let chart = call(&[
+        "--segment-id",
+        old,
+        "--snapshot",
+        result["snapshot"].as_str().unwrap(),
+    ]);
+    assert_eq!(chart["candles"].as_array().unwrap().len(), 1);
+    assert_eq!(chart["candles"][0]["close"], 100.);
 }

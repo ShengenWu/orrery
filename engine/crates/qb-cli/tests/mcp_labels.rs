@@ -637,3 +637,39 @@ async fn classic_catalog_mcp_preserves_agent_research_discipline() {
     mcp.finish().await;
     fixture.daemon.finish().await;
 }
+
+#[tokio::test]
+async fn classic_trial_horizons_reuse_only_the_same_security_evidence() {
+    let fixture=CatalogFixture::new("classic-segment-scope").await;
+    let trial=json!({"source_id":"prices","forward_days":1,"quantiles":2});
+    let batch=json!({"source_id":"prices","horizons":[1,3],"primary_horizon":1,"quantiles":2});
+    let path="/api/v1/classic-factors/alpha158/BETA5/try";
+    let horizons="/api/v1/factors/classic.alpha158.BETA5/evaluate_horizons";
+    let listing="/api/v2/sources/prices/instruments?q=US:A";
+    let mut prior=None;
+    for phase in 0..2 {
+        if phase==1 {
+            let mut data=String::new();
+            for (day,asset) in [(3,"12345678-1234-4123-8123-123456789abc"),(12,"12345678-1234-4123-8123-123456789abd")] {
+                let at=format!("2024-01-{day:02}T22:00:00Z");
+                let row=json!({"source":"prices","symbol":"US:A","alpaca_asset_id":asset,"observed_at":at,
+                    "known_at":at,"origin":"alpaca:/v2/assets","valid_from":null,"valid_to":null});
+                data.push_str(&format!("{row}\n"));
+            }
+            fs::write(fixture.workspace.0.join("bars/identity_observations.v1.jsonl"),data).unwrap();
+            fixture.post("/api/v1/registry/reload",json!({}),200).await;
+        }
+        let catalog=fixture.get(listing,200).await;
+        assert_eq!(catalog["items"].as_array().unwrap().len(),phase+1);
+        let first=fixture.post(path,trial.clone(),200).await;
+        assert_eq!(fixture.post(path,trial.clone(),200).await,first);
+        let multi=fixture.post(horizons,batch.clone(),200).await;
+        assert_eq!(multi["trial"]["counted"],false);
+        assert_eq!(fixture.post(horizons,batch.clone(),200).await,multi);
+        let id=multi["trial"]["primary_eval_id"].as_str().unwrap().to_owned();
+        assert_ne!(prior.as_ref(),Some(&id));
+        prior=Some(id);
+        assert_eq!(fixture.eval_count().await,phase as u64+1);
+    }
+    fixture.daemon.finish().await;
+}

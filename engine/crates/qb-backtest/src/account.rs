@@ -691,6 +691,15 @@ pub(super) fn simulate(
             ensure!(!is_cancelled(), BacktestCancelled);
         }
         let completed_trades = out.trades.len();
+        if boundaries.is_some(){
+            for (s,pos) in book.positions.iter_mut().enumerate(){
+                if let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref())
+                    && t==d.freeze_bar(panel) && let Some(price)=d.price{
+                    pos.last_close=Some(price);
+                    pos.last_fill=Some(price);
+                }
+            }
+        }
         if let Some(life) = &mut lifecycle {
             life.start_bar();
         }
@@ -741,10 +750,10 @@ pub(super) fn simulate(
                     target[s] = 0.0;
                 }
                 if book.positions[s].quantity != 0.0 {
-                    let price = panel.close[panel.idx(t - 1, s)];
+                    let (price_t, price, reason) = super::Boundaries::exit_price(panel, t, s);
                     fees += record_fill(
                         &mut book, &mut out, panel, run_id, t, s, price, 0.0, period_start_equity,
-                        Some(TradeReason::Legacy("data_end_liquidation".into())), Some(t - 1), false,
+                        Some(TradeReason::Legacy(reason.into())), Some(price_t), false,
                     );
                     out.liquidated += 1;
                 }
@@ -766,10 +775,15 @@ pub(super) fn simulate(
         }
         for (s, position) in book.positions.iter_mut().enumerate() {
             let price = fill_at(panel, panel.idx(t, s), fill_price)
+                .filter(|_| panel.segment(s).is_none() || (panel.volume[panel.idx(t,s)] > 0.0 && panel.close[panel.idx(t,s)] > 0.0))
                 .filter(|_| boundaries.is_none_or(|r| t < r.ends[s]));
             fill_prices[s] = price;
             position.last_fill = price.or(position.last_fill);
-            marks[s] = position.last_fill.or(position.last_close).unwrap_or(0.0);
+            marks[s] = if price.is_none() && panel.segment(s).is_some() {
+                position.last_close.or(position.last_fill)
+            } else {
+                position.last_fill.or(position.last_close)
+            }.unwrap_or(0.0);
             quantities[s] = position.quantity;
         }
         let mut fill_equity = book.equity(&marks);
@@ -883,7 +897,9 @@ pub(super) fn simulate(
         {
             if let Some(order) = &order {
                 let target = order.target(signal_targets, n);
+                let scale = super::available_scale(panel,t,&weights,target,boundaries);
                 for (s, &desired) in target.iter().enumerate() {
+                    let desired = desired * scale;
                     let position = &mut book.positions[s];
                     if order.holds(s) || lifecycle.as_ref().is_some_and(|life| {
                         life.holds_target(s) || (order.overlay_adjustment.is_some() && life.blocks_overlay(s))
@@ -1566,11 +1582,14 @@ fn record_fill(
         && !out.realized_weights.is_empty()
     {
         let weight_after = book.weight(s, price, fill_equity);
+        let reason=reason.into_record_reason();
+        let forced=matches!(reason.as_str(),"segment_gap_liquidation"|"data_end_liquidation");
         out.trades.push(TradeRecord {
+            segment: panel.segment_fill(t, s, fee, forced),
             id: format!("tr_{:05}", out.trades.len() + 1),
             run_id: run_id.into(),
-            date: panel.bar_label(t),
-            symbol: panel.symbols[s].clone(),
+            date: panel.fill_label(t,s,forced),
+            symbol: panel.display_at(t, s).into(),
             side: if quantity > 0.0 {
                 TradeSide::Buy
             } else {
@@ -1582,7 +1601,7 @@ fn record_fill(
             weight_delta: weight_after - weight_before,
             realized_pnl_pct,
             holding_days,
-            reason: reason.into_record_reason(),
+            reason,
             quantity: Some(quantity),
             partial: partial.then_some(true),
         });

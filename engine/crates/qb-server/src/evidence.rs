@@ -73,6 +73,8 @@ impl std::error::Error for StrategyDrift {}
 /// inputs without changing the public strategy or request representation.
 #[derive(Serialize, Deserialize)]
 pub(super) struct ReplayInputs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) segmentation: Option<Value>,
     pub(super) universe: UniverseEntry,
     pub(super) signal_factors: Vec<FactorSpec>,
     cost_sensitivity_bps: Vec<f64>,
@@ -418,6 +420,7 @@ impl RunCapture {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         req: &BacktestRequest,
+        prior_segmentation: Option<&Value>,
         summary: &BacktestRunSummary,
         panel: &FactorPanel,
         source: &SourceEntry,
@@ -493,6 +496,20 @@ impl RunCapture {
             BTreeMap::new()
         };
         let inputs = ReplayInputs {
+            segmentation: if let Some(old)=prior_segmentation.filter(|s|s["version"]==1) {
+                // Historical replay retains the signed v1 binding verbatim.
+                Some(old.clone())
+            }else{(summary.execution.boundary_rules == Some(2)).then(|| json!({
+                "version":qb_data::segments::SEGMENTATION_VERSION,"calendar_version":"us-v1","gap_threshold_sessions":panel.segments.threshold,
+                "knowledge_policy":"published_or_first_seen","selection":"point_in_time_symbol",
+                "adjustment_policy":"segment_as_of","snapshot":panel.segments.snapshot,
+                "panel_digest":panel.snapshot_hash().total_sha256,
+                "bounds":[panel.bar_label(0),panel.bar_label(panel.n_dates()-1)],
+                "action_digest":actions_hash(panel),
+                "fields":panel.extra.keys().chain(panel.categorical.keys()).collect::<Vec<_>>(),
+                "binding":panel.segments,
+                "items":panel.segments.items,"gaps":panel.segments.gaps,
+            }))},
             universe,
             signal_factors,
             cost_sensitivity_bps: req.cost_sensitivity_bps.clone(),
@@ -508,7 +525,8 @@ impl RunCapture {
             subprocess_overrides: req.strategy.subprocess.as_ref().map(|spec| spec.params.clone()),
         };
         let evidence = RunEvidence {
-            schema_version: 1,
+            segmentation: inputs.segmentation.clone(),
+            schema_version: if inputs.segmentation.is_some() { 2 } else { 1 },
             run_id: summary.run_id.clone(),
             engine_version: env!("CARGO_PKG_VERSION").into(),
             created_at: summary.created_at.clone(),
@@ -614,7 +632,9 @@ fn execution_assumptions<'a>(
     {
         limitations.push(warning.into());
     }
-    if execution.boundary_rules >= Some(1) {
+    if execution.boundary_rules == Some(2) {
+        limitations.push(format!("连续缺失超过 {} 个完整交易日或已确认换主时，按旧段末次收盘价清仓并扣费。陈旧价格可能无法实现。", panel.segments.threshold));
+    } else if execution.boundary_rules >= Some(1) {
         limitations.push("标的数据结束后首根 bar 按末次收盘价强平，因缺少行情不受涨跌停、T+1、整手和成交量参与上限约束".into());
     } else if split_count > 0 {
         limitations.push(format!(
@@ -660,7 +680,7 @@ fn read_verified(store: &Store, id: &str) -> Result<(RunEvidence, String)> {
     let evidence: RunEvidence =
         serde_json::from_value(exact_json(raw)?).map_err(|_| InvalidRunEvidence)?;
     ensure!(
-        evidence.schema_version == 1 && evidence.run_id == id,
+        matches!(evidence.schema_version, 1 | 2) && evidence.run_id == id,
         InvalidRunEvidence
     );
     Ok((evidence, digest))
@@ -678,6 +698,46 @@ fn stored_replay_inputs(stored: &mut Value) -> Result<ReplayInputs> {
     serde_json::from_value(value).map_err(|_| InvalidRunEvidence.into())
 }
 
+fn actions_hash(panel:&FactorPanel)->String{
+    let mut hash=qb_schema::Sha256::new();
+    for &(t,s,ratio) in &panel.split_adjustments {
+        hash.update(&(t as u64).to_le_bytes());
+        hash.update(&(s as u64).to_le_bytes());
+        hash.update(&ratio.to_bits().to_le_bytes());
+    }
+    hash.finalize_hex()
+}
+
+/// Rebuild a historical chart from the authenticated run panel without publishing a replay.
+pub(super) fn chart_panel(st:&EngineState,run:&str,ev:&RunEvidence)->Result<FactorPanel>{
+    let raw=st.store.get_run_replay_json(run)?.ok_or(EvidenceNotFound)?;
+    let mut stored=exact_json(&raw)?;
+    let inputs=stored_replay_inputs(&mut stored)?;
+    let original: BacktestRunSummary=serde_json::from_value(stored)?;
+    ensure!(params_hash(&original,&inputs,original.hypothesis_id.as_deref())?==ev.params_sha256,InvalidRunEvidence);
+    ensure!(ev.segmentation==inputs.segmentation,InvalidRunEvidence);
+    let binding=ev.segmentation.as_ref().ok_or(InvalidRunEvidence)?;
+    let index:qb_data::segments::Index=serde_json::from_value(binding["binding"].clone())?;
+    let id=&ev.source_id;
+    let uid=&ev.universe_snapshot.id;
+    st.data.require_active_source(id)?;
+    let (source,_)=st.data.restore_frozen_source(id,&ev.source_snapshot,&ev.redacted_keys)?;
+    let aux=match (&inputs.universe_source,&inputs.universe.source) {
+        (Some(s),Some(name))=>{st.data.require_active_source_if_registered(name)?;
+            Some((name.clone(),st.data.restore_frozen_source(name,&s.snapshot,&s.redacted_keys)?.0))},
+        _=>None,
+    };
+    let mut data=st.data.from_snapshot(id,source,uid,inputs.universe,aux)?;
+    let extra=index.items.values().flat_map(|s|&s.aliases).map(|a|a.symbol.clone()).collect::<BTreeSet<_>>();
+    data.freeze_segments(id,index)?;
+    let fields:Vec<String>=serde_json::from_value(binding["fields"].clone())?;
+    let p=data.factor_panel_at(id,&UniverseSel::Frozen{snapshot:Arc::new(ev.universe_snapshot.clone()),auxiliary_symbols:Arc::new(inputs.auxiliary_symbols)},
+        binding["bounds"][0].as_str(),binding["bounds"][1].as_str(),&extra.into_iter().collect::<Vec<_>>(),&fields,
+        Some(ev.execution_assumptions.timeframe))?;
+    ensure!(p.snapshot_hash()==&ev.data_hash && binding["action_digest"]==actions_hash(&p),"replay_unavailable");
+    Ok(p)
+}
+
 pub(super) fn frozen_signal_factors(store: &Store, run_id: &str) -> Result<Vec<FactorSpec>> {
     let raw = store.get_run_replay_json(run_id)?.ok_or(EvidenceNotFound)?;
     Ok(stored_replay_inputs(&mut exact_json(&raw)?)?.signal_factors)
@@ -693,6 +753,7 @@ pub(super) fn replay(
     let raw = st.store.get_run_replay_json(id)?.ok_or(EvidenceNotFound)?;
     let mut stored = exact_json(&raw)?;
     let inputs = stored_replay_inputs(&mut stored)?;
+    ensure!(evidence.segmentation == inputs.segmentation, InvalidRunEvidence);
     let original: BacktestRunSummary =
         serde_json::from_value(stored).map_err(|_| InvalidRunEvidence)?;
     ensure!(
@@ -768,7 +829,7 @@ pub(super) fn replay(
     )?;
     strategy.validate_native_signals()?;
     ensure!(strategy.execution() == &full.execution, InvalidRunEvidence);
-    let data = st.data.from_snapshot_with_events(
+    let mut data = st.data.from_snapshot_with_events(
         &evidence.source_id,
         source,
         &universe.id,
@@ -776,6 +837,16 @@ pub(super) fn replay(
         auxiliary,
         event_sources,
     )?;
+    if let Some(binding)=&inputs.segmentation {
+        ensure!(binding["version"]==1 || binding["version"]==qb_data::segments::SEGMENTATION_VERSION,"replay_unavailable");
+        // No v1 rule can validate a disputed position under the v2 clock.
+        ensure!(binding["version"]!=1 || !binding["gaps"].as_array().is_some_and(|gaps|
+            gaps.iter().any(|g|g["reason"]=="boundary_unknown")),"replay_unavailable");
+        if !binding["snapshot"].as_str().unwrap_or_default().is_empty(){
+            let index=serde_json::from_value(binding["binding"].clone()).map_err(|_|anyhow::anyhow!("replay_unavailable"))?;
+            data.freeze_segments(&evidence.source_id,index)?;
+        }
+    }else{data.use_legacy_segments();}
     st.check_backtest_sources(&evidence.source_id, &universe.id, Some(&inputs.universe))?;
     for id in inputs.event_sources.keys() {
         st.data.require_active_source_if_registered(id)?;
@@ -857,6 +928,11 @@ pub(super) fn replay(
             }
         })?;
     let capture = capture.expect("replay simulation captures evidence");
+    if let Some(frozen)=&evidence.segmentation {
+        let current=capture.evidence.segmentation.as_ref().ok_or_else(|| anyhow::anyhow!("replay_unavailable"))?;
+        ensure!((frozen["action_digest"].is_null() || frozen["action_digest"]==current["action_digest"]) && frozen["snapshot"]==current["snapshot"] && frozen["items"]==current["items"]
+            && frozen["gap_threshold_sessions"]==current["gap_threshold_sessions"],"replay_unavailable");
+    }
     let data_hash = &capture.evidence.data_hash;
     let coarse_hashes = &capture.evidence.dataset_coarse_hashes;
     let mut mismatched_symbols: BTreeSet<_> = mismatches(&evidence.data_hash, data_hash)
@@ -872,6 +948,9 @@ pub(super) fn replay(
             coarse_match &= old.total_sha256 == new.total_sha256;
             mismatched_symbols.extend(mismatches(old, new));
         }
+    }
+    if evidence.segmentation.as_ref().is_some_and(|s|s["binding"]["dependencies"].is_object()){
+        ensure!(evidence.data_hash.total_sha256==data_hash.total_sha256 && coarse_match && mismatched_symbols.is_empty(),"replay_unavailable");
     }
     let old_curve = st.store.get_verified_run_equity(id, &digest)?;
     let reproduced = evidence.data_hash.total_sha256 == data_hash.total_sha256

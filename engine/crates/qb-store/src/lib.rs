@@ -54,6 +54,7 @@ fn standalone_run_columns_round_trip_through_existing_readers() {
         net_exposure: Some(0.8),
     }];
     let trades = [TradeRecord {
+        segment: None,
         id: "trade-1".into(),
         run_id: "failed-1".into(),
         date,
@@ -842,7 +843,7 @@ impl Store {
         Ok(Some(rows))
     }
 
-    fn read_trades(&self, run_id: &str) -> Result<Option<Vec<TradeRecord>>> {
+    pub fn read_trades(&self, run_id: &str) -> Result<Option<Vec<TradeRecord>>> {
         self.read_run_column(run_id, columnar::TRADES, migration::legacy_trades, |file| {
             Ok(columnar::read_trades(file, run_id)?.0)
         })

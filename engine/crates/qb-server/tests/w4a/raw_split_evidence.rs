@@ -10,16 +10,22 @@ const SYMBOL: &str = "US:SPY";
 
 #[test]
 fn raw_split_is_adjusted_without_changing_the_panel_hash() {
-    raw_split_fixture(false);
+    raw_split_fixture(false,false);
 }
 
 #[test]
 fn frozen_raw_split_preserves_the_warning_and_panel_hash() {
-    raw_split_fixture(true);
+    raw_split_fixture(true,false);
 }
 
-fn raw_split_fixture(legacy: bool) {
-    let (workspace, state) = TestWorkspace::open();
+#[test]
+fn rework_short_run_is_causal() {
+    raw_split_fixture(false,true);
+}
+
+fn raw_split_fixture(legacy: bool,fresh:bool) {
+    let (workspace, mut state) = TestWorkspace::open();
+    if !fresh { Arc::get_mut(&mut state).unwrap().data.use_legacy_segments(); }
     let root = &workspace.0;
     let adapter = root.join("fixture-adapter");
     std::fs::write(&adapter, r#"#!/bin/sh
@@ -30,10 +36,12 @@ while IFS= read -r request; do
             if [ "${3##*/}" != none ]; then fields="$fields,\"split_ratio\""; fi
             printf '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"raw","natural_order":"by_time","fields":[%s]}}\n' "$fields" ;;
         *'"op":"instruments"'*)
+            if [ -f "$3/list" ]; then /bin/cat "$3/list"; continue; fi
             printf '%s\n' '{"ok":true,"result":[{"symbol":"US:SPY","start":"2024-01-01","end":"2024-01-05"}]}' ;;
         *'"op":"read"'*)
             printf '%s\n' '{"ok":true,"stream":true}'
             case "$request" in
+                *'"symbols":null'*) if [ -f "$3/all" ]; then /bin/cat "$3/all"; else /bin/cat "$3/../none/bars.arrow"; fi ;;
                 *'"split_ratio"'*) /bin/cat "$3/bars.arrow" ;;
                 *) /bin/cat "$3/../none/bars.arrow" ;;
             esac ;;
@@ -172,6 +180,120 @@ done
         }
 
         let run = state.execute_backtest(request.clone()).unwrap();
+        if fresh {
+            assert_eq!(run.execution.boundary_rules,Some(2));
+            let ev=evidence::verified_evidence(&state.store,&run.run_id).unwrap();
+            assert_eq!(ev.schema_version,2);
+            let seg=ev.segmentation.unwrap();
+            assert_eq!(seg["version"],2);
+            let raw:Value=serde_json::from_str(&state.store.get_run_replay_json(&run.run_id).unwrap().unwrap()).unwrap();
+            assert_eq!(raw["replay_inputs"]["segmentation"],seg);
+            assert_eq!(seg["panel_digest"],ev.data_hash.total_sha256);
+            assert_eq!(seg["gap_threshold_sessions"],63);
+            let mut saved=run.clone();
+            saved.run_id="long-trade-history".into();
+            let trades:Vec<qb_schema::TradeRecord>=(0..5001).map(|i|serde_json::from_value(json!({
+                "id":format!("t{i:05}"),"run_id":saved.run_id,"date":"2024-01-03","symbol":SYMBOL,
+                "side":"buy","price":1.0,"weight_before":0.0,"weight_after":1.0,"weight_delta":1.0,
+                "reason":"entry","segment":{"segment_id":"seg_test","price_date":"2024-01-03","source":run.source_id,
+                "stale_sessions":0,"missing_streak":0,"fee":0.1}
+            })).unwrap()).collect();
+            state.store.save_run(&saved,&[],&trades).unwrap();
+            let rows=state.store.read_trades(&saved.run_id).unwrap().unwrap();
+            assert_eq!(rows.len(),5001);
+            assert_eq!(rows[5000].segment.as_ref().unwrap().segment_id,"seg_test");
+            let previous=state.data.segment_index("daily").unwrap();
+            let mut entry=state.data.source_entry("daily").unwrap();
+            entry.adapter_args.insert("gap_threshold_sessions".into(),63_i64.into());
+            state.data.update_registry(|reg|{reg.sources.remove("daily");Ok(())}).unwrap();
+            state.data.update_registry(|reg|{reg.sources.insert("daily".into(),entry);Ok(())}).unwrap();
+            let rotated=state.data.segment_index("daily").unwrap();
+            assert_ne!(previous.items[SYMBOL].segment_id,rotated.items[SYMBOL].segment_id);
+            let latest=state.execute_backtest(request.clone()).unwrap();
+            let replay=crate::evidence::replay(&state,&latest.run_id,Default::default(),qb_schema::Actor::Human).unwrap();
+            assert!(replay.reproduced && replay.evidence_verified);
+            let mut summary=latest.clone();
+            summary.run_id="http-history".into();
+            let mut proof=evidence::verified_evidence(&state.store,&latest.run_id).unwrap();
+            proof.run_id=summary.run_id.clone();
+            let key=&rotated.items[SYMBOL].segment_id;
+            let mut rows=rows;
+            for row in &mut rows {
+                row.run_id=summary.run_id.clone();
+                row.segment.as_mut().unwrap().segment_id=key.clone();
+            }
+            let raw:Value=serde_json::from_str(&state.store.get_run_replay_json(&latest.run_id).unwrap().unwrap()).unwrap();
+            state.store.save_run_with_evidence(&mut summary,&[],&rows,None,&serde_json::to_vec(&proof).unwrap(),&raw["replay_inputs"]).unwrap();
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                async fn get(mut service:impl axum::ServiceExt<axum::extract::Request,Response=Response,Error=std::convert::Infallible>,uri:String)->Response {
+                    std::future::poll_fn(|cx|service.poll_ready(cx)).await.unwrap();
+                    service.call(axum::extract::Request::get(uri).body(axum::body::Body::empty()).unwrap()).await.unwrap()
+                }
+                let uri=format!("/api/v2/sources/daily/segments/{key}/chart?run_id=http-history");
+                let response=get(build_router(state.clone()),uri.clone()).await;
+                let status=response.status();
+                let body=body_json(response).await;
+                assert_eq!(status,StatusCode::OK,"{body}");
+                assert_eq!(body["annotations"].as_array().unwrap().len(),5001);
+                let empty=body_json(get(build_router(state.clone()),format!("{uri}&start=2025-01-01")).await).await;
+                assert_eq!(empty["annotations"],json!([]));
+                assert_eq!(empty["candles"],json!([]));
+            });
+            drop(state);
+            let dir=root.join("none");
+            let restart=||EngineState::load_with_registry(root,&root.join("registry.toml")).unwrap();
+            let check=|st:&Arc<EngineState>,run:&str,key:&str|{
+                st.register_factor(serde_json::from_value(json!({"id":"close","name":"Live changed","source":{"type":"dsl","expression":"close * 9"}})).unwrap()).unwrap();
+                let result=evidence::replay(st,run,Default::default(),qb_schema::Actor::Human).unwrap();
+                assert!(result.reproduced && result.evidence_verified);
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                    let Json(chart)=segments::chart(State(st.clone()),AxPath(("daily".into(),key.to_owned())),
+                        Query(serde_json::from_value(json!({"run_id":run,"factor_id":"close"})).unwrap())).await.unwrap();
+                    let bars=chart["candles"].as_array().unwrap();
+                    assert!(!bars.is_empty() && bars.len()<=5);
+                    assert_eq!(chart["sub_series"][0]["name"],"Close");
+                    assert_eq!(chart["sub_series"][0]["points"][0]["value"],bars[0]["close"]);
+                });
+            };
+            for stage in 0..=3 {
+                let mut prices=vec![100.,100.,50.,51.,52.];
+                if stage==2 {prices[1]=999.;}
+                let mut times:Vec<_>=(first..first+5).collect();
+                let mut names=vec![SYMBOL;5];
+                let write=|file:&str,names:Vec<&str>,times:Vec<i32>,prices:Vec<f64>|{
+                    let v=Arc::new(Float64Array::from(prices)) as ArrayRef;
+                    let batch=RecordBatch::try_from_iter(vec![("symbol",Arc::new(StringArray::from(names)) as ArrayRef),
+                        ("ts",Arc::new(Date32Array::from(times)) as ArrayRef),("open",v.clone()),("high",v.clone()),("low",v.clone()),("close",v.clone()),
+                        ("volume",Arc::new(Float64Array::from_value(1000.,v.len())) as ArrayRef)]).unwrap();
+                    let mut writer=StreamWriter::try_new(std::fs::File::create(dir.join(file)).unwrap(),&batch.schema()).unwrap();
+                    writer.write(&batch).unwrap();writer.finish().unwrap();
+                };
+                write("bars.arrow",names.clone(),times.clone(),prices.clone());
+                names.push("US:OTHER");times.push(first+4);prices.push(42.);
+                if stage>=1 {names.push(SYMBOL);times.push(first+7);prices.push(70.);}
+                write("all",names,times,prices);
+                let facts=if stage==3 {json!([{"event":"security_change","valid_from":"2024-01-04","known_at":"2024-01-03"}])} else {json!([])};
+                std::fs::write(dir.join("list"),format!("{}\n",json!({"ok":true,"result":[
+                    {"symbol":SYMBOL,"start":WARMUP,"end":if stage==0{END}else{"2024-01-08"},"identity_evidence":facts},
+                    {"symbol":"US:OTHER","start":END,"end":END}]}))).unwrap();
+                let st=restart();
+                assert_ne!(st.data.segment_index("daily").unwrap().snapshot,rotated.snapshot);
+                if stage<2 {check(&st,&latest.run_id,key);}
+                else {
+                    let err=evidence::replay(&st,&latest.run_id,Default::default(),qb_schema::Actor::Human).err().unwrap();
+                    assert!(format!("{err:#}").contains("replay_unavailable"),"{err:#}");
+                    if stage==3 {
+                        st.register_factor(serde_json::from_value(json!({"id":"close","name":"Close","source":{"type":"dsl","expression":"close"}})).unwrap()).unwrap();
+                        let corrected=st.execute_backtest(request.clone()).unwrap();
+                        let idx=st.data.segment_index("daily").unwrap();
+                        assert_eq!(idx.items.values().filter(|s|s.display_symbol==SYMBOL).count(),2);
+                        drop(st);
+                        check(&restart(),&corrected.run_id,&idx.items[SYMBOL].segment_id);
+                    }
+                }
+            }
+            return;
+        }
         let message = "原始价格未复权：区间内有 1 次拆股，持仓股数与价格未做调整，收益可能失真";
         assert_eq!(run.execution.boundary_rules, Some(1));
         assert_eq!(run.execution.short_rebate_rate_annual, Some(0.0));

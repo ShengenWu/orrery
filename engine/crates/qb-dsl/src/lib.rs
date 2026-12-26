@@ -362,6 +362,7 @@ enum Function {
 
 impl Function {
     fn from_name(name: &str) -> Option<Self> {
+        if name == "ref_segment" { return Some(Self::Ref); }
         OPERATORS.iter().find(|operator| operator.name == name).map(|operator| operator.function)
     }
 
@@ -1310,6 +1311,10 @@ impl AnalysisWalk {
                 match Function::from_name(name) {
                     Some(Function::Ref) => {
                         let (symbol, child) = ref_arguments(args)?;
+                        if name == "ref_segment" {
+                            self.panels.entry(timeframe).or_default().extra_symbols.insert(symbol.into());
+                            return self.visit(child, timeframe, refs);
+                        }
                         self.panels
                             .entry(timeframe)
                             .or_default()
@@ -1583,7 +1588,31 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let b = self.eval_numeric(rhs, "binary operator")?;
                 binary(&a, &b, |x, y| op.eval(x, y)).into()
             }
-            Expr::Call { name, args } => self.call(name, args)?,
+            Expr::Call { name, args } => {
+                let result = self.call(name, args)?;
+                if self.panel.segments.items.is_empty() {
+                    result
+                } else if let Some(op) = Function::from_name(name).filter(|op| op.window_arity().is_some_and(|arity|!classic::uses_qlib_window(name,args,arity)))
+                    && let Value::Numeric(ref values) = result
+                {
+                    let pos = op.window_arity().unwrap()-1;
+                    let w = extract_positive_window(name, &args[pos])?.in_bars(name, self.panel)?;
+                    let distance = if matches!(op, Function::Lag) { w } else { w - 1 };
+                    let n = self.panel.n_symbols();
+                    let starts: Vec<_> = (0..n).map(|s| self.panel.segment(s).map_or(0, |seg|
+                        self.panel.bars.partition_point(|&bar| bar < seg.start.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis()))).collect();
+                    let cuts=reference_cuts(self.panel,args);
+                    let mut out: Vec<_> = (0..n*self.panel.n_dates()).map(|i| {
+                        let t = i/n;
+                        if t < starts[i%n].saturating_add(distance) { f64::NAN } else { values.at(i) }
+                    }).collect();
+                    for t in cuts {
+                        let end = (t+distance).min(self.panel.n_dates());
+                        out[t*n..end*n].fill(f64::NAN);
+                    }
+                    out.into()
+                } else { result }
+            },
             Expr::Tf { target, child, bindings } => self.eval_tf(*target, child, bindings)?.into(),
             Expr::Intraday { fine, child, reducer, .. } => {
                 let key = intraday_key(fine, child, *reducer);
@@ -1656,7 +1685,13 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
         let coarse_symbols: Vec<_> = panel
             .symbols
             .iter()
-            .map(|symbol| coarse.resolve_symbol(symbol))
+            .enumerate()
+            .map(|(s,symbol)| {
+                if let Some(seg)=panel.segment(s) {
+                    (0..coarse.n_symbols()).find(|&k|coarse.segment(k)
+                        .is_some_and(|other|other.segment_id==seg.segment_id))
+                } else {coarse.resolve_symbol(symbol)}
+            })
             .collect();
         for (&end, row) in panel
             .bar_ends
@@ -1779,7 +1814,7 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let x = self.eval_numeric(&args[0], name)?;
                 let values = match operation {
                     classic::Operation::LegacyExtreme => rolling(name, &x, t_len, n_len, w),
-                    _ => classic::rolling(operation, &x, t_len, n_len, w),
+                    _ => classic::rolling(operation, &x, t_len, n_len, w, &classic::Starts::new(panel,args)),
                 };
                 Ok(values.into())
             }
@@ -1791,12 +1826,28 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
             Function::Rolling => {
                 let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
-                let values = if classic::uses_qlib_window(name, args, 2) {
-                    classic::qlib_rolling(name, &x, t_len, n_len, w)
-                } else if self.intraday {
-                    rolling_intraday(name, &x, t_len, n_len, w)
+                // Broadcast references may change their underlying security even
+                // when the destination column has no discontinuity. Restart kernels,
+                // including recursive EMA and compensated sums, at each such cut.
+                if classic::uses_qlib_window(name,args,2) {
+                    return Ok(classic::qlib_rolling(name,&x,t_len,n_len,w,&classic::Starts::new(panel,args)).into());
+                }
+                let kernel=if self.intraday {rolling_intraday} else {rolling};
+                let cuts=reference_cuts(panel,args);
+                let values = if cuts.is_empty() {
+                    kernel(name,&x,t_len,n_len,w)
                 } else {
-                    rolling(name, &x, t_len, n_len, w)
+                    let mut values=Vec::with_capacity(total);
+                    let mut first=0;
+                    for end in cuts.into_iter().chain([t_len]) {
+                        let input=match x.as_slice(){
+                            Some(v)=>NumericValue::Field(&v[first*n_len..end*n_len]),
+                            None=>NumericValue::Scalar(x.at(0)),
+                        };
+                        values.extend(kernel(name,&input,end-first,n_len,w));
+                        first=end;
+                    }
+                    values
                 };
                 Ok(values.into())
             }
@@ -1804,7 +1855,7 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
                 if classic::uses_qlib_window(name, args, 2) {
-                    return Ok(classic::qlib_rolling(name, &x, t_len, n_len, w).into());
+                    return Ok(classic::qlib_rolling(name, &x, t_len, n_len, w, &classic::Starts::new(panel,args)).into());
                 }
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
@@ -1849,7 +1900,7 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let x = self.eval_numeric(&args[0], name)?;
                 let y = self.eval_numeric(&args[1], name)?;
                 if classic::uses_qlib_window(name, args, 3) {
-                    return Ok(classic::qlib_corr(&x, &y, t_len, n_len, w).into());
+                    return Ok(classic::qlib_corr(&x, &y, t_len, n_len, w, &classic::Starts::new(panel,args)).into());
                 }
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
@@ -1904,13 +1955,32 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
             Function::Ref => {
                 let (symbol, child) = ref_arguments(args)?;
                 let value = self.eval_numeric(child, name)?;
-                let s_idx = panel.resolve_symbol(symbol).ok_or_else(|| DslError::InvalidArgs {
-                    func: name.into(),
-                    msg: format!("reference symbol '{symbol}' is missing from the panel"),
-                })?;
-                let mut out = vec![0.0; total];
+                let fixed = name == "ref_segment";
+                let candidates: Vec<_> = (0..n_len).filter(|&s| {
+                    if fixed {
+                        panel.segment(s).is_some_and(|seg| seg.segment_id == symbol)
+                    } else {
+                        panel.resolve_symbol(symbol).is_some_and(|i| panel.display(i) == panel.display(s))
+                                || panel.segment(s).is_some_and(|seg|seg.aliases.iter().any(|a|a.symbol==symbol))
+                    }
+                }).collect();
+                if candidates.is_empty() {
+                    return Err(DslError::InvalidArgs {
+                        func: name.into(),
+                        msg: if fixed { format!("selection_not_known: {symbol}") }
+                            else { format!("reference symbol '{symbol}' is missing from the panel") },
+                    });
+                }
+                let mut out = vec![f64::NAN; total];
                 for (t, row) in out.chunks_exact_mut(n_len).enumerate() {
-                    row.fill(value.at(t * n_len + s_idx));
+                    for &s in &candidates {
+                        let i = t * n_len + s;
+                        if !fixed && symbol.contains(':') && panel.display_at(t,s)!=symbol {continue}
+                        if panel.segment(s).is_none() || panel.close[i].is_finite() {
+                            row.fill(value.at(i));
+                            break;
+                        }
+                    }
                 }
                 Ok(out.into())
             }
@@ -1946,6 +2016,41 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 Ok(neutralize::residuals(panel, &y, &regressors).into())
             }
         }
+    }
+}
+
+fn reference_cuts(panel:&MarketPanel,args:&[Expr])->Vec<usize>{
+    if panel.segments.items.is_empty(){return Vec::new()}
+    let mut refs=HashSet::new();
+    for arg in args {collect_refs(arg,&mut refs);}
+    let mut cuts=Vec::new();
+    for seg in panel.segments.items.values(){
+        for a in &seg.aliases {
+            if refs.contains(a.symbol.as_str()) || (a.start==seg.start && refs.contains(seg.segment_id.as_str()))
+                || a.symbol.split_once(':').is_some_and(|(_,raw)|refs.contains(raw)) {
+                let start=a.start.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis();
+                let mut t=panel.bars.partition_point(|&bar|bar<start);
+                if panel.timeframe==Timeframe::H4 && let Some(s)=panel.symbols.iter().position(|k|
+                    panel.segments.items.get(k).is_some_and(|v|v.segment_id==seg.segment_id)) {
+                    while t<panel.n_dates() && panel.bar_date(t)==a.start && !panel.close[panel.idx(t,s)].is_finite(){t+=1;}
+                }
+                if t>0 && t<panel.n_dates(){cuts.push(t);}
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+fn collect_refs<'a>(expr: &'a Expr, refs: &mut HashSet<&'a str>) {
+    match expr {
+        Expr::Call { name, args } => {
+            if matches!(name.as_str(),"ref"|"ref_segment") && let Some(Expr::Str(symbol)) = args.first() { refs.insert(symbol); }
+            for arg in args { collect_refs(arg, refs); }
+        }
+        Expr::UnaryNeg(x) | Expr::UnaryNot(x) | Expr::Tf { child:x, .. } | Expr::Intraday { child:x, .. } => collect_refs(x, refs),
+        Expr::Binary { lhs, rhs, .. } => { collect_refs(lhs, refs); collect_refs(rhs, refs); }
+        _ => {}
     }
 }
 

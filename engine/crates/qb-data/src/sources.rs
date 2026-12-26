@@ -76,6 +76,7 @@ struct SourceHandle {
     process: Mutex<Option<AdapterProcess>>,
     desc: Mutex<Option<SourceDescription>>,
     instruments: Mutex<Option<Arc<Vec<InstrumentEntry>>>>,
+    segment_index: Mutex<Option<(Arc<()>, Arc<crate::segments::Index>)>>,
     memberships: Mutex<HashMap<String, Arc<Vec<MembershipRow>>>>,
     last_error: Mutex<Option<String>>,
 }
@@ -217,6 +218,7 @@ impl SourceHandle {
             process: Mutex::new(None),
             desc: Mutex::new(None),
             instruments: Mutex::new(None),
+            segment_index: Mutex::new(None),
             memberships: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
         }
@@ -630,6 +632,9 @@ impl SourceVersion {
             instruments.push(0);
             instruments.extend_from_slice(row.start.as_bytes());
             instruments.extend_from_slice(row.end.as_bytes());
+            if !row.identity_evidence.is_empty() {
+                instruments.extend_from_slice(&serde_json::to_vec(&row.identity_evidence)?);
+            }
             instruments.push(1);
         }
         let categorical_fields = serde_json::to_vec(&handle.describe(id)?.categorical_fields)?;
@@ -709,6 +714,7 @@ struct FactorEntry {
 }
 
 struct FactorCacheState {
+    revision:u64,
     flights: Flights<(Vec<usize>, FactorKey), Vec<f64>>,
     generation: Arc<()>,
     tick: u64,
@@ -744,6 +750,7 @@ impl FactorCache {
         Self {
             capacity_bytes,
             state: Mutex::new(FactorCacheState {
+                revision:0,
                 flights: HashMap::new(),
                 generation: Arc::new(()),
                 tick: 0,
@@ -761,12 +768,16 @@ impl FactorCache {
         }
     }
 
+    /// Monotonic within one cache lifetime, for auditing publication counts.
+    pub fn revision(&self)->u64 {self.state.lock().unwrap().revision}
+
     pub fn generation(&self) -> Arc<()> {
         self.state.lock().unwrap().generation.clone()
     }
 
     fn clear(&self) {
         let mut state = self.state.lock().unwrap();
+        state.revision=state.revision.wrapping_add(1);
         state.generation = Arc::new(());
         state.entries.clear();
         state.bytes = 0;
@@ -889,6 +900,8 @@ pub struct DataManager {
     factors: FactorCache,
     reads: ReadCache,
     fresh_reads: bool,
+    legacy_segments: bool,
+    frozen_segments: Option<(String,crate::segments::Index)>,
     intraday_chunk_trading_days: AtomicUsize,
     intraday_chunk_max_bytes: AtomicUsize,
     #[cfg(test)]
@@ -1279,6 +1292,18 @@ impl DataManager {
     }
 
     /// A request-local adapter and panel cache, initialized entirely from frozen definitions.
+    pub fn uses_legacy_segments(&self) -> bool { self.legacy_segments }
+
+    pub fn freeze_segments(&mut self,id:&str,index:crate::segments::Index)->Result<()> {
+        ensure!(self.fresh_reads,"segment bindings require a frozen source");
+        self.frozen_segments=Some((id.into(),index));
+        Ok(())
+    }
+
+    pub fn use_legacy_segments(&mut self) {
+        self.legacy_segments = true;
+    }
+
     pub fn from_snapshot(
         &self, source_id: &str, source: SourceEntry, universe_id: &str, universe: UniverseEntry,
         auxiliary: Option<(String, SourceEntry)>,
@@ -1361,6 +1386,7 @@ impl DataManager {
             factors: FactorCache::from_env(),
             reads: ReadCache::open(),
             fresh_reads,
+            legacy_segments: false, frozen_segments:None,
             intraday_chunk_trading_days: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_TRADING_DAYS),
             intraday_chunk_max_bytes: AtomicUsize::new(DEFAULT_INTRADAY_CHUNK_MAX_BYTES),
             #[cfg(test)]
@@ -1918,6 +1944,21 @@ impl DataManager {
             }
         }
         let mut retired = Vec::new();
+        if !self.fresh_reads && !self.registry_path.as_os_str().is_empty(){
+            for (id,entry) in &layers.effective.sources {
+                if next.effective.sources.contains_key(id){continue}
+                let dir=self.catalog_dir(id,entry);
+                if dir.join("current").is_file(){
+                    // Archive files remain immutable. A later registration gets
+                    // a distinct identity domain even at the very same path.
+                    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+                    let token=qb_schema::sha256_hex(format!("{id}/{stamp}").as_bytes());
+                    if let Err(err)=std::fs::write(dir.join("incarnation"),token){
+                        tracing::warn!("cannot retire segment identity domain for {id}: {err}");
+                    }
+                }
+            }
+        }
         if reload || !same_datasets || layers.effective.sources != next.effective.sources || layers.effective.universes != next.effective.universes {
             let mut handles = self.handles.lock().unwrap();
             let mut cache = self.cache.lock().unwrap();
@@ -2060,6 +2101,170 @@ impl DataManager {
 
     pub fn instruments(&self, id: &str) -> Result<Arc<Vec<InstrumentEntry>>> {
         self.handle(id)?.instruments(id)
+    }
+
+    fn catalog_dir(&self,id:&str,entry:&SourceEntry)->PathBuf{
+        let namespace=qb_schema::sha256_hex(&serde_json::to_vec(&(id,&entry.market,&entry.path,&entry.adapter)).unwrap());
+        self.registry_path.with_extension("segments").join(namespace)
+    }
+
+    /// Source-level catalog, built through the same authorization and generation as bars.
+    pub fn segment_index(&self, id: &str) -> Result<Arc<crate::segments::Index>> {
+        use crate::segments::{Index, date};
+        let h = self.handle(id)?;
+        h.execution.authorize(id, &h.entry)?;
+        ensure!(h.entry.market == "US", "frequency_unavailable");
+        let interval=match NativeFrequency::parse(&h.entry.frequency)? {
+            NativeFrequency::D1 | NativeFrequency::W1=>None, NativeFrequency::H4=>Some(14400000), NativeFrequency::Intraday(ms)=>Some(ms)
+        };
+        let generation = self.factors.generation();
+        let mut saved = h.segment_index.lock().unwrap();
+        if let Some((version, idx)) = saved.as_ref() && Arc::ptr_eq(version, &generation) {
+            return Ok(idx.clone());
+        }
+        let threshold = h.entry.adapter_args.get("gap_threshold_sessions")
+            .map(|v| v.as_integer().and_then(|n| usize::try_from(n).ok())
+                .context("gap_threshold_sessions must be a nonnegative integer"))
+            .transpose()?.unwrap_or(63);
+        let entries = h.instruments(id)?;
+        let directory=self.catalog_dir(id,&h.entry);
+        let frozen=self.frozen_segments.as_ref().filter(|(source,_)|source==id).map(|(_,idx)|idx);
+        let incarnation=if self.fresh_reads || self.registry_path.as_os_str().is_empty(){frozen.and_then(|i|i.incarnation.clone())}else{
+            match std::fs::read_to_string(directory.join("incarnation")){
+                Ok(token)=>{ensure!(token.len()==64 && token.bytes().all(|b|b.is_ascii_hexdigit()),"invalid catalog incarnation");Some(token)}
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+                Err(e)=>return Err(e.into()),
+            }
+        };
+        let domain=incarnation.as_ref().map_or_else(||id.to_owned(),|token|format!("{id}/{token}"));
+        let request = ReadRequest { symbols: None, fields: vec!["close".into()], start: None, end: None };
+        // The catalog is already cached by generation. A disk read keyed only
+        // by range metadata would conceal same-day bar corrections after reload.
+        let (batches, _) = h.read(id,&request)?;
+        let mut coverage = BTreeSet::new();
+        let mut slots=BTreeMap::<chrono::NaiveDate,BTreeSet<i64>>::new();
+        let mut prices=qb_schema::Sha256::new();
+        let cutoff=frozen.filter(|i|!i.dependencies.is_empty()).and_then(|i|i.coverage.last().copied());
+        // Each close belongs to the first observation at or after that close.
+        // Key by instant so two observations on opposite sides of a half-day
+        // close can retain different price anchors.
+        let mut anchors=BTreeMap::<String,BTreeMap<i64,(i64,f64)>>::new();
+        for entry in entries.iter(){
+            for v in &entry.identity_evidence{
+                if let Some(t)=v["observed_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok())
+                    && !v["alpaca_asset_id"].is_null(){
+                    anchors.entry(entry.symbol.clone()).or_default().insert(t.timestamp_millis(),(i64::MIN,0.));
+                }
+            }
+        }
+        let mut dependencies=BTreeMap::<String,qb_schema::Sha256>::new();
+        let mut dates = BTreeMap::<String, Vec<_>>::new();
+        for batch in batches {
+            let mut daily = PanelBuilder::for_timeframe(if interval.is_some(){Timeframe::H4}else if h.entry.frequency=="1w"{Timeframe::W1}else{Timeframe::D1});
+            daily.add_batch(&batch)?;
+            for (symbol, rows) in daily.rows {
+                prices.update(symbol.as_bytes());
+                let mut observed=anchors.get_mut(&symbol);
+                let digest=dependencies.entry(symbol.clone()).or_insert_with(qb_schema::Sha256::new);
+                let days = dates.entry(symbol).or_default();
+                for (ms,row) in rows {
+                    if row.close.is_finite() && row.close > 0.0 {
+                        let d=date(ms);
+                        if cutoff.is_some_and(|end|d>end){continue}
+                        if let Some(step)=interval {
+                            let r=crate::sessions::Exchange::Us.sessions(d).next().unwrap();
+                            if !crate::segments::session(d)||ms>=crate::segments::us_close(d)||!r.contains(&ms)||(ms-r.start)%step!=0 {continue}
+                            slots.entry(d).or_default().insert(ms);
+                        }else if h.entry.frequency!="1w"{coverage.insert(d);}
+                        if let Some(slot)=observed.as_deref_mut().and_then(|m|m.range_mut(crate::segments::us_close(d)..).next().map(|(_,slot)|slot)) && ms>slot.0 {
+                            *slot=(ms,row.close);
+                        }
+                        digest.update(&ms.to_le_bytes());
+                        digest.update(&row.close.to_bits().to_le_bytes());
+                        prices.update(&ms.to_le_bytes());
+                        prices.update(&row.close.to_bits().to_le_bytes());
+                        days.push(d);
+                    }
+                }
+            }
+        }
+        if let Some(step)=interval {
+            for (day,bars) in slots {
+                let r=crate::sessions::Exchange::Us.sessions(day).next().unwrap();
+                if (r.start..crate::segments::us_close(day)).step_by(step as usize).all(|ms|bars.contains(&ms)){coverage.insert(day);}
+            }
+        }
+        let mut idx = Index { threshold, coverage:coverage.clone(),
+            segment_adjusted:h.entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false),
+            ..Default::default() };
+        let mut hashes = vec![domain.clone(),prices.finalize_hex(),qb_schema::sha256_hex(&serde_json::to_vec(&(id,&h.entry.market,&h.entry.frequency,&h.entry.adjustment,idx.segment_adjusted,threshold))?)];
+        for entry in entries.iter() {
+            let Some(days) = dates.remove(&entry.symbol) else { continue };
+            let mut one = Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
+                &entry.identity_evidence, threshold)?;
+            if let Some(m)=anchors.get(&entry.symbol){
+                for d in one.items.values_mut().filter_map(|s|s.dispute.as_mut()){
+                    d.price=m.values().find(|&&(ms,_)|ms!=i64::MIN && date(ms)==d.price_day).map(|x|x.1);
+                }
+            }
+            if incarnation.is_some(){one.rekey(&domain);}
+            let mut digest=dependencies.remove(&entry.symbol).unwrap();
+            digest.update(hashes[2].as_bytes());
+            digest.update(domain.as_bytes());
+            digest.update(one.snapshot.as_bytes());
+            idx.dependencies.insert(entry.symbol.clone(),digest.finalize_hex());
+            hashes.push(one.snapshot);
+            idx.conflicts.extend(one.conflicts);
+            idx.observations.extend(one.observations);
+            idx.items.extend(one.items);
+            idx.gaps.extend(one.gaps);
+        }
+        idx.apply_renames(id,&entries, None)?;
+        idx.snapshot = qb_schema::sha256_hex(&serde_json::to_vec(&(hashes, coverage))?);
+        idx.incarnation=incarnation.clone();
+        idx.input_digest=idx.snapshot.clone();
+        idx.snapshot=qb_schema::sha256_hex(&serde_json::to_vec(&(crate::segments::SEGMENTATION_VERSION,&idx.input_digest))?);
+        if let Some(saved)=frozen {
+            ensure!(idx.threshold==saved.threshold && idx.incarnation==saved.incarnation,"replay_unavailable");
+            if saved.dependencies.is_empty(){
+                ensure!(idx.input_digest==saved.input_digest,"replay_unavailable");
+            }else{
+                ensure!(idx.coverage==saved.coverage && saved.dependencies.iter().all(|(s,d)|
+                    idx.dependencies.get(s)==Some(d)),"replay_unavailable");
+            }
+            // Restore only authenticated one-to-one keys after recomputing the
+            // source clock, quote digest, evidence, and aliases from fresh reads.
+            idx.reconcile(saved);
+            ensure!(saved.items.iter().all(|(key,s)|idx.items.get(key).is_some_and(|actual|
+                actual.segment_id==s.segment_id && actual.start==s.start && actual.end==s.end && serde_json::to_value(actual).ok()==serde_json::to_value(s).ok())),"replay_unavailable");
+            // Retain the historical namespace only after verifying its dependencies.
+            // The panel hash independently authenticates OHLCV, members and extras.
+            idx.snapshot.clone_from(&saved.snapshot);
+            idx.input_digest.clone_from(&saved.input_digest);
+        }
+        ensure!(Arc::ptr_eq(&generation, &self.factors.generation()), "snapshot_mismatch");
+        if !self.registry_path.as_os_str().is_empty() && !self.fresh_reads {
+            std::fs::create_dir_all(&directory)?;
+            let pointer = directory.join(incarnation.as_ref().map_or_else(||"current".into(),|token|format!("current-{token}")));
+            if let Ok(prior) = std::fs::read_to_string(&pointer)
+                && prior.len()==64 && prior.bytes().all(|b|b.is_ascii_hexdigit()) {
+                let previous: Index = serde_json::from_slice(&std::fs::read(directory.join(prior))?)?;
+                idx.reconcile(&previous);
+            }
+            let body = serde_json::to_vec(&idx)?;
+            let digest = qb_schema::sha256_hex(&body);
+            static NONCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+            let nonce=NONCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            let temp = directory.join(format!(".{}-{nonce}-{digest}",std::process::id()));
+            std::fs::write(&temp,body)?;
+            std::fs::rename(&temp,directory.join(&digest))?;
+            std::fs::write(&temp,&digest)?;
+            ensure!(Arc::ptr_eq(&generation, &self.factors.generation()), "snapshot_mismatch");
+            std::fs::rename(&temp,pointer)?;
+        }
+        let idx = Arc::new(idx);
+        *saved = Some((generation, idx.clone()));
+        Ok(idx)
     }
 
     /// Fingerprint the source using the same metadata as the on-disk read cache.
@@ -2267,7 +2472,13 @@ impl DataManager {
             let (batches, warnings) = handle.read(id, req)?;
             return Ok((batches, warnings.len()));
         }
-        let key = SourceVersion::read(id, handle).and_then(|version| version.read_key(id, req));
+        let key = SourceVersion::read(id, handle).and_then(|version| version.read_key(id, req)).map(|key|{
+            if !self.legacy_segments && let Some((g,idx))=handle.segment_index.lock().unwrap().as_ref()
+                && Arc::ptr_eq(g,generation) {
+                return ReadCache::key(&[b"segment-read-v1",key.as_bytes(),idx.snapshot.as_bytes()]);
+            }
+            key
+        });
         let key = match key {
             Ok(k) => Some(k),
             Err(e) => {
@@ -2321,9 +2532,6 @@ impl DataManager {
     /// The latest bars of one instrument from an intraday source, as chart candles (`time` = UTC epoch
     /// seconds of the bar open): 1m covers the last 30 days, 5m 120, 1h a year.
     pub fn intraday_candles(&self, source_id: &str, symbol: &str) -> Result<Vec<qb_schema::OhlcvBar>> {
-        use arrow_array::Array;
-        use arrow_array::cast::AsArray;
-        use arrow_array::types::{Float64Type, TimestampMillisecondType};
         let handle = self.handle(source_id)?;
         let entry = &handle.entry;
         check_market(symbol, &entry.market)?;
@@ -2340,7 +2548,17 @@ impl DataManager {
             .end
             .clone();
         let end = chrono::NaiveDate::parse_from_str(&last, "%Y-%m-%d")?;
-        let start = (end - chrono::Duration::days(span_days)).format("%Y-%m-%d").to_string();
+        self.intraday_range(source_id,symbol,end-chrono::Duration::days(span_days),end)
+    }
+
+    pub fn intraday_range(&self,source_id:&str,symbol:&str,first:chrono::NaiveDate,end:chrono::NaiveDate)->Result<Vec<qb_schema::OhlcvBar>>{
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Float64Type, TimestampMillisecondType};
+        let handle=self.handle(source_id)?;
+        check_market(symbol,&handle.entry.market)?;
+        let start=first.to_string();
+        let last=end.to_string();
         let fields = ["open", "high", "low", "close", "volume"].iter().map(|s| s.to_string()).collect();
         let req = ReadRequest { symbols: Some(vec![symbol.to_string()]), start: Some(start), end: Some(last), fields };
         let (batches, _) = handle.read(source_id, &req)?;
@@ -2351,7 +2569,7 @@ impl DataManager {
             let (o, h, l, c, v) = (col("open"), col("high"), col("low"), col("close"), col("volume"));
             let (Some(o), Some(h), Some(l), Some(c)) = (o, h, l, c) else { bail!("intraday batch lacks OHLC") };
             for i in 0..b.num_rows() {
-                if c.is_null(i) || !c.value(i).is_finite() {
+                if ts.is_null(i) || !(first..=end).contains(&crate::segments::date(ts.value(i))) || c.is_null(i) || !c.value(i).is_finite() {
                     continue;
                 }
                 out.push(qb_schema::OhlcvBar {
@@ -2718,10 +2936,22 @@ impl DataManager {
             self.fresh_reads == matches!(universe, UniverseSel::Frozen { .. }),
             "frozen universe selection requires a snapshot data manager",
         );
+        // Validate a linked clock even on a warm panel hit.
+        if !self.legacy_segments && let Some(clock) = self.source_entry(source_id)?.adapter_args
+            .get("segment_daily_source").and_then(|v|v.as_str()) {
+            self.require_active_source(clock)?;
+        }
         let mut source_fields: Vec<String> = fields.iter().filter(|f| !crate::panel::is_bar_field(f)).cloned().collect();
         source_fields.sort();
         source_fields.dedup();
-        let mut extras: Vec<String> = extra_symbols.to_vec();
+        let mut extras = Vec::new();
+        for symbol in extra_symbols {
+            if symbol.starts_with("seg_") {
+                let idx=self.segment_index(source_id)?;
+                let seg=idx.items.values().find(|s|s.segment_id==*symbol).context("unknown_segment")?;
+                extras.extend(seg.aliases.iter().map(|a|a.symbol.clone()));
+            } else { extras.push(symbol.clone()); }
+        }
         extras.sort();
         extras.dedup();
         let (reg, handle, dependency, generation, mut key, native, needs_resample) = {
@@ -2799,6 +3029,41 @@ impl DataManager {
         let event_projections = resolved.project(&source_fields);
         source_fields.retain(|field| !resolved.contains_field(field));
         key.event_sources = event_projections.keys().map(|&id| (id.to_owned(), resolved.sources[id].1.clone())).collect();
+        // Bound the longest possible absence by the entire roster, never by
+        // the requested window. Short sources cannot exceed 63 missing sessions.
+        let indexed = !self.legacy_segments && entry.market=="US" &&
+            (matches!(entry.frequency.as_str(),"1w"|"15m") ||
+             extra_symbols.iter().any(|s|s.starts_with("seg_")) || entry.adapter_args.contains_key("gap_threshold_sessions") ||
+             self.frozen_segments.as_ref().is_some_and(|(id,_)|id==source_id) ||
+             handle.instruments(source_id).is_ok_and(|rows|{
+                 let first=rows.iter().filter_map(|r|r.start.parse::<chrono::NaiveDate>().ok()).min();
+                 let last=rows.iter().filter_map(|r|r.end.parse::<chrono::NaiveDate>().ok()).max();
+                 first.zip(last).is_some_and(|(a,b)|rows.iter().any(|r|{
+                     // A provider may attest positive regular-session closes.
+                     // Each pair bounds the gap even if every other day is absent.
+                     let mut anchors=Vec::new();
+                     for fact in &r.identity_evidence {
+                         if fact["event"]!="observed_sessions" || fact["source"]!=source_id || fact["symbol"]!=r.symbol {return true}
+                         let Some(days)=fact["days"].as_array() else{return true};
+                         for day in days {
+                             let Some(d)=day.as_str().and_then(|s|s.parse::<chrono::NaiveDate>().ok()) else{return true};
+                             if a<=d && d<=b && crate::segments::session(d){anchors.push(d);}
+                         }
+                     }
+                     anchors.sort_unstable();
+                     let mut next=a;
+                     for anchor in anchors.into_iter().chain(b.succ_opt()){
+                         if next.iter_days().take_while(|d|*d<anchor).filter(|d|crate::segments::session(*d)).nth(63).is_some(){return true}
+                         next=anchor.succ_opt().unwrap_or(anchor);
+                     }
+                     false
+                 }))
+             }));
+        let catalog=indexed.then(||self.segment_index(source_id)).transpose()?;
+        if let Some(idx)=&catalog {
+            ensure!(Arc::ptr_eq(&generation,&self.factors.generation()),"snapshot_mismatch");
+            key.event_sources.push(("__segment_snapshot".into(),idx.snapshot.clone()));
+        }
         let check_events = |layers: &RegistryLayers| resolved.check_sources(layers, event_projections.keys().copied());
         let id = (Arc::as_ptr(&generation) as usize, key.clone());
         let flight = {
@@ -2915,6 +3180,12 @@ impl DataManager {
                 });
                 let read_symbols = read_symbols.map(|mut v| {
                     v.extend(extras.iter().cloned());
+                    if let Some(index)=&catalog {
+                        let selected:BTreeSet<_>=v.iter().cloned().collect();
+                        for seg in index.items.values().filter(|seg|seg.aliases.iter().any(|a|selected.contains(&a.symbol))){
+                            v.extend(seg.aliases.iter().map(|a|a.symbol.clone()));
+                        }
+                    }
                     v.sort();
                     v.dedup();
                     v
@@ -2964,6 +3235,109 @@ impl DataManager {
                         Ok(())
                     },
                 )?;
+                let mut segments = crate::segments::Index::default();
+                if !self.legacy_segments && entry.market == "US" && matches!(entry.frequency.as_str(),"1d"|"1w") && !builder.rows.is_empty() {
+                    for rows in builder.rows.values_mut() {
+                        for (_, row) in rows {
+                            if row.close <= 0.0 {row.close = f64::NAN;}
+                        }
+                    }
+                    if let Some(idx)=&catalog {
+                        for (symbol,days) in &idx.conflicts {
+                            ensure!(!builder.rows.get(symbol).is_some_and(|rows|rows.iter().any(|(ms,_)|days.contains(&crate::segments::date(*ms)))),"identity_conflict {symbol}");
+                        }
+                        segments.threshold=idx.threshold;
+                        segments.snapshot=idx.snapshot.clone();
+                        segments.input_digest=idx.input_digest.clone();
+                        segments.incarnation=idx.incarnation.clone();
+                        segments.segment_adjusted=idx.segment_adjusted;
+                        let mut ids=BTreeSet::new();
+                        for (key,seg) in &idx.items {
+                            if seg.aliases.iter().any(|a|builder.rows.get(&a.symbol).is_some_and(|rows|
+                                rows.iter().any(|(ms,_)| (a.start..=a.end).contains(&crate::segments::date(*ms))))) {
+                                ids.insert(seg.segment_id.as_str());
+                                segments.items.insert(key.clone(),seg.clone());
+                            }
+                        }
+                        segments.gaps=idx.gaps.iter().filter(|g|["left_id","right_id"].iter().any(|k|g[*k].as_str().is_some_and(|id|ids.contains(id)))).cloned().collect();
+                        {
+                            builder.coverage_bars.extend(idx.coverage.iter().map(|d|d.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis())
+                                .filter(|ms|input_start.is_none_or(|a|*ms>=a)&&end_exclusive.is_none_or(|b|*ms<b)));
+                        }
+                        segments.bind_dependencies(idx);
+                        builder.partition_segments(&segments,end_exclusive)?;
+                    }
+                }
+                if !self.legacy_segments && entry.market=="US" && !matches!(entry.frequency.as_str(),"1d"|"1w")
+                    && (indexed || entry.adapter_args.contains_key("segment_daily_source")) {
+                    let daily=entry.adapter_args.get("segment_daily_source").and_then(|v|v.as_str()).unwrap_or(source_id);
+                    if entry.adapter_args.contains_key("segment_daily_source"){
+                        ensure!(daily!=source_id && self.source_entry(daily)?.frequency=="1d","invalid daily reference");
+                    }
+                    let reference=self.segment_index(daily)?;
+                    if daily!=source_id {
+                        let linked=self.source_entry(daily)?;
+                        ensure!(linked.market==entry.market && linked.currency==entry.currency,"segment_clock_mismatch");
+                        for (symbol,rows) in &builder.rows {
+                            for (ms,row) in rows {
+                                let day=crate::segments::date(*ms);
+                                if !row.close.is_finite() || !crate::segments::session(day) ||
+                                    !(crate::sessions::Exchange::Us.sessions(day).next().unwrap().start..crate::segments::us_close(day)).contains(ms) {continue}
+                                ensure!(reference.coverage.contains(&day) && reference.items.values().filter(|seg|
+                                    seg.aliases.iter().any(|a|a.symbol==*symbol && a.start<=day && day<=a.end)).count()==1
+                                    && !reference.conflicts.get(symbol).is_some_and(|days|days.contains(&day)),
+                                    "segment_clock_mismatch {symbol} {day}");
+                            }
+                        }
+                    }
+                    for &day in &reference.coverage {
+                        let close=crate::segments::us_close(day);
+                        if !crate::segments::session(day) || end_exclusive.is_some_and(|end|close>end) {continue}
+                        let open=crate::sessions::Exchange::Us.sessions(day).next().unwrap().start;
+                        for bar in (open..close).step_by(14_400_000) {
+                            if input_start.is_none_or(|start|bar>=start){builder.coverage_bars.insert(bar);}
+                        }
+                    }
+                    builder.quarantine_publications(&reference,match native {
+                        NativeFrequency::Intraday(ms)=>ms, _=>14_400_000,
+                    });
+                    let mut keep=BTreeSet::new();
+                    for (key, original) in &reference.items {
+                        let mut seg=original.clone();
+                        // A publication during the session leaves completed bars on the old side.
+                        if let Some(d)=&seg.dispute && let Some(at)=d.known_ms
+                            && let Some(alias)=seg.aliases.last_mut()
+                            && builder.rows.get(&alias.symbol).is_some_and(|rows|rows.iter().any(|(ms,r)|
+                                crate::segments::date(*ms)==d.day && *ms<at && r.close.is_finite())) {
+                            seg.end=d.day;
+                            alias.end=d.day;
+                        }
+                        if seg.dispute.is_none() && let Some(exit)=seg.exit.as_mut()
+                            && let Some(at)=exit.known_ms
+                            && let Some(alias)=seg.aliases.last_mut()
+                            && builder.rows.get(&alias.symbol).is_some_and(|rows|rows.iter().any(|(ms,r)|
+                                crate::segments::date(*ms)==exit.day && *ms<at && r.close.is_finite())) {
+                            seg.end=exit.day;
+                            alias.end=exit.day;
+                            exit.stale=0;
+                        }
+                        if seg.aliases.iter().any(|a|builder.rows.get(&a.symbol).is_some_and(|rows|rows.iter().any(|(ms,r)|{
+                            let d=crate::segments::date(*ms);
+                            a.start<=d && d<=a.end && r.close.is_finite() && r.close>0.0
+                        }))) {
+                            keep.insert(seg.segment_id.clone());
+                            segments.items.insert(key.clone(),seg.clone());
+                        }
+                    }
+                    segments.gaps=reference.gaps.iter().filter(|gap|["left_id","right_id"].iter().any(|k|gap[*k].as_str().is_some_and(|id|keep.contains(id)))).cloned().collect();
+                    segments.bind_dependencies(&reference);
+                    segments.snapshot=reference.snapshot.clone();
+                    segments.input_digest=reference.input_digest.clone();
+                    segments.incarnation=reference.incarnation.clone();
+                    segments.threshold=reference.threshold;
+                    segments.segment_adjusted=entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false);
+                    builder.partition_segments(&segments,end_exclusive)?;
+                }
                 let observations = if track_splits { builder.split_events() } else { Vec::new() };
                 let mut incomplete = Vec::new();
                 let resample_warnings = if needs_resample {
@@ -2981,15 +3355,46 @@ impl DataManager {
                     &entry.market,
                     entry.adjustment != "raw",
                     |sym, date| {
+                        let segment = segments.items.get(sym);
+                        let sym = segment.and_then(|item|item.aliases.iter().find(|a|
+                            a.start.to_string().as_str()<=date && date<=a.end.to_string().as_str()))
+                            .map_or(sym,|a|a.symbol.as_str());
+                        if segment.is_some_and(|item| date < item.start.to_string().as_str() || date > item.end.to_string().as_str()) {
+                            return false;
+                        }
                         if let Some(map) = &membership_by_symbol {
+                            if let Some(seg)=segment && seg.aliases.len()>1 {
+                                return seg.aliases.iter().any(|a|map.get(a.symbol.as_str()).is_some_and(|ranges|ranges.iter().any(|(start,end)|
+                                    *start<=date && *start>=a.start.to_string().as_str() && *start<=a.end.to_string().as_str()
+                                        && end.is_none_or(|e|date<=e))));
+                            }
                             return map.get(sym).is_some_and(|ranges| {
-                                ranges.iter().any(|(start, end)| *start <= date && end.is_none_or(|end| date <= end))
+                                ranges.iter().any(|(start, end)| {
+                                    let newly_admitted = segment.is_none_or(|seg| {
+                                        !matches!(seg.reason.as_str(), "gap_gt_threshold" | "security_change" | "boundary_unknown")
+                                            || *start >= seg.start.to_string().as_str()
+                                    });
+                                    newly_admitted && *start <= date && end.is_none_or(|end| date <= end)
+                                })
                             });
                         }
                         members.as_ref().is_none_or(|members| members.contains(sym))
                     },
                     warning_count + dividend_warnings + resample_warnings,
                 )?;
+                if !segments.items.is_empty() && panel.timeframe!=Timeframe::W1 {
+                    for (&bar,end) in panel.bars.iter().zip(&mut panel.bar_ends){
+                        let day=crate::segments::date(bar);
+                        let close=crate::segments::us_close(day);
+                        if bar<close {*end=(*end).min(close);}
+                    }
+                }
+                if panel.timeframe==Timeframe::H4 && !segments.items.is_empty() {
+                    for (member,price) in panel.member.iter_mut().zip(&panel.close) {
+                        *member &= price.is_finite();
+                    }
+                }
+                panel.segments = segments;
                 // Preserve the native finite-event count used by frozen executions.
                 let split_events = observations.iter().filter(|e| e.2.is_finite()).map(|e| e.0).collect();
                 for (bar, s, ratio) in observations {

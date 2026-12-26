@@ -87,7 +87,10 @@ impl Window {
             .checked_sub(self.delay.unwrap_or_default())
             .context("event read start overflows")?;
         Ok(ReadRequest {
-            symbols: Some(panel.symbols.clone()),
+            symbols: Some(if panel.segments.items.is_empty() { panel.symbols.clone() } else {
+                panel.segments.items.values().flat_map(|seg|seg.aliases.iter().map(|a|a.symbol.clone()))
+                    .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+            }),
             start: Some(utc_date(start)?.to_string()),
             end: Some(utc_date(self.last)?.to_string()),
             fields: fields.keys().cloned().collect(),
@@ -338,7 +341,7 @@ pub(crate) fn align_events(
         let keys = EventBatch::new(batch, window.delay)?;
         for index in 0..batch.num_rows() {
             let available = keys.available_at(index)?;
-            let Some(&symbol) = panel.symbol_to_idx.get(keys.symbols.value(index)) else {
+            let Some(symbol) = panel.attribute_at(keys.symbols.value(index), available) else {
                 continue;
             };
             let bucket = if available < window.first {

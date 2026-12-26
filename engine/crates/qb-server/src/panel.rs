@@ -526,6 +526,7 @@ mod tests {
         .unwrap()
         .summary;
         let trade = TradeRecord {
+            segment: None,
             id: "trade".into(),
             run_id: summary.run_id.clone(),
             date: "2024-01-02".into(),

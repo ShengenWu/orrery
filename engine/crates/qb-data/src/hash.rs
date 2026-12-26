@@ -56,6 +56,9 @@ fn timeline_hash(panel: &MarketPanel) -> Sha256 {
 
 fn finish_hash(panel: &MarketPanel, symbol_sha256: BTreeMap<String, String>) -> PanelSnapshotHash {
     let mut total = timeline_hash(panel);
+    if !panel.segments.items.is_empty() {
+        string(&mut total, &panel.segments.snapshot);
+    }
     string(&mut total, &panel.timeframe.to_string());
     count(&mut total, symbol_sha256.len());
     for (symbol, digest) in &symbol_sha256 {

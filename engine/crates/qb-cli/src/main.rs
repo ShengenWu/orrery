@@ -258,6 +258,13 @@ enum BenchRebalance {
 
 #[derive(Subcommand)]
 enum SourceCmd {
+    /// Inspect security segments and gaps, or select a specific segment for candles.
+    Segments {
+        id: String,
+        #[arg(long)] symbol: Option<String>,
+        #[arg(long)] segment_id: Option<String>,
+        #[arg(long)] snapshot: Option<String>,
+    },
     /// List registered sources with fields, coverage and errors (starts their adapters).
     List {
         #[arg(long)]
@@ -692,7 +699,8 @@ fn bench_panel(symbol_count: usize, date_count: usize, seed: u64) -> Result<Mark
         has_vwap: false,
         vwap_filled: Vec::new(),
         quality_warnings: 0,
-        split_adjustments: Vec::new(),
+        segments: Default::default(),
+            split_adjustments: Vec::new(),
         bar_to_idx: bars
             .iter()
             .enumerate()
@@ -1275,6 +1283,33 @@ fn print_registry_warnings(warnings: &[String]) {
 fn source_cmd(cmd: SourceCmd) -> Result<()> {
     let reg_path = default_registry_path();
     match cmd {
+        SourceCmd::Segments { id, symbol, segment_id, snapshot } => {
+            let dm = DataManager::open(&reg_path)?;
+            let mut index = (*dm.segment_index(&id)?).clone();
+            if snapshot.is_some_and(|s|s!=index.snapshot){bail!("snapshot_mismatch");}
+            if let Some(symbol) = symbol {
+                index.items.retain(|_, item| item.aliases.iter().any(|a|a.symbol==symbol));
+                index.conflicts.retain(|s,_|s==&symbol);
+                index.observations.retain(|s,_|s==&symbol);
+                index.gaps.retain(|gap| gap["symbol"] == symbol);
+            }
+            if let Some(key)=segment_id {
+                let (column,item)=index.items.iter().find(|(_,s)|s.segment_id==key).context("unknown_segment")?;
+                let source=dm.source_entry(&id)?;
+                let bars=if matches!(source.frequency.as_str(),"1m"|"5m"|"1h"){
+                    let mut bars=Vec::new();
+                    for a in &item.aliases {bars.extend(dm.intraday_range(&id,&a.symbol,a.start,a.end)?);}
+                    bars
+                }else{
+                    dm.panel(&id,&qb_data::UniverseSel::Symbols(vec![item.display_symbol.clone()]),None,None,&[])?.symbol_candles(column)?
+                };
+                println!("{}",serde_json::json!({"source":id,"segment_id":key,"snapshot":index.snapshot,
+                    "adjustment_risk":source.adjustment!="raw" && !index.segment_adjusted && item.adjustment_risk,"candles":bars}));
+            }else{
+                println!("{}", serde_json::to_string_pretty(&index)?);
+            }
+            Ok(())
+        }
         SourceCmd::List { json } => {
             let dm = DataManager::open(&reg_path)?;
             let reg = dm.registry();

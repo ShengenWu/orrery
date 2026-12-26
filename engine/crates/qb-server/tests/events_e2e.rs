@@ -55,6 +55,7 @@ impl Adapter for AdapterFixture {
 
     fn instruments(&self) -> Result<Vec<InstrumentEntry>> {
         Ok(vec![InstrumentEntry {
+                    identity_evidence: Vec::new(),
             symbol: "US:A".into(), start: "2024-01-02".into(), end: "2024-01-19".into(),
             name: None, kind: None, lot_size: None, tick_size: None,
             multiplier: None, margin_rate: None, shortable: None,

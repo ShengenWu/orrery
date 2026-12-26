@@ -1,4 +1,5 @@
 mod classic;
+mod segments;
 mod labels;
 mod alpaca;
 mod probe;
@@ -57,7 +58,7 @@ const PREVIEW_SESSION_LIMIT: usize = 256;
 const PREVIEW_SESSION_HEADER: &str = "x-qb-preview-session";
 const PREVIEW_GEN_HEADER: &str = "x-qb-preview-gen";
 const TOTAL_COUNT_HEADER: &str = "x-total-count";
-const FACTOR_EVAL_SCOPE_VERSION: u32 = 1;
+const FACTOR_EVAL_SCOPE_VERSION: u32 = 3;
 
 #[derive(Default)]
 struct PreviewSessions {
@@ -759,6 +760,8 @@ impl EngineState {
                 Some(&inputs), None, analysis.coarse_refs.clone(),
             )?;
         }
+        panel.check_adjustment_for(analysis.as_ref().map_or(&[],|a|a.extra_symbols.as_slice()),0..panel.n_dates())?;
+        for (_,input) in &coarse {input.check_adjustment()?;}
         let coarse_refs: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
         let intraday_matrix = analysis.as_ref()
             .filter(|analysis| !analysis.intraday_refs.is_empty())
@@ -803,6 +806,7 @@ impl EngineState {
         });
         let mut scope = serde_json::json!({
             "version": FACTOR_EVAL_SCOPE_VERSION,
+            "segmentation_version":qb_data::segments::SEGMENTATION_VERSION,
             "factor_id": factor_id,
             "expr_hash": expr_hash,
             "definition": definition,
@@ -933,16 +937,19 @@ impl EngineState {
         warmup: Option<&sweep::Warmup>,
     ) -> Result<Arc<Vec<f64>>> {
         classic::check_source(data, &panel.source_id, factor)?;
+        panel.check_adjustment()?;
         let cache = data.factor_cache();
         let qb_schema::FactorSource::Dsl { expression } = &factor.source else {
             return qb_factor::compute_factor_cached(cache, panel, factor, &self.workspace_root);
         };
         let analysis = qb_dsl::analyze(expression)?;
+        panel.check_adjustment_for(&analysis.extra_symbols,0..panel.n_dates())?;
         Self::validate_factor_analysis(data, &panel.source_id, panel.timeframe, &analysis)?;
         let coarse = Self::factor_coarse_panels(
             data, panel, universe, window, coarse_extra_symbols, dividend_warning,
             panels.as_deref(), warmup, analysis.coarse_refs,
         )?;
+        for (_,coarse_panel) in &coarse {coarse_panel.check_adjustment()?;}
         if let Some(panels) = panels.as_mut() {
             for (timeframe, panel) in &coarse {
                 panels.observe(panel, Some(*timeframe));
@@ -1447,6 +1454,10 @@ impl EngineState {
             let instruments = data.instruments(&b.source_id)?;
             let end = bar_window_start_date(end)?.to_string();
             for raw in references {
+                if raw.starts_with("seg_") {
+                    ensure!(data.segment_index(&b.source_id)?.items.values().any(|s|s.segment_id==*raw), "unknown_segment");
+                    continue;
+                }
                 let symbol = if raw.contains(':') { raw.clone() } else { format!("{}:{}", b.market, raw.to_uppercase()) };
                 ensure!(
                     instruments.iter().any(|entry| entry.symbol == symbol && entry.start <= end && entry.end.as_str() >= start),
@@ -1591,6 +1602,7 @@ impl EngineState {
             panels.observe(&panel, None);
             panel
         };
+        panel.check_adjustment_for(&extra_symbols,0..panel.n_dates())?;
         strategy.validate_fixed_symbols(|symbol| panel.symbol_to_idx.contains_key(symbol), "the market panel")?;
         for field in strategy.categorical_fields() {
             ensure!(panel.categorical_field(field).is_some(), "'{field}' must be a categorical field in the market panel");
@@ -1604,6 +1616,13 @@ impl EngineState {
                     for instrument in list.into_iter().filter(|info| panel.symbol_to_idx.contains_key(&info.id)) {
                         if use_lots {
                             qb_backtest::constraints::validate_lot_size(&instrument.id, instrument.lot_size)?;
+                        }
+                        for (key, seg) in &panel.segments.items {
+                            if seg.display_symbol == instrument.id && key != &instrument.id {
+                                let mut alias = instrument.clone();
+                                alias.id = key.clone();
+                                instruments.insert(key.clone(), alias);
+                            }
                         }
                         instruments.insert(instrument.id.clone(), instrument);
                     }
@@ -1670,6 +1689,10 @@ impl EngineState {
             let slots = state.slots.iter().map(|slot| slot_mats[&slot.factor.id].as_slice()).collect();
             (input.clone(), qb_backtest::StateExpression { expression: &state.compiled, slots })
         }).collect();
+        let mut execution = execution.clone();
+        if !data.uses_legacy_segments() && replay.is_none_or(|p| p.inputs.segmentation.is_some()) {
+            execution.boundary_rules = Some(2);
+        }
         let ctx = qb_backtest::RunContext {
             window: req.window.clone(),
             benchmark,
@@ -1703,7 +1726,7 @@ impl EngineState {
                 .filter(|id| *id != b.source_id && universe.kind != qb_data::UniverseKind::Static)
                 .and_then(|id| reg.sources.get(id));
             Some(evidence::RunCapture::new(
-                req, &output.summary, &panel, reg.source(&b.source_id)?,
+                req, replay.and_then(|p|p.inputs.segmentation.as_ref()), &output.summary, &panel, reg.source(&b.source_id)?,
                 universe.clone(), universe_source, signal_factors, &filter_specs, &expressions,
                 panels, artifacts, artifact_drifts, shared.as_deref(), cut,
                 if shared.is_none() { warmup.frozen() } else { None }, snapshot, authorization,
@@ -1798,7 +1821,8 @@ impl EngineState {
         factor_id: Option<&str>,
         timeframe: Option<Timeframe>,
     ) -> Result<ChartBundle> {
-        let sym = instrument_id.to_string();
+        let lookup = instrument_id.split_once("@seg_").map_or(instrument_id, |(s, _)| s);
+        let sym = lookup.to_string();
         let (market, _) = sym.split_once(':').ok_or_else(|| anyhow!("instrument id '{}' must look like 'US:SPY'", sym))?;
         let run = match run_id {
             Some(r) => self.store.get_run(r)?,
@@ -1846,7 +1870,7 @@ impl EngineState {
                 &source_id, &UniverseSel::Symbols(vec![sym.clone()]), None, None, &[], &[],
                 target, &mut dividend_warning,
             )?;
-            let c = p.symbol_candles(&sym)?;
+            let c = p.symbol_candles(instrument_id)?;
             (Some(p), c)
         };
         let (trades, total_trades) = match &run {
@@ -1895,7 +1919,7 @@ impl EngineState {
                 candles = fpanel.symbol_candles(&sym)?;
             }
             let mat = self.compute_factor(&fpanel, &f, &universe, None, &mut dividend_warning)?;
-            let symbol_index = fpanel.symbol_to_idx.get(&sym).copied();
+            let symbol_index = fpanel.symbol_to_idx.get(instrument_id).copied();
             let points = candles.iter().map(|candle| {
                 let value = symbol_index
                     .zip(fpanel.bar_index_for_label(&candle.time))
@@ -1948,6 +1972,13 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn operation_error(error: anyhow::Error) -> ApiError {
+    for (code, status) in [("adjustment_unverifiable", StatusCode::UNPROCESSABLE_ENTITY),
+        ("frequency_unavailable", StatusCode::UNPROCESSABLE_ENTITY), ("identity_conflict", StatusCode::CONFLICT),
+        ("snapshot_mismatch", StatusCode::CONFLICT),("replay_unavailable", StatusCode::GONE)] {
+        if error.to_string().starts_with(code) {
+            return (status, Json(serde_json::json!({"error":{"code":code,"message":error.to_string()}})));
+        }
+    }
     if let Some(failed) = error.downcast_ref::<subprocess::RunFailure>() {
         failed.response()
     } else if let Some(drift) = error.downcast_ref::<evidence::StrategyDrift>() {
@@ -1988,6 +2019,9 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .route("/api/v1/sources/{id}", get(get_source).delete(remove_source))
         .route("/api/v1/sources/{id}/validate", post(validate_source))
         .route("/api/v1/sources/{id}/instruments", get(list_instruments))
+        .route("/api/v2/sources/{id}/instruments", get(segments::search))
+        .route("/api/v2/sources/{id}/gaps", get(segments::gaps))
+        .route("/api/v2/sources/{id}/segments/{segment}/chart", get(segments::chart))
         .route("/api/v1/universes", get(list_universes).post(register_universe))
         .route("/api/v1/universes/{id}", axum::routing::delete(remove_universe))
         .route("/api/v1/panel/warm", post(warm_panel))
@@ -2170,7 +2204,20 @@ async fn list_instruments(
     AxPath(id): AxPath<String>,
     Query(q): Query<InstrumentQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(blocking(&st, move |st| st.data.list_instruments(&id, q.q.as_deref(), q.limit.unwrap_or(200))).await?))
+    Ok(Json(blocking(&st, move |st| {
+        let mut rows = st.data.list_instruments(&id, q.q.as_deref(), q.limit.unwrap_or(200))?;
+        let entry = st.data.source_entry(&id)?;
+        if entry.market == "US" && entry.frequency == "1d" && !rows.is_empty() {
+            let idx = st.data.segment_index(&id)?;
+            for row in &mut rows {
+                if let Some(seg) = idx.items.get(&row.id) {
+                    row.start = seg.aliases.last().map_or(seg.start, |a| a.start).to_string();
+                    row.end = seg.end.to_string();
+                }
+            }
+        }
+        Ok(rows)
+    }).await?))
 }
 
 async fn list_universes(State(st): State<Arc<EngineState>>) -> impl IntoResponse {
@@ -2777,6 +2824,9 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     }
+
+    #[cfg(unix)]
+    mod security_segments { include!("../tests/w4a/security_segments.rs"); }
 
     #[cfg(unix)]
     mod raw_split_evidence {
@@ -3964,6 +4014,7 @@ done
 
         run.run_id = "many".into();
         let trades: Vec<_> = (0..5102).map(|id| TradeRecord {
+            segment: None,
             id: format!("{id:04}"),
             run_id: run.run_id.clone(),
             date: "2024-01-02".into(),
@@ -4599,7 +4650,8 @@ done
 
         #[test]
         fn saved_legacy_run_replays_byte_for_byte() {
-            let (_workspace, state, mut req) = fixture();
+            let (_workspace, mut state, mut req) = fixture();
+            Arc::get_mut(&mut state).unwrap().data.use_legacy_segments();
             let old: BacktestRunSummary = serde_json::from_str(LEGACY_SUMMARY).unwrap();
             let equity: Vec<qb_schema::EquityPoint> = serde_json::from_str(LEGACY_EQUITY).unwrap();
             let trades: Vec<qb_schema::TradeRecord> = serde_json::from_str(LEGACY_TRADES).unwrap();

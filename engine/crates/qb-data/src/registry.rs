@@ -586,6 +586,7 @@ impl SourceEntry {
             ("adjustment".to_string(), self.adjustment.clone()),
         ];
         let mut parameters = self.adapter_args.iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "gap_threshold_sessions" | "segment_daily_source" | "segment_adjusted"))
             .map(|(key, value)| (key.clone(), serde_json::to_value(value).expect("adapter argument serializes to JSON")))
             .collect::<serde_json::Map<_, _>>();
         let init = secret_top_level_keys(&parameters).into_iter()

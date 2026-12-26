@@ -693,7 +693,7 @@ fn simulate_targets(
 ) -> Result<BacktestOutput> {
     let spec = &strategy.spec;
     let config = &strategy.rebalance_config;
-    let exec = strategy.execution();
+    let exec = if ctx.execution.boundary_rules == Some(2) { &ctx.execution } else { strategy.execution() };
     let drift_trigger = config.drift_trigger;
     // With positive lag, v2 dynamic targets use the close-marked decision path
     // even on a purely scheduled run. Infinity prevents extra drift decisions.
@@ -726,7 +726,10 @@ fn simulate_targets(
         warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
     }
 
-    let bench_idx = panel.symbol_to_idx.get(&ctx.benchmark).copied();
+    let bench_idx = panel.symbol_to_idx.get(&ctx.benchmark).copied().or_else(||{
+        (0..panel.n_symbols()).find(|&s|panel.segment(s).is_some_and(|seg|
+            seg.segment_id==ctx.benchmark || seg.aliases.iter().any(|a|a.symbol==ctx.benchmark)))
+    });
     if bench_idx.is_none() {
         warnings.push(format!(
             "benchmark {} has no data in source '{}'; using an equal-weight universe benchmark",
@@ -784,6 +787,16 @@ fn simulate_targets(
     let sim = simulate(total_bps, true)?;
     warnings.extend(sim.warnings);
     let mut execution_limitations = Vec::new();
+    if boundaries.is_some() {
+        for (s,symbol) in panel.symbols.iter().enumerate(){
+            let Some(seg)=panel.segment(s) else {continue};
+            let Some(d)=&seg.dispute else {continue};
+            let t=d.freeze_bar(panel);
+            if t>range.0 && t<=range.1 && sim.realized_weights.get(panel.idx(t-1,s)).is_some_and(|w|*w!=0.){
+                execution_limitations.push(format!("segment_identity_disputed {} {} {} price_date={} price={}",symbol,seg.segment_id,d.day,d.price_day,d.price.unwrap_or_default()));
+            }
+        }
+    }
     if let Some(rules) = &boundaries {
         if rules.invalid > 0 {
             execution_limitations.push(format!("invalid split_ratio {} 处", rules.invalid));
@@ -1074,6 +1087,26 @@ pub fn run_from_equity(
     })
 }
 
+/// Reserve the gross allocation of positions with no executable quote.
+/// An exit processed on this bar releases its allocation exactly once.
+fn available_scale(panel:&MarketPanel,t:usize,held:&[f64],target:&[f64],rules:Option<&Boundaries>)->f64 {
+    if panel.segments.items.is_empty() {return 1.0}
+    let mut frozen=0.0;
+    let mut requested=0.0;
+    let mut gross=0.0;
+    for (s,weight) in target.iter().enumerate(){
+        let i=panel.idx(t,s);
+        gross+=weight.abs();
+        if rules.is_some_and(|r|t>=r.ends[s]) {continue}
+        if !panel.close[i].is_finite()||panel.close[i]<=0.0||panel.volume[i]<=0.0 {
+            frozen+=held[s].abs();
+        }else{
+            requested+=weight.abs();
+        }
+    }
+    if frozen>0.0 && requested>0.0 {((gross-frozen)/requested).clamp(0.0,1.0)}else{1.0}
+}
+
 struct Boundaries {
     // First permanently missing bar per symbol, computed over the whole panel.
     ends: Vec<usize>,
@@ -1083,8 +1116,31 @@ struct Boundaries {
 }
 
 impl Boundaries {
+    fn exit_price(panel: &MarketPanel, t: usize, s: usize) -> (usize, f64, &'static str) {
+        if let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref()) && let Some(price)=d.price{
+            let price_t=panel.bar_ends.partition_point(|&end|end<qb_data::segments::us_close(d.price_day)).min(t.saturating_sub(1));
+            return (price_t,price,panel.segment(s).unwrap().exit.as_ref().unwrap().reason());
+        }
+        // Aggregation can retain a final old-owner close inside the exit week.
+        let include = panel.timeframe==qb_schema::Timeframe::W1 && panel.segment(s).is_some_and(|seg|seg.exit.is_some());
+        let price_t = (0..t+usize::from(include)).rev().find(|&i| {
+            let close = panel.close[panel.idx(i, s)];
+            close.is_finite() && close > 0.0
+        }).expect("open position requires a historical price");
+        let reason = panel.segment(s).and_then(|seg| seg.exit.as_ref())
+            .filter(|exit| exit.trigger() <= panel.bar_ends[t])
+            .map_or("data_end_liquidation", |exit| exit.reason());
+        (price_t, panel.close[panel.idx(price_t, s)], reason)
+    }
+
     fn new(panel: &MarketPanel, exec: &ExecutionConfig, range: (usize, usize)) -> Self {
         let ends = (0..panel.n_symbols()).map(|s| {
+            if exec.boundary_rules >= Some(2) {
+                return panel.segment(s).and_then(|seg| seg.exit.as_ref())
+                    .map_or(usize::MAX, |exit| if panel.timeframe==qb_schema::Timeframe::H4 && exit.known_ms.is_some(){
+                        panel.bars.partition_point(|&start|start<exit.trigger())
+                    }else{panel.bar_ends.partition_point(|&end| end < qb_data::segments::us_close(exit.day))});
+            }
             (0..panel.n_dates()).rev().find(|&t| panel.close[panel.idx(t, s)].is_finite())
                 .map_or(usize::MAX, |t| t + 1)
         }).collect();
@@ -1812,6 +1868,16 @@ fn vwap_next_return(panel: &MarketPanel, t: usize, s: usize) -> Option<f64> {
 
 fn interval_return(panel: &MarketPanel, t: usize, s: usize, fill: &FillPrice, rules: Option<&Boundaries>) -> f64 {
     let i = panel.idx(t, s);
+    if panel.timeframe==qb_schema::Timeframe::W1 && rules.is_some_and(|r|r.ends[s]==t+1)
+        && panel.segment(s).is_some_and(|seg|seg.exit.is_some()) && panel.close[i].is_finite() {
+        let start=match fill {
+            FillPrice::NextOpen=>panel.open[i], FillPrice::NextClose=>panel.close[i],
+            FillPrice::VwapNext=>vwap_price(panel,i).unwrap_or(f64::NAN),
+        };
+        let ratio=rules.and_then(|r|r.ratios.get(&(t+1,s))).copied().unwrap_or(1.);
+        let dividend=panel.dividend[panel.idx(t+1,s)];
+        return (Boundaries::exit_price(panel,t+1,s).1*ratio + if dividend.is_finite(){dividend}else{0.})/start-1.;
+    }
     if let Some(&ratio) = rules.and_then(|r| r.ratios.get(&(t + 1, s))) {
         let next = panel.idx(t + 1, s);
         let price = |i| match fill {
@@ -1833,6 +1899,10 @@ fn interval_return(panel: &MarketPanel, t: usize, s: usize, fill: &FillPrice, ru
 
 fn benchmark_return(panel: &MarketPanel, t: usize, fill_price: &FillPrice, bench_idx: Option<usize>, rules: Option<&Boundaries>) -> f64 {
     if let Some(bi) = bench_idx {
+        let bi = if panel.segment(bi).is_some() && !panel.close[panel.idx(t, bi)].is_finite() {
+            (0..panel.n_symbols()).find(|&s| panel.display(s) == panel.display(bi)
+                && panel.close[panel.idx(t, s)].is_finite()).unwrap_or(bi)
+        } else { bi };
         let r = interval_return(panel, t, bi, fill_price, rules);
         if r.is_finite() { r } else { 0.0 }
     } else {
@@ -1947,6 +2017,31 @@ fn simulate_with_cost(
             last.copy_from_slice(target);
         }
 
+        // Revalue only on the first observable dispute bar. Posting the return to
+        // the prior interval would rewrite a decision made before publication.
+        let mut repricing=0.;
+        if rules.is_some(){
+            for (s,w) in cur_w.iter_mut().enumerate() {
+                if *w==0. {continue}
+                let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref()) else {continue};
+                if t==0 || t!=d.freeze_bar(panel) {continue}
+                let Some(price)=d.price else {continue};
+                let i=panel.idx(t-1,s);
+                let previous=match fill_price {
+                    FillPrice::NextOpen=>panel.open[i],FillPrice::NextClose=>panel.close[i],
+                    FillPrice::VwapNext=>vwap_price(panel,i).unwrap_or(f64::NAN)
+                };
+                if previous>0. {
+                    let delta=*w*(price/previous-1.);
+                    repricing+=delta;*w+=delta;
+                }
+            }
+            if repricing!=0. && repricing> -1. {
+                for w in &mut cur_w{*w/=1.+repricing;}
+                equity*=1.+repricing;
+            }
+        }
+        let scale = target.map_or(1.0, |row| available_scale(panel,t,&cur_w,row,rules));
         for s in 0..n_len {
             let w_old = cur_w[s];
             let ended = rules.is_some_and(|r| t >= r.ends[s]);
@@ -1957,7 +2052,7 @@ fn simulate_with_cost(
             }
             let px = if ended && w_old != 0.0 {
                 liquidated += 1;
-                panel.close[panel.idx(t - 1, s)]
+                Boundaries::exit_price(panel, t, s).1
             } else {
                 match fill_price {
                     FillPrice::NextOpen => open_price(panel, t * n_len + s),
@@ -1965,12 +2060,13 @@ fn simulate_with_cost(
                     FillPrice::VwapNext => vwap_price(panel, t * n_len + s).unwrap_or(f64::NAN),
                 }
             };
-            let tradable = px.is_finite() && px > 0.0;
+            let tradable = px.is_finite() && px > 0.0 && (ended || panel.segment(s).is_none()
+                || (panel.volume[panel.idx(t,s)] > 0.0 && panel.close[panel.idx(t,s)] > 0.0));
 
             let w_new = if ended {
                 0.0
             } else if let Some(target) = target {
-                let desired = target[s];
+                let desired = target[s] * scale;
                 let delta = (desired - w_old).abs();
                 let below_minimum = desired != 0.0 && rebalance.min_trade_weight.is_some_and(|min| delta < min);
                 if below_minimum || (delta > trade_epsilon && !tradable) {
@@ -1992,17 +2088,18 @@ fn simulate_with_cost(
                 let side = if dw > 0.0 { TradeSide::Buy } else { TradeSide::Sell };
                 let (realized_pnl_pct, holding_days) = update_basis_on_trade(&mut basis[s], t, px, w_old, w_new, trade_epsilon);
                 let reason = if ended {
-                    "data_end_liquidation".into()
+                    Boundaries::exit_price(panel, t, s).2.into()
                 } else {
                     order.as_ref().map(|order| {
                         rebalance_reason(rebalance, order, reason_at, s, w_old, w_new).into_record_reason()
                     }).unwrap_or_default()
                 };
                 trades.push(TradeRecord {
+                    segment: panel.segment_fill(t, s, equity * dw.abs() * cost_rate, ended),
                     id: format!("tr_{:05}", trade_seq),
                     run_id: run_id.to_string(),
-                    date: panel.bar_label(t),
-                    symbol: panel.symbols[s].clone(),
+                    date: panel.fill_label(t,s,ended),
+                    symbol: panel.display_at(t, s).into(),
                     side,
                     price: px,
                     weight_before: w_old,
@@ -2122,7 +2219,7 @@ fn simulate_with_cost(
             drawdown: dd,
             benchmark_equity: bench_eq,
             benchmark_drawdown: bench_dd,
-            daily_return: net_ret,
+            daily_return: if repricing==0.{net_ret}else{repricing+(1.+repricing)*net_ret},
             gross_exposure: gross,
             cash: None,
             margin_used: None,
@@ -2390,6 +2487,7 @@ mod tests {
             has_vwap: true,
             vwap_filled: Vec::new(),
             quality_warnings: 0,
+            segments: Default::default(),
             split_adjustments: Vec::new(),
             member: vec![true; total],
             bar_to_idx: bars.iter().enumerate().map(|(i, &bar)| (bar, i)).collect(),
@@ -5033,6 +5131,129 @@ mod tests {
         assert!((target[1] - 0.25).abs() < 1e-12);
         assert!((target[2] - 0.25).abs() < 1e-12);
         assert!((target.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn confirmed_owner_change_cannot_use_successor_price() {
+        use qb_data::segments::Index;
+        let dates:Vec<_>=chrono::NaiveDate::from_ymd_opt(2024,1,2).unwrap().iter_days()
+            .filter(|d|qb_data::segments::session(*d)).take(7).collect();
+        let coverage=dates.iter().copied().collect();
+        let evidence=[
+            serde_json::json!({"valid_from":dates[0],"valid_to":dates[3],"known_at":"2023-12-31","composite_figi":"BBG000000001"}),
+            serde_json::json!({"valid_from":dates[3],"known_at":"2023-12-31","composite_figi":"BBG000000002"}),
+        ];
+        let segments=Index::scan("synthetic","US:ANT",&coverage,&coverage,&evidence,63).unwrap();
+        let old=segments.items.keys().find(|s|s.contains('@')).unwrap().clone();
+        for price in [5.0,5000.0] {
+            let quotes:Vec<_>=(0..dates.len()).flat_map(|t| if t<3 {[100.0,f64::NAN]}else{[f64::NAN,price]}).collect();
+            let mut panel=MarketPanel::from_prices(dates.iter().map(ToString::to_string).collect(),
+                vec![old.clone(),"US:ANT".into()],quotes.clone(),quotes,vec![0.0;14],vec![true;14]);
+            panel.segments=segments.clone();
+            panel.price_adjusted=false;
+            for account in [None,Some(share_account())] {
+                let mut ctx=account_context(&panel);
+                ctx.execution.account=account;
+                ctx.execution.boundary_rules=Some(2);
+                ctx.execution.commission_bps=10.0;
+                let out=replay_account(&panel,&[0.5,0.0].repeat(7),&[true,false,false,false,false,false,false],&ctx);
+                assert_eq!(out.trades.len(),2);
+                let exit=&out.trades[1];
+                assert_eq!(exit.reason,"data_end_liquidation");
+                assert_eq!(exit.price,100.0);
+                assert_eq!(exit.date,dates[3].to_string());
+                assert_eq!(exit.segment.as_ref().unwrap().stale_sessions,1);
+                assert!(exit.segment.as_ref().unwrap().fee>0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn rework_intraday_waits_for_close() {
+        use qb_data::segments::{Index, session};
+        let days: Vec<_> = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()
+            .iter_days().filter(|d| session(*d)).take(65).collect();
+        let mut p = panel_from_prices(&[[100.0],[f64::NAN],[f64::NAN]]);
+        p.timeframe = qb_schema::Timeframe::H4;
+        let time = |h,m| days[64].and_hms_opt(h,m,0).unwrap().and_utc().timestamp_millis();
+        p.bars[1..].copy_from_slice(&[time(13,30),time(17,30)]);
+        p.bar_ends[1..].copy_from_slice(&[time(17,30),time(20,0)]);
+        p.segments=Index::scan("synthetic","US:A",&days.iter().copied().collect(),&[days[0]].into(),&[],63).unwrap();
+        let mut exec = account_context(&p).execution;
+        exec.boundary_rules=Some(2);
+        assert_eq!(Boundaries::new(&p,&exec,(0,2)).ends[0],2);
+        p.bar_ends[2]-=1;
+        assert!(Boundaries::new(&p,&exec,(0,2)).ends[0]>2);
+    }
+
+    #[test]
+    fn weekly_exit_uses_wednesday_clock_and_last_daily_price() {
+        use qb_data::segments::{Index,session,us_close};
+        let last=chrono::NaiveDate::from_ymd_opt(2024,4,17).unwrap();
+        let mut days=vec![last];
+        while days.len()<67 {
+            let mut d=days[0].pred_opt().unwrap();
+            while !session(d){d=d.pred_opt().unwrap();}
+            days.insert(0,d);
+        }
+        let mut p=MarketPanel::from_prices(vec!["2024-01-01".into(),"2024-01-08".into(),"2024-01-15".into(),"2024-04-15".into()],
+            vec!["US:A".into()],vec![100.,100.,100.,f64::NAN],vec![100.,100.,100.,f64::NAN],vec![1.;4],vec![true;4]);
+        p.timeframe=qb_schema::Timeframe::W1;
+        p.bar_ends[3]=us_close(last+chrono::Days::new(2));
+        p.segments=Index::scan("daily","US:A",&days.iter().copied().collect(),&days[..3].iter().copied().collect(),&[],63).unwrap();
+        for account in [None,Some(share_account())]{
+            let mut ctx=account_context(&p);
+            ctx.execution.account=account;
+            ctx.execution.boundary_rules=Some(2);
+            ctx.execution.commission_bps=10.;
+            let out=replay_account(&p,&[0.5;4],&[true,false,false,false],&ctx);
+            assert_eq!(out.trades.len(),2);
+            let trade=&out.trades[1];
+            assert_eq!(trade.date,last.to_string());
+            assert_eq!(trade.reason,"segment_gap_liquidation");
+            assert_eq!(trade.price,100.);
+            assert_eq!(trade.segment.as_ref().unwrap().stale_sessions,64);
+        }
+    }
+
+    #[test]
+    fn segment_gap_prefixes_preserve_cash_and_exit_once() {
+        use qb_data::segments::{Index, session};
+        let days: Vec<_> = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()
+            .iter_days().filter(|d| session(*d)).take(68).collect();
+        for missing in [1usize, 63, 64, 65] {
+            let dates = &days[..3 + missing];
+            let prices: Vec<_> = (0..dates.len()).map(|i| if i < 3 {100.0} else {f64::NAN}).collect();
+            let mut panel = MarketPanel::from_prices(dates.iter().map(ToString::to_string).collect(),
+                vec!["US:ANT".into()], prices.clone(), prices, vec![0.0;dates.len()],vec![true;dates.len()]);
+            panel.segments = Index::scan("synthetic", "US:ANT", &dates.iter().copied().collect(),
+                &dates[..3].iter().copied().collect(), &[], 63).unwrap();
+            for account in [None, Some(share_account())] {
+                for weight in [0.5, -0.5] {
+                    let mut ctx = account_context(&panel);
+                    ctx.execution.account = account.clone();
+                    ctx.execution.boundary_rules = Some(2);
+                    ctx.execution.commission_bps = 10.0;
+                    let mut schedule = vec![false;dates.len()];
+                    schedule[0] = true;
+                    let out = replay_account(&panel, &vec![weight; dates.len()], &schedule, &ctx);
+                    assert_eq!(out.trades.len(), 1 + usize::from(missing >= 64), "{missing} {weight}");
+                    assert!(out.equity_curve[3..dates.len().min(66)].iter().all(|p| p.gross_exposure > 0.0));
+                    if missing >= 64 {
+                        let trade = &out.trades[1];
+                        assert_eq!(trade.reason, "segment_gap_liquidation");
+                        assert_eq!(trade.date, days[66].to_string());
+                        assert_eq!(trade.price, 100.0);
+                        assert_eq!(trade.weight_after, 0.0);
+                        let audit = trade.segment.as_ref().unwrap();
+                        assert_eq!(audit.price_date, days[2].to_string());
+                        assert_eq!((audit.stale_sessions, audit.missing_streak), (64,64));
+                        assert!(audit.fee > 0.0);
+                        assert!(out.equity_curve[66].equity < out.equity_curve[65].equity);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

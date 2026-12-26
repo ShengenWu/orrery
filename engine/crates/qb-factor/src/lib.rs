@@ -179,6 +179,18 @@ fn evaluate_factor_with_rank(
     let h = forward_days.max(1);
     let q_count = n_quantiles.max(2);
 
+    // Ex-post labels cannot use a disputed decision, entry or exit price.
+    // Keep this retrospective mask out of the causal signal and execution panel.
+    let disputed:Vec<Vec<(usize,usize)>>=(0..n_len).map(|s|{
+        let Some(seg)=panel.segment(s) else {return Vec::new()};
+        panel.segments.gaps.iter().filter(|g|g["reason"]=="boundary_unknown" &&
+            seg.aliases.iter().any(|a|g["symbol"]==a.symbol)).filter_map(|g|{
+                let bounds=bar_window_bounds(g["start"].as_str()?,g["end"].as_str()?).ok()?;
+                Some((panel.bar_ends.partition_point(|&end|end<=bounds.start),
+                    panel.bars.partition_point(|&start|start<bounds.end)))
+            }).collect()
+    }).collect();
+    let mut excluded_segment_labels=0;
     let mut ic_series = Vec::new();
     let mut ics = Vec::new();
     let mut rank_ics = Vec::new();
@@ -202,6 +214,17 @@ fn evaluate_factor_with_rank(
         for s in 0..n_len {
             let fval = factor_mat[t * n_len + s];
             if !fval.is_finite() || !panel.is_member(t, s) {
+                continue;
+            }
+            if disputed[s].iter().any(|&(a,b)|t<b && exit_t>=a)
+                || panel.segment(s).and_then(|seg|seg.exit.as_ref()).is_some_and(|exit|{
+                    if panel.timeframe==Timeframe::H4 && exit.known_ms.is_some(){
+                        panel.bars[t]<exit.trigger() && exit.trigger()<=panel.bars[exit_t]
+                    }else{
+                        panel.bar_ends[t]<exit.trigger() && exit.trigger()<=panel.bar_ends[exit_t]
+                    }
+                }) {
+                excluded_segment_labels+=1;
                 continue;
             }
             // Forward h-day total return starting from t+1 open to t+1+h open
@@ -324,6 +347,7 @@ fn evaluate_factor_with_rank(
         .collect();
 
     Ok(FactorEvaluation {
+        excluded_segment_labels:(!panel.segments.items.is_empty()).then_some(excluded_segment_labels),
         factor_id: factor_id.to_string(),
         universe_id: panel.universe_id.clone(),
         source_id: panel.source_id.clone(),
@@ -972,6 +996,34 @@ mod tests {
         p.categorical.remove("sector");
         assert!(check_requirements(&p, &spec).unwrap_err().to_string().contains("sector"));
         assert!(compute_factor(&p, &spec, root).unwrap_err().to_string().contains("sector"));
+    }
+
+    #[test]
+    fn labels_crossing_segment_exit_are_counted_and_removed() {
+        let mut p=panel(|_,_|true);
+        let days=(0..p.n_dates()).map(|t|p.bar_date(t)).collect();
+        let prices=(0..10).map(|t|p.bar_date(t)).collect();
+        p.segments=qb_data::segments::Index::scan("demo","US:S00",&days,&prices,&[],0).unwrap();
+        let window=whole(&p);
+        let ev=evaluate_factor(&p,&oracle(&p),"oracle",1,4,[&window[0],&window[1]]).unwrap();
+        assert_eq!(ev.excluded_segment_labels,Some(2));
+        assert!((ev.mean_rank_ic-1.).abs()<1e-9);
+    }
+
+    #[test]
+    fn disputed_label_ranges_are_excluded_from_research() {
+        let mut p=panel(|_,_|true);
+        let days=(0..p.n_dates()).map(|t|p.bar_date(t)).collect();
+        p.segments=qb_data::segments::Index::scan("demo","US:S00",&days,&days,&[],63).unwrap();
+        p.segments.gaps.push(Default::default());
+        p.segments.gaps[0]["reason"]="boundary_unknown".into();
+        p.segments.gaps[0]["symbol"]="US:S00".into();
+        p.segments.gaps[0]["start"]=p.bar_date(4).to_string().into();
+        p.segments.gaps[0]["end"]=p.bar_date(7).to_string().into();
+        p.segments.gaps[0]["left_id"]=p.segments.items["US:S00"].segment_id.clone().into();
+        let window=whole(&p);
+        let ev=evaluate_factor(&p,&oracle(&p),"oracle",1,4,[&window[0],&window[1]]).unwrap();
+        assert_eq!(ev.excluded_segment_labels,Some(6));
     }
 
     #[test]
