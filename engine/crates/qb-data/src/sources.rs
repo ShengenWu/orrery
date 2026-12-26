@@ -3247,8 +3247,22 @@ impl DataManager {
                             if input_start.is_none_or(|start|bar>=start){builder.coverage_bars.insert(bar);}
                         }
                     }
+                    builder.quarantine_publications(&reference,match native {
+                        NativeFrequency::Intraday(ms)=>ms, _=>14_400_000,
+                    });
                     let mut keep=BTreeSet::new();
-                    for (key, seg) in &reference.items {
+                    for (key, original) in &reference.items {
+                        let mut seg=original.clone();
+                        // A publication during the session leaves completed bars on the old side.
+                        if let Some(exit)=seg.exit.as_mut()
+                            && let Some(at)=exit.known_ms
+                            && let Some(alias)=seg.aliases.last_mut()
+                            && builder.rows.get(&alias.symbol).is_some_and(|rows|rows.iter().any(|(ms,r)|
+                                crate::segments::date(*ms)==exit.day && *ms<at && r.close.is_finite())) {
+                            seg.end=exit.day;
+                            alias.end=exit.day;
+                            exit.stale=0;
+                        }
                         if seg.aliases.iter().any(|a|builder.rows.get(&a.symbol).is_some_and(|rows|rows.iter().any(|(ms,r)|{
                             let d=crate::segments::date(*ms);
                             a.start<=d && d<=a.end && r.close.is_finite() && r.close>0.0
@@ -3314,6 +3328,11 @@ impl DataManager {
                         let day=crate::segments::date(bar);
                         let close=crate::segments::us_close(day);
                         if bar<close {*end=(*end).min(close);}
+                    }
+                }
+                if panel.timeframe==Timeframe::H4 && !segments.items.is_empty() {
+                    for (member,price) in panel.member.iter_mut().zip(&panel.close) {
+                        *member &= price.is_finite();
                     }
                 }
                 panel.segments = segments;

@@ -56,6 +56,8 @@ pub struct Exit {
     pub stale: usize,
     pub streak: usize,
     pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_ms: Option<i64>,
 }
 impl Default for Index {
     fn default() -> Self {
@@ -75,6 +77,9 @@ impl Default for Index {
     }
 }
 impl Exit {
+    pub fn trigger(&self) -> i64 {
+        self.known_ms.unwrap_or_else(|| us_close(self.day))
+    }
     pub fn reason(&self) -> &'static str {
         if self.confirmed {
             "data_end_liquidation"
@@ -154,8 +159,9 @@ impl MarketPanel {
         }
         Ok(())
     }
-    pub fn fill_label(&self, t: usize, s: usize) -> String {
-        if self.timeframe == qb_schema::Timeframe::W1
+    pub fn fill_label(&self, t: usize, s: usize, forced: bool) -> String {
+        if forced
+            && self.timeframe == qb_schema::Timeframe::W1
             && let Some(exit) = self.segment(s).and_then(|seg| seg.exit.as_ref())
             && self.bars[t] <= us_close(exit.day)
             && us_close(exit.day) <= self.bar_ends[t]
@@ -164,16 +170,27 @@ impl MarketPanel {
         }
         self.bar_label(t)
     }
-    pub fn segment_fill(&self, t: usize, s: usize, fee: f64) -> Option<qb_schema::SegmentFill> {
+    pub fn segment_fill(
+        &self,
+        t: usize,
+        s: usize,
+        fee: f64,
+        forced: bool,
+    ) -> Option<qb_schema::SegmentFill> {
         let seg = self.segment(s)?;
-        let e = seg.exit.as_ref().filter(|e| {
-            let clock = us_close(e.day);
-            self.bar_ends[t] >= clock && (t == 0 || self.bar_ends[t - 1] < clock)
-        });
+        let e = seg.exit.as_ref().filter(|_| forced);
         Some(qb_schema::SegmentFill {
             source: self.source_id.clone(),
             segment_id: seg.segment_id.clone(),
-            price_date: if e.is_some() {
+            price_date: if self.timeframe == qb_schema::Timeframe::H4
+                && e.is_some_and(|e| e.known_ms.is_some())
+                && t > 0
+            {
+                (0..t)
+                    .rev()
+                    .find(|&i| self.close[self.idx(i, s)].is_finite())
+                    .map_or_else(|| seg.end.to_string(), |i| self.bar_label(i))
+            } else if e.is_some() {
                 seg.end.to_string()
             } else {
                 self.bar_label(t)
@@ -693,9 +710,22 @@ impl Index {
             let changed = ids
                 .iter()
                 .any(|(ns, id)| owner.get(ns).is_some_and(|old| old != id))
-                || facts
-                    .iter()
-                    .any(|v| v["event"] == "security_change" && v["valid_from"] == day.to_string());
+                || facts.iter().any(|v| {
+                    v["event"] == "security_change"
+                        && (v["valid_from"] == day.to_string()
+                            || v["valid_from"]
+                                .as_str()
+                                .and_then(moment)
+                                .is_some_and(|t| date(t) == day)
+                            || (v["known_at"]
+                                .as_str()
+                                .and_then(moment)
+                                .is_some_and(|t| date(t) == day)
+                                && v["valid_from"]
+                                    .as_str()
+                                    .and_then(|d| d.parse::<Date>().ok())
+                                    .is_some_and(|d| d < day)))
+                });
             let continuous = ids.iter().any(|(ns, id)| {
                 owner.get(ns) == Some(id)
                     && facts.iter().any(|v| {
@@ -732,6 +762,22 @@ impl Index {
                         stale,
                         streak,
                         confirmed: changed,
+                        known_ms: changed
+                            .then(|| {
+                                facts
+                                    .iter()
+                                    .filter(|v| {
+                                        v["event"] == "security_change" || security(v).is_some()
+                                    })
+                                    .flat_map(|v| {
+                                        ["valid_from", "known_at"]
+                                            .map(|k| v[k].as_str().and_then(moment))
+                                    })
+                                    .flatten()
+                                    .filter(|&t| date(t) == day && t < us_close(day))
+                                    .max()
+                            })
+                            .flatten(),
                     });
                 }
             }
@@ -887,6 +933,30 @@ impl Index {
     }
 }
 impl PanelBuilder {
+    pub(crate) fn quarantine_publications(&mut self, index: &Index, step: i64) {
+        // Native bars spanning a release have no unique attribution. Remove aligned
+        // auxiliary values as well, leaving the market's coverage clock untouched.
+        for seg in index.items.values() {
+            let Some(at) = seg.exit.as_ref().and_then(|e| e.known_ms) else {
+                continue;
+            };
+            let sym = &seg.display_symbol;
+            let Some(rows) = self.rows.get_mut(sym) else {
+                continue;
+            };
+            if let Some(i) = rows.iter().position(|(ms, _)| *ms < at && at < *ms + step) {
+                rows.remove(i);
+                if let Some(extra) = self.extra_rows.get_mut(sym) {
+                    extra.remove(i);
+                }
+                for cat in self.categorical.values_mut() {
+                    if let Some(values) = cat.rows.get_mut(sym) {
+                        values.remove(i);
+                    }
+                }
+            }
+        }
+    }
     pub(crate) fn partition_segments(&mut self, index: &Index) -> Result<()> {
         for (symbol, rows) in &self.rows {
             ensure!(
@@ -919,7 +989,11 @@ impl PanelBuilder {
                     continue;
                 };
                 let cut = rows.partition_point(|(bar, _)| date(*bar) < alias.start);
-                let end = rows.partition_point(|(bar, _)| date(*bar) <= alias.end);
+                let end = rows.partition_point(|(bar, _)| {
+                    date(*bar) <= alias.end
+                        && (self.timeframe != qb_schema::Timeframe::H4
+                            || seg.exit.as_ref().is_none_or(|e| *bar < e.trigger()))
+                });
                 if cut == end {
                     continue;
                 }

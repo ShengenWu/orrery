@@ -2026,7 +2026,11 @@ fn reference_cuts(panel:&MarketPanel,args:&[Expr])->Vec<usize>{
             if refs.contains(a.symbol.as_str()) || (a.start==seg.start && refs.contains(seg.segment_id.as_str()))
                 || a.symbol.split_once(':').is_some_and(|(_,raw)|refs.contains(raw)) {
                 let start=a.start.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis();
-                let t=panel.bars.partition_point(|&bar|bar<start);
+                let mut t=panel.bars.partition_point(|&bar|bar<start);
+                if panel.timeframe==Timeframe::H4 && let Some(s)=panel.symbols.iter().position(|k|
+                    panel.segments.items.get(k).is_some_and(|v|v.segment_id==seg.segment_id)) {
+                    while t<panel.n_dates() && panel.bar_date(t)==a.start && !panel.close[panel.idx(t,s)].is_finite(){t+=1;}
+                }
                 if t>0 && t<panel.n_dates(){cuts.push(t);}
             }
         }

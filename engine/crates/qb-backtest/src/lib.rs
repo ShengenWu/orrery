@@ -1107,12 +1107,14 @@ struct Boundaries {
 
 impl Boundaries {
     fn exit_price(panel: &MarketPanel, t: usize, s: usize) -> (usize, f64, &'static str) {
-        let price_t = (0..t).rev().find(|&i| {
+        // Aggregation can retain a final old-owner close inside the exit week.
+        let include = panel.timeframe==qb_schema::Timeframe::W1 && panel.segment(s).is_some_and(|seg|seg.exit.is_some());
+        let price_t = (0..t+usize::from(include)).rev().find(|&i| {
             let close = panel.close[panel.idx(i, s)];
             close.is_finite() && close > 0.0
         }).expect("open position requires a historical price");
         let reason = panel.segment(s).and_then(|seg| seg.exit.as_ref())
-            .filter(|exit| qb_data::segments::us_close(exit.day) <= panel.bar_ends[t])
+            .filter(|exit| exit.trigger() <= panel.bar_ends[t])
             .map_or("data_end_liquidation", |exit| exit.reason());
         (price_t, panel.close[panel.idx(price_t, s)], reason)
     }
@@ -1121,7 +1123,9 @@ impl Boundaries {
         let ends = (0..panel.n_symbols()).map(|s| {
             if exec.boundary_rules >= Some(2) {
                 return panel.segment(s).and_then(|seg| seg.exit.as_ref())
-                    .map_or(usize::MAX, |exit| panel.bar_ends.partition_point(|&end| end < qb_data::segments::us_close(exit.day)));
+                    .map_or(usize::MAX, |exit| if panel.timeframe==qb_schema::Timeframe::H4 && exit.known_ms.is_some(){
+                        panel.bars.partition_point(|&start|start<exit.trigger())
+                    }else{panel.bar_ends.partition_point(|&end| end < qb_data::segments::us_close(exit.day))});
             }
             (0..panel.n_dates()).rev().find(|&t| panel.close[panel.idx(t, s)].is_finite())
                 .map_or(usize::MAX, |t| t + 1)
@@ -1850,6 +1854,16 @@ fn vwap_next_return(panel: &MarketPanel, t: usize, s: usize) -> Option<f64> {
 
 fn interval_return(panel: &MarketPanel, t: usize, s: usize, fill: &FillPrice, rules: Option<&Boundaries>) -> f64 {
     let i = panel.idx(t, s);
+    if panel.timeframe==qb_schema::Timeframe::W1 && rules.is_some_and(|r|r.ends[s]==t+1)
+        && panel.segment(s).is_some_and(|seg|seg.exit.is_some()) && panel.close[i].is_finite() {
+        let start=match fill {
+            FillPrice::NextOpen=>panel.open[i], FillPrice::NextClose=>panel.close[i],
+            FillPrice::VwapNext=>vwap_price(panel,i).unwrap_or(f64::NAN),
+        };
+        let ratio=rules.and_then(|r|r.ratios.get(&(t+1,s))).copied().unwrap_or(1.);
+        let dividend=panel.dividend[panel.idx(t+1,s)];
+        return (Boundaries::exit_price(panel,t+1,s).1*ratio + if dividend.is_finite(){dividend}else{0.})/start-1.;
+    }
     if let Some(&ratio) = rules.and_then(|r| r.ratios.get(&(t + 1, s))) {
         let next = panel.idx(t + 1, s);
         let price = |i| match fill {
@@ -2043,10 +2057,10 @@ fn simulate_with_cost(
                     }).unwrap_or_default()
                 };
                 trades.push(TradeRecord {
-                    segment: panel.segment_fill(t, s, equity * dw.abs() * cost_rate),
+                    segment: panel.segment_fill(t, s, equity * dw.abs() * cost_rate, ended),
                     id: format!("tr_{:05}", trade_seq),
                     run_id: run_id.to_string(),
-                    date: panel.fill_label(t,s),
+                    date: panel.fill_label(t,s,ended),
                     symbol: panel.display_at(t, s).into(),
                     side,
                     price: px,

@@ -1573,11 +1573,13 @@ fn record_fill(
         && !out.realized_weights.is_empty()
     {
         let weight_after = book.weight(s, price, fill_equity);
+        let reason=reason.into_record_reason();
+        let forced=matches!(reason.as_str(),"segment_gap_liquidation"|"data_end_liquidation");
         out.trades.push(TradeRecord {
-            segment: panel.segment_fill(t, s, fee),
+            segment: panel.segment_fill(t, s, fee, forced),
             id: format!("tr_{:05}", out.trades.len() + 1),
             run_id: run_id.into(),
-            date: panel.fill_label(t,s),
+            date: panel.fill_label(t,s,forced),
             symbol: panel.display_at(t, s).into(),
             side: if quantity > 0.0 {
                 TradeSide::Buy
@@ -1590,7 +1592,7 @@ fn record_fill(
             weight_delta: weight_after - weight_before,
             realized_pnl_pct,
             holding_days,
-            reason: reason.into_record_reason(),
+            reason,
             quantity: Some(quantity),
             partial: partial.then_some(true),
         });

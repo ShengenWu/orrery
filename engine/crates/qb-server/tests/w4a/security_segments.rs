@@ -526,6 +526,9 @@ fn r4_weekly_native_exit() {
         assert_eq!(out.trades.len(), 2);
         let exit = &out.trades[1];
         assert_eq!(exit.price, 125.);
+        assert_eq!(json!(exit.side), "sell");
+        assert_eq!(exit.reason, "data_end_liquidation");
+        assert_eq!(out.trades[0].segment.as_ref().unwrap().stale_sessions, 0);
         assert_eq!(exit.date, "2024-04-17");
         let m = exit.segment.as_ref().unwrap();
         assert_eq!(m.price_date, "2024-04-16");
@@ -555,10 +558,22 @@ fn r4_intraday_publication() {
         assert_eq!(p.close[p.idx(24, old)], 131., "{id}");
         assert!(p.close[p.idx(25, old)].is_nan());
         assert!(p.is_member(24, old));
+        assert!(!p.is_member(25, old));
+        let new = p.resolve_symbol_at("US:ANT", 25).unwrap();
+        assert_ne!(old, new);
+        assert!(!p.is_member(24, new));
+        let mean = qb_dsl::eval(&p, "ts_mean(ref('US:ANT',close),2)").unwrap();
+        assert_eq!(mean[p.idx(24, old)], 128.);
+        assert!(mean[p.idx(25, new)].is_nan());
         for account in [false, true] {
             let out = scheduled(&p, old, account, 0);
             assert_eq!(out.trades[1].price, 131.);
             assert_eq!(out.trades[1].date, p.bar_label(25));
+            assert_eq!(
+                out.trades[1].segment.as_ref().unwrap().price_date,
+                p.bar_label(24)
+            );
+            assert!(scheduled(&p, old, account, 24).trades.is_empty());
         }
     }
 }
