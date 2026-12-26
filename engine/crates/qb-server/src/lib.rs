@@ -1,3 +1,4 @@
+mod classic;
 mod labels;
 mod probe;
 mod factor_check;
@@ -545,10 +546,15 @@ impl EngineState {
     }
 
     pub fn register_factor(&self, mut spec: FactorSpec) -> Result<FactorSpec> {
+        ensure!(qb_factor::classic::for_factor_id(&spec.id).is_none(), "classic factor IDs are reserved for catalog adoption");
         if let qb_schema::FactorSource::Dsl { expression } = &spec.source {
             ensure!(!qb_dsl::analyze(expression)?.uses_state, "因子不能使用状态变量");
         }
         qb_factor::enrich_factor(&mut spec, &self.workspace_root)?;
+        self.persist_factor(spec)
+    }
+
+    fn persist_factor(&self, spec: FactorSpec) -> Result<FactorSpec> {
         self.store.upsert_factor(&spec)?;
         let _ = self.events_tx.send(EngineEvent::FactorRegistered { factor: spec.clone() });
         Ok(spec)
@@ -659,7 +665,11 @@ impl EngineState {
         let current = || Arc::ptr_eq(&generation, &self.data.factor_cache().generation());
         let b = self.bind(req.universe_id.as_deref(), req.source_id.as_deref())?;
         let universe = UniverseSel::Registered(b.universe_id.clone());
-        let factor = self.factor(factor_id)?;
+        let factor = match qb_factor::classic::for_factor_id(factor_id) {
+            Some(entry) if self.store.get_factor(factor_id)?.is_none() => entry.factor(&self.workspace_root)?,
+            _ => self.factor(factor_id)?,
+        };
+        classic::check_source(&self.data, &b.source_id, &factor)?;
         let (start, end) = match &req.window {
             Some([s, e]) => (Some(shift_date(s, WARMUP_DAYS)?), Some(e.clone())),
             None => (None, None),
@@ -722,6 +732,7 @@ impl EngineState {
             analysis.as_ref().map_or(&[], |a| a.extra_symbols.as_slice()),
             &factor.requires, req.timeframe, &mut dividend_warning, Some(&inputs.datasets), Some(&inputs.events),
         )?;
+        qb_factor::classic::check_panel(&panel, &factor)?;
         let request_window = req.window.as_ref().map(|[s, e]| [s.as_str(), e.as_str()]);
         let window = req.window.clone().unwrap_or_else(|| {
             [panel.bar_label(0), panel.bar_label(panel.n_dates() - 1)]
@@ -908,6 +919,7 @@ impl EngineState {
         mut panels: Option<&mut evidence::RunPanels>,
         warmup: Option<&sweep::Warmup>,
     ) -> Result<Arc<Vec<f64>>> {
+        classic::check_source(data, &panel.source_id, factor)?;
         let cache = data.factor_cache();
         let qb_schema::FactorSource::Dsl { expression } = &factor.source else {
             return qb_factor::compute_factor_cached(cache, panel, factor, &self.workspace_root);
@@ -1953,6 +1965,7 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .merge(labels::router())
         .merge(probe::router())
         .merge(factor_check::router())
+        .merge(classic::router())
         .merge(analytics::router())
         .route("/api/v1/health", get(health))
         .route("/api/v1/workspace", get(get_workspace))

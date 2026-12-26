@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use thiserror::Error;
 
+mod classic;
 mod guide;
 mod neutralize;
 mod state;
@@ -337,6 +338,7 @@ enum CsOp {
     Rank,
     Demean,
     Zscore,
+    Scale(f64),
 }
 
 #[derive(Clone, Copy)]
@@ -347,6 +349,8 @@ enum Function {
     TernaryMath,
     Lag,
     Rolling,
+    ClassicRolling,
+    Scale,
     TimeRank,
     TimeCorr,
     Atr,
@@ -756,14 +760,21 @@ impl Parser<'_> {
                     if !matches!(self.bump(), Token::RParen) {
                         return Err(DslError::Parse(format!("expected ')' after call to '{}'", name)));
                     }
-                    if let Some(arity) = function.and_then(|f| f.window_arity())
-                        && args.len() == arity
-                        && let Expr::Str(value) = &args[arity - 1]
+                    let window = function.and_then(|function| {
+                        if matches!(function, Function::ClassicRolling) {
+                            return Some(1);
+                        }
+                        function.window_arity()
+                            .filter(|&arity| args.len() == arity || classic::uses_qlib_window(&name, &args, arity))
+                            .map(|arity| arity - 1)
+                    });
+                    if let Some(index) = window
+                        && let Some(Expr::Str(value)) = args.get(index)
                     {
                         if self.inside_intraday {
                             return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW));
                         }
-                        args[arity - 1] = parse_duration(&name, value)?;
+                        args[index] = parse_duration(&name, value)?;
                         self.literal_count += 1;
                     }
                     Ok(Expr::Call { name, args })
@@ -1019,10 +1030,17 @@ fn validate_no_lookahead(
                     _ => {}
                 }
             }
-            let series = if let Some(arity) = function.window_arity() {
-                if args.len() != arity {
-                    return Err(DslError::Arity { func: name.clone(), expected: arity, got: args.len() });
+            let series = if matches!(function, Function::ClassicRolling) {
+                let (window, _) = classic::rolling_args(name, args)?;
+                if inside_intraday && matches!(window, Window::Duration { .. }) {
+                    return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW));
                 }
+                &args[..1]
+            } else if matches!(function, Function::Scale) {
+                classic::scale_args(name, args)?;
+                &args[..1]
+            } else if let Some(arity) = function.window_arity() {
+                classic::check_window_arity(name, args, arity)?;
                 let window = extract_positive_window(name, &args[arity - 1])?;
                 if inside_intraday && matches!(window, Window::Duration { .. }) {
                     return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW));
@@ -1134,8 +1152,14 @@ fn intraday_warmup(expr: &Expr) -> Result<usize, DslError> {
         Expr::UnaryNeg(child) | Expr::UnaryNot(child) => intraday_warmup(child),
         Expr::Binary { lhs, rhs, .. } => Ok(intraday_warmup(lhs)?.max(intraday_warmup(rhs)?)),
         Expr::Call { name, args } => {
-            let window = match Function::from_name(name).and_then(|f| f.window_arity()) {
-                Some(arity) => match extract_positive_window(name, &args[arity - 1])? {
+            let function = Function::from_name(name);
+            let window_arg = if matches!(function, Some(Function::ClassicRolling)) {
+                Some(1)
+            } else {
+                function.and_then(|f| f.window_arity()).map(|arity| arity - 1)
+            };
+            let window = match window_arg {
+                Some(index) => match extract_positive_window(name, &args[index])? {
                     Window::Bars(w) => w,
                     Window::Duration { .. } => return Err(invalid_intraday(INTRADAY_INTEGER_WINDOW)),
                 },
@@ -1296,7 +1320,7 @@ impl AnalysisWalk {
                         refs.pop();
                         return Ok(());
                     }
-                    Some(Function::CrossSection(_) | Function::Group(_) | Function::Neutralize) => {
+                    Some(Function::CrossSection(_) | Function::Group(_) | Function::Neutralize | Function::Scale) => {
                         self.cross_sectional = true;
                     }
                     Some(Function::Atr) => self.panels.entry(timeframe).or_default().fields
@@ -1749,10 +1773,27 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 }
                 Ok(out.into())
             }
+            Function::ClassicRolling => {
+                let (window, operation) = classic::rolling_args(name, args)?;
+                let w = window.in_bars(name, panel)?;
+                let x = self.eval_numeric(&args[0], name)?;
+                let values = match operation {
+                    classic::Operation::LegacyExtreme => rolling(name, &x, t_len, n_len, w),
+                    _ => classic::rolling(operation, &x, t_len, n_len, w),
+                };
+                Ok(values.into())
+            }
+            Function::Scale => {
+                let amount = classic::scale_args(name, args)?;
+                let x = self.eval_numeric(&args[0], name)?;
+                Ok(cross_section(CsOp::Scale(amount), panel, &x).into())
+            }
             Function::Rolling => {
                 let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
-                let values = if self.intraday {
+                let values = if classic::uses_qlib_window(name, args, 2) {
+                    classic::qlib_rolling(name, &x, t_len, n_len, w)
+                } else if self.intraday {
                     rolling_intraday(name, &x, t_len, n_len, w)
                 } else {
                     rolling(name, &x, t_len, n_len, w)
@@ -1762,6 +1803,9 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
             Function::TimeRank => {
                 let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
+                if classic::uses_qlib_window(name, args, 2) {
+                    return Ok(classic::qlib_rolling(name, &x, t_len, n_len, w).into());
+                }
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
                     .map(|s| {
@@ -1804,6 +1848,9 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 let w = extract_positive_window(name, &args[2])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
                 let y = self.eval_numeric(&args[1], name)?;
+                if classic::uses_qlib_window(name, args, 3) {
+                    return Ok(classic::qlib_corr(&x, &y, t_len, n_len, w).into());
+                }
                 let cols: Vec<Vec<f64>> = (0..n_len)
                     .into_par_iter()
                     .map(|s| {
@@ -2361,10 +2408,19 @@ fn group_section(
 }
 
 fn apply_cs_op(op: CsOp, valid: &mut [(usize, f64)], row: &mut [f64]) {
-    if valid.len() < 2 {
+    if valid.is_empty() || (valid.len() < 2 && !matches!(op, CsOp::Scale(_))) {
         return;
     }
     match op {
+        CsOp::Scale(amount) => {
+            let max = valid.iter().map(|(_, v)| v.abs()).fold(0.0, f64::max);
+            if max > 0.0 {
+                let norm: f64 = valid.iter().map(|(_, v)| v.abs() / max).sum();
+                for &(idx, v) in valid.iter() {
+                    row[idx] = ((v / max) / norm) * amount;
+                }
+            }
+        }
         CsOp::Rank => {
             valid.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             let m = valid.len() as f64;

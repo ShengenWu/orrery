@@ -10,7 +10,11 @@ struct Workspace(PathBuf);
 
 impl Workspace {
     fn new() -> Self {
-        let path = env::temp_dir().join(format!("qb-mcp-labels-{}", std::process::id()));
+        Self::named("labels")
+    }
+
+    fn named(name: &str) -> Self {
+        let path = env::temp_dir().join(format!("qb-mcp-{name}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         let workspace = Self(path.canonicalize().unwrap());
         fs::create_dir(workspace.0.join("workspace")).unwrap();
@@ -62,14 +66,19 @@ impl Workspace {
     }
 
     async fn seed_prices(&self, client: &reqwest::Client, base: &str) {
+        self.seed_price_rows(client, base, &[("US:A", 80), ("US:SPY", 100)]).await;
+    }
+
+    async fn seed_price_rows(&self, client: &reqwest::Client, base: &str, prices: &[(&str, u32)]) {
         let data = self.0.join("bars");
         fs::create_dir(&data).unwrap();
         let mut csv = String::from("symbol,ts,open,high,low,close,volume\n");
         for day in [
             2, 3, 4, 5, 8, 9, 10, 11, 12, 16, 17, 18, 19, 22, 23, 24, 25, 26, 29, 30, 31,
         ] {
-            for (symbol, price) in [("US:A", 80 + day), ("US:SPY", 100 + day)] {
+            for &(symbol, base) in prices {
                 use std::fmt::Write;
+                let price = base + day;
                 writeln!(
                     csv,
                     "{symbol},2024-01-{day:02},{price},{price},{price},{price},10000"
@@ -145,6 +154,12 @@ impl QbProcess {
     }
 
     async fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let result = self.tool_result(name, arguments).await;
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    async fn tool_result(&mut self, name: &str, arguments: Value) -> Value {
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                              "params":{"name":name,"arguments":arguments}});
         self.input
@@ -153,8 +168,8 @@ impl QbProcess {
             .unwrap();
         let reply = self.receive().await;
         assert_eq!(reply["id"], 1);
-        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
-        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        assert!(reply["result"].is_object(), "{name}: {reply}");
+        reply["result"].clone()
     }
 
     async fn finish(self) {
@@ -440,4 +455,185 @@ async fn labels_validation_and_analytics_use_the_workspace_daemon() {
 
     mcp.finish().await;
     daemon.finish().await;
+}
+
+struct CatalogFixture {
+    workspace: Workspace,
+    client: reqwest::Client,
+    daemon: QbProcess,
+    base: String,
+}
+
+impl CatalogFixture {
+    async fn new(name: &str) -> Self {
+        let workspace = Workspace::named(name);
+        fs::write(
+            workspace.0.join("registry.toml"),
+            "[universes.test]\nmarket='US'\ntype='static'\nsymbols=['US:A','US:B','US:C','US:SPY']\n",
+        ).unwrap();
+        let mut daemon = QbProcess::spawn(&workspace, &["serve", "--port", "0", "--exit-on-stdin-eof"]);
+        let ready = daemon.receive().await;
+        assert_eq!(ready["event"], "listening", "{ready}");
+        let base = format!("http://127.0.0.1:{}", ready["port"].as_u64().unwrap());
+        let client = reqwest::Client::builder().no_proxy().timeout(TIMEOUT).build().unwrap();
+        workspace.seed_price_rows(
+            &client, &base, &[("US:A", 80), ("US:B", 90), ("US:C", 120), ("US:SPY", 100)],
+        ).await;
+        Self { workspace, client, daemon, base }
+    }
+
+    async fn response(&self, method: reqwest::Method, path: &str, body: Option<Value>, status: u16) -> Value {
+        let mut req = self.client.request(method, format!("{}{path}", self.base));
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let response = req.send().await.unwrap();
+        let actual = response.status().as_u16();
+        let body = response.text().await.unwrap();
+        assert_eq!(actual, status, "{path}: {body}");
+        serde_json::from_str(&body).unwrap_or(Value::String(body))
+    }
+
+    async fn get(&self, path: &str, status: u16) -> Value {
+        self.response(reqwest::Method::GET, path, None, status).await
+    }
+
+    async fn post(&self, path: &str, body: Value, status: u16) -> Value {
+        self.response(reqwest::Method::POST, path, Some(body), status).await
+    }
+
+    async fn eval_count(&self) -> u64 {
+        self.get("/api/v1/trials", 200).await["total_evals"].as_u64().unwrap()
+    }
+
+    async fn add_partial_vwap(&self) {
+        let data = self.workspace.0.join("partial-vwap");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("prices.csv"), concat!(
+            "symbol,ts,open,high,low,close,volume,vwap\n",
+            "US:A,2024-01-02,20,21,19,20,100,20.1\n",
+            "US:A,2024-01-03,21,22,20,21,100,\n",
+            "US:SPY,2024-01-02,30,31,29,30,100,30.1\n",
+            "US:SPY,2024-01-03,31,32,30,31,100,31.1\n",
+        )).unwrap();
+        self.post("/api/v1/sources", json!({
+            "id":"partial-vwap", "name":"Partial VWAP", "market":"US", "frequency":"1d",
+            "timezone":"America/New_York", "currency":"USD", "adjustment":"raw",
+            "path":data, "adapter":"standard", "layout":"long",
+        }), 201).await;
+    }
+}
+
+#[tokio::test]
+async fn classic_catalog_http_uses_the_normal_trial_and_storage_path() {
+    let fixture = CatalogFixture::new("classic-http").await;
+    let all = fixture.get("/api/v1/classic-factors", 200).await;
+    assert_eq!(all.as_array().unwrap().len(), 419);
+    assert_eq!(fixture.get("/api/v1/classic-factors/alpha191/7", 404).await["error"], "unknown classic factor");
+    let adv = fixture.get("/api/v1/classic-factors/alpha101/28?source_id=prices", 200).await;
+    assert_eq!(adv["status"], "unsupported");
+    assert!(adv["reason"].as_str().unwrap().contains("vwap"), "{adv}");
+    assert!(adv["expression"].as_str().unwrap().contains("ts_mean(vwap * volume, 20)"));
+    let generic = fixture.get("/api/v1/classic-factors/alpha101/28", 200).await;
+    assert_eq!(generic["status"], "supported");
+    assert_eq!(fixture.eval_count().await, 0);
+
+    let unsupported = fixture.post("/api/v1/classic-factors/alpha101/45/try", json!({}), 400).await;
+    assert_eq!(unsupported["error_code"], "classic_factor_unsupported");
+    let missing = fixture.post("/api/v1/classic-factors/alpha101/28/try", json!({"source_id":"prices"}), 400).await;
+    assert!(missing["error"].as_str().unwrap().contains("vwap"), "{missing}");
+    fixture.add_partial_vwap().await;
+    let partial = fixture.post("/api/v1/classic-factors/alpha158/VWAP0/try", json!({"source_id":"partial-vwap"}), 400).await;
+    assert!(partial["error"].as_str().unwrap().contains("close-filled vwap"), "{partial}");
+    assert_eq!(fixture.eval_count().await, 0);
+
+    let id = "classic.alpha158.BETA5";
+    let path = "/api/v1/classic-factors/alpha158/BETA5";
+    let entry = fixture.get(path, 200).await;
+    fixture.post("/api/v1/factors", json!({
+        "id":id, "name":"spoof", "source":{"type":"dsl","expression":"close"},
+    }), 400).await;
+    fixture.post(&format!("{path}/adopt"), json!({"expression":"close"}), 422).await;
+    let trial = json!({"source_id":"prices", "forward_days":1, "quantiles":2});
+    let evaluated = fixture.post(&format!("{path}/try"), trial.clone(), 200).await;
+    assert_eq!(evaluated["factor_id"], id);
+    assert_eq!(fixture.eval_count().await, 1);
+    let before = fixture.get("/api/v1/factors", 200).await;
+    assert!(before.as_array().unwrap().iter().all(|f| f["id"] != id));
+    let record_path = format!("/api/v1/factor-evals?factor_id={id}");
+    let first_records = fixture.get(&record_path, 200).await;
+    assert_eq!(first_records.as_array().unwrap().len(), 1);
+    let expression = entry["expression"].as_str().unwrap();
+    assert_eq!(first_records[0]["expr_hash"], qb_schema::sha256_hex(expression.as_bytes()));
+    assert_eq!(first_records[0]["origin"], "human");
+
+    let adopted = fixture.post(&format!("{path}/adopt"), json!({}), 201).await;
+    assert_eq!(adopted["id"], id);
+    assert_eq!(adopted["source"]["expression"], entry["expression"]);
+    assert!(adopted["description"].as_str().unwrap().contains(entry["citation"].as_str().unwrap()));
+    let list = fixture.get("/api/v1/factors", 200).await;
+    assert!(list.as_array().unwrap().contains(&adopted));
+    let repeated = fixture.post(&format!("/api/v1/factors/{id}/evaluate"), trial, 200).await;
+    assert_eq!(repeated, evaluated);
+    assert_eq!(fixture.get(&record_path, 200).await, first_records);
+    assert_eq!(fixture.eval_count().await, 1);
+    fixture.daemon.finish().await;
+}
+
+#[tokio::test]
+async fn classic_catalog_cli_browses_tries_and_adopts() {
+    let fixture = CatalogFixture::new("classic-cli").await;
+    let listed = fixture.workspace.cli(&["factor","classic","list","--library","alpha158"]).await;
+    assert_eq!(listed.as_array().unwrap().len(), 158);
+    let entry = fixture.workspace.cli(&["factor","classic","show","alpha158","QTLU5"]).await;
+    assert_eq!(entry["id"], "QTLU5");
+    assert_eq!(fixture.eval_count().await, 0);
+    let missing = fixture.workspace.qb(&["factor","classic","try","alpha158","VWAP0","--source","prices"]).output().await.unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("vwap"));
+    let tried = fixture.workspace.cli(&["factor","classic","try","alpha158","QTLU5","--source","prices","--window",
+        "2024-01-04","2024-01-29","--forward-days","1","--quantiles","2"]).await;
+    assert_eq!(tried["window"], json!(["2024-01-04","2024-01-29"]));
+    let adopted = fixture.workspace.cli(&["factor","classic","adopt","alpha158","QTLU5"]).await;
+    assert_eq!(adopted["id"], tried["factor_id"]);
+    assert_eq!(adopted["source"]["expression"], entry["expression"]);
+    assert_eq!(fixture.eval_count().await, 1);
+    fixture.daemon.finish().await;
+}
+
+#[tokio::test]
+async fn classic_catalog_mcp_preserves_agent_research_discipline() {
+    let fixture = CatalogFixture::new("classic-mcp").await;
+    let mut mcp = QbProcess::spawn(&fixture.workspace, &["mcp","--workspace","."]);
+    let entries = mcp.call("list_classic_factors", json!({"library":"alpha158","limit":2,"offset":1})).await;
+    assert_eq!(entries.as_array().unwrap().len(), 2);
+    assert_eq!(entries[0]["id"], "KLEN");
+    let entry = mcp.call("get_classic_factor", json!({"library":"alpha158","id":"BETA5"})).await;
+    assert_eq!(entry["status"], "supported");
+    assert_eq!(fixture.eval_count().await, 0);
+    let mut args = json!({"library":"alpha158","id":"BETA5","source_id":"prices","forward_days":1,"quantiles":2});
+    let blocked = mcp.tool_result("try_classic_factor", args.clone()).await;
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    assert!(blocked.to_string().contains("hypothesis_id"), "{blocked}");
+    assert_eq!(fixture.eval_count().await, 0);
+
+    let hypothesis = mcp.call("create_hypothesis", json!({
+        "id":"catalog", "title":"Test slope", "statement":"Price trends may persist for one bar."
+    })).await;
+    assert_eq!(hypothesis["id"], "catalog");
+    args["hypothesis_id"] = json!("catalog");
+    let tried = mcp.call("try_classic_factor", args.clone()).await;
+    let id = tried["factor_id"].as_str().unwrap();
+    assert_eq!(id, "classic.alpha158.BETA5");
+    let adopted = mcp.call("adopt_classic_factor", json!({"library":"alpha158", "id":"BETA5"})).await;
+    assert_eq!(adopted["source"]["expression"], entry["expression"]);
+    let history = mcp.call("list_factor_evals", json!({"factor_id":id})).await;
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["origin"], "agent");
+    assert_eq!(history[0]["hypothesis_id"], "catalog");
+    mcp.call("archive_hypothesis", json!({"hypothesis_id":"catalog"})).await;
+    assert_eq!(mcp.tool_result("try_classic_factor", args).await["isError"], true);
+    assert_eq!(fixture.eval_count().await, 1);
+    mcp.finish().await;
+    fixture.daemon.finish().await;
 }

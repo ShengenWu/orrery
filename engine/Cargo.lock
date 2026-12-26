@@ -1399,6 +1399,8 @@ dependencies = [
  "qb-data",
  "qb-dsl",
  "qb-schema",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

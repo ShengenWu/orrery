@@ -160,8 +160,15 @@ pub fn validate_strategy_expression(
             Expr::Call { name, args } => {
                 let function = Function::from_name(name)
                     .ok_or_else(|| DslError::UnknownSymbol(name.clone()))?;
-                if let Some(arity) = function.window_arity() {
-                    check_arity(name, args, arity)?;
+                if matches!(function, Function::ClassicRolling) {
+                    let (window, _) = super::classic::rolling_args(name, args)?;
+                    window.resolve(name, timeframe, market)?;
+                    required(&args[0], name, false)?;
+                } else if matches!(function, Function::Scale) {
+                    super::classic::scale_args(name, args)?;
+                    required(&args[0], name, false)?;
+                } else if let Some(arity) = function.window_arity() {
+                    super::classic::check_window_arity(name, args, arity)?;
                     extract_positive_window(name, &args[arity - 1])?
                         .resolve(name, timeframe, market)?;
                     for arg in &args[..arity - 1] {
