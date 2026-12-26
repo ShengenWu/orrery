@@ -1,6 +1,12 @@
 #![cfg(unix)]
 
+use arrow_array::{
+    Date32Array, Float64Array, RecordBatch, StringArray,
+    cast::AsArray,
+    types::{Date32Type, Float64Type},
+};
 use arrow_ipc::reader::StreamReader;
+use parquet::arrow::ArrowWriter;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -126,6 +132,219 @@ async fn json_response(request: reqwest::RequestBuilder, expected: u16) -> Value
 fn registration(id: &str, path: &Path, frequency: &str) -> Value {
     json!({"id":id,"name":id,"market":"US","path":path,"adapter":"standard",
            "frequency":frequency,"timezone":"UTC","currency":"USD","adjustment":"raw"})
+}
+
+#[tokio::test]
+async fn single_file_research_runs_and_replays_native_weekly_and_resampled_minute_bars() {
+    let workspace = Workspace::new();
+    let weekly = workspace.0.join("BRK.B.parquet");
+    let minute = workspace.0.join("BRK.B.csv");
+    fs::write(workspace.0.join("00-neighbor.parquet"), "invalid parquet").unwrap();
+    fs::write(workspace.0.join("00-neighbor.csv"), "invalid,csv").unwrap();
+
+    let weekly_days = [19_730, 19_737, 19_744, 19_751]; // Four Mondays starting 2024-01-08.
+    let opens = [100.0, 110.0, 120.0, 130.0];
+    let prices = |offset| Float64Array::from_iter_values(opens.map(|open| open + offset));
+    let batch = RecordBatch::try_from_iter([
+        (
+            "ts",
+            std::sync::Arc::new(Date32Array::from(weekly_days.to_vec())) as arrow_array::ArrayRef,
+        ),
+        ("open", std::sync::Arc::new(prices(0.0))),
+        ("high", std::sync::Arc::new(prices(30.0))),
+        ("low", std::sync::Arc::new(prices(-1.0))),
+        ("close", std::sync::Arc::new(prices(28.0))),
+        (
+            "volume",
+            std::sync::Arc::new(Float64Array::from(vec![1000.0; 4])),
+        ),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(&weekly).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let minute_dates = ["2024-03-08", "2024-03-11", "2024-03-12", "2024-03-13"];
+    let mut csv = String::from("ts,open,high,low,close,volume\n");
+    for ((date, open), session_start) in minute_dates
+        .into_iter()
+        .zip(opens)
+        .zip([870, 810, 810, 810])
+    {
+        // Surround each regular session with sentinel bars to check both edges and the DST shift.
+        for index in -1..=26 {
+            use std::fmt::Write;
+            let at = session_start + index * 15;
+            let hour = at / 60;
+            let minute = at % 60;
+            let price = if (0..26).contains(&index) {
+                open + f64::from(index)
+            } else {
+                999.0
+            };
+            writeln!(
+                &mut csv,
+                "{date}T{hour:02}:{minute:02}:00Z,{price},{},{},{},{}",
+                price + 2.0,
+                price - 1.0,
+                price + 1.0,
+                10 + index
+            )
+            .unwrap();
+        }
+    }
+    fs::write(&minute, csv).unwrap();
+
+    let mut daemon = Process::new(workspace.qb(&["serve", "--port", "0", "--exit-on-stdin-eof"]));
+    let event = daemon.receive().await;
+    assert_eq!(event["event"], "listening");
+    let url = |path: &str| format!("http://127.0.0.1:{}{path}", event["port"]);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |path: &str| client.post(url(path));
+    json_response(
+        post("/api/v1/universes").json(&json!({
+            "id":"fixture", "name":"Fixture", "market":"US", "type":"static", "symbols":["US:BRK.B"]
+        })),
+        201,
+    )
+    .await;
+    json_response(post("/api/v1/factors").json(&json!({
+        "id":"score", "name":"Close", "market":"US", "source":{"type":"dsl","expression":"close"}
+    })), 201).await;
+
+    let cases = [
+        (
+            "weekly",
+            &weekly,
+            "1w",
+            None,
+            "1w",
+            ["2024-01-08", "2024-01-15", "2024-01-22", "2024-01-29"],
+            weekly_days,
+            30.0,
+            28.0,
+            1000.0,
+        ),
+        (
+            "minute",
+            &minute,
+            "15m",
+            Some("1d"),
+            "1d",
+            minute_dates,
+            [19_790, 19_793, 19_794, 19_795],
+            27.0,
+            26.0,
+            585.0,
+        ),
+    ];
+    for (
+        source,
+        path,
+        native,
+        target,
+        timeframe,
+        dates,
+        epoch_days,
+        high_offset,
+        close_offset,
+        volume,
+    ) in cases
+    {
+        let mut entry = registration(source, path, native);
+        entry["layout"] = json!("per_symbol");
+        let report = json_response(post("/api/v1/sources").json(&entry), 201).await;
+        assert_eq!(report["description"]["frequency"], native);
+        assert_eq!(report["instruments"], 1);
+
+        let response = post("/api/v1/panel")
+            .json(&json!({
+                "source_id":source, "universe_id":"fixture", "timeframe":target,
+                "start":dates[0], "end":dates[3], "fields":["open","high","low","close","volume"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let bytes = response.bytes().await.unwrap();
+        let stream = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert_eq!(stream.schema().metadata()["timeframe"], timeframe);
+        let mut actual = Vec::new();
+        for batch in stream {
+            let batch = batch.unwrap();
+            let days = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_primitive::<Date32Type>();
+            let symbols = batch
+                .column_by_name("symbol")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let price = |field| {
+                    batch
+                        .column_by_name(field)
+                        .unwrap()
+                        .as_primitive::<Float64Type>()
+                        .value(row)
+                };
+                assert_eq!(symbols.value(row), "US:BRK.B");
+                actual.push((
+                    days.value(row),
+                    price("open"),
+                    price("high"),
+                    price("low"),
+                    price("close"),
+                    price("volume"),
+                ));
+            }
+        }
+        assert_eq!(
+            actual,
+            epoch_days
+                .into_iter()
+                .zip(opens)
+                .map(|(day, open)| {
+                    (
+                        day,
+                        open,
+                        open + high_offset,
+                        open - 1.0,
+                        open + close_offset,
+                        volume,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            "{source}"
+        );
+
+        let mut request = json!({
+            "source_id":source, "universe_id":"fixture", "benchmark":"US:BRK.B",
+            "window":{"in_sample":[dates[0], dates[3]]},
+            "strategy":{"id":"top","name":"Top","signals":[{"factor_id":"score","weight":1.0}],
+                "execution_overrides":{"fill_price":"next_open"},
+                "portfolio":{"direction":"long_only","weighting":"equal","rebalance":"daily","selection":{"type":"top_n","n":1}}}
+        });
+        if let Some(target) = target {
+            request["timeframe"] = json!(target);
+        }
+        let run = json_response(post("/api/v1/runs").json(&request), 201).await;
+        assert_eq!(run["timeframe"], timeframe);
+        let run_path = format!("/api/v1/runs/{}", run["run_id"].as_str().unwrap());
+        let trades = json_response(client.get(url(&format!("{run_path}/trades"))), 200).await;
+        let first = &trades[0];
+        assert_eq!(first["symbol"], "US:BRK.B");
+        assert_eq!(first["side"], "buy");
+        assert_eq!(first["date"], dates[1]);
+        assert_eq!(first["price"], opens[1]);
+        let replay = json_response(post(&format!("{run_path}/replay")).json(&json!({})), 201).await;
+        assert_eq!(replay["reproduced"], true, "{replay}");
+        assert_eq!(replay["evidence_verified"], true, "{replay}");
+    }
+    daemon.finish().await;
 }
 
 #[tokio::test]

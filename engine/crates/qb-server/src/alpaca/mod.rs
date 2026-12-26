@@ -424,6 +424,8 @@ impl RefreshService {
         work: &Work,
         include_today: bool,
     ) -> Result<Batch, BatchError> {
+        // The previous New York date can still overlap the SIP delay just after midnight.
+        let delayed_end = work.now - SIP_DELAY;
         let end = match work.settings.frequency {
             Frequency::Daily if !include_today => {
                 midnight(work.now.with_timezone(&New_York).date_naive()) - Duration::seconds(1)
@@ -431,8 +433,9 @@ impl RefreshService {
             Frequency::Daily => {
                 close_slot(work.now.with_timezone(&New_York).date_naive()) - SIP_DELAY
             }
-            _ => work.now - SIP_DELAY,
-        };
+            _ => delayed_end,
+        }
+        .min(delayed_end);
         if end < midnight(work.settings.since) {
             return Ok(Batch::default());
         }

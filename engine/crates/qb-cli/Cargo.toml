@@ -29,5 +29,7 @@ qb-adapter-standard.workspace = true
 qb-store.workspace = true
 
 [dev-dependencies]
+arrow-array.workspace = true
 arrow-ipc.workspace = true
+parquet.workspace = true
 uuid.workspace = true

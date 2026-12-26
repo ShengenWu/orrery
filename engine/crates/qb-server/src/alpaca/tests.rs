@@ -7,7 +7,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
     time::Duration as StdDuration,
 };
 
@@ -20,6 +20,7 @@ const SECOND: &str = "c53bc129-c604-4c7c-a7cc-f866e4035306";
 struct Stub {
     mode: AtomicUsize,
     rate: AtomicUsize,
+    sip_now: AtomicI64,
     queries: Mutex<Vec<BTreeMap<String, String>>>,
 }
 
@@ -50,7 +51,8 @@ async fn calendar(headers: HeaderMap) -> Json<Value> {
     Json(json!([
         {"date":"2024-01-12","open":"09:30","close":"16:00"},
         {"date":"2024-01-16","open":"09:30","close":"16:00"},
-        {"date":"2024-07-03","open":"09:30","close":"13:00"}
+        {"date":"2024-07-03","open":"09:30","close":"13:00"},
+        {"date":"2024-07-05","open":"09:30","close":"16:00"}
     ]))
 }
 
@@ -70,6 +72,14 @@ async fn bars(
     assert_eq!(query["asof"], "-");
     assert_eq!(query["limit"], "10000");
     stub.queries.lock().unwrap().push(query.clone());
+    let sip_now = stub.sip_now.load(Ordering::Relaxed);
+    if sip_now != 0 && timestamp(&query["end"]).timestamp() > sip_now - 15 * 60 {
+        return (
+            StatusCode::FORBIDDEN,
+            HeaderMap::new(),
+            Json(json!({"message": "subscription does not permit querying recent SIP data"})),
+        );
+    }
     if mode == 5 {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -124,6 +134,101 @@ async fn bars(
         ]}, "next_page_token":"page_two"})
     };
     (StatusCode::OK, HeaderMap::new(), Json(page))
+}
+
+#[tokio::test]
+async fn midnight_daily_start_respects_sip_delay_and_keeps_the_close_refresh_scheduled() {
+    for (startup, expected_end, close, close_end) in [
+        (
+            "2024-01-16T04:59:59Z",
+            "2024-01-15T04:59:59Z",
+            "2024-01-16T21:30:00Z",
+            "2024-01-16T21:14:00Z",
+        ),
+        (
+            "2024-01-16T05:00:00Z",
+            "2024-01-16T04:44:00Z",
+            "2024-01-16T21:30:00Z",
+            "2024-01-16T21:14:00Z",
+        ),
+        (
+            "2024-01-16T05:15:00Z",
+            "2024-01-16T04:59:00Z",
+            "2024-01-16T21:30:00Z",
+            "2024-01-16T21:14:00Z",
+        ),
+        (
+            "2024-01-16T05:16:00Z",
+            "2024-01-16T04:59:59Z",
+            "2024-01-16T21:30:00Z",
+            "2024-01-16T21:14:00Z",
+        ),
+        (
+            "2024-07-05T03:59:59Z",
+            "2024-07-04T03:59:59Z",
+            "2024-07-05T20:30:00Z",
+            "2024-07-05T20:14:00Z",
+        ),
+        (
+            "2024-07-05T04:00:00Z",
+            "2024-07-05T03:44:00Z",
+            "2024-07-05T20:30:00Z",
+            "2024-07-05T20:14:00Z",
+        ),
+        (
+            "2024-07-05T04:15:00Z",
+            "2024-07-05T03:59:00Z",
+            "2024-07-05T20:30:00Z",
+            "2024-07-05T20:14:00Z",
+        ),
+        (
+            "2024-07-05T04:16:00Z",
+            "2024-07-05T03:59:59Z",
+            "2024-07-05T20:30:00Z",
+            "2024-07-05T20:14:00Z",
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.remote.mode.store(1, Ordering::Relaxed);
+        let now = timestamp(startup);
+        fixture
+            .remote
+            .sip_now
+            .store(now.timestamp(), Ordering::Relaxed);
+        connect(
+            &fixture,
+            "midnight",
+            "2024-01-01",
+            Frequency::Daily,
+            Scope::WholeMarket,
+            now,
+        );
+        fixture.run_at(now).await;
+        let status = fixture.status().await;
+        assert_eq!(status[0]["error"], Value::Null, "{startup}: {status}");
+        assert_eq!(status[0]["state"], "partial");
+        assert_eq!(status[0]["next_run"], close, "{startup}: {status}");
+        let assert_requests = |end| {
+            let mut queries = fixture.remote.queries.lock().unwrap();
+            assert!(!queries.is_empty(), "{startup}");
+            for query in queries.drain(..) {
+                assert_eq!(
+                    timestamp(&query["end"]),
+                    timestamp(end),
+                    "{startup}: {query:?}"
+                );
+            }
+        };
+        assert_requests(expected_end);
+        let close = timestamp(close);
+        fixture
+            .remote
+            .sip_now
+            .store(close.timestamp(), Ordering::Relaxed);
+        fixture.run_at(close).await;
+        assert_eq!(fixture.status().await[0]["error"], Value::Null);
+        assert_requests(close_end);
+    }
 }
 
 struct Fixture {
@@ -464,6 +569,10 @@ async fn minute_cadence_and_half_day_filter_drop_incomplete_or_extended_bars() {
     let fixture = Fixture::new().await;
     fixture.remote.mode.store(6, Ordering::Relaxed);
     let now = timestamp("2024-07-03T17:16:00Z");
+    fixture
+        .remote
+        .sip_now
+        .store(now.timestamp(), Ordering::Relaxed);
     connect(
         &fixture,
         "minute",
@@ -473,6 +582,14 @@ async fn minute_cadence_and_half_day_filter_drop_incomplete_or_extended_bars() {
         now,
     );
     fixture.run_at(now).await;
+    let queries = fixture.remote.queries.lock().unwrap();
+    assert!(!queries.is_empty());
+    assert!(
+        queries
+            .iter()
+            .all(|query| timestamp(&query["end"]) == timestamp("2024-07-03T17:00:00Z"))
+    );
+    drop(queries);
     let status = fixture.status().await;
     assert_eq!(status[0]["next_run"], "2024-07-03T17:31:00Z");
     assert!(

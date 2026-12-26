@@ -1369,9 +1369,11 @@ name = "qb-cli"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "arrow-array",
  "arrow-ipc",
  "axum",
  "clap",
+ "parquet",
  "qb-adapter-sdk",
  "qb-adapter-standard",
  "qb-backtest",
