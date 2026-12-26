@@ -396,6 +396,11 @@ done
                     3..=7 => shock,
                     _ => 100.,
                 });
+                if kind == "peer" {
+                    names.push("US:SAFE");
+                    values.push(38.);
+                    times.push(*times.last().unwrap());
+                }
                 if kind == "reuse" && i >= 12 {
                     names.push("US:OLD");
                     values.push(999.);
@@ -433,7 +438,7 @@ done
         let point = |i: usize, uuid: &str| json!({"symbol":"US:ANT","source":id,"alpaca_asset_id":uuid,"observed_at":format!("{}T22:00:00Z",days[i]),"known_at":format!("{}T22:00:00Z",days[i])});
         let a = point(2, "12345678-1234-4123-8123-123456789abc");
         let facts = match kind {
-            "points" => json!([a, point(7, "12345678-1234-4123-8123-123456789abd")]),
+            "points" | "peer" => json!([a, point(7, "12345678-1234-4123-8123-123456789abd")]),
             "prefix" => json!([a]),
             "revoked" => {
                 let mut b = point(7, "12345678-1234-4123-8123-123456789abd");
@@ -447,7 +452,14 @@ done
         let listing = if matches!(kind, "rename" | "reuse") {
             json!([{"symbol":"US:OLD","start":days[0],"end":if kind=="reuse"{days[19]}else{days[4]},"identity_evidence":if kind=="reuse"{facts}else{json!([])}},{"symbol":"US:NEW","start":days[5],"end":days[9],"identity_evidence":[{"event":"rename","valid_from":days[5],"known_at":"2024-03-01","previous_symbol":"US:OLD"}]},{"symbol":"US:NEXT","start":days[10],"end":days[19],"identity_evidence":[{"event":"rename","valid_from":days[10],"known_at":"2024-03-01","previous_symbol":"US:NEW"}]}])
         } else {
-            json!([{"symbol":"US:ANT","start":days[0],"end":days[19],"identity_evidence":facts}])
+            let mut listing = json!([{"symbol":"US:ANT","start":days[0],"end":days[19],"identity_evidence":facts}]);
+            if kind == "peer" {
+                listing
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"symbol":"US:SAFE","start":days[0],"end":days[19]}));
+            }
+            listing
         };
         fs::write(
             dir.join("list"),
@@ -550,6 +562,8 @@ fn r4_weekly_native_exit() {
         assert_eq!(exit.reason, "data_end_liquidation");
         assert_eq!(out.trades[0].segment.as_ref().unwrap().stale_sessions, 0);
         assert_eq!(exit.date, "2024-04-17");
+        assert_eq!(p.fill_label(2, old, false), p.bar_label(2));
+        assert_eq!(p.segment_fill(2, old, 0., false).unwrap().stale_sessions, 0);
         let m = exit.segment.as_ref().unwrap();
         assert_eq!(m.price_date, "2024-04-16");
         assert_eq!(m.stale_sessions, 1);
@@ -703,6 +717,50 @@ fn r4_chain_reuse_member() {
             let out = scheduled(&p, s, account, signal);
             assert_eq!(out.trades[0].symbol, alias);
             assert_eq!(&out.trades[0].segment.as_ref().unwrap().segment_id, key);
+        }
+    }
+}
+
+#[test]
+fn r4_peer_and_disputed_returns() {
+    let (_root, st) = dated_fixture("peer", 5000.);
+    for id in ["daily", "fine", "linked"] {
+        let p = st
+            .data
+            .panel(
+                id,
+                &UniverseSel::Symbols(vec!["US:ANT".into(), "US:SAFE".into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let cut = if id == "daily" { 8 } else { 16 };
+        let old = p.resolve_symbol_at("US:ANT", cut - 1).unwrap();
+        let new = p.resolve_symbol_at("US:ANT", cut).unwrap();
+        assert_ne!(old, new);
+        let peer = p.resolve_symbol_at("US:SAFE", cut).unwrap();
+        assert_eq!(p.resolve_symbol_at("US:SAFE", 0), Some(peer));
+        assert!(p.open_to_next_open_ret[p.idx(cut - 1, old)].is_nan());
+        assert!(p.ret[p.idx(cut, new)].is_nan());
+        let m = qb_dsl::eval(&p, "ts_mean(close,3)").unwrap();
+        assert_eq!(m[p.idx(cut, peer)], 38.);
+        assert!(m[p.idx(cut, new)].is_nan());
+        let mut adjusted = (*p).clone();
+        adjusted.price_adjusted = true;
+        adjusted
+            .check_adjustment_for(&[], cut..p.n_dates())
+            .unwrap();
+        assert!(adjusted.check_adjustment_for(&[], 0..cut).is_err());
+        if id == "daily" {
+            for account in [false, true] {
+                let held = scheduled(&p, old, account, 0);
+                assert_eq!(held.trades.len(), 1);
+                assert_eq!(
+                    held.trades[0].segment.as_ref().unwrap().segment_id,
+                    p.segment(old).unwrap().segment_id
+                );
+            }
         }
     }
 }
