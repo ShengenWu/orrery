@@ -37,6 +37,7 @@ async fn index(
 }
 fn available(native: &str) -> Vec<&str> {
     match native {
+        "1w" => vec!["1w"],
         "1d" => vec!["1d", "1w"],
         "4h" => vec!["4h", "1d", "1w"],
         _ => vec![native, "4h", "1d", "1w"],

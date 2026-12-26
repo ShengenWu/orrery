@@ -614,7 +614,7 @@ impl Index {
             threshold,
             ..Default::default()
         };
-        let (Some(&first), Some(&last)) = (prices.first(), coverage.last()) else {
+        let (Some(&first), Some(&last)) = (prices.first(), coverage.last().or_else(||prices.last())) else {
             return Ok(index);
         };
         let mut boundaries = BTreeMap::<Date, Vec<usize>>::new();

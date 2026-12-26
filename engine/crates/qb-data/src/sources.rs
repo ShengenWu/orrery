@@ -2109,7 +2109,7 @@ impl DataManager {
         h.execution.authorize(id, &h.entry)?;
         ensure!(h.entry.market == "US", "frequency_unavailable");
         let interval=match NativeFrequency::parse(&h.entry.frequency)? {
-            NativeFrequency::D1=>None, NativeFrequency::H4=>Some(14400000), NativeFrequency::Intraday(ms)=>Some(ms)
+            NativeFrequency::D1 | NativeFrequency::W1=>None, NativeFrequency::H4=>Some(14400000), NativeFrequency::Intraday(ms)=>Some(ms)
         };
         let generation = self.factors.generation();
         let mut saved = h.segment_index.lock().unwrap();
@@ -2142,7 +2142,7 @@ impl DataManager {
         let mut dependencies=BTreeMap::<String,qb_schema::Sha256>::new();
         let mut dates = BTreeMap::<String, Vec<_>>::new();
         for batch in batches {
-            let mut daily = PanelBuilder::for_timeframe(if interval.is_some(){Timeframe::H4}else{Timeframe::D1});
+            let mut daily = PanelBuilder::for_timeframe(if interval.is_some(){Timeframe::H4}else if h.entry.frequency=="1w"{Timeframe::W1}else{Timeframe::D1});
             daily.add_batch(&batch)?;
             for (symbol, rows) in daily.rows {
                 prices.update(symbol.as_bytes());
@@ -2156,7 +2156,7 @@ impl DataManager {
                             let r=crate::sessions::Exchange::Us.sessions(d).next().unwrap();
                             if !crate::segments::session(d)||ms>=crate::segments::us_close(d)||!r.contains(&ms)||(ms-r.start)%step!=0 {continue}
                             slots.entry(d).or_default().insert(ms);
-                        }else{coverage.insert(d);}
+                        }else if h.entry.frequency!="1w"{coverage.insert(d);}
                         digest.update(&ms.to_le_bytes());
                         digest.update(&row.close.to_bits().to_le_bytes());
                         prices.update(&ms.to_le_bytes());
@@ -3207,7 +3207,7 @@ impl DataManager {
                     },
                 )?;
                 let mut segments = crate::segments::Index::default();
-                if !self.legacy_segments && entry.market == "US" && entry.frequency == "1d" && !builder.rows.is_empty() {
+                if !self.legacy_segments && entry.market == "US" && matches!(entry.frequency.as_str(),"1d"|"1w") && !builder.rows.is_empty() {
                     for rows in builder.rows.values_mut() {
                         for (_, row) in rows {
                             if row.close <= 0.0 {row.close = f64::NAN;}
@@ -3239,7 +3239,7 @@ impl DataManager {
                         builder.partition_segments(&segments)?;
                     }
                 }
-                if !self.legacy_segments && entry.market=="US" && entry.frequency!="1d"
+                if !self.legacy_segments && entry.market=="US" && !matches!(entry.frequency.as_str(),"1d"|"1w")
                     && (indexed || entry.adapter_args.contains_key("segment_daily_source")) {
                     let daily=entry.adapter_args.get("segment_daily_source").and_then(|v|v.as_str()).unwrap_or(source_id);
                     if entry.adapter_args.contains_key("segment_daily_source"){
