@@ -160,6 +160,7 @@ while IFS= read -r request; do
         *'"op":"instruments"'*) cat "$3/instruments.json" ;;
         *'"op":"read"'*)
             case "$request" in
+                *'"fields":["close"]'*) selection=pool_ref ;;
                 *'"symbols":["US:A","US:B","US:C","US:D","US:E","US:SPY"]'*) selection=pool_ref ;;
                 *'"symbols":["US:A","US:B","US:C","US:D","US:E"]'*) selection=pool ;;
                 *'"symbols":["US:A","US:SPY"]'*) selection=single_ref ;;

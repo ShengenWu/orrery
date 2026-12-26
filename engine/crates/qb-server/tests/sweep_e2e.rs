@@ -544,6 +544,16 @@ fn write_bar_messages_at(dir: &Path, batch: &RecordBatch, dates: &[NaiveDate]) {
         fs::remove_dir_all(&dir).unwrap();
     }
     fs::create_dir(&dir).unwrap();
+    // The fixture emits every symbol at every timestamp. Publish actual
+    // positive-price anchors, so the adapter's original single-read budget
+    // applies even for long windows. Never infer density from endpoints.
+    if dir.file_name().unwrap()=="bar-messages" {
+        let mut days=dates.to_vec();
+        days.dedup();
+        let instruments=SYMBOLS.map(|symbol|json!({"symbol":symbol,"start":days.first(),"end":days.last(),
+            "identity_evidence":[{"event":"observed_sessions","source":"test","symbol":symbol,"days":days}]}));
+        fs::write(dir.parent().unwrap().join("instruments.json"),format!("{}\n",json!({"ok":true,"result":instruments}))).unwrap();
+    }
     let mut offset = 0;
     for day in dates.chunk_by(|left, right| left == right) {
         let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();

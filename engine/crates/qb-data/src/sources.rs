@@ -2988,9 +2988,26 @@ impl DataManager {
              handle.instruments(source_id).is_ok_and(|rows|{
                  let first=rows.iter().filter_map(|r|r.start.parse::<chrono::NaiveDate>().ok()).min();
                  let last=rows.iter().filter_map(|r|r.end.parse::<chrono::NaiveDate>().ok()).max();
-                 rows.iter().any(|r|!r.identity_evidence.is_empty()) ||
-                    first.zip(last).is_some_and(|(a,b)|a.iter_days().take_while(|d|*d<=b)
-                        .filter(|d|crate::segments::session(*d)).nth(64).is_some())
+                 first.zip(last).is_some_and(|(a,b)|rows.iter().any(|r|{
+                     // A provider may attest positive regular-session closes.
+                     // Each pair bounds the gap even if every other day is absent.
+                     let mut anchors=Vec::new();
+                     for fact in &r.identity_evidence {
+                         if fact["event"]!="observed_sessions" || fact["source"]!=source_id || fact["symbol"]!=r.symbol {return true}
+                         let Some(days)=fact["days"].as_array() else{return true};
+                         for day in days {
+                             let Some(d)=day.as_str().and_then(|s|s.parse::<chrono::NaiveDate>().ok()) else{return true};
+                             if a<=d && d<=b && crate::segments::session(d){anchors.push(d);}
+                         }
+                     }
+                     anchors.sort_unstable();
+                     let mut next=a;
+                     for anchor in anchors.into_iter().chain(b.succ_opt()){
+                         if next.iter_days().take_while(|d|*d<anchor).filter(|d|crate::segments::session(*d)).nth(63).is_some(){return true}
+                         next=anchor.succ_opt().unwrap_or(anchor);
+                     }
+                     false
+                 }))
              }));
         if indexed {
             let idx=self.segment_index(source_id)?;
