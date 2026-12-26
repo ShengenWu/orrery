@@ -1592,7 +1592,10 @@ fn attach_observations(root:&Path, entries:&mut [InstrumentEntry])->Result<()> {
                         "status":if bad {"incomplete"}else{"covered"}}));
                 }
             }else if let Some(row)=v["symbol"].as_str().and_then(|s|rows.get_mut(s)){
+                // Never strip a revocation and promote the discarded UUID to a live point.
+                if v["revoked"]==true || v["status"]=="revoked" || v["event"]=="revoke" {continue}
                 let mut event=json!({});
+                if let Some(at)=v["revoked_at"].as_str(){event["revoked_at"]=json!(at);}
                 for k in ["source","symbol","alpaca_asset_id","observed_at","known_at","valid_from","valid_to"] {
                     event[k]=v[k].clone();
                 }

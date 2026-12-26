@@ -442,7 +442,12 @@ done
         let point = |i: usize, uuid: &str| json!({"symbol":"US:ANT","source":id,"alpaca_asset_id":uuid,"observed_at":format!("{}T22:00:00Z",days[i]),"known_at":format!("{}T22:00:00Z",days[i])});
         let a = point(2, "12345678-1234-4123-8123-123456789abc");
         let facts = match kind {
-            "midpoint" => {
+            "midpoint" | "adjacent" => {
+                let a = if kind == "adjacent" {
+                    point(6, "12345678-1234-4123-8123-123456789abc")
+                } else {
+                    a
+                };
                 let mut b = point(7, "12345678-1234-4123-8123-123456789abd");
                 for k in ["known_at", "observed_at"] {
                     b[k] = json!(format!("{}T17:30:00Z", days[7]));
@@ -1203,4 +1208,220 @@ fn r6_half_day_and_missing_anchor() {
             .to_string()
             .contains("identity_conflict")
     );
+}
+
+#[tokio::test]
+async fn r7_adjacent_points() {
+    for (hour, exit) in [(13, 70), (16, 71)] {
+        for mode in ["distinct", "repeat", "same", "revoked"] {
+            let (root, st) = point_source(
+                "2024-01-10T22:00:00Z",
+                &format!("2024-01-11T{hour}:00:00Z"),
+                82,
+                (mode == "repeat").then_some("2024-01-04T22:00:00Z"),
+            );
+            let path = root.0.join("bars");
+            let bars = path.join("bars.csv");
+            fs::write(
+                &bars,
+                fs::read_to_string(&bars)
+                    .unwrap()
+                    .replace("2024-01-10,170,170,170,170", "2024-01-10,160,160,160,160"),
+            )
+            .unwrap();
+            let facts = path.join("identity_observations.v1.jsonl");
+            let text = fs::read_to_string(&facts).unwrap();
+            match mode {
+                "same" => fs::write(&facts, text.replace("789abd", "789abc")).unwrap(),
+                "revoked" => fs::write(
+                    &facts,
+                    text.replace("789abd\"", "789abd\",\"revoked\":true"),
+                )
+                .unwrap(),
+                _ => {}
+            }
+            let p = st
+                .data
+                .panel(
+                    "daily",
+                    &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            let old = p.resolve_symbol_at("US:ANT", 6).unwrap();
+            let new = p.resolve_symbol_at("US:ANT", 7).unwrap();
+            let seg = p.segment(old).unwrap();
+            if matches!(mode, "same" | "revoked") {
+                assert_eq!(old, new);
+                assert!(seg.dispute.is_none() && seg.exit.is_none());
+                continue;
+            }
+            assert_ne!(old, new);
+            let gap = p
+                .segments
+                .gaps
+                .iter()
+                .find(|g| g["reason"] == "boundary_unknown")
+                .unwrap();
+            assert!(gap["start"].is_null() && gap["end"].is_null());
+            for (s, n) in [(old, 7), (new, 75)] {
+                let Json(chart) = segments::chart(
+                    State(st.clone()),
+                    AxPath(("daily".into(), p.segment(s).unwrap().segment_id.clone())),
+                    Query(serde_json::from_value(json!({})).unwrap()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(chart["candles"].as_array().unwrap().len(), n);
+            }
+            let rolling = qb_dsl::eval(&p, "ts_mean(ref('US:ANT',close),3)").unwrap();
+            assert!(rolling[p.idx(7, new)].is_nan() && rolling[p.idx(8, new)].is_nan());
+            assert_eq!(rolling[p.idx(9, new)], 60.);
+            let pinned =
+                qb_dsl::eval(&p, &format!("ref_segment('{}',close)", seg.segment_id)).unwrap();
+            assert_eq!(pinned[p.idx(6, old)], 160.);
+            assert!(pinned[p.idx(7, new)].is_nan());
+            for account in [false, true] {
+                assert!(scheduled(&p, old, account, 6).trades.is_empty());
+                let out = scheduled(&p, old, account, 0);
+                assert_eq!(out.trades.len(), 2);
+                let t = &out.trades[1];
+                assert_eq!(t.date, p.bar_label(exit));
+                assert_eq!(t.price, 160.);
+                assert_eq!(t.reason, "segment_gap_liquidation");
+                let audit = t.segment.as_ref().unwrap();
+                assert_eq!(audit.missing_streak, 64);
+                assert_eq!(audit.price_date, p.bar_label(6));
+                assert!(audit.fee > 0.);
+                assert_eq!(out.equity_curve[6].equity, out.equity_curve[7].equity);
+            }
+        }
+    }
+}
+
+#[test]
+fn r7_adjacent_linked_intraday() {
+    let (_root, st) = dated_history("adjacent", 120., 78);
+    for id in ["linked", "fine"] {
+        let p = st
+            .data
+            .panel(
+                id,
+                &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let old = p.resolve_symbol_at("US:ANT", 14).unwrap();
+        let new = p.resolve_symbol_at("US:ANT", 15).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(p.resolve_symbol_at("US:ANT", 13), Some(old));
+        let rolling = qb_dsl::eval(&p, "ts_mean(ref('US:ANT',close),2)").unwrap();
+        assert!(rolling[p.idx(15, new)].is_nan());
+        assert_eq!(rolling[p.idx(16, new)], 110.);
+        for account in [false, true] {
+            assert!(scheduled(&p, old, account, 14).trades.is_empty());
+            let out = scheduled(&p, old, account, 0);
+            assert_eq!(out.trades[1].price, 120.);
+            assert_eq!(out.trades[1].date, p.bar_label(143));
+        }
+    }
+}
+
+#[test]
+fn r7_adjacent_minutes() {
+    let (root, st) = point_source("2024-01-10T22:00:00Z", "2024-01-11T18:30:00Z", 82, None);
+    let path = root.0.join("minutes.csv");
+    let mut csv = "symbol,ts,open,high,low,close,volume\n".to_owned();
+    for day in NaiveDate::from_ymd_opt(2024, 1, 2)
+        .unwrap()
+        .iter_days()
+        .filter(|d| qb_data::segments::session(*d))
+        .take(10)
+    {
+        for i in 0..26 {
+            let t = day.and_hms_opt(14, 30, 0).unwrap() + chrono::Duration::minutes(i * 15);
+            let price = if t < NaiveDate::from_ymd_opt(2024, 1, 11)
+                .unwrap()
+                .and_hms_opt(18, 30, 0)
+                .unwrap()
+            {
+                170
+            } else {
+                5
+            };
+            csv += &format!(
+                "US:ANT,{}Z,{price},{price},{price},{price},1000\n",
+                t.format("%FT%T")
+            );
+        }
+    }
+    fs::write(&path, csv).unwrap();
+    st.data.update_registry(|r|{
+        r.sources.insert("minutes".into(),serde_json::from_value(json!({"name":"minutes","market":"US","frequency":"15m","timezone":"America/New_York","currency":"USD","adjustment":"raw","path":path,"adapter":"standard","layout":"long","segment_daily_source":"daily"}))?);Ok(())
+    }).unwrap();
+    let p = st
+        .data
+        .factor_panel_at(
+            "minutes",
+            &UniverseSel::Symbols(vec!["US:ANT".into()]),
+            None,
+            None,
+            &[],
+            &[],
+            Some(qb_schema::Timeframe::H4),
+        )
+        .unwrap();
+    let old = p.resolve_symbol_at("US:ANT", 14).unwrap();
+    let new = p.resolve_symbol_at("US:ANT", 15).unwrap();
+    assert_ne!(old, new);
+    let values = qb_dsl::eval(&p, "ref('US:ANT',close)").unwrap();
+    assert_eq!(values[p.idx(14, old)], 170.);
+    assert_eq!(values[p.idx(15, new)], 5.);
+}
+
+#[test]
+fn r7_adjacent_tail_and_prefix() {
+    let mut baseline = None;
+    for mode in ["prefix", "continuous", "stopped"] {
+        let (root, st) = point_source(
+            "2024-01-10T22:00:00Z",
+            "2024-01-11T16:00:00Z",
+            if mode == "stopped" { 7 } else { 82 },
+            None,
+        );
+        if mode == "prefix" {
+            let file = root.0.join("bars/identity_observations.v1.jsonl");
+            let contents = fs::read_to_string(&file).unwrap();
+            fs::write(file, contents.lines().next().unwrap()).unwrap();
+        }
+        let p = st
+            .data
+            .panel(
+                "daily",
+                &UniverseSel::Symbols(vec!["US:ANT".into(), "US:SAFE".into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let old = p.resolve_symbol_at("US:ANT", 6).unwrap();
+        assert!(p.resolve_symbol_at("US:SAFE", 71).is_some());
+        let mut prefix = vec![];
+        for account in [false, true] {
+            let out = scheduled(&p, old, account, 0);
+            prefix.push(serde_json::to_vec(&(&out.trades[..1], &out.equity_curve[..7])).unwrap());
+            if mode != "prefix" {
+                assert_eq!(out.trades.len(), 2);
+                let t = &out.trades[1];
+                assert_eq!(t.date, p.bar_label(71));
+                assert_eq!(t.segment.as_ref().unwrap().price_date, p.bar_label(6));
+                assert_eq!(t.reason, "segment_gap_liquidation");
+            }
+        }
+        assert_eq!(&prefix, baseline.get_or_insert_with(|| prefix.clone()));
+    }
 }

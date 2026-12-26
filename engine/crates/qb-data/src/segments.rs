@@ -690,19 +690,22 @@ impl Index {
                     .rev()
                     .find(|&&d| us_close(d) <= left)
                     .copied();
-                let uncertain: Vec<_> = prices
-                    .iter()
-                    .filter(|&&d| left < us_close(d) && us_close(d) < right)
-                    .collect();
-                if let (Some(start), Some(end)) = (uncertain.first(), uncertain.last()) {
-                    // This is a knowledge barrier, never a reconstructed transfer date.
-                    if let Some(&day) = prices.range(date(known)..).find(|&&d| us_close(d) >= known)
-                    {
-                        boundaries.entry(day).or_default().push(index.gaps.len());
-                    }
-                    index.gaps.push(json!({"symbol":symbol,"reason":"boundary_unknown","hint":"boundary_unknown",
-                        "confidence":"unverified","price_day":trusted,"start":start,"end":end,"known_at":chrono::DateTime::from_timestamp_millis(known).unwrap().to_rfc3339()}));
+                // A publication separates owners even when no close falls between
+                // observations. Only the retrospective chart/label mask needs bars.
+                let mut uncertain = prices
+                    .range(date(left)..=date(right))
+                    .filter(|&&d| left < us_close(d) && us_close(d) < right);
+                let start = uncertain.next();
+                let end = uncertain.next_back().or(start);
+                if start.is_none() && known > us_close(last) {
+                    // No retrospective range and no session has seen the news yet.
+                    continue;
                 }
+                if let Some(&day) = prices.range(date(known)..).find(|&&d| us_close(d) >= known) {
+                    boundaries.entry(day).or_default().push(index.gaps.len());
+                }
+                index.gaps.push(json!({"symbol":symbol,"reason":"boundary_unknown","hint":"boundary_unknown",
+                    "confidence":"unverified","price_day":trusted,"start":start,"end":end,"known_at":chrono::DateTime::from_timestamp_millis(known).unwrap().to_rfc3339()}));
             }
             index.observations.insert(symbol.into(), points);
         }
@@ -961,7 +964,10 @@ impl Index {
         for gap in &mut index.gaps {
             if gap["reason"] == "boundary_unknown"
                 && gap["left_id"].is_null()
-                && let Some(end) = gap["end"].as_str().and_then(|s| s.parse::<Date>().ok())
+                && let Some(end) = gap["end"]
+                    .as_str()
+                    .or_else(|| gap["price_day"].as_str())
+                    .and_then(|s| s.parse::<Date>().ok())
                 && let Some(left) = items.iter().find(|s| s.start <= end && end <= s.end)
             {
                 gap["left_id"] = json!(left.segment_id);
