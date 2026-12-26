@@ -440,6 +440,9 @@ done
         let facts = match kind {
             "points" | "peer" => json!([a, point(7, "12345678-1234-4123-8123-123456789abd")]),
             "prefix" => json!([a]),
+            "straddle" => {
+                json!([{"event":"security_change","valid_from":"2024-04-16T18:30:00Z","known_at":"2024-04-17T16:45:00Z"}])
+            }
             "revoked" => {
                 let mut b = point(7, "12345678-1234-4123-8123-123456789abd");
                 b["revoked"] = json!(true);
@@ -761,6 +764,31 @@ fn r4_peer_and_disputed_returns() {
                     p.segment(old).unwrap().segment_id
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn r4_straddling_bar_is_ambiguous() {
+    let (_root, st) = dated_fixture("straddle", 100.);
+    for id in ["fine", "linked"] {
+        let p = st
+            .data
+            .panel(
+                id,
+                &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let old = p.resolve_symbol_at("US:ANT", 23).unwrap();
+        assert_eq!(p.resolve_symbol_at("US:ANT", 24), None);
+        assert_ne!(p.resolve_symbol_at("US:ANT", 25), Some(old));
+        for account in [false, true] {
+            let out = scheduled(&p, old, account, 0);
+            assert_eq!(out.trades[1].price, 125.);
+            assert_eq!(out.trades[1].date, p.bar_label(25));
         }
     }
 }

@@ -677,6 +677,7 @@ impl Index {
         let mut prior_issuer = None;
         let mut cause = "coverage_unknown";
         let mut revoked = BTreeSet::new();
+        let mut applied_changes = BTreeSet::new();
         let mut streak = 0;
         let mut stale = 0;
         let mut exempt = false;
@@ -720,25 +721,16 @@ impl Index {
             };
             let current = ids.get("figi").or_else(|| ids.get("alpaca")).cloned();
             let cik = facts.iter().find_map(|v| issuer(v));
-            let changed = ids
+            // A late event becomes actionable at its first active session, including
+            // releases after the previous close. A standing fact acts only once.
+            let mut changed = ids
                 .iter()
-                .any(|(ns, id)| owner.get(ns).is_some_and(|old| old != id))
-                || facts.iter().any(|v| {
-                    v["event"] == "security_change"
-                        && (v["valid_from"] == day.to_string()
-                            || v["valid_from"]
-                                .as_str()
-                                .and_then(moment)
-                                .is_some_and(|t| date(t) == day)
-                            || (v["known_at"]
-                                .as_str()
-                                .and_then(moment)
-                                .is_some_and(|t| date(t) == day)
-                                && v["valid_from"]
-                                    .as_str()
-                                    .and_then(|d| d.parse::<Date>().ok())
-                                    .is_some_and(|d| d < day)))
-                });
+                .any(|(ns, id)| owner.get(ns).is_some_and(|old| old != id));
+            for v in &facts {
+                if v["event"] == "security_change" && !v["valid_from"].is_null() {
+                    changed |= applied_changes.insert(v.to_string());
+                }
+            }
             let continuous = ids.iter().any(|(ns, id)| {
                 owner.get(ns) == Some(id)
                     && facts.iter().any(|v| {
@@ -926,6 +918,17 @@ impl Index {
                 "eligible_streak":streak,"threshold":threshold,"whole_months":null,
                 "hint":"missing_data","confidence":"unverified"}),
             );
+        }
+        // The last announcement can arrive after the last quote. Preserve the
+        // retrospective range even when there is no successor bar yet.
+        for gap in &mut index.gaps {
+            if gap["reason"] == "boundary_unknown"
+                && gap["left_id"].is_null()
+                && let Some(end) = gap["end"].as_str().and_then(|s| s.parse::<Date>().ok())
+                && let Some(left) = items.iter().find(|s| s.start <= end && end <= s.end)
+            {
+                gap["left_id"] = json!(left.segment_id);
+            }
         }
         for (i, mut seg) in items.into_iter().rev().enumerate() {
             seg.adjustment_risk = i > 0;
