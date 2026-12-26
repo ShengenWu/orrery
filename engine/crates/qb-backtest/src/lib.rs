@@ -5116,6 +5116,24 @@ mod tests {
     }
 
     #[test]
+    fn rework_intraday_waits_for_close() {
+        use qb_data::segments::{Index, session};
+        let days: Vec<_> = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()
+            .iter_days().filter(|d| session(*d)).take(65).collect();
+        let mut p = panel_from_prices(&[[100.0],[f64::NAN],[f64::NAN]]);
+        p.timeframe = qb_schema::Timeframe::H4;
+        let time = |h,m| days[64].and_hms_opt(h,m,0).unwrap().and_utc().timestamp_millis();
+        p.bars[1..].copy_from_slice(&[time(13,30),time(17,30)]);
+        p.bar_ends[1..].copy_from_slice(&[time(17,30),time(20,0)]);
+        p.segments=Index::scan("synthetic","US:A",&days.iter().copied().collect(),&[days[0]].into(),&[],63).unwrap();
+        let mut exec = account_context(&p).execution;
+        exec.boundary_rules=Some(2);
+        assert_eq!(Boundaries::new(&p,&exec,(0,2)).ends[0],2);
+        p.bar_ends[2]-=1;
+        assert!(Boundaries::new(&p,&exec,(0,2)).ends[0]>2);
+    }
+
+    #[test]
     fn segment_gap_prefixes_preserve_cash_and_exit_once() {
         use qb_data::segments::{Index, session};
         let days: Vec<_> = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()

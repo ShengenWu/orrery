@@ -14,6 +14,8 @@ while IFS= read -r request; do
  *'"op":"instruments"'*) echo '{"ok":true,"result":[{"symbol":"US:ANT","start":"2024-01-02","end":"2024-06-01"},{"symbol":"US:SPY","start":"2024-01-02","end":"2024-06-01"}]}' ;;
  *'"op":"read"'*) echo '{"ok":true,"stream":true}'
  case "$request" in
+ *'"start":"2024-04-'*) /bin/cat "$3/new" ;;
+ *'"end":"2024-01-04"'*) /bin/cat "$3/old" ;;
  *'"symbols":["US:ANT"]'*) /bin/cat "$3/one" ;;
  *) /bin/cat "$3/all" ;;
  esac ;;
@@ -28,11 +30,11 @@ done
         .filter(|d| qb_data::segments::session(*d))
         .take(89)
         .collect();
-    for all in [false, true] {
+    for (all,first,last,file) in [(false,0,89,"one"),(true,0,89,"all"),(false,67,89,"new"),(false,0,3,"old")] {
         let mut names = vec![];
         let mut ts = vec![];
         let mut values = vec![];
-        for (i, day) in dates.iter().enumerate() {
+        for (i, day) in dates.iter().enumerate().take(last).skip(first) {
             if !(3..67).contains(&i) {
                 names.push("US:ANT");
                 ts.push(day.to_epoch_days());
@@ -55,7 +57,7 @@ done
             ("volume", nums),
         ])
         .unwrap();
-        let f = fs::File::create(root.0.join(if all { "all" } else { "one" })).unwrap();
+        let f = fs::File::create(root.0.join(file)).unwrap();
         let mut writer = StreamWriter::try_new(f, &batch.schema()).unwrap();
         writer.write(&batch).unwrap();
         writer.finish().unwrap();
@@ -103,6 +105,14 @@ done
     assert!(ma[67 * 2..].iter().all(|v| v.is_nan()));
     let idx = state.data.segment_index("daily").unwrap();
     assert_eq!(idx.items.len(), 3);
+    for (start,end,expected) in [(Some(dates[67].to_string()),None,&idx.items["US:ANT"]),(None,Some(dates[2].to_string()),old)] {
+        let cropped = state.data.panel("daily",&UniverseSel::Symbols(vec!["US:ANT".into()]), start.as_deref(),end.as_deref(),&[]).unwrap();
+        assert_eq!(cropped.n_symbols(),1);
+        assert_eq!(cropped.segment(0).map(|s| &s.segment_id),Some(&expected.segment_id));
+        let mut adjusted = (*cropped).clone();
+        adjusted.price_adjusted = true;
+        assert_eq!(adjusted.check_adjustment().is_err(),start.is_none());
+    }
     let q = segments::QueryArgs::default();
     let Json(search) = segments::search(
         State(state.clone()),

@@ -10,15 +10,20 @@ const SYMBOL: &str = "US:SPY";
 
 #[test]
 fn raw_split_is_adjusted_without_changing_the_panel_hash() {
-    raw_split_fixture(false);
+    raw_split_fixture(false,false);
 }
 
 #[test]
 fn frozen_raw_split_preserves_the_warning_and_panel_hash() {
-    raw_split_fixture(true);
+    raw_split_fixture(true,false);
 }
 
-fn raw_split_fixture(legacy: bool) {
+#[test]
+fn rework_short_run_is_causal() {
+    raw_split_fixture(false,true);
+}
+
+fn raw_split_fixture(legacy: bool,fresh:bool) {
     let (workspace, state) = TestWorkspace::open();
     let root = &workspace.0;
     let adapter = root.join("fixture-adapter");
@@ -172,6 +177,10 @@ done
         }
 
         let run = state.execute_backtest(request.clone()).unwrap();
+        if fresh {
+            assert_eq!(run.execution.boundary_rules,Some(2));
+            return;
+        }
         let message = "原始价格未复权：区间内有 1 次拆股，持仓股数与价格未做调整，收益可能失真";
         assert_eq!(run.execution.boundary_rules, Some(1));
         assert_eq!(run.execution.short_rebate_rate_annual, Some(0.0));
