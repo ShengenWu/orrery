@@ -197,11 +197,32 @@ done
     .unwrap_err();
     assert_eq!(stale.0, StatusCode::CONFLICT);
     let Json(gaps) = segments::gaps(
-        State(state),
+        State(state.clone()),
         AxPath("daily".into()),
         Query(serde_json::from_value(json!({"symbol":"US:ANT"})).unwrap()),
     )
     .await
     .unwrap();
     assert_eq!(gaps["gaps"][0]["missing_sessions"], 64);
+    let entry = state.data.source_entry("daily").unwrap();
+    state
+        .data
+        .update_registry(|reg| {
+            reg.sources.remove("daily");
+            Ok(())
+        })
+        .unwrap();
+    state
+        .data
+        .update_registry(|reg| {
+            reg.sources.insert("daily".into(), entry);
+            Ok(())
+        })
+        .unwrap();
+    let registered = state.data.segment_index("daily").unwrap();
+    assert_ne!(
+        registered.items["US:ANT"].segment_id,
+        idx.items["US:ANT"].segment_id
+    );
+    assert_ne!(registered.snapshot, idx.snapshot);
 }

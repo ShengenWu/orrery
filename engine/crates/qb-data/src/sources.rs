@@ -1931,6 +1931,21 @@ impl DataManager {
             }
         }
         let mut retired = Vec::new();
+        if !self.fresh_reads && !self.registry_path.as_os_str().is_empty(){
+            for (id,entry) in &layers.effective.sources {
+                if next.effective.sources.contains_key(id){continue}
+                let dir=self.catalog_dir(id,entry);
+                if dir.join("current").is_file(){
+                    // Archive files remain immutable. A later registration gets
+                    // a distinct identity domain even at the very same path.
+                    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+                    let token=qb_schema::sha256_hex(format!("{id}/{stamp}").as_bytes());
+                    if let Err(err)=std::fs::write(dir.join("incarnation"),token){
+                        tracing::warn!("cannot retire segment identity domain for {id}: {err}");
+                    }
+                }
+            }
+        }
         if reload || !same_datasets || layers.effective.sources != next.effective.sources || layers.effective.universes != next.effective.universes {
             let mut handles = self.handles.lock().unwrap();
             let mut cache = self.cache.lock().unwrap();
@@ -2075,7 +2090,12 @@ impl DataManager {
         self.handle(id)?.instruments(id)
     }
 
-    /// Source-level daily catalog, built through the same authorization and generation as bars.
+    fn catalog_dir(&self,id:&str,entry:&SourceEntry)->PathBuf{
+        let namespace=qb_schema::sha256_hex(&serde_json::to_vec(&(id,&entry.market,&entry.path,&entry.adapter)).unwrap());
+        self.registry_path.with_extension("segments").join(namespace)
+    }
+
+    /// Source-level catalog, built through the same authorization and generation as bars.
     pub fn segment_index(&self, id: &str) -> Result<Arc<crate::segments::Index>> {
         use crate::segments::{Index, date};
         let h = self.handle(id)?;
@@ -2094,6 +2114,15 @@ impl DataManager {
                 .context("gap_threshold_sessions must be a nonnegative integer"))
             .transpose()?.unwrap_or(63);
         let entries = h.instruments(id)?;
+        let directory=self.catalog_dir(id,&h.entry);
+        let incarnation=if self.fresh_reads || self.registry_path.as_os_str().is_empty(){None}else{
+            match std::fs::read_to_string(directory.join("incarnation")){
+                Ok(token)=>{ensure!(token.len()==64 && token.bytes().all(|b|b.is_ascii_hexdigit()),"invalid catalog incarnation");Some(token)}
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+                Err(e)=>return Err(e.into()),
+            }
+        };
+        let domain=incarnation.as_ref().map_or_else(||id.to_owned(),|token|format!("{id}/{token}"));
         let request = ReadRequest { symbols: None, fields: vec!["close".into()], start: None, end: None };
         // The catalog is already cached by generation. A disk read keyed only
         // by range metadata would conceal same-day bar corrections after reload.
@@ -2103,7 +2132,7 @@ impl DataManager {
         let mut prices=qb_schema::Sha256::new();
         let mut dates = BTreeMap::<String, Vec<_>>::new();
         for batch in batches {
-            let mut daily = PanelBuilder::new();
+            let mut daily = PanelBuilder::for_timeframe(if interval.is_some(){Timeframe::H4}else{Timeframe::D1});
             daily.add_batch(&batch)?;
             for (symbol, rows) in daily.rows {
                 prices.update(symbol.as_bytes());
@@ -2132,11 +2161,12 @@ impl DataManager {
         let mut idx = Index { threshold, coverage:coverage.clone(),
             segment_adjusted:h.entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false),
             ..Default::default() };
-        let mut hashes = vec![prices.finalize_hex(),qb_schema::sha256_hex(&serde_json::to_vec(&(id,&h.entry.market,&h.entry.frequency,&h.entry.adjustment,idx.segment_adjusted,threshold))?)];
+        let mut hashes = vec![domain.clone(),prices.finalize_hex(),qb_schema::sha256_hex(&serde_json::to_vec(&(id,&h.entry.market,&h.entry.frequency,&h.entry.adjustment,idx.segment_adjusted,threshold))?)];
         for entry in entries.iter() {
             let Some(days) = dates.remove(&entry.symbol) else { continue };
-            let one = Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
+            let mut one = Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
                 &entry.identity_evidence, threshold)?;
+            if incarnation.is_some(){one.rekey(&domain);}
             hashes.push(one.snapshot);
             idx.conflicts.extend(one.conflicts);
             idx.observations.extend(one.observations);
@@ -2147,11 +2177,8 @@ impl DataManager {
         idx.snapshot = qb_schema::sha256_hex(&serde_json::to_vec(&(hashes, coverage))?);
         ensure!(Arc::ptr_eq(&generation, &self.factors.generation()), "snapshot_mismatch");
         if !self.registry_path.as_os_str().is_empty() && !self.fresh_reads {
-            let root = self.registry_path.with_extension("segments");
-            let namespace = qb_schema::sha256_hex(&serde_json::to_vec(&(id,&h.entry.market,&h.entry.path,&h.entry.adapter))?);
-            let directory = root.join(namespace);
             std::fs::create_dir_all(&directory)?;
-            let pointer = directory.join("current");
+            let pointer = directory.join(incarnation.as_ref().map_or_else(||"current".into(),|token|format!("current-{token}")));
             if let Ok(prior) = std::fs::read_to_string(&pointer)
                 && prior.len()==64 && prior.bytes().all(|b|b.is_ascii_hexdigit()) {
                 let previous: Index = serde_json::from_slice(&std::fs::read(directory.join(prior))?)?;
@@ -3105,15 +3132,20 @@ impl DataManager {
                 }
                 let req = ReadRequest { symbols: read_symbols, start: start_date, end: end_date, fields };
                 check_grants()?;
+                let long_history=|r:&InstrumentEntry|r.start.parse::<chrono::NaiveDate>().ok()
+                    .zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|{
+                        (b-a).num_days()>63 && a.iter_days().take_while(|d|*d<=b)
+                            .filter(|d|crate::segments::session(*d)).nth(64).is_some()
+                    });
                 // Ensure cold and warm projections use the same catalog digest.
                 if !self.legacy_segments && entry.market=="US" && entry.frequency=="1d"
                     && let Ok(roster)=handle.instruments(source_id)
                     && (entry.adapter_args.contains_key("gap_threshold_sessions") ||
                         roster.iter().any(|r|!r.identity_evidence.is_empty()) ||
-                        (req.start.is_none() || req.end.is_none() || entry.adjustment!="raw"
+                        (entry.adapter=="standard" || (!self.fresh_reads && !self.registry_path.as_os_str().is_empty()
+                                && self.catalog_dir(source_id,entry).is_dir()) || req.start.is_none() || req.end.is_none() || entry.adjustment!="raw"
                             || roster.windows(2).any(|r|r[0].start!=r[1].start||r[0].end!=r[1].end))
-                            && roster.iter().any(|r|r.start.parse::<chrono::NaiveDate>().ok()
-                                .zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|(b-a).num_days()>63))) {
+                            && roster.iter().any(|r|long_history(r))) {
                     self.segment_index(source_id)?;
                 }
                 let (batches, warning_count) = self.read_cached(source_id, &handle, &req, &generation)?;
@@ -3133,7 +3165,7 @@ impl DataManager {
                 let indexed=handle.segment_index.lock().unwrap().is_some();
                 let heterogeneous=entry.market=="US" && !self.legacy_segments && handle.instruments(source_id).is_ok_and(|rows|
                     rows.windows(2).any(|r|r[0].start!=r[1].start || r[0].end!=r[1].end));
-                let inspect_history=indexed || heterogeneous || req.end.is_none() || req.start.is_none() ||
+                let inspect_history=entry.adapter=="standard" || indexed || heterogeneous || req.end.is_none() || req.start.is_none() ||
                     entry.adjustment!="raw" || builder.rows.values().any(|rows|{
                         let mut previous=None;
                         for (ms,row) in rows {
@@ -3151,8 +3183,7 @@ impl DataManager {
                     }
                     let entries=handle.instruments(source_id).ok();
                     let needs_index=entries.as_ref().is_some_and(|rows| rows.iter().any(|r|
-                        !r.identity_evidence.is_empty() || inspect_history && r.start.parse::<chrono::NaiveDate>().ok()
-                            .zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|(b-a).num_days()>63)))
+                        !r.identity_evidence.is_empty() || inspect_history && long_history(r)))
                         || entry.adapter_args.contains_key("gap_threshold_sessions");
                     if needs_index || indexed {
                         let idx=self.segment_index(source_id)?;
@@ -3171,7 +3202,7 @@ impl DataManager {
                             }
                         }
                         segments.gaps=idx.gaps.iter().filter(|g|g["left_id"].as_str().is_some_and(|id|ids.contains(id))).cloned().collect();
-                        if !needs_resample {
+                        {
                             builder.coverage_bars.extend(idx.coverage.iter().map(|d|d.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis())
                                 .filter(|ms|input_start.is_none_or(|a|*ms>=a)&&end_exclusive.is_none_or(|b|*ms<b)));
                         }
@@ -3182,19 +3213,26 @@ impl DataManager {
                     && (entry.adapter_args.contains_key("segment_daily_source")
                         || entry.adapter_args.contains_key("gap_threshold_sessions")
                         || handle.instruments(source_id).is_ok_and(|rows|rows.iter().any(|r|!r.identity_evidence.is_empty()
-                            || inspect_history && r.start.parse::<chrono::NaiveDate>().ok().zip(r.end.parse::<chrono::NaiveDate>().ok()).is_some_and(|(a,b)|(b-a).num_days()>63)))) {
+                            || inspect_history && long_history(r)))) {
                     let daily=entry.adapter_args.get("segment_daily_source").and_then(|v|v.as_str()).unwrap_or(source_id);
                     if entry.adapter_args.contains_key("segment_daily_source"){
                         ensure!(daily!=source_id && self.source_entry(daily)?.frequency=="1d","invalid daily reference");
                     }
                     let reference=self.segment_index(daily)?;
+                    for &day in &reference.coverage {
+                        let close=crate::segments::us_close(day);
+                        if !crate::segments::session(day) || end_exclusive.is_some_and(|end|close>end) {continue}
+                        let open=crate::sessions::Exchange::Us.sessions(day).next().unwrap().start;
+                        for bar in (open..close).step_by(14_400_000) {
+                            if input_start.is_none_or(|start|bar>=start){builder.coverage_bars.insert(bar);}
+                        }
+                    }
                     let mut keep=BTreeSet::new();
                     for (key, seg) in &reference.items {
-                        if let Some(rows)=builder.rows.get(&seg.display_symbol)
-                            && rows.iter().any(|(ms,r)|{
-                                let d=crate::segments::date(*ms);
-                                seg.start<=d && d<=seg.end && r.close.is_finite() && r.close>0.0
-                            }) {
+                        if seg.aliases.iter().any(|a|builder.rows.get(&a.symbol).is_some_and(|rows|rows.iter().any(|(ms,r)|{
+                            let d=crate::segments::date(*ms);
+                            a.start<=d && d<=a.end && r.close.is_finite() && r.close>0.0
+                        }))) {
                             keep.insert(seg.segment_id.clone());
                             segments.items.insert(key.clone(),seg.clone());
                         }
@@ -3203,6 +3241,7 @@ impl DataManager {
                         .is_some_and(|id|keep.contains(id))).cloned().collect();
                     segments.snapshot=reference.snapshot.clone();
                     segments.threshold=reference.threshold;
+                    segments.segment_adjusted=entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false);
                     builder.partition_segments(&segments)?;
                 }
                 let observations = if track_splits { builder.split_events() } else { Vec::new() };
@@ -3244,6 +3283,13 @@ impl DataManager {
                     },
                     warning_count + dividend_warnings + resample_warnings,
                 )?;
+                if !segments.items.is_empty() && panel.timeframe!=Timeframe::W1 {
+                    for (&bar,end) in panel.bars.iter().zip(&mut panel.bar_ends){
+                        let day=crate::segments::date(bar);
+                        let close=crate::segments::us_close(day);
+                        if bar<close {*end=(*end).min(close);}
+                    }
+                }
                 panel.segments = segments;
                 // Preserve the native finite-event count used by frozen executions.
                 let split_events = observations.iter().filter(|e| e.2.is_finite()).map(|e| e.0).collect();

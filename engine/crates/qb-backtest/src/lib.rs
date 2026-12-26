@@ -726,7 +726,10 @@ fn simulate_targets(
         warnings.push("zero transaction cost (slippage + spread == 0); real trading incurs friction".into());
     }
 
-    let bench_idx = panel.symbol_to_idx.get(&ctx.benchmark).copied();
+    let bench_idx = panel.symbol_to_idx.get(&ctx.benchmark).copied().or_else(||{
+        (0..panel.n_symbols()).find(|&s|panel.segment(s).is_some_and(|seg|
+            seg.segment_id==ctx.benchmark || seg.aliases.iter().any(|a|a.symbol==ctx.benchmark)))
+    });
     if bench_idx.is_none() {
         warnings.push(format!(
             "benchmark {} has no data in source '{}'; using an equal-weight universe benchmark",

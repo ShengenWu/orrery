@@ -189,6 +189,20 @@ pub(crate) fn resample(
     let mut days = HashMap::new();
     let mut warnings = 0;
 
+    // A certified session supplies the clock, never prices. A selected security
+    // can be absent for the entire bucket, including the liquidation session.
+    for &bar in &builder.coverage_bars {
+        let mut day=TradingDay::new(exchange,bar,native)?;
+        if exchange==Exchange::Us {
+            day.close=crate::segments::us_close(day.date);
+            day.sessions.last_mut().unwrap().end=day.close;
+        }
+        if let Some((key,mut bucket))=day.bucket(bar,native,target)?{
+            bucket.observed_end=if target==Timeframe::H4 {bucket.nominal_end}else{day.close};
+            timeline.entry(key).and_modify(|current|current.merge(&bucket)).or_insert(bucket);
+        }
+        days.insert(bar.div_euclid(1440*MINUTE),day);
+    }
     for (symbol, rows) in &mut builder.rows {
         let mut grouped = Vec::new();
         for (index, &(bar, ref row)) in rows.iter().enumerate() {
@@ -455,6 +469,19 @@ mod tests {
             member,
             warnings + 2,
         )
+    }
+
+    #[test]
+    fn certified_half_day_clock_closes_without_fabricating_prices(){
+        let mut b=PanelBuilder::for_timeframe(Timeframe::H4);
+        let d=NaiveDate::from_ymd_opt(2024,11,29).unwrap();
+        let open=Exchange::Us.sessions(d).next().unwrap().start;
+        b.coverage_bars.insert(open);
+        resample(&mut b,"US",NativeFrequency::Intraday(MINUTE),Timeframe::H4,None,&BTreeMap::new(),&mut vec![]).unwrap();
+        let grid=b.resampled.unwrap();
+        assert_eq!(grid.len(),1);
+        assert_eq!(grid[&open].end,crate::segments::us_close(d));
+        assert!(b.rows.is_empty());
     }
 
     #[test]

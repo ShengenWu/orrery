@@ -760,6 +760,8 @@ impl EngineState {
                 Some(&inputs), None, analysis.coarse_refs.clone(),
             )?;
         }
+        panel.check_adjustment()?;
+        for (_,input) in &coarse {input.check_adjustment()?;}
         let coarse_refs: Vec<_> = coarse.iter().map(|(tf, p)| (*tf, p)).collect();
         let intraday_matrix = analysis.as_ref()
             .filter(|analysis| !analysis.intraday_refs.is_empty())

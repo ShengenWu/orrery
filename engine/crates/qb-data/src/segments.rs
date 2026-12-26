@@ -319,6 +319,32 @@ fn identities(facts: &[&Value]) -> Result<BTreeMap<String, String>> {
     Ok(ids)
 }
 impl Index {
+    pub(crate) fn rekey(&mut self, domain: &str) {
+        let remap = |id: &str| format!("seg_{}", sha256_hex(format!("{domain}/{id}").as_bytes()));
+        self.items = std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|(key, mut s)| {
+                s.segment_id = remap(&s.segment_id);
+                s.security_id = s
+                    .security_id
+                    .map(|id| sha256_hex(format!("{domain}/{id}").as_bytes()));
+                let key = if key == s.display_symbol {
+                    key
+                } else {
+                    format!("{}@{}", s.display_symbol, s.segment_id)
+                };
+                (key, s)
+            })
+            .collect();
+        for gap in &mut self.gaps {
+            for field in ["left_id", "right_id"] {
+                if let Some(id) = gap[field].as_str() {
+                    gap[field] = json!(remap(id));
+                }
+            }
+        }
+    }
+
     // Reconcile by interval overlap within a literal listing. Keep one-to-one
     // extensions stable, but never redirect a split or merge silently.
     pub(crate) fn reconcile(&mut self, previous: &Index) {
