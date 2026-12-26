@@ -843,7 +843,7 @@ impl Store {
         Ok(Some(rows))
     }
 
-    fn read_trades(&self, run_id: &str) -> Result<Option<Vec<TradeRecord>>> {
+    pub fn read_trades(&self, run_id: &str) -> Result<Option<Vec<TradeRecord>>> {
         self.read_run_column(run_id, columnar::TRADES, migration::legacy_trades, |file| {
             Ok(columnar::read_trades(file, run_id)?.0)
         })

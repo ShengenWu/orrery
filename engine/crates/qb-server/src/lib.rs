@@ -1969,7 +1969,7 @@ async fn blocking<T: Send + 'static>(
 fn operation_error(error: anyhow::Error) -> ApiError {
     for (code, status) in [("adjustment_unverifiable", StatusCode::UNPROCESSABLE_ENTITY),
         ("frequency_unavailable", StatusCode::UNPROCESSABLE_ENTITY), ("identity_conflict", StatusCode::CONFLICT),
-        ("snapshot_mismatch", StatusCode::CONFLICT)] {
+        ("snapshot_mismatch", StatusCode::CONFLICT),("replay_unavailable", StatusCode::GONE)] {
         if error.to_string().starts_with(code) {
             return (status, Json(serde_json::json!({"error":{"code":code,"message":error.to_string()}})));
         }

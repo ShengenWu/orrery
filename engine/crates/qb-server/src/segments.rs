@@ -35,6 +35,14 @@ async fn index(
     }
     Ok(idx)
 }
+fn available(native: &str) -> Vec<&str> {
+    match native {
+        "1d" => vec!["1d", "1w"],
+        "4h" => vec!["4h", "1d", "1w"],
+        _ => vec![native, "4h", "1d", "1w"],
+    }
+}
+
 pub(super) async fn search(
     State(st): State<Arc<EngineState>>,
     AxPath(id): AxPath<String>,
@@ -42,33 +50,34 @@ pub(super) async fn search(
 ) -> Result<Json<Value>, ApiError> {
     let idx = index(&st, &id, &q).await?;
     let query = q.q.unwrap_or_default().to_uppercase();
+    let entry = st.data.source_entry(&id).map_err(operation_error)?;
+    let frequencies = available(&entry.frequency);
     let mut items: Vec<_> = idx
         .items
         .values()
-        .filter(|item| {
-            item.aliases.iter().any(|a| {
-                a.symbol.starts_with(&query)
-                    || a.symbol
-                        .split_once(':')
-                        .is_some_and(|(_, s)| s.starts_with(&query))
-            }) || item
-                .display_symbol
-                .split_once(':')
-                .is_some_and(|(_, s)| s.starts_with(&query))
+        .filter_map(|item| {
+            let alias = item
+                .aliases
+                .iter()
+                .filter(|a| {
+                    a.symbol.starts_with(&query)
+                        || a.symbol
+                            .split_once(':')
+                            .is_some_and(|(_, s)| s.starts_with(&query))
+                })
+                .max_by_key(|a| a.end)?;
+            Some((alias, item))
         })
         .collect();
-    items.sort_by_key(|item| (&item.display_symbol, std::cmp::Reverse(item.end)));
-    let default = items
-        .iter()
-        .find(|item| {
-            item.aliases.iter().any(|a| {
-                a.symbol == query || a.symbol.split_once(':').is_some_and(|(_, s)| s == query)
-            }) || item
-                .display_symbol
-                .split_once(':')
-                .is_some_and(|(_, s)| s == query)
-        })
-        .map(|i| &i.segment_id);
+    items.sort_by_key(|(a, item)| (std::cmp::Reverse(a.end), &a.symbol, &item.segment_id));
+    let mut exact = items.iter().filter(|(a, _)| {
+        a.symbol == query || a.symbol.split_once(':').is_some_and(|(_, s)| s == query)
+    });
+    let first = exact.next();
+    let ambiguous = first
+        .zip(exact.next())
+        .is_some_and(|(a, b)| a.0.end == b.0.end);
+    let default = first.filter(|_| !ambiguous).map(|(_, i)| &i.segment_id);
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
     let filter = qb_schema::sha256_hex(format!("{}:{query}:{limit}", idx.snapshot).as_bytes());
     let offset = if let Some(cursor) = q.cursor {
@@ -87,14 +96,20 @@ pub(super) async fn search(
         .iter()
         .skip(offset)
         .take(limit)
-        .map(|item| {
+        .map(|(a, item)| {
             let mut v = json!(item);
-            v["frequencies"] = json!(["1d"]);
+            v["matched_symbol"] = json!(a.symbol);
+            v["matched_start"] = json!(a.start);
+            v["matched_end"] = json!(a.end);
+            v["observations"] = json!(idx.observations.get(&a.symbol));
+            v["conflicts"] = json!(idx.conflicts.get(&a.symbol));
+            v["source"] = json!(id);
+            v["frequencies"] = json!(frequencies);
             v
         })
         .collect();
     Ok(Json(
-        json!({"source":id,"snapshot":idx.snapshot,"default_segment_id":default,"items":items,"next_cursor":next_cursor}),
+        json!({"source":id,"snapshot":idx.snapshot,"default_segment_id":default,"ambiguous":ambiguous,"items":items,"next_cursor":next_cursor}),
     ))
 }
 pub(super) async fn gaps(
@@ -106,7 +121,11 @@ pub(super) async fn gaps(
     let symbol = q
         .symbol
         .ok_or_else(|| error(StatusCode::BAD_REQUEST, "missing_symbol"))?;
-    if !idx.items.contains_key(&symbol) {
+    if !idx
+        .items
+        .values()
+        .any(|s| s.aliases.iter().any(|a| a.symbol == symbol))
+    {
         return Err(error(StatusCode::NOT_FOUND, "unknown_symbol"));
     }
     let gaps: Vec<_> = idx.gaps.iter().filter(|g| g["symbol"] == symbol).collect();
@@ -119,8 +138,42 @@ pub(super) async fn chart(
     AxPath((id, key)): AxPath<(String, String)>,
     Query(q): Query<QueryArgs>,
 ) -> Result<Json<Value>, ApiError> {
+    // Authenticate the historical binding before accessing any live source.
+    let frozen = if let Some(run) = q.run_id.clone() {
+        let src = id.clone();
+        let wanted = key.clone();
+        Some(
+            blocking(&st, move |st| {
+                let summary = st.store.get_run(&run)?.context("replay_unavailable")?;
+                ensure!(summary.source_id == src, "snapshot_mismatch");
+                let ev = evidence::verified_evidence(&st.store, &run)?;
+                let binding = ev.segmentation.context("replay_unavailable")?;
+                ensure!(
+                    binding["items"]
+                        .as_object()
+                        .is_some_and(|items| items.values().any(|v| v["segment_id"] == wanted)),
+                    "snapshot_mismatch"
+                );
+                Ok(binding)
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
     let idx = index(&st, &id, &q).await?;
-    if q.timeframe.as_deref().is_some_and(|tf| tf != "1d") {
+    if frozen
+        .as_ref()
+        .is_some_and(|v| v["snapshot"] != idx.snapshot)
+    {
+        return Err(error(StatusCode::GONE, "replay_unavailable"));
+    }
+    let entry = st.data.source_entry(&id).map_err(operation_error)?;
+    let frequency = q
+        .timeframe
+        .clone()
+        .unwrap_or_else(|| entry.frequency.clone());
+    if !available(&entry.frequency).contains(&frequency.as_str()) {
         return Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "frequency_unavailable",
@@ -145,41 +198,51 @@ pub(super) async fn chart(
     let column = column.clone();
     let (start, end) = (item.start, item.end);
     let snapshot = idx.snapshot.clone();
+    let aliases = item.aliases.clone();
+    let risk = entry.adjustment != "raw" && !idx.segment_adjusted && item.adjustment_risk;
     let v = blocking(&st, move |st| {
-        let p = st.data.panel(
-            &id,
-            &UniverseSel::Symbols(vec![symbol.clone()]),
-            None,
-            None,
-            &[],
-        )?;
-        let mut candles = p.symbol_candles(&column)?;
+        let target = frequency.parse::<Timeframe>().ok();
+        let mut candles = if let Some(tf) = target {
+            let p = st.data.factor_panel_at(
+                &id,
+                &UniverseSel::Symbols(vec![symbol.clone()]),
+                None,
+                None,
+                &[],
+                &[],
+                Some(tf),
+            )?;
+            p.symbol_candles(&column)?
+        } else {
+            ensure!(q.factor_id.is_none(), "frequency_unavailable");
+            let mut bars = Vec::new();
+            for a in &aliases {
+                bars.extend(st.data.intraday_range(&id, &a.symbol, a.start, a.end)?);
+            }
+            bars
+        };
         let keep = |time: &str| {
-            time.parse::<NaiveDate>().is_ok_and(|day| {
-                day >= start
-                    && day <= end
-                    && q.start.is_none_or(|d| d <= day)
-                    && q.end.is_none_or(|d| day <= d)
-            })
+            time.parse::<NaiveDate>()
+                .ok()
+                .or_else(|| {
+                    time.parse::<i64>()
+                        .ok()
+                        .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                        .map(|dt| dt.date_naive())
+                })
+                .or_else(|| time.get(..10)?.parse().ok())
+                .is_some_and(|day| {
+                    day >= start
+                        && day <= end
+                        && q.start.is_none_or(|d| d <= day)
+                        && q.end.is_none_or(|d| day <= d)
+                })
         };
         candles.retain(|c| keep(&c.time));
-        let risk = p.price_adjusted && !p.segments.segment_adjusted && column != symbol;
+
         let mut annotations = vec![];
         if let Some(run) = q.run_id {
-            let summary = st.store.get_run(&run)?.context("unknown run")?;
-            ensure!(summary.source_id == id, "snapshot_mismatch");
-            let evidence = evidence::verified_evidence(&st.store, &run)?;
-            ensure!(
-                evidence
-                    .segmentation
-                    .as_ref()
-                    .and_then(|v| v["items"].as_object())
-                    .is_some_and(|items| items.values().any(|s| s["segment_id"] == key)),
-                "snapshot_mismatch"
-            );
-            let (trades, _) = st
-                .store
-                .query_trades_page(&run, None, None, None, 0, 2000)?;
+            let trades = st.store.read_trades(&run)?.unwrap_or_default();
             annotations.extend(trades.into_iter().filter(|t| {
                 t.segment.as_ref().is_some_and(|m| m.segment_id == key)
                     && q.start.is_none_or(|d| t.date >= d.to_string())
@@ -189,7 +252,8 @@ pub(super) async fn chart(
         let mut series = vec![];
         if let Some(factor) = q.factor_id {
             ensure!(!risk, "adjustment_unverifiable {symbol} {start}..{end}");
-            let bundle = st.build_chart_bundle(&column, Some(&id), None, None, Some(&factor))?;
+            let bundle =
+                st.build_chart_bundle_at(&column, Some(&id), None, None, Some(&factor), target)?;
             for mut line in bundle.sub_series {
                 line.points.retain(|p| keep(&p.date));
                 series.push(line);
@@ -200,7 +264,7 @@ pub(super) async fn chart(
             "snapshot_mismatch"
         );
         Ok(json!({
-            "source":id,"snapshot":snapshot,"segment_id":key,"timeframe":"1d",
+            "source":id,"snapshot":snapshot,"segment_id":key,"timeframe":frequency,
             "adjustment":st.data.registry().source(&id)?.adjustment,
             "isolation":if risk{"adjustment_scope_unknown"}else{"verified"},
             "candles":candles,"annotations":annotations,"sub_series":series

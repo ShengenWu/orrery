@@ -30,7 +30,12 @@ done
         .filter(|d| qb_data::segments::session(*d))
         .take(89)
         .collect();
-    for (all,first,last,file) in [(false,0,89,"one"),(true,0,89,"all"),(false,67,89,"new"),(false,0,3,"old")] {
+    for (all, first, last, file) in [
+        (false, 0, 89, "one"),
+        (true, 0, 89, "all"),
+        (false, 67, 89, "new"),
+        (false, 0, 3, "old"),
+    ] {
         let mut names = vec![];
         let mut ts = vec![];
         let mut values = vec![];
@@ -103,15 +108,45 @@ done
     assert!(pinned[67 * 2].is_nan());
     let ma = qb_dsl::eval(&p, "ts_mean(ref('US:ANT',close),60)").unwrap();
     assert!(ma[67 * 2..].iter().all(|v| v.is_nan()));
+    let ema = qb_dsl::eval(&p, "ts_ema(ref('US:ANT', close) + 1,3)").unwrap();
+    assert_eq!(ema[69 * 2], 6.);
+    let ext = state
+        .data
+        .panel(
+            "daily",
+            &UniverseSel::Symbols(vec!["US:SPY".into()]),
+            None,
+            None,
+            &[old.segment_id.clone()],
+        )
+        .unwrap();
+    let values = qb_dsl::eval(&ext, &format!("ref_segment('{}',close)", old.segment_id)).unwrap();
+    assert_eq!(values[0], 100.);
+    assert!(values[67 * ext.n_symbols()].is_nan());
     let idx = state.data.segment_index("daily").unwrap();
     assert_eq!(idx.items.len(), 3);
-    for (start,end,expected) in [(Some(dates[67].to_string()),None,&idx.items["US:ANT"]),(None,Some(dates[2].to_string()),old)] {
-        let cropped = state.data.panel("daily",&UniverseSel::Symbols(vec!["US:ANT".into()]), start.as_deref(),end.as_deref(),&[]).unwrap();
-        assert_eq!(cropped.n_symbols(),1);
-        assert_eq!(cropped.segment(0).map(|s| &s.segment_id),Some(&expected.segment_id));
+    for (start, end, expected) in [
+        (Some(dates[67].to_string()), None, &idx.items["US:ANT"]),
+        (None, Some(dates[2].to_string()), old),
+    ] {
+        let cropped = state
+            .data
+            .panel(
+                "daily",
+                &UniverseSel::Symbols(vec!["US:ANT".into()]),
+                start.as_deref(),
+                end.as_deref(),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(cropped.n_symbols(), 1);
+        assert_eq!(
+            cropped.segment(0).map(|s| &s.segment_id),
+            Some(&expected.segment_id)
+        );
         let mut adjusted = (*cropped).clone();
         adjusted.price_adjusted = true;
-        assert_eq!(adjusted.check_adjustment().is_err(),start.is_none());
+        assert_eq!(adjusted.check_adjustment().is_err(), start.is_none());
     }
     let q = segments::QueryArgs::default();
     let Json(search) = segments::search(
@@ -131,6 +166,26 @@ done
     .await
     .unwrap();
     assert_eq!(chart["candles"].as_array().unwrap().len(), 3);
+    let Json(page) = segments::search(
+        State(state.clone()),
+        AxPath("daily".into()),
+        Query(serde_json::from_value(json!({"q":"ANT","limit":1})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["items"][0]["matched_symbol"], "US:ANT");
+    assert_eq!(page["items"][0]["frequencies"], json!(["1d", "1w"]));
+    let stale = segments::search(
+        State(state.clone()),
+        AxPath("daily".into()),
+        Query(
+            serde_json::from_value(json!({"q":"SPY","limit":1,"cursor":page["next_cursor"]}))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.0, StatusCode::CONFLICT);
     let Json(gaps) = segments::gaps(
         State(state),
         AxPath("daily".into()),

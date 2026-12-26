@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -476,7 +477,14 @@ fn tool_definitions() -> Value {
                 "required": ["source_id"],
                 "properties": {
                     "source_id": { "type": "string" },
-                    "segments": { "type": "boolean", "description": "Return snapshot-bound daily security segments" },
+                    "segments": { "type": "boolean", "description": "Return snapshot-bound security segments" },
+                    "segment_id":{"type":"string","description":"Select one segment for candles"},
+                    "gap_symbol":{"type":"string","description":"Return gaps for a literal symbol"},
+                    "snapshot":{"type":"string"},
+                    "cursor":{"type":"string"},
+                    "timeframe":{"type":"string"},
+                    "factor_id":{"type":"string"},
+                    "run_id":{"type":"string"},
                     "query": { "type": "string", "description": "Code prefix or part of the name; omit to list from the start" },
                     "limit": { "type": "integer", "default": 50 }
                 }
@@ -1235,8 +1243,21 @@ async fn dispatch_tool(client: &reqwest::Client, base: &str, name: &str, mut arg
         "alpaca_curated" => get("/api/v1/alpaca/curated").send().await?,
         "list_universes" => get("/api/v1/universes").send().await?,
         "list_instruments" => {
-            let version = if args["segments"] == true { "v2" } else { "v1" };
-            let mut req = get(&format!("/api/{version}/sources/{}/instruments", s("source_id")));
+            let key=s("segment_id");
+            let gap=s("gap_symbol");
+            if !gap.is_empty() && !key.is_empty(){bail!("select either gap_symbol or segment_id");}
+            let mut req=if !key.is_empty() {
+                if !key.starts_with("seg_") || !key.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){bail!("invalid segment_id");}
+                get(&format!("/api/v2/sources/{}/segments/{key}/chart",s("source_id")))
+            }else if !gap.is_empty(){
+                get(&format!("/api/v2/sources/{}/gaps",s("source_id"))).query(&[("symbol",gap)])
+            }else{
+                let version=if args["segments"]==true {"v2"}else{"v1"};
+                get(&format!("/api/{version}/sources/{}/instruments",s("source_id")))
+            };
+            for field in ["snapshot","cursor","timeframe","factor_id","run_id"] {
+                if let Some(v)=args[field].as_str(){req=req.query(&[(field,v)]);}
+            }
             if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
                 req = req.query(&[("q", q)]);
             }
