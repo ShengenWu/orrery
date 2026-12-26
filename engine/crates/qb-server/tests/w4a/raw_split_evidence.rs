@@ -36,10 +36,12 @@ while IFS= read -r request; do
             if [ "${3##*/}" != none ]; then fields="$fields,\"split_ratio\""; fi
             printf '{"ok":true,"result":{"market":"US","frequency":"1d","timezone":"UTC","currency":"USD","adjustment":"raw","natural_order":"by_time","fields":[%s]}}\n' "$fields" ;;
         *'"op":"instruments"'*)
+            if [ -f "$3/list" ]; then /bin/cat "$3/list"; continue; fi
             printf '%s\n' '{"ok":true,"result":[{"symbol":"US:SPY","start":"2024-01-01","end":"2024-01-05"}]}' ;;
         *'"op":"read"'*)
             printf '%s\n' '{"ok":true,"stream":true}'
             case "$request" in
+                *'"symbols":null'*) if [ -f "$3/all" ]; then /bin/cat "$3/all"; else /bin/cat "$3/../none/bars.arrow"; fi ;;
                 *'"split_ratio"'*) /bin/cat "$3/bars.arrow" ;;
                 *) /bin/cat "$3/../none/bars.arrow" ;;
             esac ;;
@@ -233,6 +235,59 @@ done
                 assert_eq!(empty["annotations"],json!([]));
                 assert_eq!(empty["candles"],json!([]));
             });
+            drop(state);
+            let dir=root.join("none");
+            let restart=||EngineState::load_with_registry(root,&root.join("registry.toml")).unwrap();
+            let check=|st:&Arc<EngineState>,run:&str,key:&str|{
+                st.register_factor(serde_json::from_value(json!({"id":"close","name":"Live changed","source":{"type":"dsl","expression":"close * 9"}})).unwrap()).unwrap();
+                let result=evidence::replay(st,run,Default::default(),qb_schema::Actor::Human).unwrap();
+                assert!(result.reproduced && result.evidence_verified);
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                    let Json(chart)=segments::chart(State(st.clone()),AxPath(("daily".into(),key.to_owned())),
+                        Query(serde_json::from_value(json!({"run_id":run,"factor_id":"close"})).unwrap())).await.unwrap();
+                    let bars=chart["candles"].as_array().unwrap();
+                    assert!(!bars.is_empty() && bars.len()<=5);
+                    assert_eq!(chart["sub_series"][0]["name"],"Close");
+                    assert_eq!(chart["sub_series"][0]["points"][0]["value"],bars[0]["close"]);
+                });
+            };
+            for stage in 0..=3 {
+                let mut prices=vec![100.,100.,50.,51.,52.];
+                if stage==2 {prices[1]=999.;}
+                let mut times:Vec<_>=(first..first+5).collect();
+                let mut names=vec![SYMBOL;5];
+                let write=|file:&str,names:Vec<&str>,times:Vec<i32>,prices:Vec<f64>|{
+                    let v=Arc::new(Float64Array::from(prices)) as ArrayRef;
+                    let batch=RecordBatch::try_from_iter(vec![("symbol",Arc::new(StringArray::from(names)) as ArrayRef),
+                        ("ts",Arc::new(Date32Array::from(times)) as ArrayRef),("open",v.clone()),("high",v.clone()),("low",v.clone()),("close",v.clone()),
+                        ("volume",Arc::new(Float64Array::from_value(1000.,v.len())) as ArrayRef)]).unwrap();
+                    let mut writer=StreamWriter::try_new(std::fs::File::create(dir.join(file)).unwrap(),&batch.schema()).unwrap();
+                    writer.write(&batch).unwrap();writer.finish().unwrap();
+                };
+                write("bars.arrow",names.clone(),times.clone(),prices.clone());
+                names.push("US:OTHER");times.push(first+4);prices.push(42.);
+                if stage>=1 {names.push(SYMBOL);times.push(first+7);prices.push(70.);}
+                write("all",names,times,prices);
+                let facts=if stage==3 {json!([{"event":"security_change","valid_from":"2024-01-04","known_at":"2024-01-03"}])} else {json!([])};
+                std::fs::write(dir.join("list"),format!("{}\n",json!({"ok":true,"result":[
+                    {"symbol":SYMBOL,"start":WARMUP,"end":if stage==0{END}else{"2024-01-08"},"identity_evidence":facts},
+                    {"symbol":"US:OTHER","start":END,"end":END}]}))).unwrap();
+                let st=restart();
+                assert_ne!(st.data.segment_index("daily").unwrap().snapshot,rotated.snapshot);
+                if stage<2 {check(&st,&latest.run_id,key);}
+                else {
+                    let err=evidence::replay(&st,&latest.run_id,Default::default(),qb_schema::Actor::Human).err().unwrap();
+                    assert!(format!("{err:#}").contains("replay_unavailable"),"{err:#}");
+                    if stage==3 {
+                        st.register_factor(serde_json::from_value(json!({"id":"close","name":"Close","source":{"type":"dsl","expression":"close"}})).unwrap()).unwrap();
+                        let corrected=st.execute_backtest(request.clone()).unwrap();
+                        let idx=st.data.segment_index("daily").unwrap();
+                        assert_eq!(idx.items.values().filter(|s|s.display_symbol==SYMBOL).count(),2);
+                        drop(st);
+                        check(&restart(),&corrected.run_id,&idx.items[SYMBOL].segment_id);
+                    }
+                }
+            }
             return;
         }
         let message = "原始价格未复权：区间内有 1 次拆股，持仓股数与价格未做调整，收益可能失真";

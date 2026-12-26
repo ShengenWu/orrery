@@ -500,6 +500,9 @@ impl RunCapture {
                 "knowledge_policy":"published_or_first_seen","selection":"point_in_time_symbol",
                 "adjustment_policy":"segment_as_of","snapshot":panel.segments.snapshot,
                 "panel_digest":panel.snapshot_hash().total_sha256,
+                "bounds":[panel.bar_label(0),panel.bar_label(panel.n_dates()-1)],
+                "action_digest":actions_hash(panel),
+                "fields":panel.extra.keys().chain(panel.categorical.keys()).collect::<Vec<_>>(),
                 "binding":panel.segments,
                 "items":panel.segments.items,"gaps":panel.segments.gaps,
             })),
@@ -691,6 +694,46 @@ fn stored_replay_inputs(stored: &mut Value) -> Result<ReplayInputs> {
     serde_json::from_value(value).map_err(|_| InvalidRunEvidence.into())
 }
 
+fn actions_hash(panel:&FactorPanel)->String{
+    let mut hash=qb_schema::Sha256::new();
+    for &(t,s,ratio) in &panel.split_adjustments {
+        hash.update(&(t as u64).to_le_bytes());
+        hash.update(&(s as u64).to_le_bytes());
+        hash.update(&ratio.to_bits().to_le_bytes());
+    }
+    hash.finalize_hex()
+}
+
+/// Rebuild a historical chart from the authenticated run panel without publishing a replay.
+pub(super) fn chart_panel(st:&EngineState,run:&str,ev:&RunEvidence)->Result<FactorPanel>{
+    let raw=st.store.get_run_replay_json(run)?.ok_or(EvidenceNotFound)?;
+    let mut stored=exact_json(&raw)?;
+    let inputs=stored_replay_inputs(&mut stored)?;
+    let original: BacktestRunSummary=serde_json::from_value(stored)?;
+    ensure!(params_hash(&original,&inputs,original.hypothesis_id.as_deref())?==ev.params_sha256,InvalidRunEvidence);
+    ensure!(ev.segmentation==inputs.segmentation,InvalidRunEvidence);
+    let binding=ev.segmentation.as_ref().ok_or(InvalidRunEvidence)?;
+    let index:qb_data::segments::Index=serde_json::from_value(binding["binding"].clone())?;
+    let id=&ev.source_id;
+    let uid=&ev.universe_snapshot.id;
+    st.data.require_active_source(id)?;
+    let (source,_)=st.data.restore_frozen_source(id,&ev.source_snapshot,&ev.redacted_keys)?;
+    let aux=match (&inputs.universe_source,&inputs.universe.source) {
+        (Some(s),Some(name))=>{st.data.require_active_source_if_registered(name)?;
+            Some((name.clone(),st.data.restore_frozen_source(name,&s.snapshot,&s.redacted_keys)?.0))},
+        _=>None,
+    };
+    let mut data=st.data.from_snapshot(id,source,uid,inputs.universe,aux)?;
+    let extra=index.items.values().flat_map(|s|&s.aliases).map(|a|a.symbol.clone()).collect::<BTreeSet<_>>();
+    data.freeze_segments(id,index)?;
+    let fields:Vec<String>=serde_json::from_value(binding["fields"].clone())?;
+    let p=data.factor_panel_at(id,&UniverseSel::Frozen{snapshot:Arc::new(ev.universe_snapshot.clone()),auxiliary_symbols:Arc::new(inputs.auxiliary_symbols)},
+        binding["bounds"][0].as_str(),binding["bounds"][1].as_str(),&extra.into_iter().collect::<Vec<_>>(),&fields,
+        Some(ev.execution_assumptions.timeframe))?;
+    ensure!(p.snapshot_hash()==&ev.data_hash && binding["action_digest"]==actions_hash(&p),"replay_unavailable");
+    Ok(p)
+}
+
 pub(super) fn frozen_signal_factors(store: &Store, run_id: &str) -> Result<Vec<FactorSpec>> {
     let raw = store.get_run_replay_json(run_id)?.ok_or(EvidenceNotFound)?;
     Ok(stored_replay_inputs(&mut exact_json(&raw)?)?.signal_factors)
@@ -879,7 +922,7 @@ pub(super) fn replay(
     let capture = capture.expect("replay simulation captures evidence");
     if let Some(frozen)=&evidence.segmentation {
         let current=capture.evidence.segmentation.as_ref().ok_or_else(|| anyhow::anyhow!("replay_unavailable"))?;
-        ensure!(frozen["snapshot"]==current["snapshot"] && frozen["items"]==current["items"]
+        ensure!((frozen["action_digest"].is_null() || frozen["action_digest"]==current["action_digest"]) && frozen["snapshot"]==current["snapshot"] && frozen["items"]==current["items"]
             && frozen["gap_threshold_sessions"]==current["gap_threshold_sessions"],"replay_unavailable");
     }
     let data_hash = &capture.evidence.data_hash;
@@ -897,6 +940,9 @@ pub(super) fn replay(
             coarse_match &= old.total_sha256 == new.total_sha256;
             mismatched_symbols.extend(mismatches(old, new));
         }
+    }
+    if evidence.segmentation.as_ref().is_some_and(|s|s["binding"]["dependencies"].is_object()){
+        ensure!(evidence.data_hash.total_sha256==data_hash.total_sha256 && coarse_match && mismatched_symbols.is_empty(),"replay_unavailable");
     }
     let old_curve = st.store.get_verified_run_equity(id, &digest)?;
     let reproduced = evidence.data_hash.total_sha256 == data_hash.total_sha256

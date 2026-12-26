@@ -2138,21 +2138,27 @@ impl DataManager {
         let mut coverage = BTreeSet::new();
         let mut slots=BTreeMap::<chrono::NaiveDate,BTreeSet<i64>>::new();
         let mut prices=qb_schema::Sha256::new();
+        let cutoff=frozen.filter(|i|!i.dependencies.is_empty()).and_then(|i|i.coverage.last().copied());
+        let mut dependencies=BTreeMap::<String,qb_schema::Sha256>::new();
         let mut dates = BTreeMap::<String, Vec<_>>::new();
         for batch in batches {
             let mut daily = PanelBuilder::for_timeframe(if interval.is_some(){Timeframe::H4}else{Timeframe::D1});
             daily.add_batch(&batch)?;
             for (symbol, rows) in daily.rows {
                 prices.update(symbol.as_bytes());
+                let digest=dependencies.entry(symbol.clone()).or_insert_with(qb_schema::Sha256::new);
                 let days = dates.entry(symbol).or_default();
                 for (ms,row) in rows {
                     if row.close.is_finite() && row.close > 0.0 {
                         let d=date(ms);
+                        if cutoff.is_some_and(|end|d>end){continue}
                         if let Some(step)=interval {
                             let r=crate::sessions::Exchange::Us.sessions(d).next().unwrap();
                             if !crate::segments::session(d)||ms>=crate::segments::us_close(d)||!r.contains(&ms)||(ms-r.start)%step!=0 {continue}
                             slots.entry(d).or_default().insert(ms);
                         }else{coverage.insert(d);}
+                        digest.update(&ms.to_le_bytes());
+                        digest.update(&row.close.to_bits().to_le_bytes());
                         prices.update(&ms.to_le_bytes());
                         prices.update(&row.close.to_bits().to_le_bytes());
                         days.push(d);
@@ -2175,6 +2181,11 @@ impl DataManager {
             let mut one = Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
                 &entry.identity_evidence, threshold)?;
             if incarnation.is_some(){one.rekey(&domain);}
+            let mut digest=dependencies.remove(&entry.symbol).unwrap();
+            digest.update(hashes[2].as_bytes());
+            digest.update(domain.as_bytes());
+            digest.update(one.snapshot.as_bytes());
+            idx.dependencies.insert(entry.symbol.clone(),digest.finalize_hex());
             hashes.push(one.snapshot);
             idx.conflicts.extend(one.conflicts);
             idx.observations.extend(one.observations);
@@ -2186,12 +2197,22 @@ impl DataManager {
         idx.incarnation=incarnation.clone();
         idx.input_digest=idx.snapshot.clone();
         if let Some(saved)=frozen {
-            ensure!(idx.input_digest==saved.input_digest && idx.threshold==saved.threshold,"replay_unavailable");
+            ensure!(idx.threshold==saved.threshold && idx.incarnation==saved.incarnation,"replay_unavailable");
+            if saved.dependencies.is_empty(){
+                ensure!(idx.input_digest==saved.input_digest,"replay_unavailable");
+            }else{
+                ensure!(idx.coverage==saved.coverage && saved.dependencies.iter().all(|(s,d)|
+                    idx.dependencies.get(s)==Some(d)),"replay_unavailable");
+            }
             // Restore only authenticated one-to-one keys after recomputing the
             // source clock, quote digest, evidence, and aliases from fresh reads.
             idx.reconcile(saved);
             ensure!(saved.items.iter().all(|(key,s)|idx.items.get(key).is_some_and(|actual|
-                actual.segment_id==s.segment_id && actual.start==s.start && actual.end==s.end)),"replay_unavailable");
+                actual.segment_id==s.segment_id && actual.start==s.start && actual.end==s.end && serde_json::to_value(actual).ok()==serde_json::to_value(s).ok())),"replay_unavailable");
+            // Retain the historical namespace only after verifying its dependencies.
+            // The panel hash independently authenticates OHLCV, members and extras.
+            idx.snapshot.clone_from(&saved.snapshot);
+            idx.input_digest.clone_from(&saved.input_digest);
         }
         ensure!(Arc::ptr_eq(&generation, &self.factors.generation()), "snapshot_mismatch");
         if !self.registry_path.as_os_str().is_empty() && !self.fresh_reads {
@@ -3214,6 +3235,7 @@ impl DataManager {
                             builder.coverage_bars.extend(idx.coverage.iter().map(|d|d.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis())
                                 .filter(|ms|input_start.is_none_or(|a|*ms>=a)&&end_exclusive.is_none_or(|b|*ms<b)));
                         }
+                        segments.bind_dependencies(idx);
                         builder.partition_segments(&segments)?;
                     }
                 }
@@ -3272,6 +3294,7 @@ impl DataManager {
                         }
                     }
                     segments.gaps=reference.gaps.iter().filter(|gap|["left_id","right_id"].iter().any(|k|gap[*k].as_str().is_some_and(|id|keep.contains(id)))).cloned().collect();
+                    segments.bind_dependencies(&reference);
                     segments.snapshot=reference.snapshot.clone();
                     segments.input_digest=reference.input_digest.clone();
                     segments.incarnation=reference.incarnation.clone();

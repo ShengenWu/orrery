@@ -148,43 +148,48 @@ pub(super) async fn chart(
                 let summary = st.store.get_run(&run)?.context("replay_unavailable")?;
                 ensure!(summary.source_id == src, "snapshot_mismatch");
                 let ev = evidence::verified_evidence(&st.store, &run)?;
-                let binding = ev.segmentation.context("replay_unavailable")?;
+                let binding = ev.segmentation.as_ref().context("replay_unavailable")?;
                 ensure!(
                     binding["items"]
                         .as_object()
                         .is_some_and(|items| items.values().any(|v| v["segment_id"] == wanted)),
                     "snapshot_mismatch"
                 );
-                if let Some(fid) = requested_factor {
-                    let stored = evidence::frozen_signal_factors(&st.store, &run)?;
-                    let original = stored
-                        .iter()
-                        .find(|f| f.id == fid)
-                        .context("replay_unavailable")?;
-                    ensure!(
-                        json!(st.factor(&fid).context("replay_unavailable")?) == json!(original),
-                        "replay_unavailable"
-                    );
-                }
-                Ok(binding)
+                let factor = if let Some(fid) = requested_factor {
+                    Some(
+                        evidence::frozen_signal_factors(&st.store, &run)?
+                            .into_iter()
+                            .find(|f| f.id == fid)
+                            .context("replay_unavailable")?,
+                    )
+                } else {
+                    None
+                };
+                let p = evidence::chart_panel(st, &run, &ev).context("replay_unavailable")?;
+                Ok((p, factor))
             })
             .await?,
         )
     } else {
         None
     };
-    let idx = index(&st, &id, &q).await?;
-    if frozen
-        .as_ref()
-        .is_some_and(|v| v["snapshot"] != idx.snapshot)
-    {
-        return Err(error(StatusCode::GONE, "replay_unavailable"));
-    }
+    let idx = if let Some((panel, _)) = &frozen {
+        if q.snapshot
+            .as_ref()
+            .is_some_and(|s| s != &panel.segments.snapshot)
+        {
+            return Err(error(StatusCode::CONFLICT, "snapshot_mismatch"));
+        }
+        Arc::new(panel.segments.clone())
+    } else {
+        index(&st, &id, &q).await?
+    };
     let entry = st.data.source_entry(&id).map_err(operation_error)?;
-    let frequency = q
-        .timeframe
-        .clone()
-        .unwrap_or_else(|| entry.frequency.clone());
+    let frequency = q.timeframe.clone().unwrap_or_else(|| {
+        frozen
+            .as_ref()
+            .map_or_else(|| entry.frequency.clone(), |(p, _)| p.timeframe.to_string())
+    });
     if !available(&entry.frequency).contains(&frequency.as_str()) {
         return Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -228,7 +233,10 @@ pub(super) async fn chart(
     let risk = entry.adjustment != "raw" && !idx.segment_adjusted && item.adjustment_risk;
     let v = blocking(&st, move |st| {
         let target = frequency.parse::<Timeframe>().ok();
-        let mut candles = if let Some(tf) = target {
+        let mut candles = if let Some((p,_))=&frozen{
+            ensure!(target==Some(p.timeframe),"frequency_unavailable");
+            p.symbol_candles(&column)?
+        }else if let Some(tf) = target {
             let p = st.data.factor_panel_at(
                 &id,
                 &UniverseSel::Symbols(vec![symbol.clone()]),
@@ -285,15 +293,26 @@ pub(super) async fn chart(
         let mut series = vec![];
         if let Some(factor) = q.factor_id {
             ensure!(!risk, "adjustment_unverifiable {symbol} {start}..{end}");
-            let bundle =
-                st.build_chart_bundle_at(&column, Some(&id), None, None, Some(&factor), target)?;
-            for mut line in bundle.sub_series {
+            let lines=if let Some((p,Some(spec)))=&frozen{
+                let qb_schema::FactorSource::Dsl{expression}=&spec.source else {anyhow::bail!("replay_unavailable")};
+                let mat=qb_dsl::eval(p,expression).context("replay_unavailable")?;
+                let s=p.symbol_to_idx[&column];
+                let points=candles.iter().filter_map(|c|{
+                    let t=p.bar_index_for_label(&c.time)?;
+                    let v=mat[p.idx(t,s)];
+                    Some(ChartValuePoint{date:c.time.clone(),value:v.is_finite().then_some(v)})
+                }).collect();
+                vec![SubSeries{id:spec.id.clone(),name:spec.name.clone(),points}]
+            }else{
+                st.build_chart_bundle_at(&column, Some(&id), None, None, Some(&factor), target)?.sub_series
+            };
+            for mut line in lines {
                 line.points.retain(|p| keep(&p.date));
                 series.push(line);
             }
         }
         ensure!(
-            st.data.segment_index(&id)?.snapshot == snapshot,
+            frozen.is_some() || st.data.segment_index(&id)?.snapshot == snapshot,
             "snapshot_mismatch"
         );
         Ok(json!({

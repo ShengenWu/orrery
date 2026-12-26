@@ -12,6 +12,9 @@ pub struct Index {
     pub snapshot: String,
     #[serde(default)]
     pub input_digest: String,
+    /// Source-clock proofs restricted to aliases actually present in this panel.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dependencies: BTreeMap<String, String>,
     #[serde(default)]
     pub incarnation: Option<String>,
     #[serde(default)]
@@ -66,6 +69,7 @@ impl Default for Index {
             conflicts: BTreeMap::new(),
             observations: BTreeMap::new(),
             input_digest: String::new(),
+            dependencies: BTreeMap::new(),
             incarnation: None,
             threshold: 63,
             items: BTreeMap::new(),
@@ -366,6 +370,15 @@ fn identities(facts: &[&Value]) -> Result<BTreeMap<String, String>> {
     Ok(ids)
 }
 impl Index {
+    pub(crate) fn bind_dependencies(&mut self, catalog: &Self) {
+        self.coverage.clone_from(&catalog.coverage);
+        for alias in self.items.values().flat_map(|s| &s.aliases) {
+            if let Some(digest) = catalog.dependencies.get(&alias.symbol) {
+                self.dependencies
+                    .insert(alias.symbol.clone(), digest.clone());
+            }
+        }
+    }
     pub(crate) fn rekey(&mut self, domain: &str) {
         let remap = |id: &str| format!("seg_{}", sha256_hex(format!("{domain}/{id}").as_bytes()));
         self.items = std::mem::take(&mut self.items)
