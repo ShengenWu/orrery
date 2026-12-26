@@ -1595,15 +1595,13 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
                 } else if let Some(op) = Function::from_name(name).filter(|op| op.window_arity().is_some())
                     && let Value::Numeric(ref values) = result
                 {
-                    let w = extract_positive_window(name, args.last().unwrap())?.in_bars(name, self.panel)?;
+                    let pos = if name=="ts_quantile" {1} else {args.len()-1};
+                    let w = extract_positive_window(name, &args[pos])?.in_bars(name, self.panel)?;
                     let distance = if matches!(op, Function::Lag) { w } else { w - 1 };
-                    let mut refs = HashSet::new();
-                    collect_refs(expr, &mut refs);
                     let n = self.panel.n_symbols();
                     let starts: Vec<_> = (0..n).map(|s| self.panel.segment(s).map_or(0, |seg|
                         self.panel.bars.partition_point(|&bar| bar < seg.start.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis()))).collect();
-                    let cuts: Vec<_> = (0..n).filter(|&s| refs.contains(self.panel.display(s)))
-                        .map(|s| starts[s]).filter(|&t| t > 0).collect();
+                    let cuts=reference_cuts(self.panel,args);
                     let mut out: Vec<_> = (0..n*self.panel.n_dates()).map(|i| {
                         let t = i/n;
                         if t < starts[i%n].saturating_add(distance) { f64::NAN } else { values.at(i) }
@@ -1828,12 +1826,25 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
             Function::Rolling => {
                 let w = extract_positive_window(name, &args[1])?.in_bars(name, panel)?;
                 let x = self.eval_numeric(&args[0], name)?;
-                let values = if classic::uses_qlib_window(name, args, 2) {
-                    classic::qlib_rolling(name, &x, t_len, n_len, w)
-                } else if self.intraday {
-                    rolling_intraday(name, &x, t_len, n_len, w)
+                // Broadcast references may change their underlying security even
+                // when the destination column has no discontinuity. Restart kernels,
+                // including recursive EMA and compensated sums, at each such cut.
+                let kernel=if classic::uses_qlib_window(name,args,2) {classic::qlib_rolling} else if self.intraday {rolling_intraday} else {rolling};
+                let cuts=reference_cuts(panel,args);
+                let values = if cuts.is_empty() {
+                    kernel(name,&x,t_len,n_len,w)
                 } else {
-                    rolling(name, &x, t_len, n_len, w)
+                    let mut values=Vec::with_capacity(total);
+                    let mut first=0;
+                    for end in cuts.into_iter().chain([t_len]) {
+                        let input=match x.as_slice(){
+                            Some(v)=>NumericValue::Field(&v[first*n_len..end*n_len]),
+                            None=>NumericValue::Scalar(x.at(0)),
+                        };
+                        values.extend(kernel(name,&input,end-first,n_len,w));
+                        first=end;
+                    }
+                    values
                 };
                 Ok(values.into())
             }
@@ -2005,10 +2016,29 @@ impl<'a, 'e, 'c> Evaluator<'a, 'e, 'c> {
     }
 }
 
+fn reference_cuts(panel:&MarketPanel,args:&[Expr])->Vec<usize>{
+    if panel.segments.items.is_empty(){return Vec::new()}
+    let mut refs=HashSet::new();
+    for arg in args {collect_refs(arg,&mut refs);}
+    let mut cuts=Vec::new();
+    for seg in panel.segments.items.values(){
+        for a in &seg.aliases {
+            if refs.contains(a.symbol.as_str()) || refs.contains(seg.segment_id.as_str())
+                || a.symbol.split_once(':').is_some_and(|(_,raw)|refs.contains(raw)) {
+                let start=a.start.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis();
+                let t=panel.bars.partition_point(|&bar|bar<start);
+                if t>0 && t<panel.n_dates(){cuts.push(t);}
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
 fn collect_refs<'a>(expr: &'a Expr, refs: &mut HashSet<&'a str>) {
     match expr {
         Expr::Call { name, args } => {
-            if name == "ref" && let Some(Expr::Str(symbol)) = args.first() { refs.insert(symbol); }
+            if matches!(name.as_str(),"ref"|"ref_segment") && let Some(Expr::Str(symbol)) = args.first() { refs.insert(symbol); }
             for arg in args { collect_refs(arg, refs); }
         }
         Expr::UnaryNeg(x) | Expr::UnaryNot(x) | Expr::Tf { child:x, .. } | Expr::Intraday { child:x, .. } => collect_refs(x, refs),
