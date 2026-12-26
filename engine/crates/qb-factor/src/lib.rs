@@ -179,6 +179,7 @@ fn evaluate_factor_with_rank(
     let h = forward_days.max(1);
     let q_count = n_quantiles.max(2);
 
+    let mut excluded_segment_labels=0;
     let mut ic_series = Vec::new();
     let mut ics = Vec::new();
     let mut rank_ics = Vec::new();
@@ -202,6 +203,12 @@ fn evaluate_factor_with_rank(
         for s in 0..n_len {
             let fval = factor_mat[t * n_len + s];
             if !fval.is_finite() || !panel.is_member(t, s) {
+                continue;
+            }
+            if panel.segment(s).and_then(|seg|seg.exit.as_ref()).is_some_and(|exit|
+                panel.bar_ends[t]<qb_data::segments::us_close(exit.day) &&
+                qb_data::segments::us_close(exit.day)<=panel.bar_ends[exit_t]) {
+                excluded_segment_labels+=1;
                 continue;
             }
             // Forward h-day total return starting from t+1 open to t+1+h open
@@ -324,6 +331,7 @@ fn evaluate_factor_with_rank(
         .collect();
 
     Ok(FactorEvaluation {
+        excluded_segment_labels:(!panel.segments.items.is_empty()).then_some(excluded_segment_labels),
         factor_id: factor_id.to_string(),
         universe_id: panel.universe_id.clone(),
         source_id: panel.source_id.clone(),
@@ -972,6 +980,18 @@ mod tests {
         p.categorical.remove("sector");
         assert!(check_requirements(&p, &spec).unwrap_err().to_string().contains("sector"));
         assert!(compute_factor(&p, &spec, root).unwrap_err().to_string().contains("sector"));
+    }
+
+    #[test]
+    fn labels_crossing_segment_exit_are_counted_and_removed() {
+        let mut p=panel(|_,_|true);
+        let days=(0..p.n_dates()).map(|t|p.bar_date(t)).collect();
+        let prices=(0..10).map(|t|p.bar_date(t)).collect();
+        p.segments=qb_data::segments::Index::scan("demo","US:S00",&days,&prices,&[],0).unwrap();
+        let window=whole(&p);
+        let ev=evaluate_factor(&p,&oracle(&p),"oracle",1,4,[&window[0],&window[1]]).unwrap();
+        assert_eq!(ev.excluded_segment_labels,Some(2));
+        assert!((ev.mean_rank_ic-1.).abs()<1e-9);
     }
 
     #[test]

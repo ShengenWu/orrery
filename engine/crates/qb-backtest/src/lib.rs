@@ -5135,6 +5135,36 @@ mod tests {
     }
 
     #[test]
+    fn weekly_exit_uses_wednesday_clock_and_last_daily_price() {
+        use qb_data::segments::{Index,session,us_close};
+        let last=chrono::NaiveDate::from_ymd_opt(2024,4,17).unwrap();
+        let mut days=vec![last];
+        while days.len()<67 {
+            let mut d=days[0].pred_opt().unwrap();
+            while !session(d){d=d.pred_opt().unwrap();}
+            days.insert(0,d);
+        }
+        let mut p=MarketPanel::from_prices(vec!["2024-01-01".into(),"2024-01-08".into(),"2024-01-15".into(),"2024-04-15".into()],
+            vec!["US:A".into()],vec![100.,100.,100.,f64::NAN],vec![100.,100.,100.,f64::NAN],vec![1.;4],vec![true;4]);
+        p.timeframe=qb_schema::Timeframe::W1;
+        p.bar_ends[3]=us_close(last+chrono::Days::new(2));
+        p.segments=Index::scan("daily","US:A",&days.iter().copied().collect(),&days[..3].iter().copied().collect(),&[],63).unwrap();
+        for account in [None,Some(share_account())]{
+            let mut ctx=account_context(&p);
+            ctx.execution.account=account;
+            ctx.execution.boundary_rules=Some(2);
+            ctx.execution.commission_bps=10.;
+            let out=replay_account(&p,&[0.5;4],&[true,false,false,false],&ctx);
+            assert_eq!(out.trades.len(),2);
+            let trade=&out.trades[1];
+            assert_eq!(trade.date,last.to_string());
+            assert_eq!(trade.reason,"segment_gap_liquidation");
+            assert_eq!(trade.price,100.);
+            assert_eq!(trade.segment.as_ref().unwrap().stale_sessions,64);
+        }
+    }
+
+    #[test]
     fn segment_gap_prefixes_preserve_cash_and_exit_once() {
         use qb_data::segments::{Index, session};
         let days: Vec<_> = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()

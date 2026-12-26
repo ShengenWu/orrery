@@ -2983,7 +2983,7 @@ impl DataManager {
         // Bound the longest possible absence by the entire roster, never by
         // the requested window. Short sources cannot exceed 63 missing sessions.
         let indexed = !self.legacy_segments && entry.market=="US" &&
-            (entry.adapter_args.contains_key("gap_threshold_sessions") ||
+            (extra_symbols.iter().any(|s|s.starts_with("seg_")) || entry.adapter_args.contains_key("gap_threshold_sessions") ||
              self.frozen_segments.as_ref().is_some_and(|(id,_)|id==source_id) ||
              handle.instruments(source_id).is_ok_and(|rows|{
                  let first=rows.iter().filter_map(|r|r.start.parse::<chrono::NaiveDate>().ok()).min();
@@ -3009,8 +3009,8 @@ impl DataManager {
                      false
                  }))
              }));
-        if indexed {
-            let idx=self.segment_index(source_id)?;
+        let catalog=indexed.then(||self.segment_index(source_id)).transpose()?;
+        if let Some(idx)=&catalog {
             ensure!(Arc::ptr_eq(&generation,&self.factors.generation()),"snapshot_mismatch");
             key.event_sources.push(("__segment_snapshot".into(),idx.snapshot.clone()));
         }
@@ -3130,16 +3130,10 @@ impl DataManager {
                 });
                 let read_symbols = read_symbols.map(|mut v| {
                     v.extend(extras.iter().cloned());
-                    if !self.legacy_segments && entry.market == "US" && entry.frequency == "1d"
-                        && let Ok(entries) = handle.instruments(source_id) {
-                        for row in entries.iter().filter(|r|!r.identity_evidence.is_empty()) {
-                            for e in &row.identity_evidence {
-                                if e["event"] == "rename" && let Some(old) = e["previous_symbol"].as_str()
-                                    && v.iter().any(|s|s==old || s==&row.symbol) {
-                                    if check_market(old,&entry.market).is_err() { continue; }
-                                    v.extend([old.to_owned(),row.symbol.clone()]);
-                                }
-                            }
+                    if let Some(index)=&catalog {
+                        let selected:BTreeSet<_>=v.iter().cloned().collect();
+                        for seg in index.items.values().filter(|seg|seg.aliases.iter().any(|a|selected.contains(&a.symbol))){
+                            v.extend(seg.aliases.iter().map(|a|a.symbol.clone()));
                         }
                     }
                     v.sort();
@@ -3198,8 +3192,7 @@ impl DataManager {
                             if row.close <= 0.0 {row.close = f64::NAN;}
                         }
                     }
-                    if indexed {
-                        let idx=self.segment_index(source_id)?;
+                    if let Some(idx)=&catalog {
                         for (symbol,days) in &idx.conflicts {
                             ensure!(!builder.rows.get(symbol).is_some_and(|rows|rows.iter().any(|(ms,_)|days.contains(&crate::segments::date(*ms)))),"identity_conflict {symbol}");
                         }
@@ -3298,6 +3291,11 @@ impl DataManager {
                             return false;
                         }
                         if let Some(map) = &membership_by_symbol {
+                            if let Some(seg)=segment && seg.aliases.len()>1 {
+                                return seg.aliases.iter().any(|a|map.get(a.symbol.as_str()).is_some_and(|ranges|ranges.iter().any(|(start,end)|
+                                    *start<=date && *start>=a.start.to_string().as_str() && *start<=a.end.to_string().as_str()
+                                        && end.is_none_or(|e|date<=e))));
+                            }
                             return map.get(sym).is_some_and(|ranges| {
                                 ranges.iter().any(|(start, end)| {
                                     let newly_admitted = segment.is_none_or(|seg| {

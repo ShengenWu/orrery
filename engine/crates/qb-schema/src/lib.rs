@@ -298,6 +298,8 @@ fn default_quantiles() -> usize {
 /// Evaluation summary for a single factor on a universe x source x window.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FactorEvaluation {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub excluded_segment_labels:Option<usize>,
     pub factor_id: String,
     pub universe_id: String,
     pub source_id: String,
