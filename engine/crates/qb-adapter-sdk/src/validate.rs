@@ -79,11 +79,16 @@ mod tests {
         };
         assert!(validate_description(&desc).is_empty());
         assert!(!desc.is_daily());
-        desc.frequency = "1w".into();
+        for frequency in ["1w", "15m"] {
+            desc.frequency = frequency.into();
+            assert!(validate_description(&desc).is_empty());
+            assert_eq!(desc.is_daily(), frequency == "1w");
+        }
+        desc.frequency = "2w".into();
         let issues = validate_description(&desc);
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].rule, "frequency");
-        assert_eq!(issues[0].expected, "1d / 4h / 1h / 5m / 1m");
+        assert_eq!(issues[0].expected, "1w / 1d / 4h / 1h / 15m / 5m / 1m");
     }
 
     #[test]
@@ -289,11 +294,11 @@ pub fn validate_description(desc: &SourceDescription) -> Vec<Issue> {
         out.push(issue("market", None, None, None, format!("one of {:?}", MARKETS), desc.market.clone()));
     }
     let frequencies: &[&str] = match desc.kind {
-        SourceKind::Bars => &["1d", "4h", "1h", "5m", "1m"],
+        SourceKind::Bars => &["1w", "1d", "4h", "1h", "15m", "5m", "1m"],
         SourceKind::Events => &["events", ""],
     };
     if !frequencies.contains(&desc.frequency.as_str()) {
-        let expected = if desc.kind.is_bars() { "1d / 4h / 1h / 5m / 1m" } else { "events or empty" };
+        let expected = if desc.kind.is_bars() { "1w / 1d / 4h / 1h / 15m / 5m / 1m" } else { "events or empty" };
         out.push(issue("frequency", None, None, None, expected, desc.frequency.clone()));
     }
     if !["raw", "split", "total_return"].contains(&desc.adjustment.as_str()) {

@@ -96,8 +96,10 @@ impl StandardAdapter {
             "per_symbol" => Layout::PerSymbol,
             other => bail!("layout must be 'long' or 'per_symbol', got '{}'", other),
         };
-        if !args.path.is_dir() {
-            bail!("data directory not found: {}", args.path.display());
+        if !args.path.is_dir()
+            && !(args.path.is_file() && matches!(ext(&args.path).as_deref(), Some("csv" | "parquet")))
+        {
+            bail!("data path must be a directory or a CSV/Parquet file: {}", args.path.display());
         }
         let mut adapter = StandardAdapter {
             root: args.path.clone(),
@@ -126,6 +128,16 @@ impl StandardAdapter {
     }
 
     fn file_stamps(&self) -> Result<Vec<FileStamp>> {
+        if matches!(ext(&self.root).as_deref(), Some("csv" | "parquet")) {
+            let metadata = fs::metadata(&self.root)?;
+            if metadata.is_file() {
+                return Ok(vec![FileStamp {
+                    path: self.root.clone(),
+                    modified: metadata.modified()?,
+                    len: metadata.len(),
+                }]);
+            }
+        }
         file_stamps(&self.root, || Ok(()))
     }
 
@@ -406,7 +418,7 @@ impl StandardAdapter {
                 Some((name.as_str(), (index, Cell::new(!Bar::is_standard(name)))))
             })
             .collect();
-        let daily = self.desc.frequency == "1d";
+        let daily = self.desc.is_daily();
         for (line, rec) in rdr.records().enumerate() {
             let rec = rec?;
             let ts_raw = rec.get(i_ts).unwrap_or("").trim();

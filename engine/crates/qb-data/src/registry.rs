@@ -387,8 +387,8 @@ impl Registry {
             }
             match s.kind {
                 SourceKind::Bars => {
-                    ensure!(["1d", "4h", "1h", "5m", "1m"].contains(&s.frequency.as_str()),
-                        "source '{id}': frequency must be 1d / 4h / 1h / 5m / 1m, got '{}'", s.frequency);
+                    ensure!(["1w", "1d", "4h", "1h", "15m", "5m", "1m"].contains(&s.frequency.as_str()),
+                        "source '{id}': frequency must be 1w / 1d / 4h / 1h / 15m / 5m / 1m, got '{}'", s.frequency);
                     ensure!(s.delay.is_none() && s.ffill_max_age.is_none(),
                         "source '{id}': delay and ffill_max_age require kind = 'events'");
                 }
@@ -837,7 +837,7 @@ symbols = ["US:AAA", "US:BBB"]
     fn validation_rejects_bad_entries() {
         let path = temp_path("invalid");
         for (bad, why) in [
-            (ONE_SOURCE.replace("frequency = \"1d\"", "frequency = \"1w\""), "frequency must be 1d / 4h / 1h / 5m / 1m"),
+            (ONE_SOURCE.replace("frequency = \"1d\"", "frequency = \"2w\""), "frequency must be 1w / 1d / 4h / 1h / 15m / 5m / 1m"),
             (ONE_SOURCE.replace("path = \"/tmp/qb-test-data\"", "path = \"relative/dir\""), "absolute"),
             (ONE_SOURCE.replace("\"US:AAA\"", "\"AAA\""), "global id"),
         ] {

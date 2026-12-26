@@ -143,7 +143,7 @@ fn prepare_export(data: &DataManager, mut req: BarsRequest) -> Result<(BarsExpor
     let (bars_per_day, chunk_days) = match desc.frequency.as_str() {
         "1d" | "1w" => (1, 365),
         "4h" => (bars_per_day(&desc.market, Timeframe::H4).unwrap(), 365),
-        "1h" => (intraday_bars_per_day(&desc.market, "1h"), 84),
+        fine @ ("15m" | "1h") => (intraday_bars_per_day(&desc.market, fine), 84),
         fine @ ("5m" | "1m") => (intraday_bars_per_day(&desc.market, fine), 14),
         frequency => bail!("unsupported bar frequency '{frequency}'"),
     };

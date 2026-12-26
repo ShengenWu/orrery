@@ -95,7 +95,7 @@ pub(super) fn check_oos_source_with_events<'a>(
     data.require_active_event_sources(events)?;
     let desc = data.describe(source)?;
     match desc.frequency.as_str() {
-        "4h" | "1d" => {
+        "4h" | "1d" | "1w" => {
             let native = desc
                 .frequency
                 .parse::<Timeframe>()
@@ -105,7 +105,7 @@ pub(super) fn check_oos_source_with_events<'a>(
                 "requested timeframe {target} is finer than source '{source}' frequency {native}"
             );
         }
-        "1m" | "5m" | "1h" => {}
+        "1m" | "5m" | "15m" | "1h" => {}
         frequency => bail!("unsupported source frequency '{frequency}'"),
     }
     let fields = panel_fields.map(|field| (field, true))

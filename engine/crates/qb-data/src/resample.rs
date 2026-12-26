@@ -14,6 +14,7 @@ pub(crate) enum NativeFrequency {
     Intraday(i64),
     H4,
     D1,
+    W1,
 }
 
 impl NativeFrequency {
@@ -21,9 +22,11 @@ impl NativeFrequency {
         Ok(match frequency {
             "1m" => Self::Intraday(MINUTE),
             "5m" => Self::Intraday(5 * MINUTE),
+            "15m" => Self::Intraday(15 * MINUTE),
             "1h" => Self::Intraday(60 * MINUTE),
             "4h" => Self::H4,
             "1d" => Self::D1,
+            "1w" => Self::W1,
             _ => bail!("unsupported source frequency '{frequency}'"),
         })
     }
@@ -33,6 +36,7 @@ impl NativeFrequency {
             Self::Intraday(_) => None,
             Self::H4 => Some(Timeframe::H4),
             Self::D1 => Some(Timeframe::D1),
+            Self::W1 => Some(Timeframe::W1),
         }
     }
 }
@@ -110,6 +114,7 @@ impl TradingDay {
     ) -> Result<Option<(i64, Bucket)>> {
         let (actual_end, session) = match native {
             NativeFrequency::D1 => (self.close, None),
+            NativeFrequency::W1 => unreachable!("native weekly bars do not resample"),
             native => {
                 let Some(session) = self.sessions.iter().find(|session| session.contains(&bar))
                 else {
@@ -134,7 +139,7 @@ impl TradingDay {
                         NativeFrequency::Intraday(ms) if ms == 60 * MINUTE => "1h".into(),
                         NativeFrequency::Intraday(ms) => format!("{}m", ms / MINUTE),
                         NativeFrequency::H4 => "4h".into(),
-                        NativeFrequency::D1 => "1d".into(),
+                        NativeFrequency::D1 | NativeFrequency::W1 => unreachable!("date bars cannot enter a 4h bucket"),
                     };
                     bail!(
                         "数据源 {frequency} bar 未与交易时段 4h 分桶边界对齐（美股需从 09:30 起算），请改用 5m/1m 数据源，或改用 1d/1w 目标周期"

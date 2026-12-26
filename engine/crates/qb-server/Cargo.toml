@@ -17,7 +17,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 csv.workspace = true
 qb-schema.workspace = true
 qb-data.workspace = true
@@ -28,3 +28,6 @@ qb-backtest.workspace = true
 qb-store.workspace = true
 qb-strategy-host.workspace = true
 toml.workspace = true
+reqwest.workspace = true
+chrono-tz = "0.10"
+zeroize = "1"

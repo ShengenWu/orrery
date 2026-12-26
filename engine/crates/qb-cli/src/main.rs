@@ -44,6 +44,9 @@ enum Commands {
         /// Shut down when the parent closes the engine's stdin.
         #[arg(long)]
         exit_on_stdin_eof: bool,
+        /// Accept Alpaca control frames from a parent process over a stdin pipe.
+        #[arg(long)]
+        alpaca_stdin: bool,
     },
     /// Start the MCP stdio server connected to a running engine daemon.
     Mcp {
@@ -277,7 +280,7 @@ enum SourceCmd {
         /// US / CN / HK / CRYPTO
         #[arg(long)]
         market: String,
-        /// 1d / 1h / 5m / 1m
+        /// 1w / 1d / 4h / 1h / 15m / 5m / 1m
         #[arg(long, default_value = "1d")]
         frequency: String,
         #[arg(long)]
@@ -287,7 +290,7 @@ enum SourceCmd {
         /// raw / split / total_return
         #[arg(long)]
         adjustment: String,
-        /// Raw data directory.
+        /// Raw data directory or a single standard CSV/Parquet file.
         #[arg(long)]
         path: PathBuf,
         /// `standard`, an adapter executable, or an adapter cargo project directory.
@@ -359,8 +362,8 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Serve { workspace, port, init_if_missing, exit_on_stdin_eof } => {
-            serve(workspace, port, init_if_missing, exit_on_stdin_eof)
+        Commands::Serve { workspace, port, init_if_missing, exit_on_stdin_eof, alpaca_stdin } => {
+            serve(workspace, port, init_if_missing, exit_on_stdin_eof, alpaca_stdin)
         }
         Commands::Workspace(command) => workspace_cmd(command),
         Commands::Hypothesis(command) => tokio::runtime::Runtime::new()?.block_on(hypothesis::run(command)),
@@ -804,7 +807,7 @@ async fn bind_engine(port: Option<u16>, default_port: u16) -> std::io::Result<to
     }
 }
 
-fn serve(workspace: PathBuf, port: Option<u16>, init_if_missing: bool, exit_on_stdin_eof: bool) -> Result<()> {
+fn serve(workspace: PathBuf, port: Option<u16>, init_if_missing: bool, exit_on_stdin_eof: bool, alpaca_stdin: bool) -> Result<()> {
     if init_if_missing && WorkspaceConfig::init_if_missing(&workspace)? {
         trust_new_workspace(&workspace, &default_registry_path())?;
     }
@@ -833,12 +836,17 @@ fn serve(workspace: PathBuf, port: Option<u16>, init_if_missing: bool, exit_on_s
         }
         let app = qb_server::build_router(state.clone());
         tracing::info!(target: "qb_cli", "quant-bench-engine listening on http://{}", addr);
-        let mut eof = exit_on_stdin_eof.then(stdin_eof);
+        let scheduler = state.start_alpaca_scheduler();
+        let mut eof = if alpaca_stdin {
+            Some(state.start_alpaca_stdin_control())
+        } else {
+            exit_on_stdin_eof.then(stdin_eof)
+        };
         let shutdown = async {
             tokio::select! {
                 _ = shutdown => {},
                 _ = async {
-                    match &mut eof {
+                    match eof.as_mut().filter(|_| exit_on_stdin_eof) {
                         Some(eof) => { let _ = eof.await; }
                         None => std::future::pending().await,
                     }
@@ -847,6 +855,8 @@ fn serve(workspace: PathBuf, port: Option<u16>, init_if_missing: bool, exit_on_s
             state.request_shutdown();
         };
         let result = serve_until_shutdown(listener, app, shutdown).await;
+        state.request_shutdown();
+        scheduler.abort();
         // Keep the workspace lock through daemon metadata cleanup, including after a timeout.
         drop(daemon_file);
         result
