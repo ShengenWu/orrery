@@ -114,7 +114,9 @@ struct ClassicFactorLibraryTests {
     @Test func factorPageRendersOffscreen() async throws {
         let fixture = try await Fixture()
         defer { fixture.close() }
-        let compiled = try CompiledCatalog(in: fixture.directory.url)
+        let compiled = try checking("Compile factor screenshot catalog") {
+            try CompiledCatalog(in: fixture.directory.url)
+        }
         let output = ProcessInfo.processInfo.environment["ORRERY_CLASSIC_SCREENSHOTS"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
         }
@@ -123,7 +125,9 @@ struct ClassicFactorLibraryTests {
         let unsupported = try #require(entries.first { !$0.isSupported })
 
         for language in ["zh-Hans", "zh-Hant", "en"] {
-            let bundle = try compiled.bundle(for: language)
+            let bundle = try checking("Load factor screenshot bundle \(language)") {
+                try compiled.bundle(for: language)
+            }
             for scheme in [ColorScheme.light, .dark] {
                 let style = scheme == .light ? "light" : "dark"
                 for mode in ["mine", "trial", "unsupported"] {
@@ -140,13 +144,21 @@ struct ClassicFactorLibraryTests {
                         }
                     }
 
-                    let shot = try await screenshot(fixture: fixture, language: language, scheme: scheme, bundle: bundle)
+                    let context = "\(language) \(style) \(mode)"
+                    let shot: (image: CGImage, png: Data)
+                    do {
+                        shot = try await screenshot(fixture: fixture, language: language, scheme: scheme, bundle: bundle)
+                    } catch {
+                        throw ScreenshotFailure(stage: "\(context) bitmap capture", cause: error)
+                    }
                     if let output, language != "zh-Hant" {
                         let file = output.appending(component: "factor-\(language)-\(style)-\(mode).png")
-                        try shot.png.write(to: file, options: .atomic)
+                        try checking("Write \(file.lastPathComponent)") { try shot.png.write(to: file, options: .atomic) }
                     }
                     guard language == "en", scheme == .light else { continue }
-                    let strings = try recognizedText(in: shot.image)
+                    let strings = try checking("\(context) Vision text recognition") {
+                        try recognizedText(in: shot.image)
+                    }
                     #expect(strings.contains("Mine") && strings.contains("Classic Library"))
                     if mode == "mine" {
                         #expect(strings.contains("Search") && strings.contains("Synthetic momentum"))
@@ -160,6 +172,24 @@ struct ClassicFactorLibraryTests {
                     }
                 }
             }
+        }
+    }
+
+    private struct ScreenshotFailure: Error, CustomStringConvertible {
+        let stage: String
+        let cause: Error
+
+        var description: String {
+            let error = cause as NSError
+            return "\(stage) failed: \(String(reflecting: cause)) (\(error.domain) \(error.code))"
+        }
+    }
+
+    private func checking<T>(_ stage: String, _ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch {
+            throw ScreenshotFailure(stage: stage, cause: error)
         }
     }
 
