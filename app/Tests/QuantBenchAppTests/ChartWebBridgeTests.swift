@@ -287,7 +287,7 @@ struct ChartWebBridgeTests {
 }
 
 @MainActor
-private final class ChartHarness: NSObject, WKScriptMessageHandler {
+final class ChartHarness: NSObject, WKScriptMessageHandler {
     struct Legend: Decodable {
         let rows: Int
         let icons: Int

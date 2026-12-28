@@ -35,6 +35,20 @@
     display: none;
     position: relative;
   }
+  #segment-gap {
+    position: absolute;
+    inset-block: 0 28px;
+    z-index: 4;
+    pointer-events: none;
+    background: rgba(212, 144, 24, 0.10);
+    border-inline: 1px dashed rgba(212, 144, 24, 0.50);
+    color: inherit;
+    font-size: 12px;
+    white-space: nowrap;
+    text-align: center;
+    align-content: center;
+    overflow: hidden;
+  }
   #brush {
     position: absolute;
     top: 0;
@@ -174,6 +188,7 @@
       <div id="indicator-legend"></div>
       <span id="trade-readout"></span>
     </div>
+    <div id="segment-gap" hidden></div>
     <div id="brush"></div>
     <div id="annotation-tooltip" role="tooltip" hidden></div>
   </div>
@@ -199,6 +214,40 @@
 
   let mainChart, candleSeries, volumeSeries;
   const computeIndicator = IndicatorMath.createCache();
+  const gapEl = document.getElementById('segment-gap');
+  let segmentBreak = null;
+
+  function drawSegmentGap() {
+    gapEl.hidden = true;
+    if (!segmentBreak || !mainChart) return;
+    const scale = mainChart.timeScale();
+    const left = scale.timeToCoordinate(candleTimes[segmentBreak.index - 1]);
+    const right = scale.timeToCoordinate(candleTimes[segmentBreak.index]);
+    if (left == null || right == null) return;
+    const halfBar = scale.options().barSpacing / 2;
+    const start = Math.max(0, left + halfBar);
+    const end = Math.min(scale.width(), right - halfBar);
+    if (end <= start) return;
+    gapEl.style.left = start + 'px';
+    gapEl.style.width = (end - start) + 'px';
+    gapEl.textContent = end - start >= 76 ? segmentBreak.duration : '';
+    gapEl.hidden = false;
+  }
+
+  // Whitespace reserves screen space without adding prices or indicator samples.
+  function reserveGap(candles) {
+    const i = segmentBreak.index;
+    const unit = intraday ? 1 : 86400000;
+    const tick = t => intraday ? t : Date.parse(t) / unit;
+    const left = tick(candles[i - 1].time), right = tick(candles[i].time);
+    const count = Math.min(right - left - 1, Math.ceil(candles.length / 9));
+    const spaces = [];
+    for (let k = 1; k <= count; ++k) {
+      const t = left + Math.floor((right - left) * k / (count + 1));
+      spaces.push({ time: intraday ? t : new Date(t * unit).toISOString().slice(0, 10) });
+    }
+    candles.splice(i, 0, ...spaces);
+  }
   const indicatorEntries = new Map();
   const listenerLifetime = new AbortController();
   const listenerOptions = { signal: listenerLifetime.signal };
@@ -559,7 +608,7 @@
     for (const instance of instances) {
       const entry = indicatorEntries.get(instance.id) || { series: new Map() };
       try {
-        const result = computeIndicator(rawCandles, bundleGen, instance.kind, instance.params);
+        const result = computeIndicator(rawCandles, bundleGen, instance.kind, instance.params, segmentBreak?.index);
         const palette = palettes[theme];
         const color = palette[instance.colorIndex % palette.length];
         const specs = seriesSpecs(instance, result, color);
@@ -594,6 +643,9 @@
   function lineData(points, gapStyle) {
     let previous;
     return points.map(point => {
+      if (previous && segmentBreak && point.time === candleTimes[segmentBreak.index]) {
+        Object.assign(previous, gapStyle);
+      }
       if (!Number.isFinite(point.value)) {
         if (previous) Object.assign(previous, gapStyle);
         previous = null;
@@ -738,6 +790,8 @@
       postSwift('onMarkerSelected', { tradeId: hit.id, time: hit.date });
     });
 
+    mainChart.timeScale().subscribeVisibleLogicalRangeChange(drawSegmentGap);
+    mainChart.timeScale().subscribeSizeChange(drawSegmentGap);
     mainChart.timeScale().subscribeVisibleTimeRangeChange(range => {
       if (!visible || !range || !range.from || !range.to) return;
       clearTimeout(lastRangeTimer);
@@ -926,6 +980,10 @@
       indicatorLabels = labels;
       document.title = labels.title;
       document.documentElement.lang = labels.language;
+      if (labels.language) {
+        mainChart?.applyOptions({ localization: { locale: labels.language } });
+        subChart?.applyOptions({ localization: { locale: labels.language } });
+      }
       requestIndicatorRender();
     },
     setBrushMode(on) {
@@ -953,7 +1011,10 @@
       }
       intraday = !!bundle.frequency && bundle.frequency !== '1d' && bundle.frequency !== '1w';
       currentSymbol = bundle.symbol || '';
-      mainChart.applyOptions({ timeScale: { timeVisible: intraday, secondsVisible: false } });
+      mainChart.applyOptions({
+        localization: { locale: indicatorLabels.language || navigator.language },
+        timeScale: { timeVisible: intraday, secondsVisible: false },
+      });
 
       // Remove old timestamps before the time scale fits the incoming bundle.
       for (const entry of indicatorEntries.values()) {
@@ -966,7 +1027,10 @@
       const candles = rawCandles.map((c, index) => ({
         time: candleTimes[index], open: c.open, high: c.high, low: c.low, close: c.close
       }));
+      segmentBreak = bundle.segmentBreak || null;
+      if (segmentBreak) reserveGap(candles);
       candleSeries.setData(candles);
+      drawSegmentGap();
       refreshVolumes();
       bundleGen++;
       // Swift supplies the indicator instances. The bundle's legacy overlays
@@ -998,6 +1062,7 @@
         if (!subChart) {
           const colors = chartColors(theme === 'light');
           subChart = LightweightCharts.createChart(subEl, {
+            localization: { locale: indicatorLabels.language || navigator.language },
             autoSize: true,
             layout: { attributionLogo: false, background: { type: 'solid', color: 'transparent' }, textColor: colors.text, fontSize: 10 },
             grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
@@ -1090,6 +1155,7 @@
       refreshMarkers();
       const fg = isLight ? 'rgba(24, 28, 36, 0.78)' : 'rgba(220, 226, 236, 0.82)';
       annotationTooltipEl.dataset.theme = theme;
+      gapEl.style.color = fg;
       legendBarEl.style.color = fg;
       legendBarEl.style.setProperty('--indicator-background', isLight ? 'rgba(255, 255, 255, 0.90)' : 'rgba(20, 24, 32, 0.79)');
       subLegendEl.style.color = fg;

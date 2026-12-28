@@ -853,6 +853,10 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
     let spec: StrategySpecSummary?
     /// Set for runs imported from outside the engine.
     let origin: RunOrigin?
+    struct Assumptions: Codable, Hashable {
+        let known_limitations: [String]?
+    }
+    var executionAssumptions: Assumptions?
 
     enum CodingKeys: String, CodingKey {
         case runId = "run_id"
@@ -875,6 +879,7 @@ struct BacktestRunSummary: Codable, Identifiable, Hashable {
         case costSensitivity = "cost_sensitivity"
         case yearlyReturns = "yearly_returns"
         case origin
+        case executionAssumptions = "execution_assumptions"
     }
 }
 
@@ -1023,17 +1028,33 @@ struct ChartBundle: Codable, Hashable {
     var timezone: String = "America/New_York"
     let symbol: String
     let runId: String?
-    let candles: [OhlcvBar]
+    var candles: [OhlcvBar]
+    var segmentBreak: SegmentBreak?
+    var disputedRanges: [[String]]?
     let trades: [TradeRecord]
     var totalTrades: Int?
     let annotations: [ChartAnnotation]
     let overlays: [SubSeries]
     let subSeries: [SubSeries]
 
+    init(segment: SegmentChart, symbol: String, timezone: String) {
+        sourceId = segment.source
+        frequency = segment.timeframe
+        self.timezone = timezone
+        self.symbol = symbol
+        runId = nil
+        candles = segment.candles
+        disputedRanges = segment.disputed_ranges
+        trades = []
+        annotations = []
+        overlays = []
+        subSeries = segment.sub_series
+    }
+
     var isIntraday: Bool { !frequency.isEmpty && frequency != "1d" && frequency != "1w" }
 
     enum CodingKeys: String, CodingKey {
-        case symbol, candles, trades, annotations, overlays, frequency, timezone
+        case symbol, candles, trades, annotations, overlays, frequency, timezone, segmentBreak, disputedRanges
         case sourceId = "source_id"
         case runId = "run_id"
         case totalTrades = "total_trades"
@@ -1047,6 +1068,8 @@ struct ChartBundle: Codable, Hashable {
         timezone = try c.decodeIfPresent(String.self, forKey: .timezone) ?? "America/New_York"
         symbol = try c.decode(String.self, forKey: .symbol)
         runId = try c.decodeIfPresent(String.self, forKey: .runId)
+        segmentBreak = try c.decodeIfPresent(SegmentBreak.self, forKey: .segmentBreak)
+        disputedRanges = try c.decodeIfPresent([[String]].self, forKey: .disputedRanges)
         candles = try c.decode([OhlcvBar].self, forKey: .candles)
         trades = try c.decode([TradeRecord].self, forKey: .trades)
         totalTrades = try c.decodeIfPresent(Int.self, forKey: .totalTrades)

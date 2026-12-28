@@ -269,13 +269,22 @@
   function createCache() {
     let generation;
     const results = new Map();
-    return (bars, bundleGeneration, kind, params) => {
+    return (bars, bundleGeneration, kind, params, split) => {
       if (generation !== bundleGeneration) {
         generation = bundleGeneration;
         results.clear();
       }
       const key = JSON.stringify([kind, Object.entries(params).sort()]);
-      if (!results.has(key)) results.set(key, calculate(bars, kind, params));
+      if (!results.has(key)) {
+        if (split) {
+          const first = calculate(bars.slice(0, split), kind, params);
+          const last = calculate(bars.slice(split), kind, params);
+          for (const column of Object.keys(first)) first[column] = first[column].concat(last[column]);
+          results.set(key, first);
+        } else {
+          results.set(key, calculate(bars, kind, params));
+        }
+      }
       return results.get(key);
     };
   }

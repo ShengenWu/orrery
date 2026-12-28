@@ -75,6 +75,12 @@ struct ChartReplayView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
             }
+            if let bundle = appState.replayBundle,
+               bundle.segmentBreak != nil || bundle.disputedRanges?.isEmpty == false {
+                SegmentNotice(gap: bundle.segmentBreak,
+                              showCurrent: bundle.segmentBreak == nil ? nil : { appState.showCurrentSegment() })
+                    .padding(.horizontal, 16).padding(.bottom, 10)
+            }
             VSplitView {
                 VStack(spacing: 0) {
                     Divider()
