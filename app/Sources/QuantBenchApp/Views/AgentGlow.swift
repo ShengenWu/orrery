@@ -430,6 +430,20 @@ struct AgentFloatingCard: View {
     }
 }
 
+/// Supplies event time, display frames and the completion of the landing animation.
+struct LaunchIntroTiming {
+    var now: () -> Date = { .now }
+    var schedule: AnimationTimelineSchedule = .animation
+    var frameDate: (Date) -> Date = { $0 }
+    var animate: (Animation, () -> Void, @escaping () -> Void) -> Void = { animation, changes, completion in
+        withAnimation(animation, changes, completion: completion)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var launchIntroTiming = LaunchIntroTiming()
+}
+
 /// Writes the Orrery wordmark while the workspace opens, then lands its O on the Agent ring.
 struct LaunchWordmarkIntro: View {
     enum Mode { case guided, quick }
@@ -438,15 +452,27 @@ struct LaunchWordmarkIntro: View {
     let targetCenter: CGPoint?
     let isLit: Bool
     let isReady: Bool
+    let timing: LaunchIntroTiming
     let onFinished: (_ completed: Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var startedAt = Date.now
+    @State private var startedAt: Date
     @State private var readyAt: TimeInterval?
     @State private var landing = 0.0
     @State private var veil = 1.0
     @State private var skippedAt: Date?
     @State private var finished = false
+
+    init(mode: Mode, targetCenter: CGPoint?, isLit: Bool, isReady: Bool, timing: LaunchIntroTiming,
+         onFinished: @escaping (_ completed: Bool) -> Void) {
+        self.mode = mode
+        self.targetCenter = targetCenter
+        self.isLit = isLit
+        self.isReady = isReady
+        self.timing = timing
+        self.onFinished = onFinished
+        _startedAt = State(initialValue: timing.now())
+    }
 
     struct MountedKey: PreferenceKey {
         static var defaultValue: Bool { false }
@@ -532,13 +558,14 @@ struct LaunchWordmarkIntro: View {
         GeometryReader { geo in
             let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
             let destination = targetCenter ?? AgentRingButton.landingCenter(windowHeight: geo.size.height)
-            TimelineView(.animation) { timeline in
-                let elapsed = max(0, timeline.date.timeIntervalSince(startedAt))
+            TimelineView(timing.schedule) { timeline in
+                let date = timing.frameDate(timeline.date)
+                let elapsed = elapsed(at: date)
                 let spin = (reduceMotion ? Self.writeDuration + Self.orbitDuration : elapsed) * 120
                 let frame = mode == .guided
                     ? Self.frame(at: elapsed, readyAt: readyAt, reduceMotion: reduceMotion)
                     : Frame(cometAngle: Self.startAngle + spin,
-                            opacity: quickFrameOpacity(at: timeline.date, elapsed: elapsed))
+                            opacity: quickFrameOpacity(at: date, elapsed: elapsed))
                 ZStack {
                     Color(nsColor: .windowBackgroundColor)
                         .ignoresSafeArea()
@@ -562,10 +589,14 @@ struct LaunchWordmarkIntro: View {
         .preference(key: MountedKey.self, value: true)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onAppear { startedAt = .now }
+        .onAppear { startedAt = timing.now() }
         .onChange(of: isReady, initial: true) { _, ready in
-            readyAt = ready ? max(0, Date.now.timeIntervalSince(startedAt)) : nil
+            readyAt = ready ? elapsed(at: timing.now()) : nil
         }
+    }
+
+    private func elapsed(at date: Date) -> TimeInterval {
+        max(0, date.timeIntervalSince(startedAt))
     }
 
     static func quickOpacity(at elapsed: TimeInterval, readyAt: TimeInterval?) -> Double {
@@ -616,7 +647,7 @@ struct LaunchWordmarkIntro: View {
 
     private func skip() {
         guard skippedAt == nil, !finished else { return }
-        skippedAt = .now
+        skippedAt = timing.now()
     }
 
     private func finish(completed: Bool) {
@@ -628,11 +659,11 @@ struct LaunchWordmarkIntro: View {
     private func fly() {
         guard skippedAt == nil, !finished else { return }
         withAnimation(.easeOut(duration: 0.4)) { veil = 0 }
-        withAnimation(.spring(response: 0.62, dampingFraction: 0.84)) {
+        timing.animate(.spring(response: 0.62, dampingFraction: 0.84), {
             landing = 1
-        } completion: {
+        }, {
             if skippedAt == nil { finish(completed: true) }
-        }
+        })
     }
 }
 

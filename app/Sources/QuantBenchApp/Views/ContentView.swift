@@ -225,6 +225,7 @@ struct FloatingRailOverlay: View {
     @State private var hovered: RailItem?
     @AppStorage("launchIntroPlayed") private var launchIntroPlayed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.launchIntroTiming) private var launchIntroTiming
     @State private var introMode: LaunchWordmarkIntro.Mode?
     @State private var introCompleted = false
     @State private var landingPulseToken: Int?
@@ -311,6 +312,7 @@ struct FloatingRailOverlay: View {
                             targetCenter: agentCenter,
                             isLit: appState.hasConfiguredAgentMCP || appState.agentWorking,
                             isReady: appState.initialLoadDone,
+                            timing: launchIntroTiming,
                             onFinished: { completed in
                                 if completed { launchIntroPlayed = true }
                                 self.introCompleted = true

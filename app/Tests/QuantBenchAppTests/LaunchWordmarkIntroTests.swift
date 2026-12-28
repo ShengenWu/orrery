@@ -27,7 +27,7 @@ import Testing
 
 @MainActor
 @Test
-func guidedKeyIsSwallowedAndFullPlaybackPersists() async throws {
+func guidedKeyIsSwallowedAndFullPlaybackPersists() throws {
     let directory = try TemporaryTestDirectory()
     defer { directory.remove() }
     let defaults = InMemoryTestPreferences()
@@ -38,12 +38,16 @@ func guidedKeyIsSwallowedAndFullPlaybackPersists() async throws {
         .environmentObject(state)
         .defaultAppStorage(defaults)
         .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { mounted = $0 }
-    let controller = NSHostingController(rootView: overlay)
+    let clock = ManualLaunchIntroClock()
+    let controller = NSHostingController(rootView: clock.wrap(overlay))
     let window = launchWindow()
     window.contentViewController = controller
-    defer { window.contentViewController = nil }
-    controller.view.layoutSubtreeIfNeeded()
-    try await pollIntro("intro mounted") { mounted }
+    defer {
+        clock.cancelScheduledLanding()
+        window.contentViewController = nil
+    }
+    clock.render(in: controller.view)
+    try #require(mounted, "Intro mounted")
     let input = try #require(introInput(in: controller.view))
     let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                                            timestamp: 0, windowNumber: window.windowNumber, context: nil,
@@ -51,31 +55,52 @@ func guidedKeyIsSwallowedAndFullPlaybackPersists() async throws {
                                            keyCode: 0))
     try #require(key.window === window)
     #expect(input.handle(key) == nil)
-    try await pollIntro("intro finished") { state.introFinished }
+    #expect(!state.introFinished)
+    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        clock.advance(to: 601, in: controller.view)
+    } else {
+        clock.advance(to: 3_301, in: controller.view)
+        #expect(!state.introFinished)
+        clock.advance(to: 3_301 + ManualLaunchIntroClock.landingCompletionDelay, in: controller.view)
+    }
+    try #require(state.introFinished, "Intro finished")
     #expect(defaults.bool(forKey: "launchIntroPlayed"))
     #expect(state.gazePulseToken == (NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 1))
     #expect(!window.isVisible)
 }
 
 @MainActor
-@Test func playedIntroMountsQuickVeil() async throws {
+@Test(arguments: [true, false])
+func playedIntroMountsQuickVeil(ready: Bool) throws {
     let directory = try TemporaryTestDirectory()
     defer { directory.remove() }
     let defaults = InMemoryTestPreferences()
     defaults.set(true, forKey: "launchIntroPlayed")
     let state = launchState(directory: directory, defaults: defaults)
-    state.initialLoadDone = true
+    state.initialLoadDone = ready
     var mounts = 0
-    let controller = NSHostingController(rootView: FloatingRailOverlay { _ in }
+    let clock = ManualLaunchIntroClock()
+    let controller = NSHostingController(rootView: clock.wrap(FloatingRailOverlay { _ in }
         .environmentObject(state)
         .defaultAppStorage(defaults)
-        .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { if $0 { mounts += 1 } })
+        .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { if $0 { mounts += 1 } }))
     let window = launchWindow()
     window.contentViewController = controller
     defer { window.contentViewController = nil }
-    controller.view.layoutSubtreeIfNeeded()
-    try await pollIntro("intro finished") { state.introFinished }
-    try await pollIntro("quick input monitor retired") { introInput(in: controller.view) == nil }
+    clock.render(in: controller.view)
+    try #require(introInput(in: controller.view) != nil)
+    // With neither readiness nor input, the quick veil departs at its maximum hold.
+    let departure = ready ? 350 : 2_500
+    clock.advance(to: departure, in: controller.view)
+    #expect(!state.introFinished)
+    clock.advance(to: departure + 100, in: controller.view)
+    #expect(!state.introFinished)
+    clock.advance(to: departure + 199, in: controller.view)
+    #expect(!state.introFinished)
+    clock.advance(to: departure + 201, in: controller.view)
+    try #require(state.introFinished, "Intro finished")
+    try #require(introInput(in: controller.view) == nil, "Quick input monitor retired")
+    #expect(state.initialLoadDone == ready)
     #expect(mounts == 1)
     #expect(defaults.bool(forKey: "launchIntroPlayed"))
     #expect(state.gazePulseToken == 0)
@@ -101,15 +126,6 @@ private func launchWindow() -> NSWindow {
 @MainActor
 private func introInput(in view: NSView) -> LaunchWordmarkIntro.InputMonitor.InputView? {
     (view as? LaunchWordmarkIntro.InputMonitor.InputView) ?? view.subviews.lazy.compactMap { introInput(in: $0) }.first
-}
-
-@MainActor
-private func pollIntro(_ milestone: String, _ condition: () -> Bool) async throws {
-    let deadline = ContinuousClock.now + .seconds(45)
-    while !condition(), ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(20))
-    }
-    try #require(condition(), Comment(rawValue: milestone))
 }
 
 @MainActor
