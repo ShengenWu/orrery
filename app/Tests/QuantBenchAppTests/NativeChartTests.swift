@@ -163,7 +163,6 @@ struct ChartInteractionTests {
         let value = try #require(plot.value(atX: cursorX))
         #expect(NativeChartMath.nearestIndex(xs: [0, 45, 100], to: value) == 1)
         let pointer = NativeChart.Pointer()
-        let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let host = NSHostingView(rootView: NativeChart(model: model, title: "Readout", pointer: pointer)
             .frame(width: size.width, height: size.height)
             .background(Color(red: 1, green: 0, blue: 1))
@@ -171,13 +170,20 @@ struct ChartInteractionTests {
         let frame = CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size)
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = host
+        let notifications = NotificationCenter.default
+        // Record each transition synchronously, even if the window is hidden again by teardown.
+        let activationObservers = [NSWindow.didBecomeKeyNotification, NSWindow.didBecomeMainNotification].map { name in
+            notifications.addObserver(forName: name, object: window, queue: nil) { notification in
+                Issue.record("Offscreen chart window received \(notification.name.rawValue)")
+            }
+        }
         defer {
             #expect(!window.isVisible && !window.isKeyWindow)
-            #expect(NSWorkspace.shared.frontmostApplication?.processIdentifier == foregroundPID)
             window.contentView = nil
             window.close()
+            activationObservers.forEach(notifications.removeObserver)
         }
+        window.contentView = host
         func rasterize() async throws -> NSBitmapImageRep {
             try await Task.sleep(for: .milliseconds(80))
             host.layoutSubtreeIfNeeded()
