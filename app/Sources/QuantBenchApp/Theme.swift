@@ -85,6 +85,8 @@ enum QB {
     }
 
     private static let tradeReasons = [
+        "segment_identity_disputed": String(localized: "标的身份存疑，已冻结持仓"),
+        "segment_gap_liquidation": String(localized: "行情长期中断，已清仓"),
         "entry_rank": String(localized: "排序入选"), "entry_rule": String(localized: "规则入场"), "buffer_keep": String(localized: "缓冲持有"),
         "rebalance_exit": String(localized: "调仓离场"), "rule_exit": String(localized: "规则离场"), "stop": String(localized: "止损触发"),
         "limit": String(localized: "限价触发"), "scale_add": String(localized: "加仓"), "scale_reduce": String(localized: "减仓"), "overlay": String(localized: "敞口调节"),

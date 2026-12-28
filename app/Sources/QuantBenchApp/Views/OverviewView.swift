@@ -88,6 +88,7 @@ struct OverviewView: View {
                     }
 
                     keyNumbers(activeSummary, saved: run)
+                    SegmentLimitations(reasons: activeSummary.executionAssumptions?.known_limitations ?? [])
                     if let lastPoint = (chartInput.preview ?? chartInput.base).last { accountNumbers(lastPoint) }
 
                     if let charts = cachedCharts, charts.runId == run.runId {
@@ -1193,18 +1194,7 @@ private struct RecentTradeDetails: View {
             if let error {
                 Text(error).foregroundStyle(QB.statusError)
             } else if let trades {
-                if trades.isEmpty { Text("—").foregroundStyle(.secondary) }
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                    ForEach(trades) { trade in
-                        GridRow {
-                            Text(QB.formatBarTime(trade.date, timeframe: timeframe, timezone: timezone))
-                            Text(QB.tradeDirection(trade))
-                            Text(QB.num(trade.price)).gridColumnAlignment(.trailing)
-                            Text(QB.formatTradeReason(trade.reason)).help(trade.reason)
-                        }
-                        .font(.callout.monospacedDigit())
-                    }
-                }
+                RecentTradeRows(trades: trades, timeframe: timeframe, timezone: timezone)
             } else {
                 ProgressView().controlSize(.small)
             }
@@ -1429,6 +1419,27 @@ struct DsrCard: View {
         GridRow {
             Text(label).foregroundStyle(.secondary)
             Text(verbatim: value).monospacedDigit().frame(maxWidth: 200, alignment: .trailing)
+        }
+    }
+}
+
+struct RecentTradeRows: View {
+    let trades: [TradeRecord]
+    let timeframe: String?
+    let timezone: String
+
+    var body: some View {
+        if trades.isEmpty { Text("—").foregroundStyle(.secondary) }
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+            ForEach(trades) { trade in
+                GridRow {
+                    Text(QB.formatBarTime(trade.date, timeframe: timeframe, timezone: timezone))
+                    Text(QB.tradeDirection(trade))
+                    Text(QB.num(trade.price)).gridColumnAlignment(.trailing)
+                    Text(QB.formatTradeReason(trade.reason)).help(trade.reason)
+                }
+                .font(.callout.monospacedDigit())
+            }
         }
     }
 }

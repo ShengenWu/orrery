@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// ⌘K: search instruments across every active source, grouped by global id.
+/// ⌘K: search instruments across every active source, keeping US segments bound to their source and snapshot.
 struct InstrumentSearchSheet: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
@@ -24,6 +24,8 @@ struct InstrumentSearchSheet: View {
 
         let sources: [Source]
         let range: String
+        var segment: SegmentSelection?
+        var symbol: String { segment?.item.matched_symbol ?? id }
     }
 
     var body: some View {
@@ -34,24 +36,18 @@ struct InstrumentSearchSheet: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($focused)
-                    .onSubmit { open(selection ?? results.first?.id) }
+                    .onSubmit { open(selection) }
             }
             .padding(14)
             Divider()
+            if appState.segmentReselection != nil {
+                Text("行情已更新，请重新选择标的").foregroundStyle(QB.caution).padding(8)
+            }
             List(results, selection: $selection) { hit in
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(verbatim: hit.id).font(.body.monospaced().weight(.medium))
-                    Text(verbatim: hit.name ?? "").foregroundStyle(.secondary).lineLimit(1)
-                    Spacer()
-                    Text(verbatim: hit.sources.map(\.label).joined(separator: String(localized: "，")))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .help(hit.range)
-                }
-                .tag(hit.id)
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) { open(hit.id) }
+                InstrumentResultRow(hit: hit)
+                    .tag(hit.id)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { open(hit.id) }
             }
             .listStyle(.plain)
             .overlay {
@@ -68,23 +64,27 @@ struct InstrumentSearchSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("打开") { open(selection ?? results.first?.id) }
+                Button("打开") { open(selection) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(results.isEmpty)
+                    .disabled(selection == nil)
             }
             .padding(12)
         }
         .frame(width: 620, height: 440)
-        .onAppear { focused = true }
+        .onAppear {
+            focused = true
+            if let symbol = appState.segmentReselection { query = symbol }
+        }
+        .onDisappear { searchTask?.cancel() }
         .onChange(of: query) { _, q in schedule(q) }
     }
 
     private func schedule(_ q: String) {
         searchTask?.cancel()
+        results = []
+        selection = nil
         let trimmed = q.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else {
-            results = []
-            selection = nil
             isSearching = false
             return
         }
@@ -96,7 +96,7 @@ struct InstrumentSearchSheet: View {
             guard !Task.isCancelled else { return }
             isSearching = false
             results = hits
-            selection = hits.first?.id
+            selection = appState.segmentReselection == nil && hits.first?.segment?.ambiguous != true ? hits.first?.id : nil
         }
     }
 
@@ -105,17 +105,44 @@ struct InstrumentSearchSheet: View {
         let sources = allSources.filter(\.isActive)
         let generation = appState.workspaceGeneration
         let client = appState.client
-        let instruments = await withTaskGroup(of: [InstrumentInfo].self) { group in
+        let (segments, instruments) = await withTaskGroup(of: ([SegmentSelection], [InstrumentInfo]).self) { group in
             for source in sources {
-                group.addTask { (try? await client.searchInstruments(sourceId: source.id, query: q, limit: 15)) ?? [] }
+                group.addTask {
+                    if source.market == "US" {
+                        return ((try? await client.matchingSegments(source: source.id, query: q)) ?? [], [])
+                    }
+                    return ([], (try? await client.searchInstruments(sourceId: source.id, query: q, limit: 15)) ?? [])
+                }
             }
+            var segments: [SegmentSelection] = []
             var instruments: [InstrumentInfo] = []
-            for await list in group { instruments.append(contentsOf: list) }
-            return instruments
+            for await (matches, list) in group {
+                segments += matches
+                instruments += list
+            }
+            return (segments, instruments)
         }
         guard generation == appState.workspaceGeneration else { return [] }
-        return Self.rankedHits(instruments, sources: sources, query: q,
-                               primarySource: { appState.primarySource(forMarket: $0) })
+        let primary = appState.primarySource(forMarket: "US")
+        let legacy = Self.rankedHits(instruments, sources: sources, query: q, primarySource: appState.primarySource)
+        let upper = q.uppercased()
+        func rank(_ hit: Hit) -> (Int, String, Int, Int, String) {
+            let source = hit.sources.first
+            let exact = hit.symbol == upper || hit.symbol.split(separator: ":").last.map(String.init) == upper
+            return (exact ? 0 : 1, hit.symbol, source?.frequency == "1d" ? 0 : 1,
+                    source?.id == primary ? 0 : 1, source?.id ?? "")
+        }
+        let hits = segments.compactMap { segment in
+            sources.first { $0.id == segment.source }.map { Self.hit(segment, source: $0) }
+        }
+        return (hits + legacy).sorted { rank($0) < rank($1) }
+    }
+
+    static func hit(_ segment: SegmentSelection, source: SourceInfo) -> Hit {
+        let choice = Hit.Source(id: source.id, name: source.name, frequency: source.frequency)
+        let item = segment.item
+        return Hit(id: segment.id, name: item.company, sources: [choice],
+                   range: String(localized: "\(item.matched_start) 至 \(item.matched_end)"), segment: segment)
     }
 
     static func rankedHits(_ instruments: [InstrumentInfo], sources: [SourceInfo], query: String,
@@ -153,6 +180,31 @@ struct InstrumentSearchSheet: View {
     private func open(_ id: String?) {
         guard let id, let hit = results.first(where: { $0.id == id }) else { return }
         dismiss()
-        appState.openInstrument(hit.id, sourceId: hit.sources.first?.id)
+        appState.openInstrument(hit.symbol, sourceId: hit.sources.first?.id, segment: hit.segment)
+    }
+}
+
+struct InstrumentResultRow: View {
+    let hit: InstrumentSearchSheet.Hit
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text(verbatim: hit.symbol).font(.body.monospaced().weight(.semibold))
+                if let name = hit.name { Text(verbatim: name).lineLimit(1) }
+                Spacer()
+                if let segment = hit.segment, !segment.ambiguous {
+                    Text(segment.current ? String(localized: "当前标的") : String(localized: "历史同代码标的"))
+                        .font(.callout).padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+                }
+            }
+            HStack(spacing: 10) {
+                Text(verbatim: hit.range).monospacedDigit()
+                Text(verbatim: hit.sources.map(\.label).joined(separator: String(localized: "，"))).lineLimit(1)
+            }
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 6)
     }
 }

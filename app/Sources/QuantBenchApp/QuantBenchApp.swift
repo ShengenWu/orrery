@@ -367,10 +367,14 @@ final class AppState: ObservableObject {
     @Published private(set) var runSymbols: [String: [RunSymbolSummary]] = [:]
 
     /// Global instrument id shown on the K-line page.
-    @Published var selectedSymbol: String = "US:SPY"
+    @Published var segmentSelection: SegmentSelection?
+    @Published var segmentReselection: String?
+    @Published var selectedSymbol: String = "US:SPY" {
+        didSet { if oldValue != selectedSymbol { segmentSelection = nil } }
+    }
     /// nil: the run's source, else the market's primary source.
     @Published var chartSourceId: String? {
-        didSet { if chartSourceId != oldValue { chartTimeframeOverride = nil } }
+        didSet { if chartSourceId != oldValue { chartTimeframeOverride = nil; segmentSelection = nil } }
     }
     @Published private var chartTimeframeOverride: String?
     @Published private var chartRequiresSource = false
@@ -631,6 +635,8 @@ final class AppState: ObservableObject {
         selectedRunId = nil
         equityCurves = [:]
         runSymbols = [:]
+        segmentSelection = nil
+        segmentReselection = nil
         selectedSymbol = "US:SPY"
         chartSourceId = nil
         chartRequiresSource = false
@@ -729,6 +735,8 @@ final class AppState: ObservableObject {
         let factorId: String?
         let timeframe: String
 
+        var segment: SegmentSelection?
+
         var apiTimeframe: String? {
             ["4h", "1d", "1w"].contains(timeframe) ? timeframe : nil
         }
@@ -760,7 +768,8 @@ final class AppState: ObservableObject {
         return ChartRequest(
             symbol: selectedSymbol, sourceId: sourceId,
             universeId: chartRun?.universeId.flatMap { $0.isEmpty ? nil : $0 } ?? effectiveEvalUniverse?.id,
-            runId: chartRun?.runId, factorId: chartFactorId, timeframe: chartTimeframe
+            runId: chartRun?.runId, factorId: chartFactorId, timeframe: chartTimeframe,
+            segment: chartRun == nil && segmentSelection?.source == sourceId ? segmentSelection : nil
         )
     }
 
@@ -1581,15 +1590,21 @@ final class AppState: ObservableObject {
         isLoadingChart = true
         defer { if workspaceGeneration == generation, chartLoadGeneration == load { isLoadingChart = false } }
         do {
-            let bundle = try await client.fetchChartBundle(
-                instrumentId: request.symbol,
-                sourceId: request.sourceId,
-                universeId: request.universeId,
-                // The API serves native 1m/5m/1h through an omitted timeframe and run_id.
-                runId: request.apiTimeframe == nil ? nil : request.runId,
-                factorId: request.factorId,
-                timeframe: request.apiTimeframe
-            )
+            let bundle: ChartBundle
+            if let segment = request.segment {
+                bundle = try await client.segmentBundle(segment, timeframe: request.timeframe,
+                                                        timezone: sourceTimezone(request.sourceId), factor: request.factorId)
+            } else {
+                bundle = try await client.fetchChartBundle(
+                    instrumentId: request.symbol,
+                    sourceId: request.sourceId,
+                    universeId: request.universeId,
+                    // The API serves native 1m/5m/1h through an omitted timeframe and run_id.
+                    runId: request.apiTimeframe == nil ? nil : request.runId,
+                    factorId: request.factorId,
+                    timeframe: request.apiTimeframe
+                )
+            }
             guard isCurrentGeneration(generation), chartLoadGeneration == load, chartRequest == request else { return }
             loadedChartRequest = request
             chartBundle = bundle
@@ -1598,7 +1613,14 @@ final class AppState: ObservableObject {
             guard isCurrentGeneration(generation), chartLoadGeneration == load, chartRequest == request else { return }
             loadedChartRequest = nil
             chartBundle = nil
-            chartError = error.localizedDescription
+            let failure = error as NSError
+            if request.segment != nil, failure.domain == "QuantBenchEngine", failure.code == 409 {
+                chartError = String(localized: "行情已更新，请重新选择标的")
+                segmentReselection = request.symbol
+                showSymbolSearch = true
+            } else {
+                chartError = error.localizedDescription
+            }
         }
         await syncUiContext()
     }
@@ -1612,13 +1634,32 @@ final class AppState: ObservableObject {
     }
 
     /// Jump to an instrument's K-line (from ⌘K search or an Agent).
-    func openInstrument(_ id: String, sourceId: String?) {
+    func openInstrument(_ id: String, sourceId: String?, segment: SegmentSelection? = nil) {
         guard canUseWorkspace else { return }
         selectedSymbol = id
         selectChartSource(sourceId)
+        segmentSelection = segment
+        segmentReselection = nil
+        if segment != nil {
+            selectedRunId = nil
+            clearSegmentFocus()
+        }
         if let run = selectedRun, !runCanHold(run, id) { selectedRunId = nil }
         selectedTab = .chart
         workspaceTask { _ in await self.loadChart() }
+    }
+
+    func showCurrentSegment() {
+        guard segmentSelection?.current == true else { return }
+        segmentSelection?.currentOnly = true
+        clearSegmentFocus()
+    }
+
+    private func clearSegmentFocus() {
+        selectedTradeId = nil
+        chartFocusRange = nil
+        brushedRange = nil
+        visibleRange = nil
     }
 
     func focusTrade(_ trade: TradeRecord) {

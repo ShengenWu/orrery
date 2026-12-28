@@ -46,7 +46,7 @@ import Testing
          "max_dd": -0.05, "calmar": 1.2, "turnover_annual": 0.5, "win_rate": 0.75, "trade_count": 4}
         """
         let research = current
-            ? #", "sweep_id": "sweep-42", "timeframe": "4h", "purpose": "evaluation", "hypothesis_id": "hyp-7""# : ""
+            ? #", "sweep_id": "sweep-42", "timeframe": "4h", "purpose": "evaluation", "hypothesis_id": "hyp-7", "execution_assumptions":{"known_limitations":["segment_identity_disputed"]}"# : ""
         let run = try decodeWire(BacktestRunSummary.self, from: """
         {
           "run_id": "run-1", "strategy_id": "rank", "strategy_name": "Rank",
@@ -59,6 +59,7 @@ import Testing
         }
         """)
 
+        #expect(run.executionAssumptions?.known_limitations == (current ? ["segment_identity_disputed"] : nil))
         #expect(run.id == "run-1")
         #expect(run.strategyId == "rank")
         #expect(run.metrics.outOfSample.tradeCount == 4)
