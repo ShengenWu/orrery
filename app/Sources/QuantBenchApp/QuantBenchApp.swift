@@ -223,6 +223,7 @@ final class AppState: ObservableObject {
     /// Most recently displayed results come first.
     private(set) var cachedFactorEvaluations: [(key: FactorEvaluationKey, result: FactorHorizonBatch)] = []
     let client: EngineClient
+    @Published var alpaca: AlpacaSession?
     let engineManager: EngineProcessManager
     private let preferences: UserDefaults
     let languageSettings: AppLanguageSettings
@@ -540,6 +541,8 @@ final class AppState: ObservableObject {
         var scoped = accessWorkspace(target)
         defer { scoped?.stopAccessingSecurityScopedResource() }
         let result = await engineManager.switchWorkspace(to: target, initIfMissing: false) {
+            alpaca?.stop()
+            alpaca = nil
             isWorkspaceHandoff = true
             workspaceGeneration &+= 1
             demoSeedTask?.cancel()
@@ -876,6 +879,16 @@ final class AppState: ObservableObject {
         if workspace != nil { factorDataDidChange() }
         client.connect(to: connection.baseURL)
         engineMode = connection.mode
+        alpaca?.stop()
+        let session = AlpacaSession(client: client, workspace: workspaceURL, preferences: preferences,
+                                    send: connection.mode == .managed ? engineManager.alpacaSender() : nil)
+        session.onPublication = { [weak self, weak session] in
+            guard let self, self.alpaca === session else { return }
+            await self.refreshAll()
+            if self.alpaca === session { await self.loadSources() }
+        }
+        alpaca = session
+        session.start()
         engineStartError = nil
         statusBanner = nil
         recovery.beginConnection()
@@ -939,6 +952,7 @@ final class AppState: ObservableObject {
         guard isCurrentConnection(generation: generation, epoch: epoch), !isExternalEngine else { return }
         isConnected = false
         isAgentLive = false
+        alpaca?.stop()
         clearAgentActivity()
         initialLoadDone = true
         client.disconnectEvents()
@@ -982,6 +996,7 @@ final class AppState: ObservableObject {
         uiContextSyncTask?.cancel()
         agentIdle?.cancel()
         client.disconnectEvents()
+        alpaca?.stop()
         engineManager.stopManagedEngine()
         activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
         activeSecurityScopedURL = nil

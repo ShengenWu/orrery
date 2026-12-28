@@ -13,6 +13,8 @@ struct DataView: View {
 
     @EnvironmentObject var appState: AppState
     @State private var pendingDeletion: Selection?
+    @State private var replacing: AlpacaStatus?
+    @State private var cleanupID: String?
     @State private var deletionError: String?
     @State private var selection: Selection?
     @State private var report: ValidationReport?
@@ -65,17 +67,28 @@ struct DataView: View {
         .alert("删除失败", isPresented: Binding(
             get: { deletionError != nil },
             set: { if !$0 { deletionError = nil } }
-        )) {} message: { Text(verbatim: deletionError ?? "") }
+        )) {
+            if let id = cleanupID, let session = appState.alpaca {
+                Button("重试清理钥匙串") {
+                    Task {
+                        do { try await session.clearKeys(id); cleanupID = nil }
+                        catch { deletionError = AlpacaSession.Problem.cleanup.message(.main) }
+                    }
+                }
+            }
+        } message: { Text(verbatim: deletionError ?? "") }
         .onChange(of: appState.workspaceGeneration) { _, _ in
             pendingDeletion = nil
             deletionError = nil
+            replacing = nil
+            cleanupID = nil
         }
         .sheet(isPresented: Binding(
             get: { appState.dataCreateTab != nil },
             set: { if !$0 { appState.dataCreateTab = nil } }
-        )) {
+        ), onDismiss: { replacing = nil }) {
             DataCreateSheet(
-                tab: $appState.dataCreateTab,
+                tab: $appState.dataCreateTab, replacing: replacing,
                 onClose: { appState.dataCreateTab = nil },
                 onRegistered: { selection = $0 }
             )
@@ -96,8 +109,20 @@ struct DataView: View {
     private func delete(_ target: Selection, generation: UInt64) async {
         guard appState.workspaceGeneration == generation else { return }
         do {
+            cleanupID = nil
             switch target {
-            case .source(let id): try await appState.client.deleteSource(id: id)
+            case .source(let id):
+                if let session = appState.alpaca, session.hasSavedKeys(id) || session.jobs.contains(where: { $0.id == id }) {
+                    do { try await session.delete(id) }
+                    catch let problem as AlpacaSession.Problem {
+                        guard appState.workspaceGeneration == generation else { return }
+                        deletionError = problem.message(.main)
+                        guard problem == .cleanup else { return }
+                        cleanupID = id
+                    }
+                } else {
+                    try await appState.client.deleteSource(id: id)
+                }
             case .universe(let id):
                 guard let universe = universes.first(where: { $0.id == id }), Self.canDelete(universe) else { return }
                 try await appState.client.deleteUniverse(id: id)
@@ -134,14 +159,39 @@ struct DataView: View {
 
     // MARK: - Left Sidebar
 
+    private func controls(_ session: AlpacaSession, _ job: AlpacaStatus, source: SourceInfo? = nil) -> some View {
+        AlpacaCard(session: session, job: job, bundle: .main, source: source,
+                   primary: appState.workspace?.market("US")?.primarySource == job.id) {
+            replacing = job
+            appState.dataCreateTab = .source
+        }
+    }
+
     private var sidebar: some View {
         List(selection: $selection) {
             Section {
+                if let session = appState.alpaca {
+                    ForEach(session.jobs.filter { job in !sources.contains { $0.id == job.id } }) { job in
+                        controls(session, job)
+                            .padding(9)
+                            .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
                 ForEach(sources) { s in
-                    SourceRow(
-                        source: s,
-                        isPrimary: appState.workspace?.market(s.market)?.primarySource == s.id
-                    )
+                    VStack(alignment: .leading) {
+                        if let session = appState.alpaca, let job = session.jobs.first(where: { $0.id == s.id }) {
+                            controls(session, job, source: s)
+                        } else {
+                            SourceRow(
+                                source: s,
+                                isPrimary: appState.workspace?.market(s.market)?.primarySource == s.id
+                            )
+                        }
+                    }
+                    .padding(9)
+                    .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
+                        selection == .source(s.id) ? Color.accentColor : .secondary.opacity(0.2)))
                     .contextMenu {
                         Button("删除…", role: .destructive) { pendingDeletion = .source(s.id) }
                     }
@@ -626,13 +676,18 @@ struct DataCreateSheet: View {
     @Binding private var tab: DataCreateTab?
     @State private var shownTab: DataCreateTab
     @State private var sourceAdvancedExpanded: Bool
+    private let localFile: Bool
+    private let replacing: AlpacaStatus?
     private let localizationBundle: Bundle
     private let onClose: () -> Void
     private let onRegistered: (DataView.Selection) -> Void
     @State private var isSaving = false
 
     init(tab: Binding<DataCreateTab?>, localizationBundle: Bundle = .main, sourceAdvancedExpanded: Bool = false,
+         replacing: AlpacaStatus? = nil, localFile: Bool = false,
          onClose: @escaping () -> Void, onRegistered: @escaping (DataView.Selection) -> Void = { _ in }) {
+        self.localFile = localFile
+        self.replacing = replacing
         _tab = tab
         _shownTab = State(initialValue: tab.wrappedValue ?? .source)
         _sourceAdvancedExpanded = State(initialValue: sourceAdvancedExpanded)
@@ -654,7 +709,8 @@ struct DataCreateSheet: View {
 
             ZStack {
                 formPage(.source) {
-                    RegisterSourceSheet(isSaving: $isSaving, showsAdvanced: $sourceAdvancedExpanded, isActive: shownTab == .source,
+                    RegisterSourceSheet(replacing: replacing, local: localFile, isSaving: $isSaving,
+                                        showsAdvanced: $sourceAdvancedExpanded, isActive: shownTab == .source,
                                         localizationBundle: localizationBundle, onClose: onClose) {
                         onRegistered(.source($0))
                     }
@@ -667,7 +723,7 @@ struct DataCreateSheet: View {
                 }
             }
         }
-        .frame(width: 560, height: 500)
+        .frame(width: 560, height: 660)
         .onChange(of: tab) { _, value in
             if let value { shownTab = value }
         }
@@ -733,8 +789,18 @@ private struct DataCreateForm<Fields: View>: View {
     }
 }
 
+enum SourceFileDrop {
+    static func url(_ item: NSSecureCoding?) -> URL? {
+        let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+        return url?.isFileURL == true ? url : nil
+    }
+}
+
 /// Register a source: path + market + frequency facts, then the engine checks a sample before keeping it.
 private struct RegisterSourceSheet: View {
+    let replacing: AlpacaStatus?
+    @State var local: Bool
+    @State private var draft = AlpacaDraft()
     @EnvironmentObject var appState: AppState
     @Binding var isSaving: Bool
     @Binding var showsAdvanced: Bool
@@ -787,19 +853,32 @@ private struct RegisterSourceSheet: View {
         var id: String { rawValue }
     }
 
+    private var canRegister: Bool {
+        if showsAdvanced { return canSaveAdvanced }
+        if local { return wizard.registrationBody != nil }
+        return draft.keys.valid && appState.alpaca?.managed == true
+    }
+
     var body: some View {
         DataCreateForm(
             tab: .source, isActive: isActive,
-            canSave: !isSaving && (showsAdvanced ? canSaveAdvanced : wizard.registrationBody != nil),
+            canSave: !isSaving && canRegister,
             localizationBundle: localizationBundle,
             saveTitle: saveTitle,
-            onClose: onClose, save: showsAdvanced ? saveAdvanced : saveStandard
+            onClose: onClose, save: showsAdvanced ? saveAdvanced : (local ? saveStandard : saveAlpaca)
         ) {
-            DataProbePanel(state: wizard.state, form: $wizard.form, bundle: localizationBundle,
-                           choose: chooseProbePath, drop: dropProbePath)
+            SourceChoices(local: $local, bundle: localizationBundle)
                 .disabled(isSaving)
-
-            if !showsAdvanced { registrationFeedback(standardReport, standardError) }
+                .onChange(of: local) { _, _ in showsAdvanced = false; draft.clear() }
+            if local {
+                DataProbePanel(state: wizard.state, form: $wizard.form, bundle: localizationBundle,
+                               choose: chooseProbePath, drop: dropProbePath)
+                    .disabled(isSaving)
+                if !showsAdvanced { registrationFeedback(standardReport, standardError) }
+            } else if !showsAdvanced {
+                AlpacaFields(draft: $draft, session: appState.alpaca, replacing: replacing, bundle: localizationBundle)
+                    .disabled(isSaving)
+            }
 
             DisclosureGroup(isExpanded: $showsAdvanced) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -813,9 +892,17 @@ private struct RegisterSourceSheet: View {
             .disabled(isSaving)
         }
         .onChange(of: isActive) { _, active in
-            if !active { focusedField = nil }
+            if !active { focusedField = nil; draft.clear() }
+        }
+        .onAppear {
+            if let replacing {
+                draft.scope = replacing.settings.scope
+                draft.frequency = replacing.settings.frequency
+                draft.auto = appState.alpaca?.automatic.contains(replacing.id) == true
+            }
         }
         .onDisappear {
+            draft.clear()
             probeTask?.cancel()
             wizard = ProbeWizard()
         }
@@ -828,6 +915,7 @@ private struct RegisterSourceSheet: View {
     private var saveTitle: Text {
         if isSaving { return Text("检查中…", bundle: localizationBundle) }
         if showsAdvanced { return Text("检查并注册", bundle: localizationBundle) }
+        if !local { return Text("拉取并注册数据源", bundle: localizationBundle) }
         return Text("确认注册数据源", bundle: localizationBundle)
     }
 
@@ -935,10 +1023,10 @@ private struct RegisterSourceSheet: View {
         }
         let generation = appState.workspaceGeneration
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+            let url = SourceFileDrop.url(item)
             Task { @MainActor in
                 guard wizard.isCurrent(token), appState.isCurrentGeneration(generation) else { return }
-                guard let url, url.isFileURL else {
+                guard let url else {
                     wizard.finish(token, with: .failure(ProbeRequestError(code: "drop_unreadable", message: "")))
                     return
                 }
@@ -967,6 +1055,24 @@ private struct RegisterSourceSheet: View {
             }
             guard !Task.isCancelled, appState.isCurrentGeneration(generation) else { return }
             wizard.finish(token, with: result)
+        }
+    }
+
+    private func saveAlpaca() async {
+        guard let session = appState.alpaca, !isSaving else { return }
+        isSaving = true
+        defer { isSaving = false }
+        let settings = replacing?.settings ?? AlpacaSettings.make(scope: draft.scope, frequency: draft.frequency)
+        let source = replacing?.id ?? "alpaca_\(settings.scope)_\(settings.frequency)_\(UUID().uuidString.prefix(8))"
+        let keys = draft.keys
+        draft.clear()
+        do {
+            try await session.register(id: source, keys: keys, settings: settings, auto: draft.auto)
+            guard session === appState.alpaca else { return }
+            onRegistered(source)
+            onClose()
+        } catch {
+            draft.problem = (error as? AlpacaSession.Problem) ?? .control
         }
     }
 
