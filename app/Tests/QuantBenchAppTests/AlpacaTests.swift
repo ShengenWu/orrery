@@ -245,11 +245,13 @@ extension AlpacaTests {
             for scheme in [ColorScheme.light, .dark] {
                 let base = lang + (scheme == .light ? "-light-" : "-dark-")
                 func render(_ content: some View, _ name: String, _ width: CGFloat, _ height: CGFloat) async throws {
+                    var bounds: [String: CGRect] = [:]
                     let view = content.frame(width: width, height: height)
                         .background(Color(nsColor: .windowBackgroundColor))
                         .environmentObject(state)
                         .environment(\.locale, Locale(identifier: lang))
                         .environment(\.colorScheme, scheme)
+                        .modifier(LayoutProbeObserver { _, frames in bounds = frames })
                     let controller = NSHostingController(rootView: view)
                     let frame = CGRect(x: -10000, y: -10000, width: width, height: height)
                     let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -270,7 +272,21 @@ extension AlpacaTests {
                     let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                     host.cacheDisplay(in: host.bounds, to: bitmap)
                     #expect(bitmap.size == frame.size)
-                    if let output {
+                    if name.hasPrefix("status") {
+                        let list = try #require(bounds["curated-list"])
+                        let symbols = try #require(bounds["curated-symbols"])
+                        let notice = try #require(bounds["curated-notice"])
+                        let text = try #require(bounds["curated-notice-text"])
+                        #expect(abs(list.minX - symbols.minX) < 0.5)
+                        #expect(abs(text.minX - symbols.minX) < 0.5)
+                        #expect(abs(notice.minX - list.minX) < 0.5)
+                        #expect(abs(notice.width - list.width) < 0.5)
+                        #expect(text.maxX <= list.maxX + 0.5 && text.maxY <= height)
+                        #expect(text.height > 0 && text.height <= notice.height + 0.5)
+                        if name == "status-wrap" { #expect(text.height > 22) }
+                        print("Curated geometry \(base)\(name) list=\(list) symbols=\(symbols) notice=\(notice) text=\(text)")
+                    }
+                    if let output, name == "status-lists" {
                         let png = try #require(bitmap.representation(using: .png, properties: [:]))
                         try png.write(to: URL(fileURLWithPath: output).appendingPathComponent(base + name + ".png"))
                     }
@@ -297,6 +313,9 @@ extension AlpacaTests {
                         .frame(width: 520)
                 }.padding(20)
                 try await render(details, "status-lists", 852, 640)
+                let narrow = AlpacaFields(draft: .constant(AlpacaDraft()), session: session, replacing: nil,
+                                          bundle: bundle, expanded: true)
+                try await render(narrow, "status-wrap", 220, 960)
             }
         }
     }

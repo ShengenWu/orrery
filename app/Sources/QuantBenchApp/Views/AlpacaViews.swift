@@ -212,10 +212,31 @@ struct AlpacaFields: View {
                                 }
                                 Text(verbatim: list.symbols.joined(separator: ", "))
                                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+                                    #if DEBUG
+                                    .layoutProbe("curated-symbols")
+                                    #endif
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #if DEBUG
+                            .transformAnchorPreference(key: LayoutProbeKey.self, value: .bounds) { probes, anchor in
+                                probes["curated-list"] = LayoutProbe(anchor: anchor)
+                            }
+                            #endif
+                            .padding(.vertical, 4)
                         }
                         Text("当前名单用于历史回测可能产生幸存者偏差。", bundle: bundle)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            #if DEBUG
+                            .layoutProbe("curated-notice-text")
+                            #endif
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #if DEBUG
+                            .transformAnchorPreference(key: LayoutProbeKey.self, value: .bounds) { probes, anchor in
+                                probes["curated-notice"] = LayoutProbe(anchor: anchor)
+                            }
+                            #endif
                     } label: { Text("精选名单", bundle: bundle) }
                 }
             }
