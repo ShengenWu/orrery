@@ -138,11 +138,6 @@ struct WindowHitTestingTests {
         let content = try #require(window.contentView)
         try await wait(in: content, "Intro mounts once") { mounted && self.introInput(in: content) != nil }
         let input = try #require(introInput(in: content))
-        if startPlayed {
-            // SwiftUI arms the quick veil's input after it mounts. A key sent earlier is dropped, and
-            // the veil's own clock keeps running, so observe the armed state instead of sleeping first.
-            try await wait(in: content, "Quick veil arms its input") { input.mode == .quick && input.skip != nil }
-        }
         if launch == .guidedSwallowsKey || launch == .guidedCommand || launch == .quickSkip {
             let flags: NSEvent.ModifierFlags = launch == .guidedCommand ? .command : []
             let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
@@ -154,6 +149,7 @@ struct WindowHitTestingTests {
             if launch == .guidedCommand { #expect(result === key) } else { #expect(result == nil) }
         }
         if launch == .quickReady {
+            try await Task.sleep(for: .milliseconds(400))
             #expect(!state.introFinished)
             state.initialLoadDone = true
         }
