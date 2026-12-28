@@ -20,7 +20,7 @@ struct ChartWebBridgeTests {
 
         let reloadDeadline = chart.deadline
         try #require(chart.webView.reload() != nil)
-        let ready = try await chart.wait(until: reloadDeadline) { chart.readyCount == 2 }
+        let ready = try await chart.awaitReady(2, until: reloadDeadline)
         try #require(ready, "Reload must emit a second main-frame onChartReady")
         let newDocument = try await chart.legend()
         try #require(!newDocument.beforeReload, "Reload assertions must read the new document")
@@ -314,6 +314,8 @@ final class ChartHarness: NSObject, WKScriptMessageHandler {
     private(set) var logs: [String] = []
     private let clock = ContinuousClock()
     var deadline: ContinuousClock.Instant { clock.now + .seconds(5) }
+    private var readyWaiter: CheckedContinuation<Void, Never>?
+    private var readyTimeout: Task<Void, Never>?
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -342,7 +344,7 @@ final class ChartHarness: NSObject, WKScriptMessageHandler {
         try #require(webView.window == nil)
         let limit = clock.now + .seconds(20)
         try #require(webView.loadFileURL(html, allowingReadAccessTo: html.deletingLastPathComponent()) != nil)
-        let ready = try await wait(until: limit) { readyCount == 1 }
+        let ready = try await awaitReady(1, until: limit)
         try #require(ready, "Initial document must emit main-frame onChartReady")
     }
 
@@ -350,6 +352,42 @@ final class ChartHarness: NSObject, WKScriptMessageHandler {
         container.setActive(active)
         coordinator.pendingIsActive = active
         coordinator.flushPending()
+    }
+
+    /// Suspends until each main-frame onChartReady has raised the count. The callback itself wakes
+    /// the count check, so no timer poll sits between the message and the deadline.
+    func awaitReady(_ count: Int, until deadline: ContinuousClock.Instant) async throws -> Bool {
+        while readyCount != count {
+            try Task.checkCancellation()
+            if clock.now >= deadline { return false }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    // One main-actor turn joins this recheck to the registration below,
+                    // so a callback cannot land unobserved between them.
+                    if readyCount == count || clock.now >= deadline { return continuation.resume() }
+                    readyWaiter = continuation
+                    // Cancellation that predates this waiter found nothing to wake.
+                    if Task.isCancelled { return wakeReadyWaiter() }
+                    let clock = self.clock
+                    readyTimeout = Task { @MainActor in
+                        do { try await clock.sleep(until: deadline) } catch { return }
+                        self.wakeReadyWaiter()
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in self.wakeReadyWaiter() }
+            }
+            readyTimeout?.cancel()
+            readyTimeout = nil
+        }
+        return true
+    }
+
+    /// Resumes the suspended count check once; the handler, the deadline and cancellation all pass here.
+    private func wakeReadyWaiter() {
+        guard let waiter = readyWaiter else { return }
+        readyWaiter = nil
+        waiter.resume()
     }
 
     func wait(until deadline: ContinuousClock.Instant, for predicate: () async throws -> Bool) async throws -> Bool {
@@ -428,7 +466,10 @@ final class ChartHarness: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, message.webView === webView else { return }
         coordinator.userContentController(userContentController, didReceive: message)
-        if message.name == "onChartReady" { readyCount += 1 }
+        if message.name == "onChartReady" {
+            readyCount += 1
+            wakeReadyWaiter()
+        }
         if message.name == "onLog", let log = message.body as? String { logs.append(log) }
     }
 
