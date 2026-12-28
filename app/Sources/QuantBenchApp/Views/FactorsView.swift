@@ -11,15 +11,19 @@ struct FactorsView: View {
     @State private var pickedHorizon: (key: FactorEvaluationKey, days: Int)?
     @State private var sidebarQuery = ""
     @State private var sidebarTag: String?
+    @State private var classicLibrary: ClassicFactorLibrary
+    @State private var catalogRetry = 0
     @State private var quantileChart = NativeChartModel(yAxis: .multiple)
     @State private var icChart = NativeChartModel(yAxis: .fixed2)
     @State private var annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.factorPageBundle) private var bundle
     private let quantilePointer: NativeChart.Pointer
 
-    init(quantilePointer: NativeChart.Pointer? = nil) {
+    init(quantilePointer: NativeChart.Pointer? = nil, classicLibrary: ClassicFactorLibrary? = nil) {
         self.quantilePointer = quantilePointer ?? NativeChart.Pointer()
+        _classicLibrary = State(initialValue: classicLibrary ?? ClassicFactorLibrary())
     }
 
     static func quantileRGB(_ scheme: ColorScheme) -> [Int] {
@@ -38,7 +42,7 @@ struct FactorsView: View {
     static let detailHorizontalPadding: CGFloat = 32
 
     private var selectedHorizon: FactorHorizon? {
-        guard let display = appState.displayedFactorEvaluation else { return nil }
+        guard let display = displayedEvaluation else { return nil }
         let days = pickedHorizon?.key == display.key ? pickedHorizon?.days : nil
         return display.result.horizon(days ?? display.result.primaryHorizon)
     }
@@ -53,7 +57,8 @@ struct FactorsView: View {
     }
 
     private var panelWarmRequest: PanelWarmRequest? {
-        guard appState.isConnected, appState.client.isReady, !appState.isSwitchingWorkspace,
+        guard appState.factorPageSection == .mine,
+              appState.isConnected, appState.client.isReady, !appState.isSwitchingWorkspace,
               !appState.isWorkspaceHandoff,
               let sourceId = appState.evalSourceId ?? appState.defaultEvalSourceId else { return nil }
         let end = registeredSources.compactMap { $0.coverage?.dateRange.last }.max() ?? QB.localToday()
@@ -67,77 +72,61 @@ struct FactorsView: View {
 
     var body: some View {
         let warmRequest = panelWarmRequest
-        let filtered = SidebarFilter.apply(appState.factors, appState.labels, query: sidebarQuery, tag: sidebarTag)
         ResizableSidebar(.factors) {
             VStack(spacing: 0) {
-                LabelSidebarFilter(query: $sidebarQuery, selection: $sidebarTag,
-                                   items: appState.factors, labels: appState.labels)
-                List(selection: Binding(
-                    get: { listSelection },
-                    set: { select($0) }
-                )) {
-                    ForEach(FactorCategory.groups(filtered.visible)) { group in
-                        Section {
-                            ForEach(group.factors) { factor in
-                                FactorRow(
-                                    factor: factor,
-                                    isComparing: comparing,
-                                    isIncludedInCompare: comparing
-                                        ? appState.compareFactorIds.contains(factor.id)
-                                        : appState.selectedFactorId == factor.id,
-                                    canToggleCompare: comparing || appState.selectedFactorId != factor.id
-                                ) { [appState, id = factor.id] in
-                                    appState.toggleCompareFactor(id)
-                                }
-                                .equatable()
-                                .tag(factor.id)
-                            }
-                        } header: {
-                            Text(verbatim: FactorCategory.name(group.tag))
-                        }
-                    }
+                Picker(selection: Binding(get: { appState.factorPageSection }, set: selectSection)) {
+                    Text("我的", bundle: bundle).tag(FactorPageSection.mine)
+                    Text("经典库", bundle: bundle).tag(FactorPageSection.classic)
+                } label: {
+                    Text("因子范围", bundle: bundle)
                 }
-                .listStyle(.sidebar)
-                .scrollContentBackground(.hidden)
-                .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.list: $0] }
-
-                LabelSidebarArchive(items: filtered.archived, select: { select([$0.id]) }) { factor in
-                    FactorRow(factor: factor, canToggleCompare: false)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+#if DEBUG
+                .layoutProbe("factor-page-section")
+#endif
+                if appState.factorPageSection == .classic {
+                    ClassicCatalogSidebar(
+                        entries: classicLibrary.entries(for: catalogScope),
+                        selection: Binding(get: { classicLibrary.selectedId }, set: classicLibrary.select),
+                        error: classicLibrary.catalogError(for: catalogScope),
+                        isLoading: classicLibrary.loadingCatalog == catalogScope,
+                        retry: { catalogRetry += 1 }
+                    )
+                } else {
+                    mySidebar
                 }
             }
         } detail: {
             ScrollView {
-                if appState.initialLoadDone && appState.factors.isEmpty {
+                if appState.factorPageSection == .classic {
+                    classicDetail
+                } else if appState.initialLoadDone && appState.factors.isEmpty {
                     emptyState
                         .padding(.top, 120)
                 } else if comparing {
-                    VStack(alignment: .leading, spacing: 24) {
+                    detailBody {
                         scopeControls
                         FactorCompareView()
                     }
-                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.detailBody: $0] }
-                    .padding(.horizontal, Self.detailHorizontalPadding)
-                    .padding(.vertical, 28)
-                    .frame(maxWidth: 1000, alignment: .leading)
-                    .frame(maxWidth: .infinity)
                 } else if let factor = selectedFactor {
-                    VStack(alignment: .leading, spacing: 24) {
+                    detailBody {
                         FactorDefinition(factor: factor)
                         Divider()
                         performance(factor)
                     }
-                    .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.detailBody: $0] }
-                    .padding(.horizontal, Self.detailHorizontalPadding)
-                    .padding(.vertical, 28)
-                    .frame(maxWidth: 1000, alignment: .leading)
-                    .frame(maxWidth: .infinity)
                 } else {
                     ContentUnavailableView("选择一个因子", systemImage: "function")
                         .padding(.top, 120)
                 }
             }
             .frame(maxWidth: .infinity)
-
+        }
+        .task(id: catalogLoad) {
+            guard let catalogLoad else { return }
+            await classicLibrary.load(catalogLoad.scope, client: appState.client)
         }
         .task(id: warmRequest) {
             guard let warmRequest, !Task.isCancelled else { return }
@@ -156,11 +145,17 @@ struct FactorsView: View {
                 await appState.warmSelectedFactorIfNeeded()
             }
         }
-        .onChange(of: appState.factorEval) { _, _ in refreshCachedEval() }
+        .onDisappear { classicLibrary.abandonPendingTrial() }
+        .onChange(of: appState.factorPageSection) { _, section in
+            if section == .mine { classicLibrary.abandonPendingTrial() }
+            refreshCachedEval()
+        }
+        .onChange(of: displayedEvaluation?.result) { _, _ in refreshCachedEval() }
         .onChange(of: selectedHorizon) { _, _ in refreshCachedEval() }
-        .onChange(of: appState.displayedFactorEvaluation?.key) { _, key in
+        .onChange(of: displayedEvaluation?.key) { _, key in
             if pickedHorizon?.key != key { pickedHorizon = nil }
         }
+        .onChange(of: catalogScope) { _, _ in classicLibrary.invalidateTrial() }
         .onChange(of: scheme) { _, _ in refreshCachedEval() }
         .onChange(of: priceColorRaw) { _, _ in refreshCachedEval() }
         .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
@@ -172,6 +167,167 @@ struct FactorsView: View {
         .onChange(of: appState.workspaceGeneration) { _, _ in
             sidebarQuery = ""
             sidebarTag = nil
+            classicLibrary.select(nil)
+            classicLibrary.universeId = nil
+            classicLibrary.sourceId = nil
+            classicLibrary.window = .all
+        }
+    }
+
+    private func selectSection(_ section: FactorPageSection) {
+        if section == .mine { classicLibrary.abandonPendingTrial() }
+        appState.factorPageSection = section
+    }
+
+    @ViewBuilder
+    private var mySidebar: some View {
+        let filtered = SidebarFilter.apply(appState.factors, appState.labels, query: sidebarQuery, tag: sidebarTag)
+        LabelSidebarFilter(query: $sidebarQuery, selection: $sidebarTag,
+                           items: appState.factors, labels: appState.labels, bundle: bundle)
+        List(selection: Binding(
+            get: { listSelection },
+            set: { select($0) }
+        )) {
+            ForEach(FactorCategory.groups(filtered.visible)) { group in
+                Section {
+                    ForEach(group.factors) { factor in
+                        FactorRow(
+                            factor: factor,
+                            isComparing: comparing,
+                            isIncludedInCompare: comparing
+                                ? appState.compareFactorIds.contains(factor.id)
+                                : appState.selectedFactorId == factor.id,
+                            canToggleCompare: comparing || appState.selectedFactorId != factor.id
+                        ) { [appState, id = factor.id] in
+                            appState.toggleCompareFactor(id)
+                        }
+                        .equatable()
+                        .tag(factor.id)
+                    }
+                } header: {
+                    Text(verbatim: FactorCategory.name(group.tag))
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.list: $0] }
+
+        LabelSidebarArchive(items: filtered.archived, select: { select([$0.id]) }) { factor in
+            FactorRow(factor: factor, canToggleCompare: false)
+        }
+    }
+
+    private func detailBody(@ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 24, content: content)
+            .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.detailBody: $0] }
+            .padding(.horizontal, Self.detailHorizontalPadding)
+            .padding(.vertical, 28)
+            .frame(maxWidth: 1000, alignment: .leading)
+            .frame(maxWidth: .infinity)
+    }
+
+    private struct CatalogLoad: Equatable {
+        let scope: ClassicFactorLibrary.CatalogScope
+        let retry: Int
+    }
+
+    private var classicUniverse: UniverseInfo? {
+        appState.workspace?.universe(classicLibrary.universeId) ?? appState.effectiveEvalUniverse
+    }
+
+    private var classicSources: [SourceInfo] {
+        appState.sources(forMarket: classicUniverse?.market).filter { $0.frequency == "1d" }
+    }
+
+    private var classicDefaultSource: String? {
+        let primary = appState.primarySource(forMarket: classicUniverse?.market)
+        return classicSources.first { $0.id == primary }?.id ?? classicSources.first?.id
+    }
+
+    private var catalogScope: ClassicFactorLibrary.CatalogScope {
+        let source = classicSources.first { $0.id == classicLibrary.sourceId }?.id ?? classicDefaultSource
+        return .init(workspaceGeneration: appState.workspaceGeneration,
+                     dataRevision: appState.dataRevision, sourceId: source)
+    }
+
+    private var catalogLoad: CatalogLoad? {
+        guard appState.factorPageSection == .classic, appState.isConnected, appState.client.isReady,
+              !appState.isSwitchingWorkspace, !appState.isWorkspaceHandoff else { return nil }
+        return .init(scope: catalogScope, retry: catalogRetry)
+    }
+
+    private var classicTrialKey: FactorEvaluationKey? {
+        guard let factor = classicLibrary.selected(in: catalogScope), let sourceId = catalogScope.sourceId else { return nil }
+        let scope = FactorEvaluationScope(
+            workspaceGeneration: catalogScope.workspaceGeneration, dataRevision: catalogScope.dataRevision,
+            universeId: classicUniverse?.id, sourceId: sourceId,
+            window: classicLibrary.window.range(endingAt: appState.workspaceDataEnd)
+        )
+        return FactorEvaluationKey(scope: scope, factorId: factor.id)
+    }
+
+    private var displayedEvaluation: DisplayedFactorEvaluation? {
+        guard appState.factorPageSection == .classic else { return appState.displayedFactorEvaluation }
+        guard let factor = classicLibrary.selected(in: catalogScope), let key = classicTrialKey,
+              let result = classicLibrary.result(for: key) else { return nil }
+        return DisplayedFactorEvaluation(key: key, result: result, factorName: factor.name,
+                                         universeName: appState.universeName(result.universeId), window: classicLibrary.window)
+    }
+
+    @ViewBuilder
+    private var classicDetail: some View {
+        if let factor = classicLibrary.selected(in: catalogScope) {
+            let adopted = appState.factors.contains { $0.id == factor.id }
+            detailBody {
+                ClassicFactorDefinition(factor: factor, adopted: adopted,
+                                        adopting: classicLibrary.adoptingIds.contains(factor.id),
+                                        error: classicLibrary.adoptionError) {
+                    Task { await classicLibrary.adopt(factor, appState: appState) }
+                }
+                Divider()
+                classicPerformance(factor)
+            }
+        } else {
+            ContentUnavailableView {
+                Label {
+                    Text("选择一个经典因子", bundle: bundle)
+                } icon: {
+                    Image(systemName: "function")
+                }
+            }
+            .padding(.top, 120)
+        }
+    }
+
+    private func classicPerformance(_ factor: ClassicFactor) -> some View {
+        let key = classicTrialKey
+        let running = key.map(classicLibrary.isRunning) ?? false
+        return VStack(alignment: .leading, spacing: 16) {
+            scopeControls
+            HStack {
+                Button {
+                    guard let key else { return }
+                    Task { await classicLibrary.tryFactor(factor, key: key, appState: appState) }
+                } label: {
+                    Text("试跑", bundle: bundle)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!factor.isSupported || key == nil || running || catalogLoad == nil)
+                if factor.isSupported && key == nil {
+                    Text("试跑需要日线数据源", bundle: bundle).foregroundStyle(.secondary)
+                }
+                if running { ProgressView().controlSize(.small) }
+            }
+            if let error = classicLibrary.trialError ?? selectedHorizon?.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(QB.statusError)
+                    .textSelection(.enabled)
+            }
+            if let display = displayedEvaluation {
+                EvaluationMetrics(horizon: selectedHorizon, isLoading: false, bundle: bundle)
+                charts(display)
+            }
         }
     }
 
@@ -264,7 +420,7 @@ struct FactorsView: View {
                 .font(.callout)
             }
             if isLoading || display != nil {
-                EvaluationMetrics(horizon: selectedHorizon, isLoading: isLoading)
+                EvaluationMetrics(horizon: selectedHorizon, isLoading: isLoading, bundle: bundle)
                     .opacity(isPrevious && !isLoading ? 0.5 : 1)
             }
             if let display {
@@ -277,31 +433,64 @@ struct FactorsView: View {
         }
     }
 
-    /// 标的池，数据源，时间窗. Changing any of them re-evaluates.
+    /// My factors retain live evaluation on scope changes. The library waits for the trial action.
     private var scopeControls: some View {
-        let universe = appState.effectiveEvalUniverse
-        let sources = appState.sources(forMarket: universe?.market)
-        let primary = appState.defaultEvalSourceId
-        let universePicker = Picker("标的池", selection: Binding(
+        let isClassic = appState.factorPageSection == .classic
+        let universe = isClassic ? classicUniverse : appState.effectiveEvalUniverse
+        let sources = isClassic ? classicSources : appState.sources(forMarket: universe?.market)
+        let primary = isClassic ? classicDefaultSource : appState.defaultEvalSourceId
+        let universePicker = Picker(selection: Binding(
             get: { universe?.id },
-            set: { appState.evalUniverseId = $0; appState.evalSourceId = nil; reevaluate() }
+            set: { id in
+                if isClassic {
+                    classicLibrary.universeId = id
+                    classicLibrary.sourceId = nil
+                    classicLibrary.invalidateTrial()
+                } else {
+                    appState.evalUniverseId = id
+                    appState.evalSourceId = nil
+                    reevaluate()
+                }
+            }
         )) {
             ForEach(appState.workspace?.universes ?? []) { u in Text(verbatim: u.name).tag(Optional(u.id)) }
+        } label: {
+            Text("标的池", bundle: bundle)
         }
         .fixedSize()
-        let sourcePicker = Picker("数据源", selection: Binding(
-            get: { appState.evalSourceId },
-            set: { appState.evalSourceId = $0; reevaluate() }
+        let sourcePicker = Picker(selection: Binding(
+            get: { isClassic ? sources.first { $0.id == classicLibrary.sourceId }?.id : appState.evalSourceId },
+            set: { id in
+                if isClassic {
+                    classicLibrary.sourceId = id
+                    classicLibrary.invalidateTrial()
+                } else {
+                    appState.evalSourceId = id
+                    reevaluate()
+                }
+            }
         )) {
             Text(verbatim: appState.sourceName(primary)).tag(String?.none)
             ForEach(sources.filter { $0.id != primary }) { s in Text(verbatim: s.name).tag(Optional(s.id)) }
+        } label: {
+            Text("数据源", bundle: bundle)
         }
         .fixedSize()
-        let windowPicker = Picker("时间窗", selection: Binding(
-            get: { appState.evalWindow },
-            set: { appState.evalWindow = $0; reevaluate() }
+        let windowPicker = Picker(selection: Binding(
+            get: { isClassic ? classicLibrary.window : appState.evalWindow },
+            set: { window in
+                if isClassic {
+                    classicLibrary.window = window
+                    classicLibrary.invalidateTrial()
+                } else {
+                    appState.evalWindow = window
+                    reevaluate()
+                }
+            }
         )) {
-            ForEach(EvalWindow.allCases) { Text($0.label).tag($0) }
+            ForEach(EvalWindow.allCases) { Text($0.label(in: bundle)).tag($0) }
+        } label: {
+            Text("时间窗", bundle: bundle)
         }
         .pickerStyle(.segmented)
         .fixedSize()
@@ -309,7 +498,7 @@ struct FactorsView: View {
 #if DEBUG
         .layoutProbe("factor-scope-window")
 #endif
-        let isLoading = comparing && appState.isCorrelating
+        let isLoading = !isClassic && comparing && appState.isCorrelating
         let menuRow = HStack(spacing: ScopeLayout.spacing) {
             universePicker
             sourcePicker
@@ -404,6 +593,7 @@ struct FactorsView: View {
     }
 
     struct EvaluationMetrics: View {
+        @Environment(\.factorPageBundle) private var bundle
         let isLoading: Bool
         let values: Values?
         let rankIcBadge: String?
@@ -419,25 +609,25 @@ struct FactorsView: View {
             let longShortAnnualColor: Color
 
             init(rankIc: Double?, rankIcir: Double?, icPositiveRatio: Double?, longShortAnnual: Double?,
-                 turnover: Double?, days: Int) {
+                 turnover: Double?, days: Int, bundle: Bundle = .main) {
                 self.rankIc = rankIc.map { String(format: "%+.3f", $0) } ?? "—"
                 self.rankIcir = rankIcir.map { String(format: "%.2f", $0) } ?? "—"
                 self.icPositiveRatio = icPositiveRatio.map { QB.pct($0, digits: 0) } ?? "—"
                 self.longShortAnnual = longShortAnnual.map { QB.signedPct($0, digits: 1) } ?? "—"
                 self.turnover = turnover.map { QB.pct($0, digits: 1) } ?? "—"
-                self.days = String(localized: "\(days) 日")
+                self.days = String(localized: "\(days) 日", bundle: bundle)
                 rankIcColor = rankIc.map(QB.signColor) ?? .primary
                 longShortAnnualColor = longShortAnnual.map(QB.signColor) ?? .primary
             }
         }
 
-        init(horizon: FactorHorizon?, isLoading: Bool) {
+        init(horizon: FactorHorizon?, isLoading: Bool, bundle: Bundle = .main) {
             self.isLoading = isLoading
             let available = horizon?.error == nil ? horizon : nil
             values = horizon.map {
                 Values(rankIc: available?.rankIc, rankIcir: available?.rankIcir,
                        icPositiveRatio: available?.icPositiveRatio, longShortAnnual: available?.longShortAnnual,
-                       turnover: available?.turnover, days: $0.days)
+                       turnover: available?.turnover, days: $0.days, bundle: bundle)
             }
             rankIcBadge = available?.rankIcTStatNW.map { String(format: "t=%.2f", $0) }
         }
@@ -481,9 +671,10 @@ struct FactorsView: View {
                             }
                         MetricTile(label: "Rank ICIR", value: values.rankIcir)
                         MetricTile(label: "IC > 0", value: values.icPositiveRatio)
-                        MetricTile(label: String(localized: "多空年化"), value: values.longShortAnnual, color: values.longShortAnnualColor)
-                        MetricTile(label: String(localized: "日均换手"), value: values.turnover)
-                        MetricTile(label: String(localized: "预测期"), value: values.days)
+                        MetricTile(label: String(localized: "多空年化", bundle: bundle), value: values.longShortAnnual, color: values.longShortAnnualColor)
+                        MetricTile(label: String(localized: "日均换手", bundle: bundle), value: values.turnover)
+                        MetricTile(label: String(localized: "预测期", bundle: bundle),
+                                   value: values.days)
                     }
                     .frame(height: 76)
                 }
@@ -514,14 +705,14 @@ struct FactorsView: View {
 
     private func charts(_ display: DisplayedFactorEvaluation) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            ChartCard(title: String(localized: "分组净值")) {
+            ChartCard(title: String(localized: "分组净值", bundle: bundle)) {
                 HStack(spacing: 12) {
                     ForEach(0..<5, id: \.self) { i in
                         LegendItem(label: "Q\(i + 1)", color: quantileColors[i])
                     }
                 }
             } content: {
-                NativeChart(model: quantileChart, title: String(localized: "分组净值"), pointer: quantilePointer)
+                NativeChart(model: quantileChart, title: String(localized: "分组净值", bundle: bundle), pointer: quantilePointer)
                     .equatable()
                     .frame(height: 260)
                     .accessibilityIdentifier("factor-quantile-chart")
@@ -540,10 +731,10 @@ struct FactorsView: View {
             }
 
             HStack(alignment: .top, spacing: 14) {
-                ChartCard(title: String(localized: "月度 Rank IC")) {
+                ChartCard(title: String(localized: "月度 Rank IC", bundle: bundle)) {
                     EmptyView()
                 } content: {
-                    NativeChart(model: icChart, title: String(localized: "月度 Rank IC"))
+                    NativeChart(model: icChart, title: String(localized: "月度 Rank IC", bundle: bundle))
                         .equatable()
                         .frame(height: 180)
                         .accessibilityIdentifier("factor-monthly-ic-chart")
@@ -551,10 +742,10 @@ struct FactorsView: View {
                         .layoutProbe("factor-monthly-ic-chart", titles: [icChart.accessibilityValue])
 #endif
                 }
-                ChartCard(title: String(localized: "分组年化")) {
+                ChartCard(title: String(localized: "分组年化", bundle: bundle)) {
                     EmptyView()
                 } content: {
-                    NativeChart(model: annualizedChart, title: String(localized: "分组年化"))
+                    NativeChart(model: annualizedChart, title: String(localized: "分组年化", bundle: bundle))
                         .equatable()
                         .frame(height: 180)
                         .accessibilityIdentifier("factor-annualized-chart")
@@ -590,7 +781,7 @@ struct FactorsView: View {
     }
 
     private func refreshCachedEval() {
-        guard let batch = appState.factorEval, let ev = selectedHorizon, ev.error == nil else {
+        guard let batch = displayedEvaluation?.result, let ev = selectedHorizon, ev.error == nil else {
             quantileChart = NativeChartModel(yAxis: .multiple)
             icChart = NativeChartModel(yAxis: .fixed2)
             annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
@@ -956,6 +1147,7 @@ struct NewFactorSheet: View {
 /// What the factor is, as facts: name, formula, fields it reads, type.
 private struct FactorDefinition: View {
     let factor: FactorSpec
+    @Environment(\.factorPageBundle) private var bundle
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -999,7 +1191,8 @@ private struct FactorDefinition: View {
             }
 
             FlowLayout {
-                FactTag(text: factor.isCrossSectional ? String(localized: "截面") : String(localized: "时序"))
+                FactTag(text: factor.isCrossSectional ? String(localized: "截面", bundle: bundle)
+                    : String(localized: "时序", bundle: bundle))
                 ForEach(factor.requires ?? [], id: \.self) { field in
                     FactTag(text: field, mono: true, truncates: true)
                 }

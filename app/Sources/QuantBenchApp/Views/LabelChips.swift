@@ -15,17 +15,19 @@ struct LabelSidebarFilter: View {
     @Binding var selection: String?
     private let tags: [String]
     private let counts: LabelFilterCounts
+    private let bundle: Bundle
     @State private var cardState = LabelFilterCardState()
     #if DEBUG
     @Environment(\.offscreenLabelFilterCard) private var offscreenCard
     #endif
 
     init<Item: SidebarItem>(query: Binding<String>, selection: Binding<String?>,
-                            items: [Item], labels: [LabelKey: ResearchLabel]) {
+                            items: [Item], labels: [LabelKey: ResearchLabel], bundle: Bundle = .main) {
         _query = query
         _selection = selection
         tags = SidebarFilter.tags(in: items, labels: labels)
         counts = LabelFilterCounts(items: items, labels: labels)
+        self.bundle = bundle
     }
 
     private var card: LabelFilterCardState {
@@ -85,7 +87,7 @@ struct LabelSidebarFilter: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            TextField("搜索", text: $query)
+            TextField(text: $query) { Text("搜索", bundle: bundle) }
                 .textFieldStyle(.plain)
             if !query.isEmpty {
                 Button {
@@ -195,6 +197,7 @@ private struct TagChip<Content: View>: View {
 
 struct LabelSidebarArchive<Item: Identifiable & SidebarItem, Row: View>: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.factorPageBundle) private var factorPageBundle
     @State private var expanded = false
     @State private var contentHeight: CGFloat?
     let items: [Item]
@@ -211,7 +214,7 @@ struct LabelSidebarArchive<Item: Identifiable & SidebarItem, Row: View>: View {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .imageScale(.small)
                         .accessibilityHidden(true)
-                    Text("已归档（\(items.count)）")
+                    Text("已归档（\(items.count)）", bundle: factorPageBundle)
                     Spacer()
                 }
                 .padding(.horizontal, 14)
@@ -266,6 +269,7 @@ struct LabelSidebarArchive<Item: Identifiable & SidebarItem, Row: View>: View {
 
 struct LabelArchiveButton: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.factorPageBundle) private var factorPageBundle
     let key: LabelKey
 
     var body: some View {
@@ -276,7 +280,11 @@ struct LabelArchiveButton: View {
             if archived {
                 Label("恢复", systemImage: "arrow.uturn.backward")
             } else {
-                Label("归档", systemImage: "archivebox")
+                Label {
+                    Text("归档", bundle: factorPageBundle)
+                } icon: {
+                    Image(systemName: "archivebox")
+                }
             }
         }
         .buttonStyle(.bordered)
@@ -286,6 +294,7 @@ struct LabelArchiveButton: View {
 
 struct LabelEditor: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.factorPageBundle) private var factorPageBundle
     @State private var editing = false
     @State private var draft = ""
     @State private var error: LabelTagValidation?
@@ -317,8 +326,12 @@ struct LabelEditor: View {
                         focused = true
                     } label: {
                         TagChip(selected: false) {
-                            Label("标签", systemImage: "plus")
-                                .fixedSize()
+                            Label {
+                                Text("标签", bundle: factorPageBundle)
+                            } icon: {
+                                Image(systemName: "plus")
+                            }
+                            .fixedSize()
                         }
                     }
                     .buttonStyle(.plain)
