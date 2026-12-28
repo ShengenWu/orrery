@@ -266,13 +266,22 @@ extension AlpacaTests {
                         window.close()
                     }
                     let host = controller.view
-                    host.layoutSubtreeIfNeeded()
-                    try await Task.sleep(for: .milliseconds(100))
+                    let statusLayout = name.hasPrefix("status")
+                    let required = ["curated-list", "curated-symbols", "curated-notice", "curated-notice-text"]
+                    // SwiftUI publishes anchor preferences asynchronously. On busy CI
+                    // hosts a fixed delay can elapse before the first layout callback.
+                    let deadline = ContinuousClock.now + .seconds(30)
+                    repeat {
+                        host.superview?.layoutSubtreeIfNeeded()
+                        host.layoutSubtreeIfNeeded()
+                        if statusLayout && required.allSatisfy({ bounds[$0] != nil }) { break }
+                        try await Task.sleep(for: .milliseconds(statusLayout ? 30 : 100))
+                    } while statusLayout && ContinuousClock.now < deadline
                     host.layoutSubtreeIfNeeded()
                     let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                     host.cacheDisplay(in: host.bounds, to: bitmap)
                     #expect(bitmap.size == frame.size)
-                    if name.hasPrefix("status") {
+                    if statusLayout {
                         let list = try #require(bounds["curated-list"])
                         let symbols = try #require(bounds["curated-symbols"])
                         let notice = try #require(bounds["curated-notice"])
