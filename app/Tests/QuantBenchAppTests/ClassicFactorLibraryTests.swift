@@ -128,8 +128,12 @@ struct ClassicFactorLibraryTests {
             let bundle = try checking("Load factor screenshot bundle \(language)") {
                 try compiled.bundle(for: language)
             }
+            for key in ["我的", "经典库", "搜索经典因子", "暂不支持", "收入我的因子", "试跑"] {
+                #expect(bundle.localizedString(forKey: key, value: "__missing__", table: nil) != "__missing__")
+            }
             for scheme in [ColorScheme.light, .dark] {
                 let style = scheme == .light ? "light" : "dark"
+                var renderedStates: Set<Data> = []
                 for mode in ["mine", "trial", "unsupported"] {
                     fixture.state.factorPageSection = mode == "mine" ? .mine : .classic
                     fixture.state.isConnected = mode != "mine"
@@ -147,7 +151,8 @@ struct ClassicFactorLibraryTests {
                     let context = "\(language) \(style) \(mode)"
                     let shot: (image: CGImage, png: Data)
                     do {
-                        shot = try await screenshot(fixture: fixture, language: language, scheme: scheme, bundle: bundle)
+                        shot = try await screenshot(fixture: fixture, language: language, scheme: scheme, bundle: bundle,
+                                                    expectsChart: mode != "unsupported")
                     } catch {
                         throw ScreenshotFailure(stage: "\(context) bitmap capture", cause: error)
                     }
@@ -155,7 +160,9 @@ struct ClassicFactorLibraryTests {
                         let file = output.appending(component: "factor-\(language)-\(style)-\(mode).png")
                         try checking("Write \(file.lastPathComponent)") { try shot.png.write(to: file, options: .atomic) }
                     }
-                    guard language == "en", scheme == .light else { continue }
+                    #expect(renderedStates.insert(shot.png).inserted, "Distinct bitmap for \(context)")
+                    // Match the export screenshot test. Vision runs as part of local PNG evidence capture.
+                    guard output != nil, language == "en", scheme == .light else { continue }
                     let strings = try checking("\(context) Vision text recognition") {
                         try recognizedText(in: shot.image)
                     }
@@ -194,9 +201,10 @@ struct ClassicFactorLibraryTests {
     }
 
     private func screenshot(fixture: Fixture, language: String, scheme: ColorScheme,
-                            bundle: Bundle) async throws -> (image: CGImage, png: Data) {
+                            bundle: Bundle, expectsChart: Bool) async throws -> (image: CGImage, png: Data) {
         let size = CGSize(width: 1280, height: 1080)
         let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        var frames: [String: CGRect] = [:]
         let controller = NSHostingController(rootView:
             FactorsView(classicLibrary: fixture.library)
                 .environmentObject(fixture.state)
@@ -206,6 +214,7 @@ struct ClassicFactorLibraryTests {
                 .environment(\.factorPageBundle, bundle)
                 .frame(width: size.width, height: size.height)
                 .background(Color(nsColor: .windowBackgroundColor))
+                .modifier(LayoutProbeObserver { _, measured in frames = measured })
         )
         let frame = CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size)
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -233,11 +242,21 @@ struct ClassicFactorLibraryTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         let view = controller.view
+        let section = try #require(frames["factor-page-section"])
+        let isClassic = fixture.state.factorPageSection == .classic
+        let search = try #require(frames[isClassic ? "classic-sidebar-search" : "labels-sidebar-search"])
+        let filter = try #require(frames[isClassic ? "classic-sidebar-filter" : "labels-filter-card-button"])
+        #expect(section.maxY <= search.minY)
+        #expect(search.maxX <= filter.minX)
+        #expect(abs(search.midY - filter.midY) < 3)
+        #expect((frames["factor-quantile-chart"] != nil) == expectsChart)
         let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: bitmap)
         #expect(bitmap.size == size)
         let image = try #require(bitmap.cgImage)
         let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        let decoded = try #require(NSBitmapImageRep(data: png))
+        #expect(decoded.pixelsWide == image.width && decoded.pixelsHigh == image.height)
         return (image, png)
     }
 
