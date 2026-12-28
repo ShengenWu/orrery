@@ -4,6 +4,7 @@ struct HorizonStrip: View {
     let batch: FactorHorizonBatch
     let selectedDays: Int
     let onSelect: (Int) -> Void
+    @Environment(\.factorPageBundle) private var bundle
 
     private var largestRankIc: Double {
         batch.horizons.compactMap(\.rankIc).map(abs).max() ?? 0
@@ -22,11 +23,11 @@ struct HorizonStrip: View {
                 let button = Button(action: select) {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 4) {
-                            Text("\(days) 日").font(.callout.weight(.medium))
+                            Text("\(days) 日", bundle: bundle).font(.callout.weight(.medium))
                             Spacer(minLength: 0)
                             if available {
                                 let turnover = row?.turnover.map { QB.pct($0, digits: 1) } ?? "—"
-                                Text("换手 \(turnover)").font(.caption).foregroundStyle(.secondary)
+                                Text("换手 \(turnover)", bundle: bundle).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         HStack(alignment: .firstTextBaseline, spacing: 6) {

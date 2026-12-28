@@ -340,6 +340,7 @@ struct NativeChartPlot {
 struct NativeChart: View, Equatable {
     let model: NativeChartModel
     let title: String
+    @Environment(\.locale) private var locale
 
     var body: some View {
         Canvas { context, size in
@@ -479,7 +480,7 @@ struct NativeChart: View, Equatable {
         case .time:
             let dates = Date(timeIntervalSinceReferenceDate: domain.lowerBound)...Date(timeIntervalSinceReferenceDate: domain.upperBound)
             for tick in NativeChartMath.timeTicks(domain: dates, plotWidth: rect.width) {
-                var format = Date.FormatStyle.dateTime.year()
+                var format = Date.FormatStyle.dateTime.locale(locale).year()
                 format.timeZone = NativeChartMath.utc
                 if tick.showsMonth { format = format.month(.abbreviated) }
                 let x = plot.x(tick.date.timeIntervalSinceReferenceDate)

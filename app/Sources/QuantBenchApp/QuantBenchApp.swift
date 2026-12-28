@@ -313,6 +313,7 @@ final class AppState: ObservableObject {
 
     @Published var workspace: WorkspaceInfo?
     @Published var selectedTab: SidebarTab = .factors
+    @Published var factorPageSection: FactorPageSection = .mine
 
     /// Sources with fields and coverage (probing starts adapters, so this loads with the 数据 page).
     @Published var sources: [SourceInfo] = []
@@ -620,6 +621,7 @@ final class AppState: ObservableObject {
         pendingLabelEdits = [:]
         labelWriteRevisions = [:]
         selectedFactorId = nil
+        factorPageSection = .mine
         displayedFactorEvaluation = nil
         invalidateFactorEvaluation()
         evalUniverseId = nil
@@ -1379,6 +1381,15 @@ final class AppState: ObservableObject {
         isCorrelating = false
     }
 
+    func applyClassicAdoption(_ factor: FactorSpec) {
+        if let index = factors.firstIndex(where: { $0.id == factor.id }) {
+            if factors[index] != factor { factors[index] = factor }
+        } else {
+            factors.append(factor)
+            factors.sort { $0.id < $1.id }
+        }
+    }
+
     private func invalidateFactorEvaluation() {
         factorEvalGen &+= 1
         activeFactorEvaluation = nil
@@ -1398,13 +1409,14 @@ final class AppState: ObservableObject {
     }
 
     func warmSelectedFactorIfNeeded() async {
-        guard canUseWorkspace, selectedTab == .factors, compareFactorIds.count < 2,
+        guard canUseWorkspace, selectedTab == .factors, factorPageSection == .mine, compareFactorIds.count < 2,
               let key = selectedFactorEvaluationKey, activeFactorEvaluation?.key != key else { return }
         if displayCachedEvaluation(for: key) { return }
         await evaluateSelectedFactor(factorId: key.factorId)
     }
 
     private func refreshFactorPage() async {
+        guard factorPageSection == .mine else { return }
         if compareFactorIds.count >= 2 {
             await correlateFactors(compareFactorIds)
         } else if let selectedFactorId {
@@ -1565,7 +1577,7 @@ final class AppState: ObservableObject {
     }
 
     /// Latest date any registered source has (for relative windows); falls back to today.
-    private var workspaceDataEnd: String {
+    var workspaceDataEnd: String {
         let ends = (sources.isEmpty ? workspace?.sources ?? [] : sources).compactMap { $0.coverage?.dateRange.last }
         return ends.max() ?? QB.localToday()
     }
@@ -1734,6 +1746,7 @@ final class AppState: ObservableObject {
         switch action.target {
         case .factor(let id):
             compareFactorIds = []
+            factorPageSection = .mine
             selectedTab = .factors
             workspaceTask { _ in await self.evaluateSelectedFactor(factorId: id) }
         case .run(let id):
@@ -1797,7 +1810,6 @@ final class AppState: ObservableObject {
               let type = obj["type"] as? String else { return }
         switch type {
         case "factor_registered":
-            factorDataDidChange()
             let fObj = obj["factor"] as? [String: Any]
             let fid = (fObj?["id"] as? String) ?? ""
             let fname = (fObj?["name"] as? String) ?? fid
@@ -1805,7 +1817,14 @@ final class AppState: ObservableObject {
             if !fid.isEmpty {
                 recordAgentAction(AgentActionEvent(label: fname, iconName: "function", target: .factor(fid)))
             }
-            workspaceTask { _ in await self.refreshAll() }
+            if fid.hasPrefix("classic."), let fObj,
+               let data = try? JSONSerialization.data(withJSONObject: fObj),
+               let factor = try? JSONDecoder().decode(FactorSpec.self, from: data) {
+                applyClassicAdoption(factor)
+            } else {
+                factorDataDidChange()
+                workspaceTask { _ in await self.refreshAll() }
+            }
         case "run_completed":
             let rObj = obj["run"] as? [String: Any]
             let rid = (rObj?["run_id"] as? String) ?? ""
@@ -1904,6 +1923,7 @@ final class AppState: ObservableObject {
         if let tid = cmd.highlightTradeId { selectedTradeId = tid }
         if let ids = cmd.compareFactorIds, ids.count >= 2 {
             if cmd.tab == nil { selectedTab = .factors }
+            if selectedTab == .factors { factorPageSection = .mine }
             workspaceTask { _ in await self.correlateFactors(ids) }
         }
         if let ids = cmd.compareRunIds, ids.count >= 2 {
@@ -1977,12 +1997,14 @@ enum EvalWindow: String, CaseIterable, Identifiable {
     case threeYears = "近 3 年"
     case oneYear = "近 1 年"
 
-    var label: String {
+    var label: String { label(in: .main) }
+
+    func label(in bundle: Bundle) -> String {
         switch self {
-        case .all: return String(localized: "全部")
-        case .fiveYears: return String(localized: "近 5 年")
-        case .threeYears: return String(localized: "近 3 年")
-        case .oneYear: return String(localized: "近 1 年")
+        case .all: return String(localized: "全部", bundle: bundle)
+        case .fiveYears: return String(localized: "近 5 年", bundle: bundle)
+        case .threeYears: return String(localized: "近 3 年", bundle: bundle)
+        case .oneYear: return String(localized: "近 1 年", bundle: bundle)
         }
     }
 
