@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreFoundation
 import SwiftUI
 import Testing
 @testable import QuantBenchApp
@@ -90,24 +91,29 @@ struct WindowHitTestingTests {
         let preferences = InMemoryTestPreferences(values: ["launchIntroPlayed": true])
         let state = makeState(in: directory, preferences: preferences)
         let clock = ManualLaunchIntroClock()
-        let window = offscreenWindow(clock.wrap(ZStack(alignment: .trailing) {
+        let window = offscreenWindow(ZStack(alignment: .trailing) {
             ScrollableDetail()
                 .frame(width: 680)
-            FloatingRailOverlay { _ in }
+            clock.wrap(FloatingRailOverlay { _ in })
         }
         .environmentObject(state)
-        .defaultAppStorage(preferences)))
+        .defaultAppStorage(preferences))
         defer { close(window) }
         let content = try #require(window.contentView)
         clock.render(in: content)
         clock.advance(to: 550, in: content)
         try #require(state.introFinished, "Quick veil finishes")
+        try await finishWindowUpdate()
+        clock.render(in: content)
+        try #require(introInput(in: content) == nil, "Quick veil input monitor retires")
+
         let location = NSPoint(x: 900, y: 450)
         let detail = try #require(descendants(of: content).compactMap { $0 as? NSScrollView }.first { scroll in
             scroll.bounds.contains(scroll.convert(location, from: nil))
                 && (scroll.documentView?.bounds.height ?? 0) > scroll.contentView.bounds.height
         })
-        let before = detail.contentView.bounds.origin.y
+        let clip = detail.contentView
+        let before = clip.bounds.origin.y
         let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line,
                                         wheelCount: 1, wheel1: -8, wheel2: 0, wheel3: 0))
         // A CG-backed event with no associated window flips Y against the primary display.
@@ -117,13 +123,43 @@ struct WindowHitTestingTests {
         try #require(event.type == .scrollWheel)
         try #require(event.windowNumber == 0)
         try #require(event.locationInWindow == location)
-        for _ in 0..<4 where detail.contentView.bounds.origin.y == before {
-            window.sendEvent(event)
-            try await Task.sleep(for: .milliseconds(50))
+        let (changes, boundsChanged) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        clip.postsBoundsChangedNotifications = true
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: clip, queue: nil
+        ) { _ in
+            boundsChanged.yield(())
         }
-        let after = detail.contentView.bounds.origin.y
+        let deadline = DispatchWorkItem { boundsChanged.finish() }
+        defer {
+            deadline.cancel()
+            boundsChanged.finish()
+            NotificationCenter.default.removeObserver(observer)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: deadline)
+        window.sendEvent(event)
+        if clip.bounds.origin.y <= before {
+            for await _ in changes {
+                if clip.bounds.origin.y > before { break }
+            }
+        }
+        let after = clip.bounds.origin.y
         print("Detail scroll offset after wheel: \(before) -> \(after)")
         #expect(after > before, "Detail scroll offset after wheel: \(before) -> \(after)")
+    }
+
+    private func finishWindowUpdate() async throws {
+        // SwiftUI can finish the intro during layout while AppKit still has pending window updates.
+        await withCheckedContinuation { continuation in
+            let observer = CFRunLoopObserverCreateWithHandler(
+                nil, CFRunLoopActivity.beforeWaiting.rawValue, false, CFIndex.max
+            ) { observer, _ in
+                CFRunLoopObserverInvalidate(observer)
+                continuation.resume()
+            }
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        }
+        try Task.checkCancellation()
     }
 
     private enum Launch: CaseIterable {
