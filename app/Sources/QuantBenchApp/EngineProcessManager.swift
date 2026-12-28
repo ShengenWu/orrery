@@ -83,6 +83,12 @@ final class EngineProcessManager {
     var resolvedQbBinary: URL? { resolvedBinary }
     var managedEnginePID: pid_t? { managedProcess?.pid }
 
+    // Bind control to this child so a delayed Keychain read cannot target a new workspace.
+    func alpacaSender() -> ((Data) async -> Bool)? {
+        guard let child = managedProcess, managedConnection != nil else { return nil }
+        return { [weak child] frame in await child?.send(frame) ?? false }
+    }
+
     enum WorkspaceTrustAction: Sendable {
         case trust(expectedSha256: String?)
         case untrust
@@ -328,7 +334,7 @@ final class EngineProcessManager {
             startup = continuation
             let id = UUID()
             do {
-                var arguments = ["serve", "--workspace", workspace.path, "--exit-on-stdin-eof"]
+                var arguments = ["serve", "--workspace", workspace.path, "--exit-on-stdin-eof", "--alpaca-stdin"]
                 if initIfMissing { arguments.append("--init-if-missing") }
                 managedProcess = try ManagedEngineChild(
                     id: id, binary: binary, arguments: arguments, logFD: log.fileDescriptor,
@@ -640,6 +646,8 @@ private final class ManagedEngineChild: @unchecked Sendable {
         }
         do {
             try Self.check(fcntl(output.read, F_SETFL, O_NONBLOCK) == 0 ? 0 : errno)
+            try Self.check(fcntl(input.write, F_SETNOSIGPIPE, 1) == 0 ? 0 : errno)
+            try Self.check(fcntl(input.write, F_SETFL, O_NONBLOCK) == 0 ? 0 : errno)
             pid = try Self.spawn(binary: binary, arguments: arguments, input: input.read,
                                  output: output.write, log: logFD)
         } catch {
@@ -691,6 +699,7 @@ private final class ManagedEngineChild: @unchecked Sendable {
     private func beginStopping() {
         guard !finished, stopDeadline == nil else { return }
         stopDeadline = .now() + .seconds(5)
+        endControls()
         close(inputFD)
         signalGroup(SIGTERM)
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -766,8 +775,63 @@ private final class ManagedEngineChild: @unchecked Sendable {
                 if errno != EAGAIN && errno != EWOULDBLOCK { outputSource?.cancel() }
                 return
             }
-            if let result = parseHandshake(chunk.prefix(count)) { onHandshake(result) }
+            if handshake != nil {
+                if let result = parseHandshake(chunk.prefix(count)) { onHandshake(result) }
+            } else {
+                consumeReplies(chunk.prefix(count))
+            }
         }
+    }
+
+    // The protocol has no request IDs. Serialize writes and retire a timed-out
+    // channel permanently so a late reply cannot acknowledge a different command.
+    private var controls: [(Data, CheckedContinuation<Bool, Never>)] = []
+    private var reply = Data()
+    private var deadline: DispatchWorkItem?
+    private var retired = false
+
+    func send(_ frame: Data) async -> Bool {
+        guard frame.count <= 4096, frame.last == 10 else { return false }
+        return await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                guard !retired, handshake == nil else { continuation.resume(returning: false); return }
+                controls.append((frame, continuation))
+                if controls.count == 1 { writeNext() }
+            }
+        }
+    }
+
+    private func writeNext() {
+        guard let (frame, _) = controls.first else { return }
+        let written = frame.withUnsafeBytes { Darwin.write(inputFD, $0.baseAddress, $0.count) }
+        guard written == frame.count else { endControls(); return }
+        let timeout = DispatchWorkItem { [weak self] in self?.endControls() }
+        deadline = timeout
+        queue.asyncAfter(deadline: .now() + 5, execute: timeout)
+    }
+
+    private func consumeReplies(_ bytes: ArraySlice<UInt8>) {
+        struct Ack: Decodable { let event: String; let ok: Bool }
+        for byte in bytes where !controls.isEmpty {
+            if byte != 10 {
+                guard reply.count < 4096 else { endControls(); return }
+                reply.append(byte)
+                continue
+            }
+            defer { reply.removeAll(keepingCapacity: true) }
+            guard let ack = try? JSONDecoder().decode(Ack.self, from: reply),
+                  ack.event == "alpaca_control" else { continue }
+            deadline?.cancel()
+            controls.removeFirst().1.resume(returning: ack.ok)
+            writeNext()
+        }
+    }
+
+    private func endControls() {
+        retired = true
+        deadline?.cancel()
+        for (_, continuation) in controls { continuation.resume(returning: false) }
+        controls.removeAll()
     }
 
     private func parseHandshake(_ chunk: ArraySlice<UInt8>) -> Result<UInt16, EngineStartError>? {
