@@ -105,7 +105,7 @@
 详见 [09-agent-native-research-coverage.md](09-agent-native-research-coverage.md) §6。
 - [x] `Sweep` 对象：参数扫描与滚动前推，结果整体呈现。
 - [x] 多重检验校正：按假设族统计试验次数与参数个数（含 [13](13-strategy-spec-v2-blueprint.md) §7 的计数规则），自动给出 Deflated Sharpe。
-  - [x] 因子评估（`evaluate`）作为试验对象落库，记录 `hypothesis_id`、表达式哈希与参数个数；课题试验次数为 `Run` 数与因子评估数之和，同时保留工作区全局累计数，防止拆分课题稀释。
+  - [x] 因子评估（`evaluate`）作为试验对象落库，记录 `hypothesis_id`、表达式哈希与参数个数；课题试验次数为 `Run` 数与该课题下因子评估数之和，未关联课题的评估不计入，同时保留工作区全局累计数，防止拆分课题稀释。
 - [x] `Hypothesis`、`Finding` 对象与研究日志：每个 `Run` 挂在假设下，失败尝试同样保留；样本外额度由人批准。
   - [x] `Factor.parent_factor_id` 派生链显式写入，不自动推断；`Run.hypothesis_id` 可选，agent 模式强制填写；不建 `Hypothesis` ↔ `Factor` 显式多对多表，由课题下的 `Run` 与因子评估反推。
 - [x] **冻结证据**：每个正式回测记录引擎版本、策略与参数哈希、逐标数据哈希和 Artifact 文件哈希，可按证据重放（[12](12-quantdinger-hands-on-comparison.md) §5.1）。
@@ -132,6 +132,14 @@
 - [x] MCP 紧凑摘要。evaluate_factor 等默认 include_series: false 避免撑爆上下文，补同源 get_guide(topic)、qb://guides/write-strategy、list_datasets，转义 qb hypothesis list 表格中的制表符与换行。新增 `qb mcp --follow-app`，随 App 切换工作区。
 - [x] 引擎报错结构化 error_code 与全链路简繁英三语翻译。
 - [x] UI 与工程微修。Agent 卡片磨砂底板加深、日线和周线成交日期用 UTC，盘中成交时间用数据源时区。因子页加载指示器占位防折行抖动、中英 README Gatekeeper 支持页链接统一、排查 Rust rust-objcopy @rpath/libLLVM.dylib 告警、后续版本递增 CFBundleVersion。
+
+## v0.1.4：原生布局、提速与回测草稿（已完成）
+- [x] App 改用系统原生双栏布局，去除分割线。四个入口和当前页列表统一放入侧栏，列表分组可折叠。
+- [x] 因子页「我的」与「经典库」共用同一套详情布局，经典因子可直接试跑。
+- [x] 基于当前运行新建回测时，继承父运行的因子、持仓数与加权方式。
+- [x] 查看因子不计入试验次数，只有关联课题的因子评估计入。
+- [x] 证券分段目录并行构建，证据有效期只解析一次。测试使用独立的读取缓存目录。
+- [x] 新增全市场回测基准 `cargo bench -p qb-backtest --bench full_market`。
 
 ## v0.2：研究图谱、高并发多 Agent/GP 引擎与量化纵深
 - [ ] Git 式全局研究谱系图 DAG。基于 Hypothesis、Factor.parent_factor_id、Run.parent_run_id 可视化因子派生与策略演化树，含参数/公式 Diff、Verdict 红绿标与失败分支，任意两节点一键进多曲线对比。
