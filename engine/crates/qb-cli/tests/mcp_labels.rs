@@ -502,6 +502,10 @@ impl CatalogFixture {
         self.response(reqwest::Method::POST, path, Some(body), status).await
     }
 
+    async fn record_count(&self) -> usize {
+        self.get("/api/v1/factor-evals", 200).await.as_array().unwrap().len()
+    }
+
     async fn eval_count(&self) -> u64 {
         self.get("/api/v1/trials", 200).await["total_evals"].as_u64().unwrap()
     }
@@ -557,7 +561,7 @@ async fn classic_catalog_http_uses_the_normal_trial_and_storage_path() {
     let trial = json!({"source_id":"prices", "forward_days":1, "quantiles":2});
     let evaluated = fixture.post(&format!("{path}/try"), trial.clone(), 200).await;
     assert_eq!(evaluated["factor_id"], id);
-    assert_eq!(fixture.eval_count().await, 1);
+    assert_eq!(fixture.eval_count().await, 0);
     let before = fixture.get("/api/v1/factors", 200).await;
     assert!(before.as_array().unwrap().iter().all(|f| f["id"] != id));
     let record_path = format!("/api/v1/factor-evals?factor_id={id}");
@@ -576,7 +580,7 @@ async fn classic_catalog_http_uses_the_normal_trial_and_storage_path() {
     let repeated = fixture.post(&format!("/api/v1/factors/{id}/evaluate"), trial, 200).await;
     assert_eq!(repeated, evaluated);
     assert_eq!(fixture.get(&record_path, 200).await, first_records);
-    assert_eq!(fixture.eval_count().await, 1);
+    assert_eq!(fixture.eval_count().await, 0);
     fixture.daemon.finish().await;
 }
 
@@ -597,7 +601,8 @@ async fn classic_catalog_cli_browses_tries_and_adopts() {
     let adopted = fixture.workspace.cli(&["factor","classic","adopt","alpha158","QTLU5"]).await;
     assert_eq!(adopted["id"], tried["factor_id"]);
     assert_eq!(adopted["source"]["expression"], entry["expression"]);
-    assert_eq!(fixture.eval_count().await, 1);
+    assert_eq!(fixture.record_count().await, 1);
+    assert_eq!(fixture.eval_count().await, 0);
     fixture.daemon.finish().await;
 }
 
@@ -669,7 +674,7 @@ async fn classic_trial_horizons_reuse_only_the_same_security_evidence() {
         let id=multi["trial"]["primary_eval_id"].as_str().unwrap().to_owned();
         assert_ne!(prior.as_ref(),Some(&id));
         prior=Some(id);
-        assert_eq!(fixture.eval_count().await,phase as u64+1);
+        assert_eq!(fixture.record_count().await,phase+1);
     }
     fixture.daemon.finish().await;
 }
