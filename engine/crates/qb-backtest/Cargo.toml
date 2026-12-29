@@ -13,3 +13,7 @@ qb-dsl.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[[bench]]
+name = "full_market"
+harness = false

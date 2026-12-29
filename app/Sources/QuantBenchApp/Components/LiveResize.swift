@@ -5,23 +5,13 @@ extension EnvironmentValues {
     @Entry var isLiveResizing = false
 }
 
-struct SidebarResizingKey: PreferenceKey {
-    static let defaultValue = false
-
-    static func reduce(value: inout Bool, nextValue: () -> Bool) {
-        if nextValue() { value = true }
-    }
-}
-
-/// Combines this window's AppKit resize notifications with its sidebar drag state.
+/// Follows this window's AppKit resize notifications.
 struct LiveResize: ViewModifier {
     @State private var windowResizing = false
-    @State private var sidebarResizing = false
 
     func body(content: Content) -> some View {
         content
-            .environment(\.isLiveResizing, windowResizing || sidebarResizing)
-            .onPreferenceChange(SidebarResizingKey.self) { sidebarResizing = $0 }
+            .environment(\.isLiveResizing, windowResizing)
             .background {
                 WindowResizeObserver { windowResizing = $0 }
                     .frame(width: 0, height: 0)

@@ -14,18 +14,19 @@ struct CardSurfaceTests {
             let source = try String(contentsOf: file, encoding: .utf8)
             #expect(!source.contains(".cardSurface()"), "Legacy surface in \(file.path)")
             let calls = source.components(separatedBy: ".formulaSurface()").count - 1
-            #expect(calls == (file.lastPathComponent == "FactorsView.swift" ? 2 : 0), "Unexpected formula surface in \(file.path)")
+            #expect(calls == (file.lastPathComponent == "FactorsView.swift" ? 1 : 0), "Unexpected formula surface in \(file.path)")
             if file.lastPathComponent == "FactorsView.swift" {
-                let definition = try #require(source.range(of: "struct FactorDefinition"))
+                let definition = try #require(source.range(of: "struct FactorDefinitionLayout"))
                 let chart = try #require(source.range(of: "private struct ChartCard"))
                 let definitionSource = String(source[definition.lowerBound..<chart.lowerBound])
-                #expect(definitionSource.components(separatedBy: ".formulaSurface()").count - 1 == 2)
-                let expression = try #require(definitionSource.range(of: "if let expr = factor.source.expr"))
-                let path = try #require(definitionSource.range(of: "else if let path = factor.source.path"))
+                #expect(definitionSource.components(separatedBy: ".formulaSurface()").count - 1 == 1)
+                let formula = try #require(definitionSource.range(of: "if let formula {"))
                 let tags = try #require(definitionSource.range(of: "FlowLayout {"))
-                #expect(String(definitionSource[expression.lowerBound..<path.lowerBound]).contains(".formulaSurface()"))
-                #expect(String(definitionSource[path.lowerBound..<tags.lowerBound]).contains(".formulaSurface()"))
+                #expect(String(definitionSource[formula.lowerBound..<tags.lowerBound]).contains(".formulaSurface()"))
                 #expect(String(source[chart.lowerBound...]).contains(fill))
+                #expect(definitionSource.contains("private struct FactorDefinition: View"))
+            } else if file.lastPathComponent == "ClassicFactorViews.swift" {
+                #expect(source.contains("FactorDefinitionLayout("))
             } else if file.lastPathComponent == "Theme.swift" {
                 let panel = try #require(source.range(of: "struct Panel<"))
                 let panelEnd = try #require(source.range(of: "extension Panel where"))

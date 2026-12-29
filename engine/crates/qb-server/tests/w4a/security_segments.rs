@@ -193,6 +193,8 @@ done
     }
     let same = state.data.segment_index("daily").unwrap();
     assert!(Arc::ptr_eq(&same, &idx));
+    // Without a directory of its own this would empty the user's cache.
+    assert!(std::env::var_os("QB_READ_CACHE_DIR").is_some());
     state.data.clear_read_cache().unwrap();
     let refreshed = state.data.segment_index("daily").unwrap();
     assert!(!Arc::ptr_eq(&idx, &refreshed));

@@ -320,6 +320,16 @@ extension View {
     func formulaSurface() -> some View {
         modifier(FormulaSurface())
     }
+
+    /// The toolbar draws a hard line above a page with no scroll view at its top edge. An empty one behind it prevents that,
+    /// but only while it can scroll and may show its indicator.
+    func softToolbarEdge() -> some View {
+        background {
+            ScrollView { Color.clear.frame(height: 1) }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
 }
 
 // MARK: - Panel

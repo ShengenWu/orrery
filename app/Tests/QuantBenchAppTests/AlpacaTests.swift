@@ -310,11 +310,7 @@ extension AlpacaTests {
                         Text("数据源", bundle: bundle).font(.title2.bold())
                         ForEach(["ready", "running", "auth"], id: \.self) { phase in
                             AlpacaCard(session: session, job: Self.status(phase), bundle: bundle,
-                                       primary: phase == "ready", refill: {})
-                                .padding(12)
-                                .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
-                                    phase == "ready" ? Color.accentColor : .secondary.opacity(0.2)))
+                                       refill: {})
                         }
                     }.frame(width: 268)
                     AlpacaFields(draft: .constant(AlpacaDraft()), session: session, replacing: nil,

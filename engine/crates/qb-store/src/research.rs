@@ -234,6 +234,7 @@ pub(crate) fn link_oos_run(
     Ok(())
 }
 
+/// A factor evaluation is a trial only under a hypothesis. Without one, someone is reading a factor.
 fn trial_counts(conn: &Connection, family: Option<&str>) -> Result<TrialCounts> {
     let (total_runs, total_evals): (u64, u64) = conn.query_row(
         "SELECT
@@ -241,7 +242,7 @@ fn trial_counts(conn: &Connection, family: Option<&str>) -> Result<TrialCounts> 
              WHERE COALESCE(purpose, 'research') = 'research'
                AND (?1 IS NULL OR hypothesis_id IN (SELECT id FROM hypotheses WHERE family = ?1))),
             (SELECT count(*) FROM factor_evals
-             WHERE purpose = 'research'
+             WHERE purpose = 'research' AND hypothesis_id IS NOT NULL
                AND (?1 IS NULL OR hypothesis_id IN (SELECT id FROM hypotheses WHERE family = ?1)))",
         [family],
         |row| Ok((row.get(0)?, row.get(1)?)),

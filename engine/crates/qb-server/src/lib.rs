@@ -3556,7 +3556,7 @@ done
                 let state = load(&workspace);
                 assert_eq!(assert_hit(&state, &request(), Actor::Human), initial);
                 assert_eq!(assert_hit(&state, &request(), Actor::Human), initial);
-                assert_eq!(state.store.trial_counts().unwrap().total_evals, 1);
+                assert_eq!(state.store.list_factor_evals(None, None).unwrap().len(), 1);
             });
         }
 
@@ -3802,7 +3802,7 @@ done
                 let state = load(&workspace);
                 assert_eq!(cold(&state), initial);
                 assert_eq!(assert_hit(&state, &req, Actor::Human), initial);
-                assert_eq!(state.store.trial_counts().unwrap().total_evals, 1);
+                assert_eq!(state.store.list_factor_evals(None, None).unwrap().len(), 1);
             });
         }
 
@@ -3822,7 +3822,7 @@ done
                     assert_eq!(first, second.join().unwrap());
                     first
                 });
-                assert_eq!(state.store.trial_counts().unwrap().total_evals, 1);
+                assert_eq!(state.store.list_factor_evals(None, None).unwrap().len(), 1);
                 drop(state);
                 assert_eq!(assert_hit(&load(&workspace), &request(), Actor::Human), result);
             });

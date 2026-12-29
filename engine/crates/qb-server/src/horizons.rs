@@ -372,7 +372,8 @@ fn primary_trial(
         .save_scoped_factor_eval(&record, &inputs.scope_key)?;
     if winner.is_none() {
         Ok(Trial {
-            counted: true,
+            // Reading a factor outside a hypothesis is recorded but is not a trial.
+            counted: request.hypothesis_id.is_some(),
             primary_eval_id: Some(record.eval_id),
         })
     } else {

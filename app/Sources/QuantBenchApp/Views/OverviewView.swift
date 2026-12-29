@@ -109,7 +109,8 @@ struct OverviewView: View {
                     archive(run)
                 }
                 .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.detailBody] = $1 }
-                .padding(24)
+                .padding(.horizontal, 32)
+                .padding(.vertical, 28)
                 .frame(maxWidth: 1200, alignment: .leading)
                 .frame(maxWidth: .infinity)
                 .onChange(of: run.runId) { _, _ in
@@ -240,7 +241,6 @@ struct OverviewView: View {
                         Text("手动")
                     }
                 }
-                Divider()
                 archiveRow("数据范围") {
                     FlowLayout {
                         ForEach(data.indices, id: \.self) { Text(verbatim: data[$0]).lineLimit(1) }
@@ -250,9 +250,7 @@ struct OverviewView: View {
                         } else if data.isEmpty { Text(verbatim: "—") }
                     }
                 }
-                Divider()
                 archiveRow("样本划分") { Text(verbatim: sample(run, full: true) ?? "—") }
-                Divider()
                 archiveRow("信号配方") {
                     let recipe = recipeTags(run) ?? []
                     FlowLayout {
@@ -263,7 +261,6 @@ struct OverviewView: View {
                     }
                     .anchorPreference(key: PageBoundsKey.self, value: .bounds) { [.strategyRecipe: $0] }
                 }
-                Divider()
                 archiveRow("组合执行") {
                     let p = run.spec?.portfolio
                     let values = [p?.directionLabel, p?.selection?.label, p?.weightingLabel,
@@ -271,7 +268,6 @@ struct OverviewView: View {
                     Text(verbatim: values.isEmpty ? "—" : values.joined(separator: "  "))
                 }
                 if parent != nil || !children.isEmpty {
-                    Divider()
                     archiveRow("实验血缘") {
                         FlowLayout {
                             if let parent { lineageParentLinks(run: run, parent: parent) }
@@ -279,7 +275,6 @@ struct OverviewView: View {
                         }
                     }
                 }
-                Divider()
                 archiveRow("过拟合审计") {
                     VStack(alignment: .leading, spacing: 4) {
                         let trials = dsrReport?.runId == run.runId ? dsrReport?.global.nTrials : nil
@@ -456,10 +451,6 @@ struct OverviewView: View {
         return (spec.specVersion ?? 1) <= 2
     }
 
-    private func canEditSignals(_ spec: StrategySpecSummary) -> Bool {
-        spec.rankSelection != nil || (spec.specVersion != 2 && !spec.signals.isEmpty)
-    }
-
     private func advancePreviewGeneration() -> UInt64 {
         previewTask?.cancel()
         previewTask = nil
@@ -524,7 +515,7 @@ struct OverviewView: View {
                     }
                     .scrollIndicators(.hidden)
                 }
-                if canPreview, let spec = baseRun.spec, canEditSignals(spec) {
+                if canPreview, let spec = baseRun.spec, spec.canEditSignals {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach($sandboxSignals) { $sig in
                             let fname = appState.factors.first(where: { $0.id == sig.factorId })?.name ?? sig.factorId
@@ -574,7 +565,6 @@ struct OverviewView: View {
                             .fixedSize()
                         }
                     }
-                    Divider()
                 }
                 if canPreview {
                     sandboxControls(baseRun: baseRun)
@@ -689,15 +679,9 @@ struct OverviewView: View {
     private func buildSandboxPayload(baseRun: BacktestRunSummary, forCommit: Bool) -> [String: Any]? {
         guard let spec = baseRun.spec, let w = baseRun.window, canPreviewSandbox(baseRun) else { return nil }
         var signals: [JSONValue]?
-        if canEditSignals(spec) {
+        if spec.canEditSignals {
             guard sandboxSignals.contains(where: { abs($0.weight) > 1e-6 }) else { return nil }
-            let originals = spec.json["signals"]?.array ?? []
-            signals = sandboxSignals.map { signal in
-                var fields = originals.first { $0.object?["factor_id"]?.string == signal.factorId }?.object ?? [:]
-                fields["factor_id"] = .string(signal.factorId)
-                fields["weight"] = .number(signal.weight)
-                return .object(fields)
-            }
+            signals = spec.signalValues(sandboxSignals.map { ($0.factorId, $0.weight) })
         }
         let note = String(localized: "沙盒调参：滑点 \(QB.num(sandboxSlippage, digits: 1)) bp")
         let stratName = forCommit ? String(localized: "\(baseRun.strategyName) (调参)") : baseRun.strategyName

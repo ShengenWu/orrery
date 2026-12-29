@@ -1373,7 +1373,9 @@ fn evaluation_scope_migrates_legacy_rows_without_reusing_them() {
     ).unwrap();
     assert_eq!(old_key, None);
     assert_eq!(store.cached_factor_eval("scope", None).unwrap(), Some(winner));
-    assert_eq!(store.trial_counts().unwrap().total_evals, 2);
+    assert_eq!(store.list_factor_evals(None, None).unwrap().len(), 2);
+    // Neither row belongs to a hypothesis, so neither is a trial, including the one saved by an older version.
+    assert_eq!(store.trial_counts().unwrap().total_evals, 0);
 }
 
 #[test]

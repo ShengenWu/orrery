@@ -615,6 +615,7 @@ pub(super) fn simulate(
 ) -> Result<SimResult> {
     let n = panel.n_symbols();
     let SettlementExpressions { rules, overlay, lifecycle, entry_atr, track_portfolio, .. } = settlement;
+    let segments = panel.segments_by_column();
     let mut lifecycle = lifecycle.map(Lifecycle::new);
     let mut book = Ledger {
         cash: settings.initial_capital,
@@ -693,7 +694,7 @@ pub(super) fn simulate(
         let completed_trades = out.trades.len();
         if boundaries.is_some(){
             for (s,pos) in book.positions.iter_mut().enumerate(){
-                if let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref())
+                if let Some(d)=segments[s].and_then(|seg|seg.dispute.as_ref())
                     && t==d.freeze_bar(panel) && let Some(price)=d.price{
                     pos.last_close=Some(price);
                     pos.last_fill=Some(price);
@@ -775,11 +776,11 @@ pub(super) fn simulate(
         }
         for (s, position) in book.positions.iter_mut().enumerate() {
             let price = fill_at(panel, panel.idx(t, s), fill_price)
-                .filter(|_| panel.segment(s).is_none() || (panel.volume[panel.idx(t,s)] > 0.0 && panel.close[panel.idx(t,s)] > 0.0))
+                .filter(|_| segments[s].is_none() || (panel.volume[panel.idx(t,s)] > 0.0 && panel.close[panel.idx(t,s)] > 0.0))
                 .filter(|_| boundaries.is_none_or(|r| t < r.ends[s]));
             fill_prices[s] = price;
             position.last_fill = price.or(position.last_fill);
-            marks[s] = if price.is_none() && panel.segment(s).is_some() {
+            marks[s] = if price.is_none() && segments[s].is_some() {
                 position.last_close.or(position.last_fill)
             } else {
                 position.last_fill.or(position.last_close)

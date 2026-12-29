@@ -243,8 +243,6 @@ struct AgentFloatingCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Divider()
-
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(appState.agentMCPStatuses) { item in
                     agentRow(item)
@@ -257,8 +255,6 @@ struct AgentFloatingCard: View {
                     .foregroundStyle(QB.statusError)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Divider()
 
             viewportPillsRow
 

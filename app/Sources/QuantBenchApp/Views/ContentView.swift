@@ -1,9 +1,8 @@
 import SwiftUI
 
-/// Rail item ids: the four pages, settings, and the bottom-left Agent ring.
+/// Shell items measured by the launch intro and the windowless layout tests.
 enum RailItem: Hashable {
     case tab(SidebarTab)
-    case settings
     case agent
 }
 
@@ -16,7 +15,7 @@ struct RailAnchorKey: PreferenceKey {
 
 /// Layout bounds read by the windowless overflow tests.
 struct PageBoundsKey: PreferenceKey {
-    enum Part { case content, chart, chartControls, viewport, detailContent, detailViewport, detailBody, strategyHeader, strategyArchive, strategyRecipe }
+    enum Part { case content, chart, chartControls, chartCanvas, viewport, detailBody, strategyHeader, strategyArchive, strategyRecipe }
 
     static let defaultValue: [Part: Anchor<CGRect>] = [:]
     static func reduce(value: inout [Part: Anchor<CGRect>], nextValue: () -> [Part: Anchor<CGRect>]) {
@@ -29,14 +28,14 @@ struct ContentView: View {
     @Environment(\.openSettings) private var openSettings
     @AppStorage("settingsTab") private var settingsTab: String = SettingsTab.general.rawValue
     @State private var chartVisited = false
+    @State private var columns = NavigationSplitViewVisibility.automatic
+    @State private var classicLibrary = ClassicFactorLibrary()
+    @State private var dataState = DataPageState()
     private let chartReplay: ChartReplayView
 
     static let minimumWindowWidth: CGFloat = 1180
-    /// Rail is 64 wide, inset 12: content starts after it and never changes width.
-    static let railWidth: CGFloat = 64
-    static let railInset: CGFloat = 12
-    static let railButtonInset: CGFloat = 8
-    static let contentLeading: CGFloat = railWidth + railInset * 2
+    static let sidebarWidth: ClosedRange<CGFloat> = 240...420
+    static let sidebarIdealWidth: CGFloat = 280
 
     init(chartReplay: ChartReplayView = ChartReplayView()) {
         self.chartReplay = chartReplay
@@ -44,36 +43,15 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            Group {
-                if !appState.isWorkspaceHandoff { page.id(appState.workspaceGeneration) }
+            NavigationSplitView(columnVisibility: $columns) {
+                PageSidebar(classicLibrary: classicLibrary, dataState: dataState, openSettingsAt: openSettings(at:))
+                    .navigationSplitViewColumnWidth(min: Self.sidebarWidth.lowerBound, ideal: Self.sidebarIdealWidth,
+                                                    max: Self.sidebarWidth.upperBound)
+            } detail: {
+                detail
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: StatusBanner.insetEdge, spacing: 0) {
-                if let banner = appState.statusBanner {
-                    let conflict = appState.engineConflict
-                    StatusBanner(
-                        text: banner,
-                        actionTitle: conflict != nil ? String(localized: "停止该引擎") : (appState.engineStartError == nil ? nil : String(localized: "打开日志")),
-                        onAction: {
-                            if let conflict {
-                                Task { await appState.stopConflictingEngine(conflict) }
-                            } else {
-                                appState.openEngineLog()
-                            }
-                        }
-                    ) {
-                        withAnimation(.snappy) { appState.statusBanner = nil }
-                    }
-                    .frame(maxWidth: StatusBanner.maximumWidth)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 10)
-                    .padding(.bottom, 8)
-                    .frame(maxWidth: .infinity)
-                }
-            }
-            .padding(.leading, Self.contentLeading)
 
-            FloatingRailOverlay(openSettingsAt: openSettings(at:))
+            AgentOverlay(showsRing: columns != .detailOnly)
         }
         .disabled(appState.isSwitchingWorkspace)
         .overlay {
@@ -90,55 +68,13 @@ struct ContentView: View {
         }
         .modifier(LiveResize())
         .animation(.easeInOut(duration: 0.7), value: appState.agentWorking)
-        .navigationTitle(appState.introFinished ? appState.selectedTab.title : "")
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Button {
-                    appState.showSymbolSearch = true
-                } label: {
-                    Label("搜索标的", systemImage: "magnifyingglass")
-                        .labelStyle(.titleAndIcon)
-                        .frame(minWidth: 180, alignment: .leading)
-                        .foregroundStyle(.secondary)
-                }
-                .keyboardShortcut("k", modifiers: .command)
-                .help("搜索标的并打开 K 线（⌘K）")
-                .opacity(appState.introFinished ? 1 : 0)
-            }
-            .sharedBackgroundVisibility(appState.introFinished ? .automatic : .hidden)
-            ToolbarItemGroup(placement: .primaryAction) {
-              if appState.introFinished {
-                switch appState.selectedTab {
-                case .factors:
-                    Button { appState.showNewFactor = true } label: { Label("新建因子", systemImage: "plus") }
-                case .strategies:
-                    Button { appState.showComposer = true } label: { Label("新建回测", systemImage: "plus") }
-                case .chart:
-                    EmptyView()
-                case .data:
-                    Button { appState.dataCreateTab = .source } label: { Label("新建", systemImage: "plus") }
-                        .labelStyle(.iconOnly)
-                        .help("注册数据源或新建标的池")
-                }
-                if appState.initialLoadDone && !appState.isConnected {
-                    Button {
-                        openSettings(at: .engine)
-                    } label: {
-                        Label(appState.engineStartError == nil ? String(localized: "引擎未连接") : String(localized: "引擎启动失败"),
-                              systemImage: "exclamationmark.triangle.fill")
-                            .labelStyle(.titleAndIcon)
-                            .foregroundStyle(QB.statusError)
-                    }
-                    .help("打开设置查看引擎连接")
-                }
-              }
-            }
-        }
         .onAppear {
             if appState.selectedTab == .chart { chartVisited = true }
         }
         .onChange(of: appState.workspaceGeneration) { _, _ in
             chartVisited = appState.selectedTab == .chart
+            classicLibrary = ClassicFactorLibrary()
+            dataState = DataPageState()
         }
         .onChange(of: appState.selectedTab) { _, newTab in
             if newTab == .chart { chartVisited = true }
@@ -184,6 +120,92 @@ struct ContentView: View {
         }
     }
 
+    private var detail: some View {
+        Group {
+            if !appState.isWorkspaceHandoff { page.id(appState.workspaceGeneration) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .safeAreaInset(edge: StatusBanner.insetEdge, spacing: 0) {
+            if let banner = appState.statusBanner {
+                let conflict = appState.engineConflict
+                StatusBanner(
+                    text: banner,
+                    actionTitle: conflict != nil ? String(localized: "停止该引擎") : (appState.engineStartError == nil ? nil : String(localized: "打开日志")),
+                    onAction: {
+                        if let conflict {
+                            Task { await appState.stopConflictingEngine(conflict) }
+                        } else {
+                            appState.openEngineLog()
+                        }
+                    }
+                ) {
+                    withAnimation(.snappy) { appState.statusBanner = nil }
+                }
+                .frame(maxWidth: StatusBanner.maximumWidth)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .navigationTitle(appState.selectedTab.title)
+        // The sidebar already shows which page is open.
+        .toolbar(removing: .title)
+        .toolbar {
+            if appState.introFinished, appState.selectedTab == .factors {
+                ToolbarItem(placement: .navigation) {
+                    Picker("因子范围", selection: $appState.factorPageSection) {
+                        Text("我的").tag(FactorPageSection.mine)
+                        Text("经典库").tag(FactorPageSection.classic)
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            // Without a title nothing pushes the actions to the trailing edge.
+            ToolbarSpacer(.flexible)
+            if appState.introFinished {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        appState.showSymbolSearch = true
+                    } label: {
+                        Label("搜索标的", systemImage: "magnifyingglass")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .help("搜索标的并打开 K 线（⌘K）")
+                }
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
+              if appState.introFinished {
+                switch appState.selectedTab {
+                case .factors:
+                    Button { appState.showNewFactor = true } label: { Label("新建因子", systemImage: "plus") }
+                case .strategies:
+                    Button { appState.showComposer = true } label: { Label("新建回测", systemImage: "plus") }
+                case .chart:
+                    EmptyView()
+                case .data:
+                    Button { appState.dataCreateTab = .source } label: { Label("新建", systemImage: "plus") }
+                        .labelStyle(.iconOnly)
+                        .help("注册数据源或新建标的池")
+                }
+                if appState.initialLoadDone && !appState.isConnected {
+                    Button {
+                        openSettings(at: .engine)
+                    } label: {
+                        Label(appState.engineStartError == nil ? String(localized: "引擎未连接") : String(localized: "引擎启动失败"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .labelStyle(.titleAndIcon)
+                            .foregroundStyle(QB.statusError)
+                    }
+                    .help("打开设置查看引擎连接")
+                }
+              }
+            }
+        }
+    }
+
     /// Mount only the active SwiftUI workspace so offscreen charts and tables consume zero CPU,
     /// while keeping `ChartReplayView` (`WKWebView`) warm once visited so returning to K-line never reloads HTML.
     private var page: some View {
@@ -191,11 +213,11 @@ struct ContentView: View {
             ZStack(alignment: .topLeading) {
                 switch appState.selectedTab {
                 case .factors:
-                    FactorsView()
+                    FactorsView(classicLibrary: classicLibrary)
                 case .strategies:
                     StrategiesView()
                 case .data:
-                    DataView()
+                    DataView(state: dataState)
                 case .chart:
                     Color.clear.allowsHitTesting(false)
                 }
@@ -204,7 +226,9 @@ struct ContentView: View {
         }
         .background(alignment: .topLeading) {
             if chartVisited || appState.selectedTab == .chart {
-                chartReplay.shown(appState.selectedTab == .chart)
+                chartReplay
+                    .softToolbarEdge()
+                    .shown(appState.selectedTab == .chart)
                     .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.chart] = $1 }
             }
         }
@@ -218,11 +242,12 @@ struct ContentView: View {
     }
 }
 
-/// Floating rail, Agent ring and card, and the launch wordmark.
-struct FloatingRailOverlay: View {
+/// Agent ring and card over the sidebar's bottom-left corner, and the launch wordmark.
+struct AgentOverlay: View {
     @EnvironmentObject var appState: AppState
-    let openSettingsAt: (SettingsTab?) -> Void
-    @State private var hovered: RailItem?
+    /// The ring belongs to the sidebar and leaves with it.
+    var showsRing = true
+    @State private var ringHovered = false
     @AppStorage("launchIntroPlayed") private var launchIntroPlayed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.launchIntroTiming) private var launchIntroTiming
@@ -255,14 +280,13 @@ struct FloatingRailOverlay: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                rail
-                    .padding(.leading, ContentView.railInset)
-                Spacer(minLength: 16)
+                Spacer(minLength: 0)
                 agentOrb
                     .padding(.leading, AgentRingButton.hitTargetLeading)
-                    .opacity(introCompleted ? 1 : 0)
+                    .opacity(introCompleted && showsRing ? 1 : 0)
+                    .allowsHitTesting(showsRing)
+                    .accessibilityHidden(!showsRing)
             }
-            .padding(.top, ContentView.railInset)
             .padding(.bottom, AgentRingButton.hitTargetBottom)
 
             if appState.showAgentCard {
@@ -295,14 +319,11 @@ struct FloatingRailOverlay: View {
                 ZStack(alignment: .topLeading) {
                     Color.clear
 
-                    if let item = hovered, !appState.showAgentCard, introCompleted,
-                       item != .agent || !showToast, let anchor = anchors[item] {
-                        let rect = proxy[anchor]
-                        let centerY = item == .agent ? agentCenter?.y ?? rect.midY : rect.midY
-                        RailTooltip(title: title(of: item), shortcut: shortcut(of: item))
+                    if ringHovered, !appState.showAgentCard, introCompleted, !showToast, let agentCenter {
+                        RailTooltip(title: ringTitle)
                             .fixedSize()
-                            .alignmentGuide(.top) { d in d.height / 2 - centerY }
-                            .alignmentGuide(.leading) { _ in -(rect.maxX + ContentView.railInset + 6) }
+                            .alignmentGuide(.top) { d in d.height / 2 - agentCenter.y }
+                            .alignmentGuide(.leading) { _ in -(AgentRingButton.hitTargetTrailing + 6) }
                             .transition(.opacity)
                     }
 
@@ -343,149 +364,27 @@ struct FloatingRailOverlay: View {
             } catch { return }
         }
         .onChange(of: appState.selectedTab) { _, _ in
-            hovered = nil
+            ringHovered = false
             appState.showAgentCard = false
         }
         .onChange(of: appState.workspaceGeneration) { _, _ in
-            hovered = nil
+            ringHovered = false
             appState.showAgentCard = false
         }
     }
 
-    private var rail: some View {
-        GlassEffectContainer(spacing: 8) {
-            VStack(spacing: 12) {
-                ForEach(SidebarTab.allCases) { tab in
-                    RailButton(
-                        systemImage: tab.systemImage,
-                        customGlyph: RailButton.Glyph(tab: tab),
-                        isSelected: appState.selectedTab == tab,
-                        isHovered: hovered == .tab(tab)
-                    ) {
-                        appState.selectedTab = tab
-                    }
-                    .keyboardShortcut(tab.shortcut, modifiers: .command)
-                    .accessibilityLabel(tab.title)
-                    .onHover { inside in hover(.tab(tab), inside) }
-                    .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.tab(tab): $0] }
-                }
-
-                Capsule()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(width: 26, height: 1)
-                    .padding(.vertical, 2)
-
-                RailButton(systemImage: "gearshape", isSelected: false, isHovered: hovered == .settings) {
-                    openSettingsAt(appState.isConnected ? nil : .engine)
-                }
-                .overlay(alignment: .topTrailing) {
-                    if !appState.isConnected {
-                        Circle().fill(QB.statusError).frame(width: 8, height: 8).offset(x: -8, y: 8)
-                    }
-                }
-                .accessibilityLabel("设置")
-                .onHover { inside in hover(.settings, inside) }
-                .anchorPreference(key: RailAnchorKey.self, value: .bounds) { [.settings: $0] }
-            }
-            .padding(.vertical, 12)
-            .padding(.horizontal, ContentView.railButtonInset)
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.08), .white.opacity(0.16)],
-                                       startPoint: .top, endPoint: .bottom),
-                        lineWidth: 1
-                    )
-                    .allowsHitTesting(false)
-            }
-            .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
-        }
-        .frame(width: ContentView.railWidth)
-    }
-
     private var agentOrb: some View {
-        AgentRingButton(isHovered: hovered == .agent, landingPulseToken: landingPulseToken, showCard: $appState.showAgentCard)
-            .accessibilityLabel(title(of: .agent))
-            .onHover { inside in hover(.agent, inside) }
+        AgentRingButton(isHovered: ringHovered, landingPulseToken: landingPulseToken, showCard: $appState.showAgentCard)
+            .accessibilityLabel(ringTitle)
+            .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { ringHovered = inside } }
     }
 
-    private func hover(_ item: RailItem, _ inside: Bool) {
-        withAnimation(.easeOut(duration: 0.12)) {
-            if inside { hovered = item } else if hovered == item { hovered = nil }
+    private var ringTitle: String {
+        if appState.agentWorking {
+            return appState.agentWorkingLabel
         }
-    }
-
-    private func title(of item: RailItem) -> String {
-        switch item {
-        case .tab(let t): return t.title
-        case .settings: return appState.isConnected ? String(localized: "设置") : String(localized: "设置（引擎未连接）")
-        case .agent:
-            if appState.agentWorking {
-                return appState.agentWorkingLabel
-            }
-            let count = appState.agentMCPStatuses.filter(\.isMCPConfigured).count
-            return count > 0 ? String(localized: "Agent 已就绪：已添加 \(count) 个客户端") : String(localized: "接入 Coding Agent")
-        }
-    }
-
-    private func shortcut(of item: RailItem) -> String? {
-        switch item {
-        case .tab(let t): return "⌘\(t.shortcut.character)"
-        case .settings: return "⌘,"
-        case .agent: return nil
-        }
-    }
-}
-
-private struct RailButton: View {
-    enum Glyph {
-        case system
-        case candlestick
-        case database
-
-        init(tab: SidebarTab) {
-            switch tab {
-            case .chart: self = .candlestick
-            case .data: self = .database
-            default: self = .system
-            }
-        }
-    }
-
-    let systemImage: String
-    var customGlyph: Glyph = .system
-    let isSelected: Bool
-    let isHovered: Bool
-    let action: () -> Void
-
-    /// Soft tint of the accent: a calm solid disc, not a saturated system-blue button.
-    static let selectedFill = Color.accentColor.mix(with: .white, by: 0.55)
-
-    var body: some View {
-        Button(action: action) {
-            Group {
-                switch customGlyph {
-                case .candlestick:
-                    CandlestickGlyph(size: 19)
-                case .database:
-                    DatabaseGlyph(size: 19)
-                case .system:
-                    Image(systemName: systemImage)
-                        .font(.system(size: 18, weight: .medium))
-                }
-            }
-            .frame(width: 48, height: 48)
-            .foregroundStyle(isSelected ? Color.black.opacity(0.82) : Color.primary.opacity(isHovered ? 1 : 0.7))
-            .background {
-                Circle()
-                    .fill(isSelected ? AnyShapeStyle(Self.selectedFill) : AnyShapeStyle(.white.opacity(0.08)))
-                    .opacity(isSelected || isHovered ? 1 : 0)
-            }
-            .contentShape(Circle())
-            .animation(.snappy(duration: 0.18), value: isSelected)
-        }
-        .buttonStyle(.plain)
+        let count = appState.agentMCPStatuses.filter(\.isMCPConfigured).count
+        return count > 0 ? String(localized: "Agent 已就绪：已添加 \(count) 个客户端") : String(localized: "接入 Coding Agent")
     }
 }
 
@@ -501,28 +400,13 @@ private extension View {
 
 private struct RailTooltip: View {
     let title: String
-    let shortcut: String?
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text(title).font(.body.weight(.medium))
-            if let shortcut {
-                Text(shortcut)
-                    .font(.callout.monospaced())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            }
-        }
-        .padding(.leading, 16)
-        .padding(.trailing, shortcut == nil ? 16 : 10)
-        .padding(.vertical, 8)
-        .glassEffect(.regular, in: .capsule)
-        .overlay {
-            Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.3), radius: 12, y: 6)
+        Text(title)
+            .font(.body.weight(.medium))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .glassEffect(.regular, in: .capsule)
     }
 }
 

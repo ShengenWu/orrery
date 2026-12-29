@@ -45,7 +45,7 @@ struct ChartRenderSmokeTests {
         })
 
         var chartFrame: CGRect?
-        let controller = host(FactorsView().modifier(LayoutProbeObserver { _, frames in
+        let controller = host(PageHarness(tab: .factors).modifier(LayoutProbeObserver { _, frames in
             chartFrame = frames["factor-monthly-ic-chart"]
         }), state: state, preferences: preferences)
         let notifications = NotificationCenter.default

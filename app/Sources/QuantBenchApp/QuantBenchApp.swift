@@ -37,6 +37,8 @@ struct QuantBenchApp: App {
     @AppStorage("appearanceMode") private var appearanceRaw: String = AppearanceMode.dark.rawValue
 
     init() {
+        // Scroll bars appear only while scrolling, also with a mouse. AppKit reads this from the App's domain first.
+        UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
         NSApplication.shared.setActivationPolicy(.regular)
     }
 
@@ -58,6 +60,14 @@ struct QuantBenchApp: App {
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
         .commands {
+            SidebarCommands()
+            CommandGroup(before: .sidebar) {
+                ForEach(SidebarTab.allCases) { tab in
+                    Button(tab.title) { appState.selectedTab = tab }
+                        .keyboardShortcut(tab.shortcut, modifiers: .command)
+                }
+                Divider()
+            }
             CommandGroup(after: .windowArrangement) {
                 Button("Orrery") { openWindow(id: "main") }
             }

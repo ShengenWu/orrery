@@ -13,9 +13,9 @@ struct WindowHitTestingTests {
 
         @MainActor @ViewBuilder var view: some View {
             switch self {
-            case .factors: FactorsView()
+            case .factors: PageHarness(tab: .factors)
             case .overview: OverviewView()
-            case .data: DataView()
+            case .data: PageHarness(tab: .data)
             }
         }
     }
@@ -94,7 +94,7 @@ struct WindowHitTestingTests {
         let window = offscreenWindow(ZStack(alignment: .trailing) {
             ScrollableDetail()
                 .frame(width: 680)
-            clock.wrap(FloatingRailOverlay { _ in })
+            clock.wrap(AgentOverlay())
         }
         .environmentObject(state)
         .defaultAppStorage(preferences))
@@ -205,7 +205,7 @@ struct WindowHitTestingTests {
             }
         }
         defer { finishObserver.cancel() }
-        let window = offscreenWindow(clock.wrap(FloatingRailOverlay { _ in }
+        let window = offscreenWindow(clock.wrap(AgentOverlay()
             .environmentObject(state)
             .defaultAppStorage(preferences)
             .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) {
@@ -330,8 +330,7 @@ struct WindowHitTestingTests {
         offscreenWindow(clock.wrap(ZStack {
             page.view
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.leading, ContentView.contentLeading)
-            if overlay { FloatingRailOverlay { _ in } }
+            if overlay { AgentOverlay() }
         }
         .environmentObject(state)
         .defaultAppStorage(preferences)))

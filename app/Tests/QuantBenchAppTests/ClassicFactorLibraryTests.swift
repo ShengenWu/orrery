@@ -25,11 +25,11 @@ struct ClassicFactorLibraryTests {
         let unsupported = try #require(entries.first { !$0.isSupported })
         library.select(unsupported.id)
         #expect(library.selected(in: fixture.scope)?.reason == "The source does not provide market cap.")
-        await library.tryFactor(unsupported, key: fixture.key(unsupported), appState: fixture.state)
+        await library.evaluate(unsupported, key: fixture.key(unsupported), appState: fixture.state)
         await library.adopt(unsupported, appState: fixture.state)
         fixture.state.factorPageSection = .mine
-        library.abandonPendingTrial()
-        await library.tryFactor(factor, key: fixture.key(factor), appState: fixture.state)
+        library.abandonPendingEvaluation()
+        await library.evaluate(factor, key: fixture.key(factor), appState: fixture.state)
         fixture.state.factorPageSection = .classic
         await library.load(fixture.scope, client: fixture.state.client)
         #expect(ClassicFixtureProtocol.requests.map(\.method) == ["GET"])
@@ -43,7 +43,7 @@ struct ClassicFactorLibraryTests {
         let library = fixture.library
         library.select(factor.id)
         #expect(fixture.state.factors.allSatisfy { $0.id != factor.id })
-        await library.tryFactor(factor, key: fixture.key(factor), appState: fixture.state)
+        await library.evaluate(factor, key: fixture.key(factor), appState: fixture.state)
         let trial = try #require(library.result(for: fixture.key(factor)))
         #expect(trial.factorId == factor.id)
         #expect(trial.trial.counted)
@@ -71,11 +71,42 @@ struct ClassicFactorLibraryTests {
         #expect(library.result(for: fixture.key(factor)) == trial)
 
         fixture.state.factorPageSection = .mine
-        library.abandonPendingTrial()
+        library.abandonPendingEvaluation()
         await fixture.state.evaluateSelectedFactor(factorId: adopted.id)
         #expect(fixture.state.factorEval?.trial.primaryEvalId == trial.trial.primaryEvalId)
         #expect(fixture.state.factorEval?.trial.counted == false)
         #expect(try await fixture.history(for: adopted.id) == before)
+    }
+
+    @Test func resultsSurviveSelectionChangesAndClearWithTheWorkspace() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.close() }
+        let library = fixture.library
+        let supported = library.entries(for: fixture.scope).filter(\.isSupported)
+        let first = try #require(supported.first)
+        library.select(first.id)
+        await library.evaluate(first, key: fixture.key(first), appState: fixture.state)
+        library.select(supported[1].id)
+        #expect(library.result(for: fixture.key(first)) != nil)
+        #expect(library.result(for: fixture.key(supported[1])) == nil)
+        library.invalidateResults()
+        #expect(library.result(for: fixture.key(first)) == nil)
+    }
+
+    @Test func unsupportedReasonsFollowTheAppLanguage() throws {
+        func reason(_ text: String) throws -> String {
+            let entry = try JSONSerialization.data(withJSONObject: [
+                "library": "alpha101", "id": "1", "name": "1", "formula_original": "x", "expression": NSNull(),
+                "fields": [], "explanation": ["zh": "", "zh_hant": "", "en": ""], "citation": "",
+                "status": "unsupported", "reason": text
+            ])
+            return try JSONDecoder().decode(ClassicFactor.self, from: entry).unsupportedReason(bundle: .main)
+        }
+        #expect(try reason("source 'daily' does not provide the required daily fields: vwap, cap").hasSuffix("vwap, cap"))
+        #expect(try !reason("Unbound source mapping: MKT").contains("Unbound"))
+        #expect(try !reason("Pointwise verification failed through rank").contains("Pointwise"))
+        let combined = "Required operator behavior: ts_wma; Unbound source mapping: MKT"
+        #expect(try reason(combined) == combined)
     }
 
     @Test(arguments: [false, true])
@@ -90,19 +121,19 @@ struct ClassicFactorLibraryTests {
         ClassicFixtureProtocol.state.withLock { $0.holdTrial = held.continuation }
         defer { held.continuation.finish() }
         library.select(first.id)
-        let early = Task { await library.tryFactor(first, key: fixture.key(first), appState: fixture.state) }
+        let early = Task { await library.evaluate(first, key: fixture.key(first), appState: fixture.state) }
         var iterator = held.stream.makeAsyncIterator()
         let respond = try #require(await iterator.next())
-        await library.tryFactor(first, key: fixture.key(first), appState: fixture.state)
+        await library.evaluate(first, key: fixture.key(first), appState: fixture.state)
         #expect(ClassicFixtureProtocol.requests.filter { $0.method == "POST" }.count == 1)
 
         if switchSection {
             fixture.state.factorPageSection = .mine
-            library.abandonPendingTrial()
+            library.abandonPendingEvaluation()
             fixture.state.factorPageSection = .classic
         } else {
             library.select(second.id)
-            await library.tryFactor(second, key: fixture.key(second), appState: fixture.state)
+            await library.evaluate(second, key: fixture.key(second), appState: fixture.state)
         }
         respond()
         await early.value
@@ -128,7 +159,7 @@ struct ClassicFactorLibraryTests {
             let bundle = try checking("Load factor screenshot bundle \(language)") {
                 try compiled.bundle(for: language)
             }
-            for key in ["我的", "经典库", "搜索经典因子", "暂不支持", "收入我的因子", "试跑"] {
+            for key in ["我的", "经典库", "搜索", "暂不支持", "收入我的因子", "重新评估"] {
                 #expect(bundle.localizedString(forKey: key, value: "__missing__", table: nil) != "__missing__")
             }
             for scheme in [ColorScheme.light, .dark] {
@@ -143,9 +174,6 @@ struct ClassicFactorLibraryTests {
                     } else {
                         let entry = mode == "trial" ? supported : unsupported
                         fixture.library.select(entry.id)
-                        if mode == "trial" {
-                            await fixture.library.tryFactor(entry, key: fixture.key(entry), appState: fixture.state)
-                        }
                     }
 
                     let context = "\(language) \(style) \(mode)"
@@ -166,13 +194,12 @@ struct ClassicFactorLibraryTests {
                     let strings = try checking("\(context) Vision text recognition") {
                         try recognizedText(in: shot.image)
                     }
-                    #expect(strings.contains("Mine") && strings.contains("Classic Library"))
                     if mode == "mine" {
                         #expect(strings.contains("Search") && strings.contains("Synthetic momentum"))
                     } else {
                         #expect(strings.contains("Alpha101") && strings.contains("Alpha158") && strings.contains("Alpha191"))
                         #expect(strings.contains("Unsupported") && strings.contains("Add to My Factors"))
-                        #expect(strings.contains(mode == "trial" ? "Run Trial" : "market cap"))
+                        #expect(mode == "trial" || strings.contains("market cap"))
                         if mode == "trial" {
                             #expect(strings.contains("Rank IC") && strings.contains("Equity by group"))
                         }
@@ -206,7 +233,7 @@ struct ClassicFactorLibraryTests {
         let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         var frames: [String: CGRect] = [:]
         let controller = NSHostingController(rootView:
-            FactorsView(classicLibrary: fixture.library)
+            PageHarness(tab: .factors, sidebarWidth: 285, library: fixture.library)
                 .environmentObject(fixture.state)
                 .defaultAppStorage(fixture.preferences)
                 .environment(\.locale, Locale(identifier: language))
@@ -241,12 +268,15 @@ struct ClassicFactorLibraryTests {
             controller.view.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(20))
         }
+        // Opening a factor evaluates it without another action.
+        let deadline = ContinuousClock.now + .seconds(10)
+        while expectsChart, frames["factor-quantile-chart"] == nil, ContinuousClock.now < deadline {
+            controller.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
         let view = controller.view
-        let section = try #require(frames["factor-page-section"])
-        let isClassic = fixture.state.factorPageSection == .classic
-        let search = try #require(frames[isClassic ? "classic-sidebar-search" : "labels-sidebar-search"])
-        let filter = try #require(frames[isClassic ? "classic-sidebar-filter" : "labels-filter-card-button"])
-        #expect(section.maxY <= search.minY)
+        let search = try #require(frames["labels-sidebar-search"])
+        let filter = try #require(frames["labels-filter-card-button"])
         #expect(search.maxX <= filter.minX)
         #expect(abs(search.midY - filter.midY) < 3)
         #expect((frames["factor-quantile-chart"] != nil) == expectsChart)
@@ -277,7 +307,7 @@ struct ClassicFactorLibraryTests {
         init() async throws {
             ClassicFixtureProtocol.state.withLock { $0 = .init() }
             directory = try TemporaryTestDirectory()
-            preferences = InMemoryTestPreferences(values: ["sidebarWidth.factors": 285.0])
+            preferences = InMemoryTestPreferences()
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [ClassicFixtureProtocol.self]
             state = AppState(

@@ -1989,6 +1989,7 @@ fn simulate_with_cost(
     let mut overlay_rebalance = OverlayRebalance::default();
     let mut portfolio = overlay.map(|_| PortfolioTracker::new(range.1 - range.0 + 1));
     let callback = signal_targets.callback();
+    let segments = panel.segments_by_column();
 
     for t in range.0..=range.1 {
         if callback.is_some() || (t - range.0) % 256 == 0 {
@@ -2023,7 +2024,7 @@ fn simulate_with_cost(
         if rules.is_some(){
             for (s,w) in cur_w.iter_mut().enumerate() {
                 if *w==0. {continue}
-                let Some(d)=panel.segment(s).and_then(|seg|seg.dispute.as_ref()) else {continue};
+                let Some(d)=segments[s].and_then(|seg|seg.dispute.as_ref()) else {continue};
                 if t==0 || t!=d.freeze_bar(panel) {continue}
                 let Some(price)=d.price else {continue};
                 let i=panel.idx(t-1,s);
@@ -2060,7 +2061,7 @@ fn simulate_with_cost(
                     FillPrice::VwapNext => vwap_price(panel, t * n_len + s).unwrap_or(f64::NAN),
                 }
             };
-            let tradable = px.is_finite() && px > 0.0 && (ended || panel.segment(s).is_none()
+            let tradable = px.is_finite() && px > 0.0 && (ended || segments[s].is_none()
                 || (panel.volume[panel.idx(t,s)] > 0.0 && panel.close[panel.idx(t,s)] > 0.0));
 
             let w_new = if ended {

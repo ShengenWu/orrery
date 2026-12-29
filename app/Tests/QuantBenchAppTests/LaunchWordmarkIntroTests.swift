@@ -34,7 +34,7 @@ func guidedKeyIsSwallowedAndFullPlaybackPersists() throws {
     let state = launchState(directory: directory, defaults: defaults)
     state.initialLoadDone = true
     var mounted = false
-    let overlay = FloatingRailOverlay { _ in }
+    let overlay = AgentOverlay()
         .environmentObject(state)
         .defaultAppStorage(defaults)
         .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { mounted = $0 }
@@ -80,7 +80,7 @@ func playedIntroMountsQuickVeil(ready: Bool) throws {
     state.initialLoadDone = ready
     var mounts = 0
     let clock = ManualLaunchIntroClock()
-    let controller = NSHostingController(rootView: clock.wrap(FloatingRailOverlay { _ in }
+    let controller = NSHostingController(rootView: clock.wrap(AgentOverlay()
         .environmentObject(state)
         .defaultAppStorage(defaults)
         .onPreferenceChange(LaunchWordmarkIntro.MountedKey.self) { if $0 { mounts += 1 } }))
@@ -207,8 +207,8 @@ func quickOpacityHoldsThenFades(readyAt: TimeInterval?, departure: TimeInterval,
 }
 
 @Test func landingPulseRespectsCompletionAndReducedMotion() {
-    #expect(!FloatingRailOverlay.shouldPulse(completed: false, reduceMotion: false))
-    #expect(!FloatingRailOverlay.shouldPulse(completed: false, reduceMotion: true))
-    #expect(FloatingRailOverlay.shouldPulse(completed: true, reduceMotion: false))
-    #expect(!FloatingRailOverlay.shouldPulse(completed: true, reduceMotion: true))
+    #expect(!AgentOverlay.shouldPulse(completed: false, reduceMotion: false))
+    #expect(!AgentOverlay.shouldPulse(completed: false, reduceMotion: true))
+    #expect(AgentOverlay.shouldPulse(completed: true, reduceMotion: false))
+    #expect(!AgentOverlay.shouldPulse(completed: true, reduceMotion: true))
 }

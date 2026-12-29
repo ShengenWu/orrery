@@ -30,6 +30,14 @@ struct LabelSidebarFilter: View {
         self.bundle = bundle
     }
 
+    init(query: Binding<String>, selection: Binding<String?>, tags: [String], counts: LabelFilterCounts, bundle: Bundle) {
+        _query = query
+        _selection = selection
+        self.tags = tags
+        self.counts = counts
+        self.bundle = bundle
+    }
+
     private var card: LabelFilterCardState {
         #if DEBUG
         if let offscreenCard { return offscreenCard }
@@ -43,8 +51,7 @@ struct LabelSidebarFilter: View {
                 search
                 cardButton
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 5)
+            .padding(.horizontal, 10)
 
             if let selection {
                 TagChip {
@@ -100,8 +107,9 @@ struct LabelSidebarFilter: View {
                 .accessibilityLabel("清除搜索")
             }
         }
-        .padding(6)
-        .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 5))
+        .padding(.vertical, 6)
+        .padding(.horizontal, 9)
+        .background(.fill.tertiary, in: Capsule())
         #if DEBUG
         .layoutProbe("labels-sidebar-search")
         #endif
@@ -206,7 +214,6 @@ struct LabelSidebarArchive<Item: Identifiable & SidebarItem, Row: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Divider()
             Button {
                 expanded.toggle()
             } label: {

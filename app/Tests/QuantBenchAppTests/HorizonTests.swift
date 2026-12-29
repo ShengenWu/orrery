@@ -101,7 +101,7 @@ struct HorizonTests {
 
         let chartFrame = try #require(host.frames["factor-quantile-chart"])
         let stripFrame = try #require(host.frames["factor-horizon-strip"])
-        #expect(chartFrame.width == 568)
+        #expect(chartFrame.width == 1092 - ContentView.sidebarIdealWidth - 2 * FactorsView.detailHorizontalPadding - 32)
         #expect(stripFrame.minX == chartFrame.minX && stripFrame.maxX == chartFrame.maxX)
         #expect(stripFrame.minY > chartFrame.maxY)
         #expect(host.root.bounds.contains(stripFrame))
@@ -144,7 +144,7 @@ struct HorizonTests {
         await state.evaluateSelectedFactor(factorId: try #require(state.selectedFactorId))
         let pointer = NativeChart.Pointer()
         let host = OffscreenFactors(state: state, preferences: preferences, size: CGSize(width: 1092, height: 1140),
-                                    page: FactorsView(quantilePointer: pointer))
+                                    page: PageHarness(tab: .factors, quantilePointer: pointer))
         defer { host.close() }
         try await host.settle()
         let chart = try #require(host.frames["factor-quantile-chart"])
@@ -224,8 +224,8 @@ struct HorizonTests {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try HorizonFixture.state(in: directory.url, online: false)
-        preferences.set(sidebar, forKey: ResizableSidebarPage.factors.widthKey)
-        let host = OffscreenFactors(state: state, preferences: preferences, size: CGSize(width: width, height: 740))
+        let host = OffscreenFactors(state: state, preferences: preferences, size: CGSize(width: width, height: 740),
+                                    page: PageHarness(tab: .factors, sidebarWidth: sidebar))
         defer { host.close() }
         try await host.settle()
         return try (#require(host.frames["factor-scope-menu-content"]),
@@ -256,11 +256,11 @@ private final class OffscreenFactors {
         let selection: [String: String]
     }
 
-    init(state: AppState, preferences: InMemoryTestPreferences, size: CGSize, page: FactorsView? = nil) {
+    init(state: AppState, preferences: InMemoryTestPreferences, size: CGSize, page: PageHarness? = nil) {
         let box = Frames()
         framesBox = box
         controller = NSHostingController(rootView: AnyView(
-            (page ?? FactorsView()).environmentObject(state).defaultAppStorage(preferences)
+            (page ?? PageHarness(tab: .factors)).environmentObject(state).defaultAppStorage(preferences)
                 .environment(\.locale, Locale(identifier: "en"))
                 .frame(width: size.width, height: size.height)
                 .overlayPreferenceValue(LayoutProbeKey.self) { probes in

@@ -9,10 +9,6 @@ struct FactorsView: View {
     @State private var scopeMenusWidth: CGFloat = 0
     @State private var scopeWindowWidth: CGFloat = 0
     @State private var pickedHorizon: (key: FactorEvaluationKey, days: Int)?
-    @State private var sidebarQuery = ""
-    @State private var sidebarTag: String?
-    @State private var classicLibrary: ClassicFactorLibrary
-    @State private var catalogRetry = 0
     @State private var quantileChart = NativeChartModel(yAxis: .multiple)
     @State private var icChart = NativeChartModel(yAxis: .fixed2)
     @State private var annualizedChart = NativeChartModel(yAxis: .percent(digits: 0))
@@ -20,10 +16,11 @@ struct FactorsView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.factorPageBundle) private var bundle
     private let quantilePointer: NativeChart.Pointer
+    private let classicLibrary: ClassicFactorLibrary
 
-    init(quantilePointer: NativeChart.Pointer? = nil, classicLibrary: ClassicFactorLibrary? = nil) {
+    init(classicLibrary: ClassicFactorLibrary, quantilePointer: NativeChart.Pointer? = nil) {
         self.quantilePointer = quantilePointer ?? NativeChart.Pointer()
-        _classicLibrary = State(initialValue: classicLibrary ?? ClassicFactorLibrary())
+        self.classicLibrary = classicLibrary
     }
 
     static func quantileRGB(_ scheme: ColorScheme) -> [Int] {
@@ -57,10 +54,12 @@ struct FactorsView: View {
     }
 
     private var panelWarmRequest: PanelWarmRequest? {
-        guard appState.factorPageSection == .mine,
-              appState.isConnected, appState.client.isReady, !appState.isSwitchingWorkspace,
-              !appState.isWorkspaceHandoff,
-              let sourceId = appState.evalSourceId ?? appState.defaultEvalSourceId else { return nil }
+        guard appState.isConnected, appState.client.isReady, !appState.isSwitchingWorkspace,
+              !appState.isWorkspaceHandoff else { return nil }
+        if appState.factorPageSection == .classic {
+            return classicScope.map { PanelWarmRequest(scope: $0, baseURL: appState.client.baseURL) }
+        }
+        guard let sourceId = appState.evalSourceId ?? appState.defaultEvalSourceId else { return nil }
         let end = registeredSources.compactMap { $0.coverage?.dateRange.last }.max() ?? QB.localToday()
         let scope = FactorEvaluationScope(
             workspaceGeneration: appState.workspaceGeneration, dataRevision: appState.dataRevision,
@@ -72,61 +71,39 @@ struct FactorsView: View {
 
     var body: some View {
         let warmRequest = panelWarmRequest
-        ResizableSidebar(.factors) {
-            VStack(spacing: 0) {
-                Picker(selection: Binding(get: { appState.factorPageSection }, set: selectSection)) {
-                    Text("我的", bundle: bundle).tag(FactorPageSection.mine)
-                    Text("经典库", bundle: bundle).tag(FactorPageSection.classic)
-                } label: {
-                    Text("因子范围", bundle: bundle)
+        ScrollView {
+            if appState.factorPageSection == .classic {
+                classicDetail
+            } else if appState.initialLoadDone && appState.factors.isEmpty {
+                emptyState
+                    .padding(.top, 120)
+            } else if comparing {
+                detailBody {
+                    scopeControls
+                    FactorCompareView()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-#if DEBUG
-                .layoutProbe("factor-page-section")
-#endif
-                if appState.factorPageSection == .classic {
-                    ClassicCatalogSidebar(
-                        entries: classicLibrary.entries(for: catalogScope),
-                        selection: Binding(get: { classicLibrary.selectedId }, set: classicLibrary.select),
-                        error: classicLibrary.catalogError(for: catalogScope),
-                        isLoading: classicLibrary.loadingCatalog == catalogScope,
-                        retry: { catalogRetry += 1 }
-                    )
-                } else {
-                    mySidebar
+            } else if let factor = selectedFactor {
+                detailBody {
+                    FactorDefinition(factor: factor)
+                    performance(factor)
                 }
+            } else {
+                ContentUnavailableView("选择一个因子", systemImage: "function")
+                    .padding(.top, 120)
             }
-        } detail: {
-            ScrollView {
-                if appState.factorPageSection == .classic {
-                    classicDetail
-                } else if appState.initialLoadDone && appState.factors.isEmpty {
-                    emptyState
-                        .padding(.top, 120)
-                } else if comparing {
-                    detailBody {
-                        scopeControls
-                        FactorCompareView()
-                    }
-                } else if let factor = selectedFactor {
-                    detailBody {
-                        FactorDefinition(factor: factor)
-                        Divider()
-                        performance(factor)
-                    }
-                } else {
-                    ContentUnavailableView("选择一个因子", systemImage: "function")
-                        .padding(.top, 120)
-                }
-            }
-            .frame(maxWidth: .infinity)
         }
+        .frame(maxWidth: .infinity)
         .task(id: catalogLoad) {
             guard let catalogLoad else { return }
             await classicLibrary.load(catalogLoad.scope, client: appState.client)
+        }
+        .task(id: classicRequest) {
+            guard let classicRequest, let factor = classicLibrary.selected(in: catalogScope),
+                  classicLibrary.result(for: classicRequest) == nil else { return }
+            // Arrowing through the catalog evaluates only the factor the selection rests on.
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            await classicLibrary.evaluate(factor, key: classicRequest, appState: appState)
         }
         .task(id: warmRequest) {
             guard let warmRequest, !Task.isCancelled else { return }
@@ -145,9 +122,9 @@ struct FactorsView: View {
                 await appState.warmSelectedFactorIfNeeded()
             }
         }
-        .onDisappear { classicLibrary.abandonPendingTrial() }
+        .onDisappear { classicLibrary.abandonPendingEvaluation() }
         .onChange(of: appState.factorPageSection) { _, section in
-            if section == .mine { classicLibrary.abandonPendingTrial() }
+            if section == .mine { classicLibrary.abandonPendingEvaluation() }
             refreshCachedEval()
         }
         .onChange(of: displayedEvaluation?.result) { _, _ in refreshCachedEval() }
@@ -155,7 +132,7 @@ struct FactorsView: View {
         .onChange(of: displayedEvaluation?.key) { _, key in
             if pickedHorizon?.key != key { pickedHorizon = nil }
         }
-        .onChange(of: catalogScope) { _, _ in classicLibrary.invalidateTrial() }
+        .onChange(of: catalogScope) { _, _ in classicLibrary.abandonPendingEvaluation() }
         .onChange(of: scheme) { _, _ in refreshCachedEval() }
         .onChange(of: priceColorRaw) { _, _ in refreshCachedEval() }
         .onChange(of: appState.effectiveEvalUniverse?.id) { _, _ in
@@ -165,56 +142,11 @@ struct FactorsView: View {
             Task { await appState.syncUiContext() }
         }
         .onChange(of: appState.workspaceGeneration) { _, _ in
-            sidebarQuery = ""
-            sidebarTag = nil
             classicLibrary.select(nil)
+            classicLibrary.invalidateResults()
             classicLibrary.universeId = nil
             classicLibrary.sourceId = nil
             classicLibrary.window = .all
-        }
-    }
-
-    private func selectSection(_ section: FactorPageSection) {
-        if section == .mine { classicLibrary.abandonPendingTrial() }
-        appState.factorPageSection = section
-    }
-
-    @ViewBuilder
-    private var mySidebar: some View {
-        let filtered = SidebarFilter.apply(appState.factors, appState.labels, query: sidebarQuery, tag: sidebarTag)
-        LabelSidebarFilter(query: $sidebarQuery, selection: $sidebarTag,
-                           items: appState.factors, labels: appState.labels, bundle: bundle)
-        List(selection: Binding(
-            get: { listSelection },
-            set: { select($0) }
-        )) {
-            ForEach(FactorCategory.groups(filtered.visible)) { group in
-                Section {
-                    ForEach(group.factors) { factor in
-                        FactorRow(
-                            factor: factor,
-                            isComparing: comparing,
-                            isIncludedInCompare: comparing
-                                ? appState.compareFactorIds.contains(factor.id)
-                                : appState.selectedFactorId == factor.id,
-                            canToggleCompare: comparing || appState.selectedFactorId != factor.id
-                        ) { [appState, id = factor.id] in
-                            appState.toggleCompareFactor(id)
-                        }
-                        .equatable()
-                        .tag(factor.id)
-                    }
-                } header: {
-                    Text(verbatim: FactorCategory.name(group.tag))
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
-        .anchorPreference(key: LabelSidebarBounds.self, value: .bounds) { [.list: $0] }
-
-        LabelSidebarArchive(items: filtered.archived, select: { select([$0.id]) }) { factor in
-            FactorRow(factor: factor, canToggleCompare: false)
         }
     }
 
@@ -232,44 +164,40 @@ struct FactorsView: View {
         let retry: Int
     }
 
-    private var classicUniverse: UniverseInfo? {
-        appState.workspace?.universe(classicLibrary.universeId) ?? appState.effectiveEvalUniverse
-    }
-
-    private var classicSources: [SourceInfo] {
-        appState.sources(forMarket: classicUniverse?.market).filter { $0.frequency == "1d" }
-    }
-
-    private var classicDefaultSource: String? {
-        let primary = appState.primarySource(forMarket: classicUniverse?.market)
-        return classicSources.first { $0.id == primary }?.id ?? classicSources.first?.id
-    }
-
-    private var catalogScope: ClassicFactorLibrary.CatalogScope {
-        let source = classicSources.first { $0.id == classicLibrary.sourceId }?.id ?? classicDefaultSource
-        return .init(workspaceGeneration: appState.workspaceGeneration,
-                     dataRevision: appState.dataRevision, sourceId: source)
-    }
+    private var classicUniverse: UniverseInfo? { classicLibrary.universe(in: appState) }
+    private var classicSources: [SourceInfo] { classicLibrary.sources(in: appState) }
+    private var classicDefaultSource: String? { classicLibrary.defaultSource(in: appState) }
+    private var catalogScope: ClassicFactorLibrary.CatalogScope { classicLibrary.catalogScope(in: appState) }
 
     private var catalogLoad: CatalogLoad? {
         guard appState.factorPageSection == .classic, appState.isConnected, appState.client.isReady,
               !appState.isSwitchingWorkspace, !appState.isWorkspaceHandoff else { return nil }
-        return .init(scope: catalogScope, retry: catalogRetry)
+        return .init(scope: catalogScope, retry: classicLibrary.catalogRetry)
     }
 
-    private var classicTrialKey: FactorEvaluationKey? {
-        guard let factor = classicLibrary.selected(in: catalogScope), let sourceId = catalogScope.sourceId else { return nil }
-        let scope = FactorEvaluationScope(
+    private var classicScope: FactorEvaluationScope? {
+        guard let sourceId = catalogScope.sourceId else { return nil }
+        return FactorEvaluationScope(
             workspaceGeneration: catalogScope.workspaceGeneration, dataRevision: catalogScope.dataRevision,
             universeId: classicUniverse?.id, sourceId: sourceId,
             window: classicLibrary.window.range(endingAt: appState.workspaceDataEnd)
         )
-        return FactorEvaluationKey(scope: scope, factorId: factor.id)
+    }
+
+    private var classicEvaluationKey: FactorEvaluationKey? {
+        guard let factor = classicLibrary.selected(in: catalogScope), let classicScope else { return nil }
+        return FactorEvaluationKey(scope: classicScope, factorId: factor.id)
+    }
+
+    /// The evaluation the open catalog factor needs. Nil while the engine cannot serve it.
+    private var classicRequest: FactorEvaluationKey? {
+        guard catalogLoad != nil, classicLibrary.selected(in: catalogScope)?.isSupported == true else { return nil }
+        return classicEvaluationKey
     }
 
     private var displayedEvaluation: DisplayedFactorEvaluation? {
         guard appState.factorPageSection == .classic else { return appState.displayedFactorEvaluation }
-        guard let factor = classicLibrary.selected(in: catalogScope), let key = classicTrialKey,
+        guard let factor = classicLibrary.selected(in: catalogScope), let key = classicEvaluationKey,
               let result = classicLibrary.result(for: key) else { return nil }
         return DisplayedFactorEvaluation(key: key, result: result, factorName: factor.name,
                                          universeName: appState.universeName(result.universeId), window: classicLibrary.window)
@@ -285,13 +213,12 @@ struct FactorsView: View {
                                         error: classicLibrary.adoptionError) {
                     Task { await classicLibrary.adopt(factor, appState: appState) }
                 }
-                Divider()
                 classicPerformance(factor)
             }
         } else {
             ContentUnavailableView {
                 Label {
-                    Text("选择一个经典因子", bundle: bundle)
+                    Text("选择一个因子", bundle: bundle)
                 } icon: {
                     Image(systemName: "function")
                 }
@@ -301,33 +228,27 @@ struct FactorsView: View {
     }
 
     private func classicPerformance(_ factor: ClassicFactor) -> some View {
-        let key = classicTrialKey
-        let running = key.map(classicLibrary.isRunning) ?? false
+        let failed = classicLibrary.evaluationError != nil
+        let running = classicRequest != nil && displayedEvaluation == nil && !failed
         return VStack(alignment: .leading, spacing: 16) {
             scopeControls
-            HStack {
-                Button {
-                    guard let key else { return }
-                    Task { await classicLibrary.tryFactor(factor, key: key, appState: appState) }
-                } label: {
-                    Text("试跑", bundle: bundle)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!factor.isSupported || key == nil || running || catalogLoad == nil)
-                if factor.isSupported && key == nil {
-                    Text("试跑需要日线数据源", bundle: bundle).foregroundStyle(.secondary)
-                }
-                if running { ProgressView().controlSize(.small) }
-            }
-            if let error = classicLibrary.trialError ?? selectedHorizon?.error {
+
+            if let error = classicLibrary.evaluationError ?? selectedHorizon?.error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(QB.statusError)
                     .textSelection(.enabled)
             }
-            if let display = displayedEvaluation {
-                EvaluationMetrics(horizon: selectedHorizon, isLoading: false, bundle: bundle)
-                charts(display)
+            if failed, let key = classicRequest {
+                Button {
+                    Task { await classicLibrary.evaluate(factor, key: key, appState: appState) }
+                } label: {
+                    Text("重新评估", bundle: bundle)
+                }
             }
+            if running || displayedEvaluation != nil {
+                EvaluationMetrics(horizon: selectedHorizon, isLoading: running, bundle: bundle)
+            }
+            if let display = displayedEvaluation { charts(display) }
         }
     }
 
@@ -362,32 +283,6 @@ struct FactorsView: View {
     }
 
     private var comparing: Bool { appState.compareFactorIds.count >= 2 }
-
-    private var listSelection: Set<String> {
-        if comparing { return Set(appState.compareFactorIds) }
-        return appState.selectedFactorId.map { [$0] } ?? []
-    }
-
-    /// One factor: its evaluation. Several (⌘/⇧-click): their correlation.
-    private func select(_ ids: Set<String>) {
-        // Keep list order so matrices read the same as the list.
-        let ordered = FactorCategory.groups(appState.factors).flatMap(\.factors).map(\.id).filter(ids.contains)
-        if ordered.count >= 2 {
-            if ordered == appState.compareFactorIds { return }
-            appState.compareFactorIds = ordered
-            Task { await appState.correlateFactors(ordered) }
-        } else if let id = ordered.first {
-            let wasComparing = !appState.compareFactorIds.isEmpty
-            if !appState.compareFactorIds.isEmpty { appState.compareFactorIds = [] }
-            if appState.factorCorr != nil { appState.factorCorr = nil }
-            if appState.factorCorrError != nil { appState.factorCorrError = nil }
-            if id == appState.selectedFactorId && !wasComparing
-                && appState.displayedFactorEvaluation?.key == appState.selectedFactorEvaluationKey
-                && appState.factorEval != nil && appState.factorEvalError == nil { return }
-            if appState.selectedFactorId != id { appState.selectedFactorId = id }
-            evaluate(id)
-        }
-    }
 
     private var selectedFactor: FactorSpec? {
         guard let id = appState.selectedFactorId else { return nil }
@@ -433,7 +328,6 @@ struct FactorsView: View {
         }
     }
 
-    /// My factors retain live evaluation on scope changes. The library waits for the trial action.
     private var scopeControls: some View {
         let isClassic = appState.factorPageSection == .classic
         let universe = isClassic ? classicUniverse : appState.effectiveEvalUniverse
@@ -445,7 +339,7 @@ struct FactorsView: View {
                 if isClassic {
                     classicLibrary.universeId = id
                     classicLibrary.sourceId = nil
-                    classicLibrary.invalidateTrial()
+                    classicLibrary.abandonPendingEvaluation()
                 } else {
                     appState.evalUniverseId = id
                     appState.evalSourceId = nil
@@ -463,7 +357,7 @@ struct FactorsView: View {
             set: { id in
                 if isClassic {
                     classicLibrary.sourceId = id
-                    classicLibrary.invalidateTrial()
+                    classicLibrary.abandonPendingEvaluation()
                 } else {
                     appState.evalSourceId = id
                     reevaluate()
@@ -481,7 +375,7 @@ struct FactorsView: View {
             set: { window in
                 if isClassic {
                     classicLibrary.window = window
-                    classicLibrary.invalidateTrial()
+                    classicLibrary.abandonPendingEvaluation()
                 } else {
                     appState.evalWindow = window
                     reevaluate()
@@ -584,13 +478,7 @@ struct FactorsView: View {
         evaluate(fid)
     }
 
-    private func evaluate(_ id: String) {
-        let generation = appState.workspaceGeneration
-        Task {
-            guard appState.isCurrentGeneration(generation), appState.selectedFactorId == id else { return }
-            await appState.evaluateSelectedFactor(factorId: id)
-        }
-    }
+    private func evaluate(_ id: String) { appState.evaluateFactorSoon(id) }
 
     struct EvaluationMetrics: View {
         @Environment(\.factorPageBundle) private var bundle
@@ -645,7 +533,7 @@ struct FactorsView: View {
 #endif
 
         var body: some View {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 10)], spacing: 10) {
                 if isLoading {
                     ForEach(0..<6) { _ in
                         Color.clear.frame(height: 76)
@@ -693,7 +581,7 @@ struct FactorsView: View {
             VStack {
                 ProgressView().controlSize(.small)
                 if delayed {
-                    Text("首次计算可能需要几秒").font(.caption).foregroundStyle(.secondary)
+                    Text("首次计算可能需要几分钟").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .task {
@@ -719,7 +607,6 @@ struct FactorsView: View {
 #if DEBUG
                     .layoutProbe("factor-quantile-chart", titles: [quantileChart.accessibilityValue])
 #endif
-                Divider()
                 HorizonStrip(batch: display.result, selectedDays: selectedHorizon?.days ?? display.result.primaryHorizon) { days in
                     pickedHorizon = (display.key, days)
                 }
@@ -838,21 +725,9 @@ struct FactorRow: View, Equatable {
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(verbatim: factor.name)
-                        .font(.body.weight(.medium))
-                        .lineLimit(1)
-                    CreatorBadge(creator: factor.createdBy)
-                    Spacer()
-                    Text(verbatim: FactorCategory.name(factor.categoryTag))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Text(verbatim: factor.id)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            FactorRowLabel(name: factor.name, id: factor.id,
+                           detail: Text(verbatim: FactorCategory.name(factor.categoryTag))) {
+                CreatorBadge(creator: factor.createdBy)
             }
             HoverCompareToggle(
                 isIncluded: isComparing && isIncludedInCompare,
@@ -868,6 +743,34 @@ struct FactorRow: View, Equatable {
         .onHover { isHovered = $0 }
     }
 
+}
+
+/// The two text lines every factor row shares, in My Factors and the classic library.
+struct FactorRowLabel<Badge: View>: View {
+    let name: String
+    let id: String
+    let detail: Text?
+    @ViewBuilder let badge: () -> Badge
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(verbatim: name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                badge()
+                Spacer()
+                detail
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(verbatim: id)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
 }
 
 struct NewFactorSheet: View {
@@ -1144,58 +1047,75 @@ struct NewFactorSheet: View {
 
 // MARK: - 定义
 
-/// What the factor is, as facts: name, formula, fields it reads, type.
-private struct FactorDefinition: View {
-    let factor: FactorSpec
-    @Environment(\.factorPageBundle) private var bundle
+/// What a factor is, as facts: name, formula, fields it reads. My Factors and the classic library share it.
+struct FactorDefinitionLayout<Badge: View, Action: View, Detail: View, Facts: View>: View {
+    let name: String
+    let id: String
+    let category: String
+    let formula: String?
+    @ViewBuilder let badge: () -> Badge
+    @ViewBuilder let action: () -> Action
+    @ViewBuilder let detail: () -> Detail
+    @ViewBuilder let facts: () -> Facts
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(verbatim: factor.name)
+                Text(verbatim: name)
                     .font(.largeTitle.weight(.semibold))
                     .textSelection(.enabled)
-                CreatorBadge(creator: factor.createdBy, style: .detail)
-                Text(verbatim: FactorCategory.name(factor.categoryTag))
+                badge()
+                Text(verbatim: category)
                     .font(.callout.weight(.medium))
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
                 Spacer()
-                Text(verbatim: factor.id)
+                Text(verbatim: id)
                     .font(.callout.monospaced())
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
-                LabelArchiveButton(key: factor.labelKey)
+                action()
             }
 
-            LabelEditor(key: factor.labelKey)
-                .id(factor.labelKey)
+            detail()
 
-            if let expr = factor.source.expression {
-                Text(verbatim: expr)
+            if let formula {
+                Text(verbatim: formula)
                     .font(.system(.title3, design: .monospaced))
                     .lineSpacing(4)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
                     .formulaSurface()
-            } else if let path = factor.source.path {
-                Text(verbatim: path)
-                    .font(.body.monospaced())
-                    .textSelection(.enabled)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .formulaSurface()
             }
 
-            FlowLayout {
-                FactTag(text: factor.isCrossSectional ? String(localized: "截面", bundle: bundle)
-                    : String(localized: "时序", bundle: bundle))
-                ForEach(factor.requires ?? [], id: \.self) { field in
-                    FactTag(text: field, mono: true, truncates: true)
-                }
+            FlowLayout { facts() }
+        }
+    }
+}
+
+private struct FactorDefinition: View {
+    let factor: FactorSpec
+    @Environment(\.factorPageBundle) private var bundle
+
+    var body: some View {
+        FactorDefinitionLayout(
+            name: factor.name, id: factor.id, category: FactorCategory.name(factor.categoryTag),
+            formula: factor.source.expression ?? factor.source.path
+        ) {
+            CreatorBadge(creator: factor.createdBy, style: .detail)
+        } action: {
+            LabelArchiveButton(key: factor.labelKey)
+        } detail: {
+            LabelEditor(key: factor.labelKey)
+                .id(factor.labelKey)
+        } facts: {
+            FactTag(text: factor.isCrossSectional ? String(localized: "截面", bundle: bundle)
+                : String(localized: "时序", bundle: bundle))
+            ForEach(factor.requires ?? [], id: \.self) { field in
+                FactTag(text: field, mono: true, truncates: true)
             }
         }
     }

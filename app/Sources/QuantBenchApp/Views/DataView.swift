@@ -4,36 +4,23 @@ import UniformTypeIdentifiers
 
 /// 数据 (`⌘4`): primary canvas for registered data sources and universes.
 struct DataView: View {
-    enum Selection: Hashable {
-        case source(String)
-        case universe(String)
-    }
+    typealias Selection = DataPageState.Selection
 
     static let barFields: Set<String> = ["open", "high", "low", "close", "volume", "vwap", "dividend", "amount", "split_ratio"]
 
     @EnvironmentObject var appState: AppState
-    @State private var pendingDeletion: Selection?
+    @Bindable var state: DataPageState
     @State private var replacing: AlpacaStatus?
     @State private var cleanupID: String?
     @State private var deletionError: String?
-    @State private var selection: Selection?
     @State private var report: ValidationReport?
     @State private var validatingId: String?
 
-    private var sources: [SourceInfo] {
-        appState.sources.isEmpty ? (appState.workspace?.sources ?? []) : appState.sources
-    }
-
-    private var universes: [UniverseInfo] {
-        appState.workspace?.universes ?? []
-    }
+    private var sources: [SourceInfo] { appState.dataSources }
+    private var universes: [UniverseInfo] { appState.workspace?.universes ?? [] }
 
     var body: some View {
-        ResizableSidebar(.data) {
-            sidebar
-        } detail: {
-            detailCanvas
-        }
+        detailCanvas
         .safeAreaInset(edge: .top, spacing: 0) {
             if let trust = appState.workspaceTrust, !trust.trusted {
                 HStack {
@@ -45,14 +32,14 @@ struct DataView: View {
                     }
                     Spacer()
                 }
-                .padding(10)
-                .background(.background)
+                .padding(.horizontal, 32)
+                .padding(.vertical, 10)
             }
         }
         .confirmationDialog("确认删除？", isPresented: Binding(
-            get: { pendingDeletion != nil },
-            set: { if !$0 { pendingDeletion = nil } }
-        ), titleVisibility: .visible, presenting: pendingDeletion) { target in
+            get: { state.pendingDeletion != nil },
+            set: { if !$0 { state.pendingDeletion = nil } }
+        ), titleVisibility: .visible, presenting: state.pendingDeletion) { target in
             Button("Delete", role: .destructive) {
                 let generation = appState.workspaceGeneration
                 Task { await delete(target, generation: generation) }
@@ -78,7 +65,7 @@ struct DataView: View {
             }
         } message: { Text(verbatim: deletionError ?? "") }
         .onChange(of: appState.workspaceGeneration) { _, _ in
-            pendingDeletion = nil
+            state.pendingDeletion = nil
             deletionError = nil
             replacing = nil
             cleanupID = nil
@@ -90,7 +77,7 @@ struct DataView: View {
             DataCreateSheet(
                 tab: $appState.dataCreateTab, replacing: replacing,
                 onClose: { appState.dataCreateTab = nil },
-                onRegistered: { selection = $0 }
+                onRegistered: { state.selection = $0 }
             )
         }
         .task {
@@ -139,9 +126,9 @@ struct DataView: View {
     }
 
     private func ensureSelection() {
-        if let selection {
+        if let selection = state.selection {
             switch selection {
-            case .source(let id) where sources.contains(where: { $0.id == id }):
+            case .source(let id) where sources.contains(where: { $0.id == id }) || job(id) != nil:
                 return
             case .universe(let id) where universes.contains(where: { $0.id == id }):
                 return
@@ -149,87 +136,25 @@ struct DataView: View {
                 break
             }
         }
-        selection = defaultSelection
+        state.selection = defaultSelection
     }
 
     private var defaultSelection: Selection? {
-        if let firstSource = sources.first { return .source(firstSource.id) }
+        if let first = sources.first?.id ?? pendingJobs.first?.id { return .source(first) }
         return universes.first.map { .universe($0.id) }
     }
 
-    // MARK: - Left Sidebar
+    private func job(_ id: String) -> AlpacaStatus? { appState.alpacaJob(id) }
+    private var pendingJobs: [AlpacaStatus] { appState.unregisteredJobs }
 
-    private func controls(_ session: AlpacaSession, _ job: AlpacaStatus, source: SourceInfo? = nil) -> some View {
-        AlpacaCard(session: session, job: job, bundle: .main, source: source,
-                   primary: appState.workspace?.market("US")?.primarySource == job.id) {
-            replacing = job
-            appState.dataCreateTab = .source
-        }
-    }
-
-    private var sidebar: some View {
-        List(selection: $selection) {
-            Section {
-                if let session = appState.alpaca {
-                    ForEach(session.jobs.filter { job in !sources.contains { $0.id == job.id } }) { job in
-                        controls(session, job)
-                            .padding(9)
-                            .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-                ForEach(sources) { s in
-                    VStack(alignment: .leading) {
-                        if let session = appState.alpaca, let job = session.jobs.first(where: { $0.id == s.id }) {
-                            controls(session, job, source: s)
-                        } else {
-                            SourceRow(
-                                source: s,
-                                isPrimary: appState.workspace?.market(s.market)?.primarySource == s.id
-                            )
-                        }
-                    }
-                    .padding(9)
-                    .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
-                        selection == .source(s.id) ? Color.accentColor : .secondary.opacity(0.2)))
-                    .contextMenu {
-                        Button("删除…", role: .destructive) { pendingDeletion = .source(s.id) }
-                    }
-                    .tag(Selection.source(s.id))
-                }
-            } header: {
-                HStack {
-                    Text("数据源")
-                    Spacer()
-                    Button {
-                        Task { await appState.reloadRegistry() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("重载注册表")
-                    .accessibilityLabel("重载注册表")
-                    .disabled(appState.isReloadingRegistry)
-                }
-            }
-
-            Section("标的池") {
-                ForEach(universes) { u in
-                    UniverseRow(
-                        universe: u,
-                        isDefault: appState.workspace?.defaultUniverse == u.id
-                    )
-                    .contextMenu {
-                        if Self.canDelete(u) {
-                            Button("删除…", role: .destructive) { pendingDeletion = .universe(u.id) }
-                        }
-                    }
-                    .tag(Selection.universe(u.id))
-                }
+    @ViewBuilder
+    private func updatePanel(_ id: String, source: SourceInfo? = nil) -> some View {
+        if let session = appState.alpaca, let job = job(id) {
+            AlpacaCard(session: session, job: job, bundle: .main, source: source) {
+                replacing = job
+                appState.dataCreateTab = .source
             }
         }
-        .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
     }
 
     // MARK: - Right Detail Canvas
@@ -237,7 +162,7 @@ struct DataView: View {
     @ViewBuilder
     private var detailCanvas: some View {
         ScrollView {
-            switch selection ?? defaultSelection {
+            switch state.selection ?? defaultSelection {
             case .source(let id):
                 if let s = sources.first(where: { $0.id == id }) {
                     sourceDetail(s)
@@ -245,6 +170,15 @@ struct DataView: View {
                         .padding(.vertical, 28)
                         .frame(maxWidth: 1040, alignment: .leading)
                         .frame(maxWidth: .infinity)
+                } else if let job = job(id) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        Text(verbatim: job.displayName).font(.largeTitle.weight(.semibold))
+                        updatePanel(id)
+                    }
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 28)
+                    .frame(maxWidth: 1040, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
             case .universe(let id):
                 if let u = universes.first(where: { $0.id == id }) {
@@ -343,6 +277,8 @@ struct DataView: View {
                     MetricTile(label: String(localized: "可用字段"), value: "\(s.fields.count)")
                 }
             }
+
+            updatePanel(s.id, source: s)
 
             if let err = s.error {
                 Panel(title: String(localized: "读取错误")) {
@@ -532,7 +468,7 @@ struct DataView: View {
                             Text("成分数据源").foregroundStyle(.secondary)
                             if let src = u.source {
                                 Button(appState.sourceName(src)) {
-                                    selection = .source(src)
+                                    state.selection = .source(src)
                                 }
                                 .buttonStyle(.link)
                             } else {
@@ -551,7 +487,7 @@ struct DataView: View {
                         HStack {
                             Text("绑定数据源").foregroundStyle(.secondary)
                             Button(appState.sourceName(src)) {
-                                selection = .source(src)
+                                state.selection = .source(src)
                             }
                             .buttonStyle(.link)
                         }
@@ -576,90 +512,32 @@ struct DataView: View {
     }
 }
 
-private struct SourceRow: View {
-    let source: SourceInfo
-    let isPrimary: Bool
-
-    private var dotColor: Color {
-        if !source.isActive { return .secondary.opacity(0.4) }
-        if source.error != nil { return QB.statusError }
-        if source.coverage != nil { return QB.statusOk }
-        return .secondary.opacity(0.4)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .center, spacing: 6) {
-                Circle().fill(dotColor).frame(width: 7, height: 7)
-                Text(verbatim: source.name)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(source.isActive ? .primary : .secondary)
-                    .lineLimit(1)
-                Spacer()
-                if let label = source.status.disabledLabel {
-                    Text(label).font(.caption).foregroundStyle(.secondary)
-                } else if isPrimary {
-                    Text("默认")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .overlay(Capsule().strokeBorder(.separator))
-                        .help("该市场的默认数据源：因子和策略未指定数据源时使用")
-                }
-            }
-            HStack(spacing: 6) {
-                Text(verbatim: source.market)
-                Text(verbatim: source.frequency)
-                    .foregroundStyle(.secondary)
-                if let coverage = source.coverage {
-                    Text("\(coverage.symbols) 只")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .font(.caption)
-            .lineLimit(1)
-        }
-        .padding(.vertical, 3)
+extension SourceInfo {
+    var statusColor: Color {
+        if !isActive { return .secondary.opacity(0.4) }
+        if error != nil { return QB.statusError }
+        return coverage != nil ? QB.statusOk : .secondary.opacity(0.4)
     }
 }
 
-private extension SourceStatus {
+extension AlpacaStatus {
+    var displayName: String { "Alpaca US " + settings.frequency }
+
+    /// Nil when the update itself has nothing to report beyond the source's own state.
+    var statusColor: Color? {
+        if active { return .accentColor }
+        if invalidKey || state == "failed" || error != nil { return QB.statusError }
+        return state == "partial" ? QB.caution : nil
+    }
+}
+
+extension SourceStatus {
     var disabledLabel: String? {
         switch self {
         case .active: nil
         case .conflict: String(localized: "冲突")
         case .unavailable: String(localized: "不可用")
         }
-    }
-}
-
-private struct UniverseRow: View {
-    let universe: UniverseInfo
-    let isDefault: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(verbatim: universe.name)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Spacer()
-                if isDefault {
-                    Text("默认")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            HStack(spacing: 6) {
-                Text(verbatim: universe.market)
-                Text(universe.kind == "static" ? String(localized: "\(universe.symbols.count) 只") : universe.kindLabel)
-                    .foregroundStyle(.secondary)
-            }
-            .font(.caption)
-            .lineLimit(1)
-        }
-        .padding(.vertical, 3)
     }
 }
 
@@ -704,8 +582,6 @@ struct DataCreateSheet: View {
             }
             .padding(.vertical, 12)
             .disabled(isSaving)
-
-            Divider()
 
             ZStack {
                 formPage(.source) {

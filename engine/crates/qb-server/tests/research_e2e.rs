@@ -454,7 +454,7 @@ async fn hypothesis_lifecycle_lineage_and_research_counts() {
     assert_eq!(active["family_trials"], 3);
     assert_eq!(
         f.get(TRIALS).await,
-        json!({"total_trials":4,"total_runs":2,"total_evals":2})
+        json!({"total_trials":3,"total_runs":2,"total_evals":1})
     );
 
     f.post(
@@ -966,7 +966,7 @@ async fn human_oos_uses_only_the_existing_global_run_counter_and_artifacts_hash_
     }
     assert_eq!(
         f.get(TRIALS).await,
-        json!({"total_trials":3,"total_runs":1,"total_evals":2})
+        json!({"total_trials":1,"total_runs":1,"total_evals":0})
     );
     let changed = b"date,symbol,value\n2024-01-02,US:A,4\n2024-01-02,US:B,3\n2024-01-02,US:C,2\n2024-01-02,US:D,1\n";
     fs::write(f.workspace.0.join("factor.csv"), changed).unwrap();

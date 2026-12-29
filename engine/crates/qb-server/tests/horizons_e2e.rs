@@ -188,6 +188,14 @@ done
             )
             .await;
         fixture
+            .post(
+                "/api/v1/hypotheses",
+                json!({"id":"scope", "title":"Scope", "statement":"Check trial counting"}),
+                None,
+                StatusCode::CREATED,
+            )
+            .await;
+        fixture
     }
 
     async fn bytes(
@@ -227,12 +235,12 @@ done
     }
 
     async fn batch(&self, primary: usize) -> Value {
-        self.post(BATCH, batch_body(primary), None, StatusCode::OK)
+        self.post(BATCH, under_study(batch_body(primary)), None, StatusCode::OK)
             .await
     }
 
     async fn single(&self, horizon: usize) -> Value {
-        self.post(SINGLE, single_body(horizon), None, StatusCode::OK)
+        self.post(SINGLE, under_study(single_body(horizon)), None, StatusCode::OK)
             .await
     }
 
@@ -277,6 +285,12 @@ fn batch_body(primary: usize) -> Value {
     json!({"source_id":SOURCE, "window":WINDOW, "primary_horizon":primary})
 }
 
+/// Only evaluations under a hypothesis count as trials.
+fn under_study(mut body: Value) -> Value {
+    body["hypothesis_id"] = json!("scope");
+    body
+}
+
 fn single_body(horizon: usize) -> Value {
     json!({"source_id":SOURCE, "window":WINDOW, "forward_days":horizon})
 }
@@ -316,6 +330,26 @@ async fn batch_records_only_the_primary_trial() {
     assert_eq!(repeated["horizons"], first["horizons"]);
     fixture.single(10).await;
     assert_eq!(fixture.count() - before, 2);
+}
+
+#[tokio::test]
+async fn reading_a_factor_outside_a_hypothesis_is_never_a_trial() {
+    let fixture = Fixture::new(5).await;
+    for horizon in [1, 5, 10, 20, 5] {
+        let read = fixture
+            .post(BATCH, batch_body(horizon), None, StatusCode::OK)
+            .await;
+        assert_eq!(read["trial"]["counted"], false);
+        assert!(read["trial"]["primary_eval_id"].is_string());
+        fixture
+            .post(SINGLE, single_body(horizon), None, StatusCode::OK)
+            .await;
+    }
+    assert_eq!(fixture.records().len(), 4);
+    assert_eq!(fixture.count(), 0);
+    // An earlier reading does not hide the trial once the same scope is studied.
+    assert_eq!(fixture.batch(5).await["trial"]["counted"], true);
+    assert_eq!(fixture.count(), 1);
 }
 
 #[tokio::test]
@@ -482,7 +516,7 @@ async fn four_eligible_symbols_can_form_a_cohort() {
     let primary = &result["horizons"][1];
     assert_eq!(primary["error"], Value::Null);
     assert_eq!(primary["quantile_curves"].as_array().unwrap().len(), 2);
-    assert_eq!(fixture.count(), 1);
+    assert_eq!(fixture.records().len(), 1);
 }
 
 #[tokio::test]

@@ -121,6 +121,10 @@ impl MarketPanel {
     pub fn segment(&self, s: usize) -> Option<&Segment> {
         self.segments.items.get(&self.symbols[s])
     }
+    /// `segment` for every column. Loops over dates and symbols use this to look each symbol up once.
+    pub fn segments_by_column(&self) -> Vec<Option<&Segment>> {
+        (0..self.symbols.len()).map(|s| self.segment(s)).collect()
+    }
     pub fn display(&self, s: usize) -> &str {
         self.segment(s)
             .map_or(&self.symbols[s], |v| &v.display_symbol)
@@ -292,63 +296,106 @@ fn moment(value: &str) -> Option<i64> {
         .ok()
         .map(|x| x.timestamp_millis())
 }
-fn active(v: &Value, d: Date) -> bool {
-    if v["revoked"] == true
-        || v["status"] == "revoked"
-        || v["event"] == "revoke"
-        || v["revoked_at"]
-            .as_str()
-            .and_then(moment)
-            .is_some_and(|ts| ts <= us_close(d))
-    {
-        return false;
+/// A bound written either as a session date or as an instant.
+#[derive(Clone, Copy)]
+enum Bound {
+    Day(Date),
+    At(i64),
+}
+impl Bound {
+    fn parse(value: &Value) -> Option<Self> {
+        let text = value.as_str()?;
+        text.parse()
+            .map(Self::Day)
+            .ok()
+            .or_else(|| moment(text).map(Self::At))
     }
-    if v["origin"] == "alpaca:bars" {
-        // Incomplete downloads cannot certify absences, including historical backfills.
-        return v["valid_from"]
-            .as_str()
-            .and_then(moment)
-            .is_some_and(|ts| ts <= us_close(d))
-            && v["valid_to"].as_str().and_then(moment).is_some_and(|ts| {
-                ts >= crate::sessions::Exchange::Us
-                    .sessions(d)
-                    .next()
-                    .unwrap()
-                    .start
+}
+/// When one piece of evidence applies. Parsed once, because every session asks.
+enum Life {
+    Never,
+    Bars { from: i64, to: i64 },
+    /// A directory observation annotates only the close of its own day.
+    Point { day: Date, seen: i64 },
+    Span { known: Bound, from: Bound, to: Option<Bound> },
+}
+struct Validity {
+    revoked_at: Option<i64>,
+    life: Life,
+}
+impl Validity {
+    fn new(v: &Value) -> Self {
+        Self {
+            revoked_at: v["revoked_at"].as_str().and_then(moment),
+            life: Self::life(v).unwrap_or(Life::Never),
+        }
+    }
+    fn life(v: &Value) -> Option<Life> {
+        if v["revoked"] == true || v["status"] == "revoked" || v["event"] == "revoke" {
+            return None;
+        }
+        if v["origin"] == "alpaca:bars" {
+            return Some(Life::Bars {
+                from: v["valid_from"].as_str().and_then(moment)?,
+                to: v["valid_to"].as_str().and_then(moment)?,
             });
-    }
-    let Some(known) = v["known_at"].as_str() else {
-        return false;
-    };
-    let Some(start) = v["valid_from"].as_str() else {
-        // A directory observation can annotate the close only if already visible
-        // then. Never extrapolate a current UUID into earlier bars.
-        return v["valid_to"].is_null()
-            && v["observed_at"]
+        }
+        let known = v["known_at"].as_str()?;
+        if !v["valid_from"].is_string() {
+            // Never extrapolate a current UUID into earlier bars.
+            let observed = v["observed_at"]
                 .as_str()
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-                .is_some_and(|ts| ts.date_naive() == d && ts.timestamp_millis() <= us_close(d))
-            && chrono::DateTime::parse_from_rfc3339(known)
-                .is_ok_and(|ts| ts.timestamp_millis() <= us_close(d));
-    };
-    let begun = start.parse::<Date>().map_or_else(
-        |_| moment(start).is_some_and(|x| x <= us_close(d)),
-        |day| day <= d,
-    );
-    let visible = if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(known) {
-        ts.timestamp_millis() <= us_close(d)
-    } else {
-        known.parse::<Date>().is_ok_and(|x| x < d)
-    };
-    visible
-        && begun
-        && (v["valid_to"].is_null()
-            || v["valid_to"].as_str().is_some_and(|x| {
-                x.parse::<Date>().map_or_else(
-                    |_| moment(x).is_some_and(|ts| ts > us_close(d)),
-                    |day| day > d,
-                )
-            }))
+                .filter(|_| v["valid_to"].is_null())?;
+            return Some(Life::Point {
+                day: observed.date_naive(),
+                seen: observed.timestamp_millis().max(moment(known)?),
+            });
+        }
+        Some(Life::Span {
+            known: Bound::parse(&v["known_at"])?,
+            from: Bound::parse(&v["valid_from"])?,
+            to: match &v["valid_to"] {
+                Value::Null => None,
+                to => Some(Bound::parse(to)?),
+            },
+        })
+    }
+    /// `close` is `us_close(d)`.
+    fn active(&self, d: Date, close: i64) -> bool {
+        if self.revoked_at.is_some_and(|ts| ts <= close) {
+            return false;
+        }
+        match self.life {
+            Life::Never => false,
+            // Incomplete downloads cannot certify absences, including historical backfills.
+            Life::Bars { from, to } => {
+                from <= close
+                    && to
+                        >= crate::sessions::Exchange::Us
+                            .sessions(d)
+                            .next()
+                            .unwrap()
+                            .start
+            }
+            Life::Point { day, seen } => day == d && seen <= close,
+            Life::Span { known, from, to } => {
+                (match known {
+                    Bound::Day(day) => day < d,
+                    Bound::At(ts) => ts <= close,
+                }) && (match from {
+                    Bound::Day(day) => day <= d,
+                    Bound::At(ts) => ts <= close,
+                }) && to.is_none_or(|to| match to {
+                    Bound::Day(day) => day > d,
+                    Bound::At(ts) => ts > close,
+                })
+            }
+        }
+    }
+}
+fn active(v: &Value, d: Date) -> bool {
+    Validity::new(v).active(d, us_close(d))
 }
 fn security(v: &Value) -> Option<String> {
     if let Some(id) = v["composite_figi"].as_str().filter(|x| {
@@ -718,18 +765,41 @@ impl Index {
         let mut streak = 0;
         let mut stale = 0;
         let mut exempt = false;
+        let scoped: Vec<&Value> = evidence
+            .iter()
+            .filter(|v| {
+                v.get("symbol").is_none_or(|s| s == symbol)
+                    && v.get("source").is_none_or(|s| s == source)
+            })
+            .collect();
+        let superseding: Vec<&Value> = scoped
+            .iter()
+            .copied()
+            .filter(|v| v["supersedes"].is_string())
+            .collect();
+        // A point records an observation, not an ownership interval.
+        let standing: Vec<(&Value, Validity)> = scoped
+            .iter()
+            .copied()
+            .filter(|v| !(v["valid_from"].is_null() && v["valid_to"].is_null() && asset(v).is_some()))
+            .map(|v| (v, Validity::new(v)))
+            .collect();
+        // Evidence rarely changes between sessions, so derive from it only when it does.
+        let mut applied: Option<Vec<usize>> = None;
+        let mut facts: Vec<&Value> = vec![];
+        let mut found = Ok(BTreeMap::new());
+        let mut cited = false;
         for day in first.iter_days().take_while(|d| *d <= last) {
             let quoted = prices.contains(&day);
             if !session(day) && !quoted {
                 continue;
             }
-            for event in evidence.iter().filter(|v| {
-                v.get("symbol").is_none_or(|s| s == symbol)
-                    && v.get("source").is_none_or(|s| s == source)
-                    && v["known_at"].as_str().is_some_and(|k| {
+            let close = us_close(day);
+            for event in superseding.iter().filter(|v| {
+                v["known_at"].as_str().is_some_and(|k| {
                         moment(k).map_or_else(
                             || k.parse::<Date>().is_ok_and(|x| x < day),
-                            |t| t <= us_close(day),
+                            |t| t <= close,
                         )
                     })
             }) {
@@ -737,18 +807,20 @@ impl Index {
                     revoked.insert(id);
                 }
             }
-            let facts: Vec<_> = evidence
-                .iter()
-                .filter(|v| {
-                    v.get("symbol").is_none_or(|s| s == symbol)
-                        && v.get("source").is_none_or(|s| s == source)
+            let now: Vec<usize> = (0..standing.len())
+                .filter(|&i| {
+                    let (v, validity) = &standing[i];
+                    validity.active(day, close)
                         && !v["id"].as_str().is_some_and(|id| revoked.contains(id))
-                        // A point records an observation, not an ownership interval.
-                        && !(v["valid_from"].is_null() && v["valid_to"].is_null() && asset(v).is_some())
-                        && active(v, day)
                 })
                 .collect();
-            let Ok(ids) = identities(&facts) else {
+            if applied.as_ref() != Some(&now) {
+                facts = now.iter().map(|&i| standing[i].0).collect();
+                found = identities(&facts);
+                cited = false;
+                applied = Some(now);
+            }
+            let Ok(ids) = &found else {
                 index
                     .conflicts
                     .entry(symbol.into())
@@ -922,12 +994,16 @@ impl Index {
                     index.gaps[i]["right_id"] = json!(seg.segment_id);
                 }
             }
-            for fact in &facts {
-                let hash = sha256_hex(fact.to_string().as_bytes());
-                if !seg.evidence_ids.contains(&hash) {
-                    seg.evidence_ids.push(hash);
+            // A new segment already cites every fact it starts with.
+            if !cited && !new {
+                for fact in &facts {
+                    let hash = sha256_hex(fact.to_string().as_bytes());
+                    if !seg.evidence_ids.contains(&hash) {
+                        seg.evidence_ids.push(hash);
+                    }
                 }
             }
+            cited = true;
             if current.is_none() {
                 seg.confidence = "unverified".into()
             }
@@ -944,7 +1020,7 @@ impl Index {
             if new || cik.is_some() {
                 prior_issuer = cik;
             }
-            owner.extend(ids);
+            owner.extend(ids.clone());
             streak = 0;
             stale = 0;
             exempt = false;

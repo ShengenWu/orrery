@@ -406,6 +406,8 @@ impl StreamValidator {
         let col = |name: &str| batch.column_by_name(name).and_then(|c| c.as_primitive_opt::<Float64Type>());
         let (open, high, low, close, volume) = (col("open"), col("high"), col("low"), col("close"), col("volume"));
 
+        let priced = ["open", "high", "low", "close"].map(|name| (name, batch.column_by_name(name).is_some()));
+
         for i in 0..batch.num_rows() {
             if self.issues.len() >= MAX_ISSUES {
                 return;
@@ -434,22 +436,25 @@ impl StreamValidator {
                     self.issues.push(issue("calendar", Some(sym), Some(fmt_ts(ts)), Some("ts"), "a trading day", format!("{:?}", d.weekday())));
                 }
             }
-            if let Some(&prev) = self.last_ts.get(sym) {
+            let previous = self.last_ts.get_mut(sym).map(|last| std::mem::replace(last, ts));
+            if let Some(prev) = previous {
                 if ts <= prev {
                     self.issues.push(issue("order", Some(sym), Some(fmt_ts(ts)), Some("ts"), format!("strictly after {}", fmt_ts(prev)), if ts == prev { "a duplicate".into() } else { "an earlier timestamp".to_string() }));
                 }
             }
-            self.last_ts.insert(sym.to_string(), ts);
+            if previous.is_none() {
+                self.last_ts.insert(sym.to_string(), ts);
+            }
 
             let get = |a: Option<&arrow_array::PrimitiveArray<Float64Type>>| -> Option<f64> {
                 a.and_then(|a| if a.is_null(i) { None } else { Some(a.value(i)) })
             };
             let (o, h, l, c, v) = (get(open), get(high), get(low), get(close), get(volume));
-            for (name, val) in [("open", o), ("high", h), ("low", l), ("close", c)] {
+            for ((name, present), val) in priced.into_iter().zip([o, h, l, c]) {
                 match val {
                     Some(x) if x.is_finite() && x > 0.0 => {}
                     Some(x) => self.issues.push(issue("price_positive", Some(sym), Some(fmt_ts(ts)), Some(name), "a finite price > 0", format!("{}", x))),
-                    None if schema.field_with_name(name).is_ok() => self.issues.push(issue("price_missing", Some(sym), Some(fmt_ts(ts)), Some(name), "a value", "null")),
+                    None if present => self.issues.push(issue("price_missing", Some(sym), Some(fmt_ts(ts)), Some(name), "a value", "null")),
                     None => {}
                 }
             }

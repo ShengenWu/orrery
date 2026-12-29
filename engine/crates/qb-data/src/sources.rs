@@ -1,6 +1,7 @@
 //! Adapter processes, source metadata caches, and the panel cache.
 
 use crate::dataset::{self, PinnedDatasets};
+use rayon::prelude::*;
 use crate::disk_cache::{CacheStats, ReadCache};
 use crate::events;
 use crate::hash::panel_snapshot_hash;
@@ -2198,10 +2199,13 @@ impl DataManager {
             segment_adjusted:h.entry.adapter_args.get("segment_adjusted").and_then(|v|v.as_bool()).unwrap_or(false),
             ..Default::default() };
         let mut hashes = vec![domain.clone(),prices.finalize_hex(),qb_schema::sha256_hex(&serde_json::to_vec(&(id,&h.entry.market,&h.entry.frequency,&h.entry.adjustment,idx.segment_adjusted,threshold))?)];
-        for entry in entries.iter() {
-            let Some(days) = dates.remove(&entry.symbol) else { continue };
-            let mut one = Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
-                &entry.identity_evidence, threshold)?;
+        // One symbol's segments never depend on another's until aliases are resolved below.
+        let quoted: Vec<_> = entries.iter().filter_map(|entry| Some((entry, dates.remove(&entry.symbol)?))).collect();
+        let catalogs = quoted.into_par_iter().map(|(entry, days)| {
+            Ok((entry, Index::catalog(id, &entry.symbol, &coverage, &days.into_iter().collect(),
+                &entry.identity_evidence, threshold)?))
+        }).collect::<Result<Vec<_>>>()?;
+        for (entry, mut one) in catalogs {
             if let Some(m)=anchors.get(&entry.symbol){
                 for d in one.items.values_mut().filter_map(|s|s.dispute.as_mut()){
                     d.price=m.values().find(|&&(ms,_)|ms!=i64::MIN && date(ms)==d.price_day).map(|x|x.1);

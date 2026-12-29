@@ -179,11 +179,8 @@ struct StrategyAnalyticsPanels: View {
         return Panel(title: String(localized: "风险与超额")) {
             VStack(spacing: 0) {
                 riskRow(String(localized: "信息比率 (IR)"), relative.informationRatio.map { QB.num($0) })
-                Divider()
                 riskRow(String(localized: "年化跟踪误差"), relative.trackingError.map { QB.pct($0) })
-                Divider()
                 riskRow(String(localized: "最长水下时长"), duration)
-                Divider()
                 riskRow(String(localized: "月度胜率"), winRate.map { QB.pct($0, digits: 1) })
             }
             .frame(height: 132)

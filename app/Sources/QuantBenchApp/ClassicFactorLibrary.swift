@@ -53,6 +53,28 @@ struct ClassicFactor: Decodable, Identifiable {
     var id: String { "classic.\(library.rawValue).\(catalogId)" }
     var isSupported: Bool { status == .supported }
 
+    /// The engine states reasons in English. Reasons it composes from a fixed prefix read in the App's language.
+    func unsupportedReason(bundle: Bundle) -> String {
+        guard let reason else { return String(localized: "暂不支持", bundle: bundle) }
+        func remainder(after prefix: String) -> String? {
+            guard let range = reason.range(of: prefix), !reason.contains(";") else { return nil }
+            return String(reason[range.upperBound...])
+        }
+        if let fields = remainder(after: "does not provide the required daily fields: ") {
+            return String(localized: "数据源缺少日线字段：\(fields)", bundle: bundle)
+        }
+        if let data = remainder(after: "Unbound source mapping: ") {
+            return String(localized: "缺少数据：\(data)", bundle: bundle)
+        }
+        if let behavior = remainder(after: "Required operator behavior: ") {
+            return String(localized: "缺少算子：\(behavior)", bundle: bundle)
+        }
+        if reason.hasPrefix("Pointwise verification failed") {
+            return String(localized: "逐点复核与原始定义不一致", bundle: bundle)
+        }
+        return reason
+    }
+
     enum CodingKeys: String, CodingKey {
         case catalogId = "id", formula = "formula_original"
         case library, name, expression, explanation, fields, citation, status, reason
@@ -89,16 +111,38 @@ final class ClassicFactorLibrary {
     var universeId: String?
     var sourceId: String?
     var window = EvalWindow.all
+    /// Raised to fetch the catalog again after an error.
+    var catalogRetry = 0
     private(set) var selectedId: String?
     private(set) var loadingCatalog: CatalogScope?
-    private(set) var trialError: String?
+    private(set) var evaluationError: String?
     private(set) var adoptionError: String?
     private(set) var adoptingIds: Set<String> = []
     private var catalog: (scope: CatalogScope, entries: [ClassicFactor])?
     private var failedCatalog: (scope: CatalogScope, message: String)?
-    private var trial: (key: FactorEvaluationKey, result: FactorHorizonBatch)?
-    private var activeTrial: FactorEvaluationKey?
-    private var trialGeneration = 0
+    private var results: [FactorEvaluationKey: FactorHorizonBatch] = [:]
+    private var activeEvaluation: FactorEvaluationKey?
+    private var evaluationGeneration = 0
+
+    func universe(in appState: AppState) -> UniverseInfo? {
+        appState.workspace?.universe(universeId) ?? appState.effectiveEvalUniverse
+    }
+
+    func sources(in appState: AppState) -> [SourceInfo] {
+        appState.sources(forMarket: universe(in: appState)?.market).filter { $0.frequency == "1d" }
+    }
+
+    func defaultSource(in appState: AppState) -> String? {
+        let sources = sources(in: appState)
+        let primary = appState.primarySource(forMarket: universe(in: appState)?.market)
+        return sources.first { $0.id == primary }?.id ?? sources.first?.id
+    }
+
+    func catalogScope(in appState: AppState) -> CatalogScope {
+        let source = sources(in: appState).first { $0.id == sourceId }?.id ?? defaultSource(in: appState)
+        return .init(workspaceGeneration: appState.workspaceGeneration,
+                     dataRevision: appState.dataRevision, sourceId: source)
+    }
 
     func entries(for scope: CatalogScope) -> [ClassicFactor] {
         catalog?.scope == scope ? catalog?.entries ?? [] : []
@@ -133,55 +177,52 @@ final class ClassicFactorLibrary {
         guard id != selectedId else { return }
         selectedId = id
         adoptionError = nil
-        invalidateTrial()
+        abandonPendingEvaluation()
     }
 
-    func invalidateTrial() {
-        abandonPendingTrial()
-        trial = nil
+    func invalidateResults() {
+        abandonPendingEvaluation()
+        results = [:]
     }
 
-    func abandonPendingTrial() {
-        trialGeneration += 1
-        activeTrial = nil
-        trialError = nil
+    func abandonPendingEvaluation() {
+        evaluationGeneration += 1
+        activeEvaluation = nil
+        evaluationError = nil
     }
 
     func result(for key: FactorEvaluationKey) -> FactorHorizonBatch? {
-        trial?.key == key ? trial?.result : nil
+        results[key]
     }
 
-    func isRunning(_ key: FactorEvaluationKey) -> Bool {
-        activeTrial == key
-    }
-
-    func tryFactor(_ factor: ClassicFactor, key: FactorEvaluationKey, appState: AppState) async {
+    func evaluate(_ factor: ClassicFactor, key: FactorEvaluationKey, appState: AppState) async {
         guard factor.isSupported, factor.id == selectedId, key.factorId == factor.id,
               appState.factorPageSection == .classic, appState.selectedTab == .factors,
-              appState.isCurrentGeneration(key.scope.workspaceGeneration), activeTrial != key else { return }
+              appState.isCurrentGeneration(key.scope.workspaceGeneration),
+              activeEvaluation != key, results[key] == nil else { return }
         let scope = key.scope
-        invalidateTrial()
-        let generation = trialGeneration
-        activeTrial = key
+        abandonPendingEvaluation()
+        let generation = evaluationGeneration
+        activeEvaluation = key
         defer {
-            if trialGeneration == generation { activeTrial = nil }
+            if evaluationGeneration == generation { activeEvaluation = nil }
         }
         do {
-            // The standard horizons endpoint accepts catalog IDs before adoption and records the primary trial.
+            // The standard horizons endpoint accepts catalog IDs before adoption.
             let result = try await appState.client.evaluateFactorHorizons(
                 id: factor.id, universeId: scope.universeId, sourceId: scope.sourceId,
                 window: scope.window, primaryHorizon: key.forwardDays, quantiles: key.quantiles
             )
-            guard isCurrentTrial(generation, scope: scope, appState: appState) else { return }
-            trial = (key, result)
+            guard isCurrentEvaluation(generation, scope: scope, appState: appState) else { return }
+            results[key] = result
         } catch {
-            guard isCurrentTrial(generation, scope: scope, appState: appState) else { return }
-            trialError = error.localizedDescription
+            guard !Task.isCancelled, isCurrentEvaluation(generation, scope: scope, appState: appState) else { return }
+            evaluationError = error.localizedDescription
         }
     }
 
-    private func isCurrentTrial(_ generation: Int, scope: FactorEvaluationScope, appState: AppState) -> Bool {
-        trialGeneration == generation && appState.factorPageSection == .classic
+    private func isCurrentEvaluation(_ generation: Int, scope: FactorEvaluationScope, appState: AppState) -> Bool {
+        evaluationGeneration == generation && appState.factorPageSection == .classic
             && appState.selectedTab == .factors && appState.dataRevision == scope.dataRevision
             && appState.isCurrentGeneration(scope.workspaceGeneration)
     }
@@ -193,7 +234,7 @@ final class ClassicFactorLibrary {
               !appState.factors.contains(where: { $0.id == factor.id }),
               adoptingIds.insert(factor.id).inserted else { return }
         adoptionError = nil
-        let selection = trialGeneration
+        let selection = evaluationGeneration
         defer { adoptingIds.remove(factor.id) }
         do {
             let adopted = try await appState.client.adoptClassicFactor(factor)
@@ -201,7 +242,7 @@ final class ClassicFactorLibrary {
             appState.applyClassicAdoption(adopted)
         } catch {
             guard appState.isCurrentGeneration(generation), appState.factorPageSection == .classic,
-                  trialGeneration == selection, selectedId == factor.id else { return }
+                  evaluationGeneration == selection, selectedId == factor.id else { return }
             adoptionError = error.localizedDescription
         }
     }

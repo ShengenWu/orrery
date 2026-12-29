@@ -1,0 +1,3 @@
+# Tests clear and fill the read cache, so keep `cargo test` and `cargo run` out of the user's own one.
+[env]
+QB_READ_CACHE_DIR = { value = "target/reads", relative = true }

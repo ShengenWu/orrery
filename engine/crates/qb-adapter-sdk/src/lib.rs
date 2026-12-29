@@ -191,7 +191,7 @@ impl ReadRequest {
     }
 
     pub fn wants_date(&self, date: NaiveDate) -> bool {
-        self.wants_date_str(&date.format("%Y-%m-%d").to_string())
+        (self.start.is_none() && self.end.is_none()) || self.wants_date_str(&date.format("%Y-%m-%d").to_string())
     }
 
     pub fn start_date(&self) -> Option<NaiveDate> {
