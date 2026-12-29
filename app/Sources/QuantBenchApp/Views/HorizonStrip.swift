@@ -75,11 +75,7 @@ struct HorizonStrip: View {
                              value: available ? Binding(get: { Double(days) }, set: { _ in select() }) : nil)
 #endif
 
-                if row?.isPrimary == true {
-                    button.help("计入试错")
-                } else {
-                    button
-                }
+                button
             }
         }
         .frame(height: 58)

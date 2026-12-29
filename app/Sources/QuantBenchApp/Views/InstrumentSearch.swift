@@ -39,7 +39,6 @@ struct InstrumentSearchSheet: View {
                     .onSubmit { open(selection) }
             }
             .padding(14)
-            Divider()
             if appState.segmentReselection != nil {
                 Text("行情已更新，请重新选择标的").foregroundStyle(QB.caution).padding(8)
             }
@@ -60,7 +59,6 @@ struct InstrumentSearchSheet: View {
                     }
                 }
             }
-            Divider()
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)

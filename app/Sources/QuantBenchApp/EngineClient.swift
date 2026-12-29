@@ -15,7 +15,8 @@ final class EngineClient {
     init(baseURLString: String = "http://127.0.0.1:17321",
          configuration: URLSessionConfiguration = .ephemeral) {
         baseURL = URL(string: baseURLString)!
-        configuration.timeoutIntervalForRequest = 30
+        // The first read of a source can take minutes, and the engine finishes it after the App gives up.
+        configuration.timeoutIntervalForRequest = 1800
         self.configuration = configuration
         session = URLSession(configuration: configuration)
     }

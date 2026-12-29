@@ -17,7 +17,6 @@ struct AlpacaCard: View {
     let job: AlpacaStatus
     let bundle: Bundle
     var source: SourceInfo?
-    var primary = false
     let refill: () -> Void
 
     private var needsKeys: Bool {
@@ -26,10 +25,9 @@ struct AlpacaCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
-                Text(verbatim: source?.name ?? "Alpaca US " + job.settings.frequency)
-                    .font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text("行情更新", bundle: bundle).font(.headline)
                 Spacer(minLength: 0)
                 if session.managed && !needsKeys {
                     Button {
@@ -39,21 +37,11 @@ struct AlpacaCard: View {
                 }
             }
             HStack(spacing: 6) {
-                if primary {
-                    Text("默认", bundle: bundle).foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                }
-                Text(verbatim: job.settings.frequency)
-                Text("\(source?.coverage?.symbols ?? job.successful_symbols) 只", bundle: bundle)
                 if job.settings.scope == "curated" { Text("美股精选与 ETF", bundle: bundle) }
                 else { Text("美股全市场", bundle: bundle) }
+                Text("\(source?.coverage?.symbols ?? job.successful_symbols) 只", bundle: bundle)
             }
             .foregroundStyle(.secondary)
-            if let dates = source?.coverage?.dateRange, dates.count == 2 {
-                Text(verbatim: dates.joined(separator: " – ")).foregroundStyle(.secondary)
-            }
-            Divider()
             if session.unavailable {
                 Text("无法获取行情状态。", bundle: bundle)
             } else if job.invalidKey {
@@ -88,11 +76,12 @@ struct AlpacaCard: View {
                 }
             }
         }
-        .font(.caption)
-        .controlSize(.small)
         .buttonStyle(.bordered)
         .disabled(session.busy.contains(job.id))
         .fixedSize(horizontal: false, vertical: true)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.fill.quinary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 

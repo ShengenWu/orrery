@@ -518,15 +518,11 @@ struct LabelsTests {
             "Theme.swift: } | } else { | Capsule().fill(color).frame(width: 14, height: 2.5) | } | Text(label)",
             "Views/ChartReplayView.swift: .padding(.vertical, 4) | .frame(maxWidth: 260) | .background(Color.accentColor.opacity(0.16), in: Capsule()) | }",
             "Views/CompareViews.swift: private var runChips: some View { | .menuStyle(.borderlessButton) | .fixedSize() | .background(.fill.quaternary, in: Capsule()) | } | }",
-            "Views/ContentView.swift: } | Capsule() | .fill(Color(nsColor: .separatorColor)) | .frame(width: 26, height: 1)",
-            "Views/ContentView.swift: .glassEffect(.regular.interactive(), in: .capsule) | .overlay { | Capsule() | .strokeBorder( | LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.08), .white.opacity(0.16)],",
-            "Views/ContentView.swift: .glassEffect(.regular, in: .capsule) | .overlay { | Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1) | } | .shadow(color: .black.opacity(0.3), radius: 12, y: 6)",
             "Views/ContentView.swift: .padding(.vertical, 8) | .glassEffect(.regular, in: .capsule) | .contentShape(Capsule()) | .frame(maxWidth: Self.maximumWidth, alignment: .leading) | }",
             "Views/ContentView.swift: .padding(.horizontal, 14) | .padding(.vertical, 8) | .background(.regularMaterial, in: Capsule()) | .shadow(color: .black.opacity(0.15), radius: 8, y: 2) | }",
             "Views/DataView.swift: Text(\"默认数据源\") | .font(.callout.weight(.medium)) | .foregroundStyle(Color.accentColor) | .padding(.horizontal, 9) | .padding(.vertical, 3) | .background(Color.accentColor.opacity(0.14), in: Capsule()) | } | Spacer()",
             "Views/DataView.swift: .padding(.horizontal, 9) | .padding(.vertical, 3) | .overlay(Capsule().strokeBorder(.separator)) | }",
             "Views/DataView.swift: Text(\"默认标的池\") | .font(.callout.weight(.medium)) | .foregroundStyle(Color.accentColor) | .padding(.horizontal, 9) | .padding(.vertical, 3) | .background(Color.accentColor.opacity(0.14), in: Capsule()) | } | Spacer()",
-            "Views/DataView.swift: .padding(.horizontal, 6) | .padding(.vertical, 2) | .overlay(Capsule().strokeBorder(.separator)) | .help(\"该市场的默认数据源：因子和策略未指定数据源时使用\") | }",
             "Views/FactorsView.swift: Text(label) | .font(.caption.monospaced()) | .padding(.horizontal, 8) | .padding(.vertical, 3) | .background(.fill.quaternary, in: Capsule()) | } | .buttonStyle(.plain)",
             "Views/OverviewView.swift: .foregroundStyle(.secondary) | GeometryReader { geo in | Capsule() | .fill(QB.signColor(pt.oosCagr).opacity(0.7)) | .frame(width: max(3, geo.size.width * abs(pt.oosCagr) / maxAbs), height: 6)",
             "Views/OverviewView.swift: .padding(.horizontal, 5) | .padding(.vertical, 1) | .background(.fill.tertiary, in: Capsule()) | } | }",
@@ -566,7 +562,7 @@ struct LabelsTests {
     }
 
     @ViewBuilder private func page(_ tab: SidebarTab) -> some View {
-        if tab == .factors { FactorsView() } else { StrategiesView() }
+        PageHarness(tab: tab)
     }
 
     private func offscreenWindow(width: CGFloat = 1180, height: CGFloat = 740,

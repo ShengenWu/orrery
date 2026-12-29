@@ -325,7 +325,6 @@ struct RunCompareView: View {
                 }
             }
             .font(.callout)
-            Divider().gridCellUnsizedAxes(.horizontal)
             ForEach(Array(runs.enumerated()), id: \.element.runId) { i, run in
                 GridRow {
                     HStack(spacing: 8) {

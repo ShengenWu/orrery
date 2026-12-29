@@ -18,6 +18,11 @@ struct LabelFilterCounts {
         self.byTag = byTag
     }
 
+    init(total: Int, byTag: [String: Int]) {
+        self.total = total
+        self.byTag = Dictionary(uniqueKeysWithValues: byTag.map { (Array($0.key.lowercased().utf8), $0.value) })
+    }
+
     func count(for tag: String?) -> Int {
         guard let tag else { return total }
         return byTag[Array(tag.lowercased().utf8), default: 0]

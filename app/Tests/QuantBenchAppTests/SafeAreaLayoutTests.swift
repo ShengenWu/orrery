@@ -53,14 +53,12 @@ struct SafeAreaLayoutTests {
         let topInset = controller.view.safeAreaInsets.top
         let railFrame = try #require(rail)
         let viewport = try #require(page[.viewport])
-        let detail = try #require(page[.detailViewport])
         let measurement = "Unified toolbar: inset \(topInset) pt, rail minY \(railFrame.minY) pt, "
-            + "page minY \(viewport.minY) pt, detail minY \(detail.minY) pt, visible \(window.isVisible)"
+            + "page minY \(viewport.minY) pt, visible \(window.isVisible)"
         print(measurement)
         try #require(topInset > 0, Comment(rawValue: measurement))
         #expect(railFrame.minY >= topInset - 0.5, Comment(rawValue: measurement))
         #expect(viewport.minY >= topInset - 0.5, Comment(rawValue: measurement))
-        #expect(detail.minY >= topInset - 0.5, Comment(rawValue: measurement))
     }
 
     @Test func chartTabControlsStayBelowTopInset() async throws {
@@ -100,19 +98,14 @@ struct SafeAreaLayoutTests {
         controller.view.layoutSubtreeIfNeeded()
 
         let topInset = controller.view.safeAreaInsets.top
-        let splits = splitViews(in: controller.view).filter { $0.safeAreaInsets.top < 0.5 }
-        let splitTops = splits.map { $0.convert($0.bounds, to: controller.view).minY }
         let measurement = "Chart toolbar: inset \(topInset) pt, chart minY \(String(describing: page[.chart]?.minY)) pt, "
-            + "controls Y \(String(describing: page[.chartControls])), split minY \(splitTops) pt, visible \(window.isVisible)"
+            + "controls Y \(String(describing: page[.chartControls])), canvas \(String(describing: page[.chartCanvas])), visible \(window.isVisible)"
         print(measurement)
         try #require(topInset > 0, Comment(rawValue: measurement))
-        try #require(!splits.isEmpty, Comment(rawValue: measurement))
-        #expect(splitTops.allSatisfy { $0 >= topInset - 0.5 }, Comment(rawValue: measurement))
         let controls = try #require(page[.chartControls], Comment(rawValue: measurement))
         #expect(controls.minY >= topInset - 0.5, Comment(rawValue: measurement))
-        for splitTop in splitTops {
-            #expect(splitTop >= controls.maxY - 0.5, Comment(rawValue: measurement))
-        }
+        let canvas = try #require(page[.chartCanvas], Comment(rawValue: measurement))
+        #expect(canvas.minY >= controls.maxY - 0.5, Comment(rawValue: measurement))
     }
 
     private func fixture(tab: SidebarTab, in directory: URL, preferences: InMemoryTestPreferences) -> AppState {
@@ -127,9 +120,5 @@ struct SafeAreaLayoutTests {
         state.introFinished = true
         state.selectedTab = tab
         return state
-    }
-
-    private func splitViews(in view: NSView) -> [NSSplitView] {
-        view.subviews.compactMap { $0 as? NSSplitView } + view.subviews.flatMap(splitViews(in:))
     }
 }

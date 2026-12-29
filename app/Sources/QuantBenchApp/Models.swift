@@ -267,6 +267,15 @@ enum JSONValue: Codable, Hashable {
         return nil
     }
 
+    var double: Double? {
+        switch self {
+        case .integer(let value): return Double(value)
+        case .unsignedInteger(let value): return Double(value)
+        case .number(let value): return value
+        default: return nil
+        }
+    }
+
     var positiveInt: Int? {
         guard case .integer(let value) = self, value > 0 else { return nil }
         return Int(exactly: value)
@@ -1130,7 +1139,7 @@ struct UiFocusCommand: Codable, Hashable {
     }
 }
 
-/// The four primary workspaces in the floating rail. Appearance and engine connection live in Settings.
+/// The four primary workspaces at the top of the sidebar. Appearance and engine connection live in Settings.
 enum SidebarTab: String, CaseIterable, Identifiable {
     case factors = "factors"
     case strategies = "strategies"

@@ -6,7 +6,7 @@
 
 ## 1. 左下角 Agent 灵动光环（Agent Ring）
 
-在左侧 `64pt` 悬浮导航胶囊正下方的窗口左下角（`inset 12pt`），常驻一枚直径 `40pt` 的圆形 Liquid Glass 按钮，作为 AI Agent 在工作台中的物理锚点。
+在侧栏左下角（`inset 12pt`），常驻一枚直径 `40pt` 的圆形 Liquid Glass 按钮，作为 AI Agent 在工作台中的物理锚点。
 
 ### 1.1 三态纯图形语言（主画布零文字）
 

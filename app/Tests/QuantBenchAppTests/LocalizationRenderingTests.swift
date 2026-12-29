@@ -151,11 +151,10 @@ struct LocalizationRenderingTests {
                 WidthBudget.Font(size: 13).width(of: bundle.localizedString(forKey: key, value: nil, table: nil))
             }
             let actionRow = actionWidths.reduce(0, +) + 3 * 24 + 2 * 8
-            let factorCardWidth = ContentView.minimumWindowWidth - ContentView.contentLeading
-                - ResizableSidebarPage.widthRange.upperBound - ResizableSidebarPage.dividerWidth
+            let factorCardWidth = ContentView.minimumWindowWidth - ContentView.sidebarWidth.upperBound
             #expect(actionRow <= factorCardWidth - 48, "\(language) factor empty state needs \(actionRow) pt")
 
-            // SourceRow displays market, frequency and optional coverage as three text fields.
+            // DataRow displays market, frequency and optional coverage as three text fields.
             let sidebarFont = WidthBudget.Font(size: 10)
             let baseWidth = sidebarFont.width(of: "CRYPTO") + 6 + sidebarFont.width(of: "4h")
             #expect(baseWidth <= 188, "\(language) source metadata without coverage: \(baseWidth) pt > 188 pt")
@@ -169,8 +168,7 @@ struct LocalizationRenderingTests {
             // includes its 9 pt marker and 8 pt gap. Measure the numeric cells too.
             let metricKeys = ["样本外年化", "超额", "夏普", "卡玛", "年化波动", "样本外最大回撤", "年化换手", "样本内年化"]
             let numericSamples = ["−124.56%", "+124.56%", "12.34", "12.34", "124.5%", "100.00%", "123.4×", "−124.56%"]
-            let content = ContentView.minimumWindowWidth - ContentView.contentLeading
-                - ResizableSidebarPage.widthRange.lowerBound - ResizableSidebarPage.dividerWidth
+            let content = ContentView.minimumWindowWidth - ContentView.sidebarWidth.lowerBound
             let available = content - 2 * 32 - 2 * 16 - 8 * 12 - 178
             let required = zip(metricKeys, numericSamples).reduce(CGFloat.zero) { width, metric in
                 let header = CompiledCatalog.render(metric.0, language: language, bundle: bundle, arguments: [])
@@ -384,7 +382,7 @@ private struct WidthBudget {
             "试错 %lld 次",
         ]),
         .init(300, Font(size: 10), [
-            "首次计算可能需要几秒",
+            "首次计算可能需要几分钟",
         ]),
         .init(420, Font(size: 13), [
             "开源许可（Apache 2.0）", "版权与署名声明", "第三方开源许可",
@@ -397,11 +395,11 @@ private struct WidthBudget {
         .init(81, Font(size: 10), [
             "默认",
         ]),
-        // SourceRow coverage: 220 - 32 list insets - 63 for market, frequency and spacing.
+        // DataRow coverage: 220 - 32 list insets - 63 for market, frequency and spacing.
         .init(125, Font(size: 10), [
             "%lld 只",
         ]),
-        // UniverseRow metadata: 220 - 32 list insets - 43 for market and spacing.
+        // DataRow universe metadata: 220 - 32 list insets - 43 for market and spacing.
         .init(145, Font(size: 10), [
             "全部标的",
         ]),

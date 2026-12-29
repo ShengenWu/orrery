@@ -42,9 +42,7 @@ struct LayoutOverflowTests {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: tab, in: directory.url)
-        let sidebar = tab == .factors ? ResizableSidebarPage.factors : .strategies
-        let width = ResizableSidebarPage.widthRange.lowerBound
-        preferences.set(width, forKey: sidebar.widthKey)
+        let width = ContentView.sidebarWidth.lowerBound
         let key = try #require(tab == .factors ? state.factors.first?.labelKey : state.runs.first?.labelKey)
         state.labels[key] = ResearchLabel(kind: key.kind, id: key.id,
                                           tags: (1...30).map { "Tag \($0) with a long label" }, archived: false)
@@ -52,7 +50,7 @@ struct LayoutOverflowTests {
         var frames: [LabelSidebarBounds.Part: CGRect] = [:]
         var controls: [String: CGRect] = [:]
         let card = LabelFilterCardState()
-        let controller = host(page(tab)
+        let controller = host(PageHarness(tab: tab, sidebarWidth: width)
             .environment(\.offscreenLabelFilterCard, card)
             .overlayPreferenceValue(LabelSidebarBounds.self) { anchors in
                 GeometryReader { _ in
@@ -106,7 +104,7 @@ struct LayoutOverflowTests {
                                                     archived: false)
         var counts: [String] = []
         var sweepToggle: Binding<Double>?
-        let controller = host(StrategiesView()
+        let controller = host(PageHarness(tab: .strategies)
             .toggleStyle(OffscreenSweepToggleStyle())
             .overlayPreferenceValue(LayoutProbeKey.self) { probes in
                 Color.clear.onChange(of: probes["labels-filter-card-button"]?.titles ?? [], initial: true) { _, titles in
@@ -231,7 +229,7 @@ struct LayoutOverflowTests {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: tab, in: directory.url)
-        let width = host(page(tab), state: state, preferences: preferences)
+        let width = host(PageHarness(tab: tab, sidebarWidth: ContentView.sidebarWidth.upperBound), state: state, preferences: preferences)
             .sizeThatFits(in: CGSize(width: Self.pageWidth, height: Self.height)).width
 
         print("Narrow layout [\(tab.rawValue)]: \(width) / \(Self.pageWidth) pt")
@@ -243,16 +241,16 @@ struct LayoutOverflowTests {
         let directory = try TemporaryTestDirectory()
         defer { directory.remove() }
         let (state, preferences) = try fixture(tab: tab, in: directory.url)
-        var railMinX: CGFloat?
+        var pageRow: CGRect?
         var pageFrames: [PageBoundsKey.Part: CGRect] = [:]
         var probeFrames: [String: CGRect] = [:]
         let root = ProposalFillLayout(minWidth: ContentView.minimumWindowWidth, minHeight: Self.height) {
             ContentView(chartReplay: ChartReplayView(includesWebChart: false))
                 .overlayPreferenceValue(RailAnchorKey.self) { anchors in
                     GeometryReader { _ in
-                        Color.clear.onGeometryChange(for: CGFloat?.self) { geometry in
-                            anchors[.tab(tab)].map { geometry[$0].minX - ContentView.railButtonInset }
-                        } action: { railMinX = $0 }
+                        Color.clear.onGeometryChange(for: CGRect?.self) { geometry in
+                            anchors[.tab(tab)].map { geometry[$0] }
+                        } action: { pageRow = $0 }
                     }
                 }
                 .overlayPreferenceValue(PageBoundsKey.self) { anchors in
@@ -274,38 +272,33 @@ struct LayoutOverflowTests {
 
         let viewport = try #require(pageFrames[.viewport])
         let content = try #require(pageFrames[tab == .chart ? .chart : .content])
-        print("Narrow layout [\(tab.rawValue) shell]: page \(content), clip \(viewport), rail minX \(String(describing: railMinX))")
+        print("Narrow layout [\(tab.rawValue) shell]: page \(content), clip \(viewport), page row \(String(describing: pageRow))")
         #expect(controller.view.window == nil)
-        #expect(railMinX == 12)
-        #expect(viewport.minX == Self.windowWidth - Self.pageWidth)
-        #expect(viewport.width == Self.pageWidth)
+        let row = try #require(pageRow)
+        #expect(row.minX >= 0 && row.maxX <= viewport.minX)
+        #expect(viewport.width >= Self.windowWidth - ContentView.sidebarWidth.upperBound - 16)
         #expect(viewport.maxX == Self.windowWidth)
         #expect(content.width > 0)
         #expect(content.minX >= viewport.minX && content.maxX <= viewport.maxX)
 
         if tab == .chart {
-            expectHorizontalContainment(try chartControls(in: controller.view, probes: probeFrames, forceProbe: forceProbe), in: viewport,
+            expectHorizontalContainment(try chartControls(in: controller.view, canvasTop: #require(pageFrames[.chartCanvas]).minY, probes: probeFrames, forceProbe: forceProbe), in: viewport,
                                         label: "chart controls")
             return
         }
 
-        let detailViewport = try #require(pageFrames[.detailViewport])
-        let detailContent = try #require(pageFrames[.detailContent])
-        #expect(detailViewport.minX == viewport.minX + 420 + ResizableSidebarPage.dividerWidth)
-        #expect(detailViewport.maxX == viewport.maxX)
-        expectHorizontalContainment(detailContent, in: detailViewport, label: "\(tab.rawValue) detail")
 
         if tab == .data {
-            let fields = try dataDetailFields(in: controller.view, viewport: detailViewport, probes: probeFrames, forceProbe: forceProbe)
-            expectHorizontalContainment(fields, in: detailViewport, label: "data detail document fields")
+            let fields = try dataDetailFields(in: controller.view, viewport: viewport, probes: probeFrames, forceProbe: forceProbe)
+            expectHorizontalContainment(fields, in: viewport, label: "data detail document fields")
         } else {
             let body = try #require(pageFrames[.detailBody])
-            expectHorizontalContainment(body, in: detailViewport, label: "\(tab.rawValue) inner detail")
+            expectHorizontalContainment(body, in: viewport, label: "\(tab.rawValue) inner detail")
             if tab == .strategies {
-                expectHorizontalContainment(try #require(pageFrames[.strategyHeader]), in: detailViewport, label: "strategies header")
-                expectHorizontalContainment(try #require(pageFrames[.strategyArchive]), in: detailViewport, label: "strategies archive")
+                expectHorizontalContainment(try #require(pageFrames[.strategyHeader]), in: viewport, label: "strategies header")
+                expectHorizontalContainment(try #require(pageFrames[.strategyArchive]), in: viewport, label: "strategies archive")
                 let recipe = try #require(pageFrames[.strategyRecipe])
-                expectHorizontalContainment(recipe, in: detailViewport, label: "strategies recipe")
+                expectHorizontalContainment(recipe, in: viewport, label: "strategies recipe")
             }
         }
     }
@@ -320,12 +313,10 @@ struct LayoutOverflowTests {
         #expect(overflow <= 0.5, Comment(rawValue: measurement))
     }
 
-    private func chartControls(in hostView: NSView, probes: [String: CGRect], forceProbe: Bool) throws -> CGRect {
+    private func chartControls(in hostView: NSView, canvasTop splitTop: CGFloat, probes: [String: CGRect], forceProbe: Bool) throws -> CGRect {
         let views = descendants(of: hostView)
-        let split = try #require(views.compactMap { $0 as? NSSplitView }.first { !$0.isVertical })
-        let splitTop = split.convert(split.bounds, to: hostView).minY
         let controls = views.compactMap { $0 as? NSControl }.filter { control in
-            !control.isDescendant(of: split) && !control.isHiddenOrHasHiddenAncestor && !control.bounds.isEmpty
+            !control.isHiddenOrHasHiddenAncestor && !control.bounds.isEmpty
                 && control.convert(control.bounds, to: hostView).maxY <= splitTop + 0.5
         }
         // Require both selector- and replay-row controls before using their union.
@@ -350,7 +341,8 @@ struct LayoutOverflowTests {
 
     private func dataDetailFields(in hostView: NSView, viewport: CGRect, probes: [String: CGRect], forceProbe: Bool) throws -> CGRect {
         let scroll = try #require(descendants(of: hostView).compactMap { $0 as? NSScrollView }.first { scroll in
-            abs(scroll.convert(scroll.bounds, to: hostView).minX - viewport.minX) <= 0.5
+            // The detail's content also runs beneath the floating sidebar.
+            abs(scroll.convert(scroll.bounds, to: hostView).maxX - viewport.maxX) <= 0.5
         })
         let document = try #require(scroll.documentView)
         let fields = descendants(of: document).compactMap { $0 as? NSTextField }
@@ -381,20 +373,8 @@ struct LayoutOverflowTests {
         NSHostingController(rootView: view.environmentObject(state).defaultAppStorage(preferences))
     }
 
-    @ViewBuilder private func page(_ tab: SidebarTab) -> some View {
-        switch tab {
-        case .factors: FactorsView()
-        case .strategies: StrategiesView()
-        case .data: DataView()
-        case .chart: ChartReplayView(includesWebChart: false)
-        }
-    }
-
     func fixture(tab: SidebarTab, in directory: URL, client: EngineClient? = nil) throws -> (AppState, InMemoryTestPreferences) {
-        let widths: [String: Any] = Dictionary(uniqueKeysWithValues: ResizableSidebarPage.allCases.map {
-            ($0.widthKey, 420.0)
-        })
-        let preferences = InMemoryTestPreferences(values: widths)
+        let preferences = InMemoryTestPreferences()
         let state = AppState(preferences: preferences,
                              recentStore: RecentWorkspacesStore(fileURL: directory.appendingPathComponent("recent.json")),
                              engineManager: EngineProcessManager(binaryURL: directory.appendingPathComponent("qb"),

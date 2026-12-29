@@ -81,30 +81,27 @@ struct ChartReplayView: View {
                               showCurrent: bundle.segmentBreak == nil ? nil : { appState.showCurrentSegment() })
                     .padding(.horizontal, 16).padding(.bottom, 10)
             }
-            VSplitView {
-                VStack(spacing: 0) {
-                    Divider()
-                    chartCanvas
-                }
-                .overlay(alignment: .topTrailing) {
-                    if appState.isLoadingChart {
-                        ProgressView().controlSize(.small).padding(10)
-                    }
-                }
-                .overlay {
-                    if let err = appState.chartError {
-                        ContentUnavailableView {
-                            Label("无法加载 \(appState.selectedSymbol)", systemImage: "exclamationmark.triangle")
-                        } description: {
-                            Text(err).textSelection(.enabled)
+            StackedPanes {
+                chartCanvas
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .topTrailing) {
+                        if appState.isLoadingChart {
+                            ProgressView().controlSize(.small).padding(10)
                         }
-                        .background(.background)
                     }
-                }
-                .frame(minHeight: 360, idealHeight: 520)
-
+                    .overlay {
+                        if let err = appState.chartError {
+                            ContentUnavailableView {
+                                Label("无法加载 \(appState.selectedSymbol)", systemImage: "exclamationmark.triangle")
+                            } description: {
+                                Text(err).textSelection(.enabled)
+                            }
+                            .background(.background)
+                        }
+                    }
+                    .transformAnchorPreference(key: PageBoundsKey.self, value: .bounds) { $0[.chartCanvas] = $1 }
+            } bottom: {
                 tradesTable
-                    .frame(minHeight: 140, idealHeight: 220)
             }
         }
         .onChange(of: appState.selectedSymbol) { _, _ in
@@ -193,7 +190,7 @@ struct ChartReplayView: View {
             }
             .buttonStyle(.borderless)
             .help("换一个标的（⌘K）")
-            .frame(maxWidth: 150)
+            .frame(maxWidth: 150, alignment: .leading)
 
             Picker("数据源", selection: Binding(
                 get: { appState.chartSourceId },

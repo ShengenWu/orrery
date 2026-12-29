@@ -234,7 +234,6 @@ struct DataProbePreview: View {
                     row(sample.columns)
                         .fontWeight(.semibold)
                         .foregroundStyle(.secondary)
-                        .overlay(alignment: .bottom) { Divider() }
                     ForEach(Array(sample.rows.prefix(5).enumerated()), id: \.offset) { index, values in
                         row(values)
                             .background(index.isMultiple(of: 2) ? Color.primary.opacity(0.045) : Color.clear)

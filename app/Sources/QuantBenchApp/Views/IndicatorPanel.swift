@@ -52,7 +52,6 @@ struct IndicatorPanel: View {
                 .frame(maxWidth: 144, alignment: .trailing)
             }
             .padding(14)
-            Divider()
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -65,7 +64,6 @@ struct IndicatorPanel: View {
                                 .id(instance.id)
                         }
                         .id(resetRevision)
-                        Divider()
                         Text("添加").font(.subheadline.weight(.semibold))
                         HStack(alignment: .top, spacing: 16) {
                             library(String(localized: "主图"), kinds: IndicatorKind.overlays)
